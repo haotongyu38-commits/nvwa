@@ -1,0 +1,11 @@
+# Fill from actual exported engine and training data; unverified until checked.
+format: yolov11_pose
+classes: [block350_red, block350_blue, top200]
+keypoints_per_object: 8
+keypoint_order_verified: false
+input_layout: NCHW
+input_dtype: float32
+output_channels: 31
+output_layout: raw_unverified
+engine_sha256: ""
+training_dataset: ""

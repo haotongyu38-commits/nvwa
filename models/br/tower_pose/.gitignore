@@ -1,0 +1,8 @@
+*.engine
+*.plan
+*.pt
+*.pth
+*.onnx
+*.trt
+*.cache
+!*.template.yaml
