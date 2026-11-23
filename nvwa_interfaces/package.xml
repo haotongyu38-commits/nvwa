@@ -1,15 +1,28 @@
 <?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>nvwa_interfaces</name>
-  <version>0.1.0</version>
-  <description>NVWA robot ROS 2 messages</description>
+  <version>2.0.0</version>
+  <description>
+    女娲补天统一 ROS 2 接口包：世界模型事实（TowerState / TowerEvent / FeatureObservation /
+    LocalizationHealth / LogoCorners）+ R7 视觉事实与伺服（blocks / towers / world_state /
+    events / RequestScan / 对齐动作）。33 个 msg、1 个 srv、4 个 action。
+  </description>
   <maintainer email="nvwa@example.invalid">MEIC</maintainer>
   <license>Apache-2.0</license>
+
   <buildtool_depend>ament_cmake</buildtool_depend>
-  <build_depend>rosidl_default_generators</build_depend>
-  <exec_depend>rosidl_default_runtime</exec_depend>
-  <member_of_group>rosidl_interface_packages</member_of_group>
+  <buildtool_depend>rosidl_default_generators</buildtool_depend>
+
+  <depend>builtin_interfaces</depend>
   <depend>std_msgs</depend>
   <depend>geometry_msgs</depend>
-<export><build_type>ament_cmake</build_type></export>
+  <depend>action_msgs</depend>
+
+  <exec_depend>rosidl_default_runtime</exec_depend>
+  <member_of_group>rosidl_interface_packages</member_of_group>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
 </package>

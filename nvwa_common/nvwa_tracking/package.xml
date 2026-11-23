@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_tracking</name>
+  <version>2.0.0</version>
+  <description>
+    塔身份注册表：tower_site_NN / tower_NN_reference / tower_NN_observed 三身份分离，
+    含时间戳单调性与冻结时间戳审计。纯 C++17（普通 CMake，不依赖 ROS）。
+  </description>
+  <maintainer email="wojiaoyuhaotong@qq.com">yht</maintainer>
+  <license>Apache-2.0</license>
+
+  <test_depend>libgtest-dev</test_depend>
+
+  <export>
+    <build_type>cmake</build_type>
+  </export>
+</package>

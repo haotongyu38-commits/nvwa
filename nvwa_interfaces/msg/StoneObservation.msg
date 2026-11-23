@@ -1,0 +1,21 @@
+std_msgs/Header header
+string camera_id
+string request_id
+string instance_id
+int32 detection_id
+float32[4] bbox_xyxy
+geometry_msgs/Point center
+geometry_msgs/Point camera_center
+float32[2] center_uv
+float32 projected_radius_px
+float32 measured_radius_m
+float32 sphere_rms_m
+float32 inlier_ratio
+float32 confidence
+uint8 source_level 3
+bool geometry_valid
+bool pose_valid
+bool track_stable
+bool grasp_ready
+string geometry_status
+string reason

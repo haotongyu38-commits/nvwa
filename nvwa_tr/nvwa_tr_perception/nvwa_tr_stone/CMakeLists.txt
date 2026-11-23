@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.8)
+project(nvwa_tr_stone)
+find_package(ament_cmake REQUIRED)
+install(PROGRAMS scripts/stone_node.py DESTINATION lib/${PROJECT_NAME} RENAME stone_node)
+install(PROGRAMS scripts/stone_camera_preview.py DESTINATION lib/${PROJECT_NAME} RENAME stone_camera_preview)
+install(FILES scripts/stone_preview_geometry.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/stone_inference.py DESTINATION lib/${PROJECT_NAME})
+ament_package()

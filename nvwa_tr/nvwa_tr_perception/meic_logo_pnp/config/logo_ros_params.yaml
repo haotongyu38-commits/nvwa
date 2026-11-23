@@ -1,0 +1,42 @@
+# logo_pnp_node 与 logo_target_pub 的数值参数。路径与后端在 launch 里给。
+#
+# **键名必须与节点声明的参数完全一致**：ROS 2 对未声明的覆盖参数不报错、直接忽略，
+# 写错名字等于没写（改造前这里是 kp_distance/ki_distance/kp_pixel/ki_pixel，
+# 而节点声明的是 kp_long/ki_long/kp_lat/ki_lat —— PID 一直在用默认值）。
+# test_wiring 会比对本节键与 logo_control_logic.PARAMETER_DEFAULTS。
+logo_pnp:
+  ros__parameters:
+    imgsz: 640
+    confidence: 0.55
+    nms_iou: 0.40
+    keypoint_confidence: 0.65
+    max_reprojection_rms_px: 3.0
+    roi_padding: 0.15
+    roi_refine: false
+    subpixel_refine: false
+
+logo_target_pub:
+  ros__parameters:
+    pose_topic: /nuwa/logo/pose
+    results_topic: /logo_pnp/results
+    target_topic: /nuwa/logo/target
+    valid_topic: /nuwa/logo/valid
+    cmd_topic: /nuwa/br/cmd_vel_logo
+    reason_topic: /nuwa/logo/cmd_reason
+    max_age_s: 0.20
+    target_distance_m: 0.60
+    # <=0 = 用 camera_measured.yaml 的主点；不再内置 640x480 时代的 301.13
+    image_cx_px: 0.0
+    camera_calibration: ""       # 空 = 自动定位安装目录/源码树的 camera_measured.yaml
+    max_linear_mps: 0.35
+    max_angular_rps: 0.80
+    # 前后环（距离）
+    kp_long: 1.2
+    ki_long: 0.4
+    kd_long: 0.05
+    # 左右环（归一化像素差）
+    kp_lat: 2.0
+    ki_lat: 0.1
+    kd_lat: 0.02
+    # 横向不可观测时：false = 停车；true = 只允许纵向（需经安全评审再打开）
+    allow_longitudinal_without_lateral: false

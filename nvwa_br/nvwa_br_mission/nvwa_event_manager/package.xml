@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_event_manager</name>
+  <version>2.0.0</version>
+  <description>
+    事件中断调度器：中断式响应 + 非阻塞回调，四道保护（去重/滞回/修复冷却/优先级上限），
+    RUNNING→PREEMPT_REQUESTED→CANCELLING→INTERRUPTED→RESUMING→RUNNING 状态机。
+    恢复只携带逻辑状态，不含速度/路径/轨迹。纯 C++17，不依赖 ROS。
+  </description>
+  <maintainer email="wojiaoyuhaotong@qq.com">yht</maintainer>
+  <license>Apache-2.0</license>
+
+  <test_depend>libgtest-dev</test_depend>
+
+  <export>
+    <build_type>cmake</build_type>
+  </export>
+</package>

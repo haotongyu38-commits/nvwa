@@ -1,0 +1,27 @@
+# logo_pnp 的全部运行参数。改这里，不用在命令行堆一长串。
+#   logo_pnp --config src/custom/perception/meic_logo_pnp/config/logo_pnp.yaml
+# 命令行参数仍然可以临时覆盖（如 --source 0）。
+# 相机：/dev/video2 = LRCP U3-JX02（USB 相机）；/dev/video0 = 笔记本内置摄像头。
+# 内参按 640x480 标定，所以 capture_size 要用 4:3 且能被 640x480 整除的模式
+# （1280x960 正好 2 倍，缩放后内参口径完全一致）。
+model: /data/workspace/models/logo/best.engine
+camera: src/custom/perception/meic_logo_pnp/config/camera_measured.yaml
+logo_model: src/custom/perception/meic_logo_pnp/config/paperlogo_small.yaml
+source: auto            # auto = 自动找 USB 相机；也可写死序号 0/2/3
+backend: tensorrt
+capture_size: 1280x960
+display_scale: 1.0         # 图像放大倍数；窗口本身会按下面的上限自动缩放
+window_max_width: 1100     # 窗口最大宽度（像素），觉得大就改小
+window_max_height: 760     # 窗口最大高度
+show: true
+imgsz: 640
+conf: 0.80               # 原来 0.25，误检太多
+nms_iou: 0.40            # 越小抑制越狠（重复框会被压掉）
+kpt_conf: 0.65           # 关键点也要够可信才参与位姿
+max_rms: 3.0              # 绝对像素阈值
+max_rms_rel: 0.06         # 另有相对阈值 = 关键点跨度 x 该比例，两者取大（近距离靠它）
+roi_padding: 0.15
+roi_refine: false
+# 亚像素在印刷 logo 上实测会变差（±2cm vs ±0.6cm），默认关。
+subpixel: false
+subpixel_win: 5

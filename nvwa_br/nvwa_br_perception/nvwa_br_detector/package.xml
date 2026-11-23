@@ -1,0 +1,44 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_br_detector</name>
+  <version>2.0.0</version>
+  <description>
+    ROS 2 适配层：订阅 RGB/深度/内参/里程计，调用 nvwa_br_perception_core，
+    发布 blocks/towers/world_state/events 四类事实。只做收发与时间同步、帧断言，
+    不决策、不发动作、不碰串口。
+  </description>
+  <maintainer email="team@example.invalid">MEIC</maintainer>
+  <license>Apache-2.0 AND MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- 本仓库的公共库与核心库（头文件已定稿，不允许修改） -->
+  <depend>nvwa_facts</depend>
+  <depend>nvwa_br_perception_core</depend>
+  <depend>nvwa_interfaces</depend>
+
+  <!-- ROS 通信：图像/内参/点云、里程计、TF、服务与话题 -->
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_ros</depend>
+
+  <depend>yaml-cpp</depend>
+
+  <!-- OpenCV：core/imgproc 用于 2D 色度连通域；highgui 用于调试窗口；imgcodecs 用于存图；
+       calib3d 与 objdetect 用于 O_tag（solvePnP / aruco）。
+       不用 cv_bridge：它照系统 4.5.4 编译，与 4.10 同进程会出事。 -->
+  <depend>opencv</depend>
+  <!-- FreeType：面板标签是中文，OpenCV 自带 Hershey 字体不含 CJK 字形。 -->
+  <depend>freetype</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

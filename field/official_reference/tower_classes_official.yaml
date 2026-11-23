@@ -1,0 +1,394 @@
+# 本文件由 field/generators/gen_tower_classes.py 自动生成，禁止手改。
+# 结构类别唯一来源：nvwa_br/nvwa_br_perception/tower_structure/tower_taxonomy.py
+# 校验：python3 field/generators/gen_tower_classes.py --check
+meta:
+  generated: true
+  generator: field/generators/gen_tower_classes.py
+  source_of_truth: nvwa_br/nvwa_br_perception/tower_structure/tower_taxonomy.py
+  note: 自动生成的镜像，禁止手改；改类别请改 tower_taxonomy.py 后重新 --emit。
+  counts:
+    structural_classes: 30
+    yolo_classes: 3
+    dataset_profiles: 34
+    shift_profiles: 4
+  reconciliation: 34 = 30 结构类别 + 4 个 *_SHIFT 采集 profile。*_SHIFT 只是采集时让上层相对下层平移，用来覆盖堆叠误差，**不是**第 31~34
+    个结构类别；计分与塔顶判定一律按 30 类。
+yolo_classes:
+  0: block350_red
+  1: block350_blue
+  2: top200
+kpt_shape:
+- 8
+- 3
+structural_classes:
+- name: R
+  layers:
+  - R
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 1
+  color_order: R
+  describe: 1层红
+- name: B
+  layers:
+  - B
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 1
+  color_order: B
+  describe: 1层蓝
+- name: RR
+  layers:
+  - R
+  - R
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 2
+  color_order: RR
+  describe: 1层红；2层红
+- name: RB
+  layers:
+  - R
+  - B
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 2
+  color_order: RB
+  describe: 1层红；2层蓝
+- name: BR
+  layers:
+  - B
+  - R
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 2
+  color_order: BR
+  describe: 1层蓝；2层红
+- name: BB
+  layers:
+  - B
+  - B
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 2
+  color_order: BB
+  describe: 1层蓝；2层蓝
+- name: RR_TOP_R
+  layers:
+  - R
+  - R
+  top_face: R
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：纯红面朝上
+- name: RR_TOP_B
+  layers:
+  - R
+  - R
+  top_face: B
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：纯蓝面朝上
+- name: RR_TOP_MIXED_RED_POS_X
+  layers:
+  - R
+  - R
+  top_face: M
+  mixed_red_axis: +X
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 +X
+- name: RR_TOP_MIXED_RED_NEG_X
+  layers:
+  - R
+  - R
+  top_face: M
+  mixed_red_axis: -X
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 -X
+- name: RR_TOP_MIXED_RED_POS_Y
+  layers:
+  - R
+  - R
+  top_face: M
+  mixed_red_axis: +Y
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 +Y
+- name: RR_TOP_MIXED_RED_NEG_Y
+  layers:
+  - R
+  - R
+  top_face: M
+  mixed_red_axis: -Y
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 -Y
+- name: RB_TOP_R
+  layers:
+  - R
+  - B
+  top_face: R
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：纯红面朝上
+- name: RB_TOP_B
+  layers:
+  - R
+  - B
+  top_face: B
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：纯蓝面朝上
+- name: RB_TOP_MIXED_RED_POS_X
+  layers:
+  - R
+  - B
+  top_face: M
+  mixed_red_axis: +X
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 +X
+- name: RB_TOP_MIXED_RED_NEG_X
+  layers:
+  - R
+  - B
+  top_face: M
+  mixed_red_axis: -X
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 -X
+- name: RB_TOP_MIXED_RED_POS_Y
+  layers:
+  - R
+  - B
+  top_face: M
+  mixed_red_axis: +Y
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 +Y
+- name: RB_TOP_MIXED_RED_NEG_Y
+  layers:
+  - R
+  - B
+  top_face: M
+  mixed_red_axis: -Y
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 -Y
+- name: BR_TOP_R
+  layers:
+  - B
+  - R
+  top_face: R
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：纯红面朝上
+- name: BR_TOP_B
+  layers:
+  - B
+  - R
+  top_face: B
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：纯蓝面朝上
+- name: BR_TOP_MIXED_RED_POS_X
+  layers:
+  - B
+  - R
+  top_face: M
+  mixed_red_axis: +X
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 +X
+- name: BR_TOP_MIXED_RED_NEG_X
+  layers:
+  - B
+  - R
+  top_face: M
+  mixed_red_axis: -X
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 -X
+- name: BR_TOP_MIXED_RED_POS_Y
+  layers:
+  - B
+  - R
+  top_face: M
+  mixed_red_axis: +Y
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 +Y
+- name: BR_TOP_MIXED_RED_NEG_Y
+  layers:
+  - B
+  - R
+  top_face: M
+  mixed_red_axis: -Y
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 -Y
+- name: BB_TOP_R
+  layers:
+  - B
+  - B
+  top_face: R
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：纯红面朝上
+- name: BB_TOP_B
+  layers:
+  - B
+  - B
+  top_face: B
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：纯蓝面朝上
+- name: BB_TOP_MIXED_RED_POS_X
+  layers:
+  - B
+  - B
+  top_face: M
+  mixed_red_axis: +X
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 +X
+- name: BB_TOP_MIXED_RED_NEG_X
+  layers:
+  - B
+  - B
+  top_face: M
+  mixed_red_axis: -X
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 -X
+- name: BB_TOP_MIXED_RED_POS_Y
+  layers:
+  - B
+  - B
+  top_face: M
+  mixed_red_axis: +Y
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 +Y
+- name: BB_TOP_MIXED_RED_NEG_Y
+  layers:
+  - B
+  - B
+  top_face: M
+  mixed_red_axis: -Y
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 -Y
+dataset_profiles:
+- id: 1
+  name: R
+  describe: 单层红
+- id: 2
+  name: B
+  describe: 单层蓝
+- id: 3
+  name: RR
+  describe: 两层红红
+- id: 4
+  name: RR_SHIFT
+  describe: 两层红红 + 上层水平偏移（*_SHIFT 采集 profile，不是新结构类别）
+- id: 5
+  name: RB
+  describe: 两层红蓝
+- id: 6
+  name: RB_SHIFT
+  describe: 两层红蓝 + 上层水平偏移（采集 profile）
+- id: 7
+  name: BR
+  describe: 两层蓝红
+- id: 8
+  name: BR_SHIFT
+  describe: 两层蓝红 + 上层水平偏移（采集 profile）
+- id: 9
+  name: BB
+  describe: 两层蓝蓝
+- id: 10
+  name: BB_SHIFT
+  describe: 两层蓝蓝 + 上层水平偏移（采集 profile）
+- id: 11
+  name: RR_TOP_R
+  describe: RR + TOP_R
+- id: 12
+  name: RR_TOP_B
+  describe: RR + TOP_B
+- id: 13
+  name: RR_TOP_MIXED_RED_POS_X
+  describe: RR + TOP_MIXED_RED_POS_X
+- id: 14
+  name: RR_TOP_MIXED_RED_NEG_X
+  describe: RR + TOP_MIXED_RED_NEG_X
+- id: 15
+  name: RR_TOP_MIXED_RED_POS_Y
+  describe: RR + TOP_MIXED_RED_POS_Y
+- id: 16
+  name: RR_TOP_MIXED_RED_NEG_Y
+  describe: RR + TOP_MIXED_RED_NEG_Y
+- id: 17
+  name: RB_TOP_R
+  describe: RB + TOP_R
+- id: 18
+  name: RB_TOP_B
+  describe: RB + TOP_B
+- id: 19
+  name: RB_TOP_MIXED_RED_POS_X
+  describe: RB + TOP_MIXED_RED_POS_X
+- id: 20
+  name: RB_TOP_MIXED_RED_NEG_X
+  describe: RB + TOP_MIXED_RED_NEG_X
+- id: 21
+  name: RB_TOP_MIXED_RED_POS_Y
+  describe: RB + TOP_MIXED_RED_POS_Y
+- id: 22
+  name: RB_TOP_MIXED_RED_NEG_Y
+  describe: RB + TOP_MIXED_RED_NEG_Y
+- id: 23
+  name: BR_TOP_R
+  describe: BR + TOP_R
+- id: 24
+  name: BR_TOP_B
+  describe: BR + TOP_B
+- id: 25
+  name: BR_TOP_MIXED_RED_POS_X
+  describe: BR + TOP_MIXED_RED_POS_X
+- id: 26
+  name: BR_TOP_MIXED_RED_NEG_X
+  describe: BR + TOP_MIXED_RED_NEG_X
+- id: 27
+  name: BR_TOP_MIXED_RED_POS_Y
+  describe: BR + TOP_MIXED_RED_POS_Y
+- id: 28
+  name: BR_TOP_MIXED_RED_NEG_Y
+  describe: BR + TOP_MIXED_RED_NEG_Y
+- id: 29
+  name: BB_TOP_R
+  describe: BB + TOP_R
+- id: 30
+  name: BB_TOP_B
+  describe: BB + TOP_B
+- id: 31
+  name: BB_TOP_MIXED_RED_POS_X
+  describe: BB + TOP_MIXED_RED_POS_X
+- id: 32
+  name: BB_TOP_MIXED_RED_NEG_X
+  describe: BB + TOP_MIXED_RED_NEG_X
+- id: 33
+  name: BB_TOP_MIXED_RED_POS_Y
+  describe: BB + TOP_MIXED_RED_POS_Y
+- id: 34
+  name: BB_TOP_MIXED_RED_NEG_Y
+  describe: BB + TOP_MIXED_RED_NEG_Y

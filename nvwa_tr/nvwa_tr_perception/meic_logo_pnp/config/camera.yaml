@@ -1,0 +1,10 @@
+# 必须使用你自己的针孔相机标定；此文件故意不填示例焦距，避免输出伪距离。
+calibrated: false
+image_width: 0
+image_height: 0
+# [fx, 0, cx, 0, fy, cy, 0, 0, 1]，单位像素
+camera_matrix: [null, 0, null, 0, null, null, 0, 0, 1]
+# 原始图用实测畸变；已经去畸变的图用新K和显式全零畸变，不能重复去畸变。
+distortion_model: plumb_bob
+dist_coeffs: [null, null, null, null, null]
+frame_id: camera_optical_frame

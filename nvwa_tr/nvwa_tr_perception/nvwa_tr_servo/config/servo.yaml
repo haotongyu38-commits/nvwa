@@ -1,0 +1,232 @@
+# logo 视觉伺服参数
+#
+# 与 vision.yaml（Python 侧）分开是有意的：那个文件由 nvwa_facts.config 解析，
+# 这个文件由 C++ 侧的 yaml-cpp 解析。两份各自属于自己语言的包，避免跨语言去猜格式。
+# 需要覆盖时用环境变量 MEIC_SERVO_CONFIG 或 launch 参数 config_path 指定。
+
+model:
+  # ONNX 路径。留空时按顺序回退：
+  #   <包 share>/models/logo_yolo_fp32.onnx（colcon install 后的位置）
+  #   src/custom/control/nvwa_tr_servo/models/logo_yolo_fp32.onnx（源码树里直接跑）
+  # 为什么优先 fp32：你的原始模型是 half=True 导出的（FP16 I/O），而 TensorRT 后端
+  # 的契约是"固定 FP32 I/O"，FP16 会在引擎装载后报 I/O 不兼容。转换脚本：
+  #   env/yolo_run.sh python env/convert_onnx_fp32.py models/logo_yolo.onnx
+  # 转换是无损的（权重升精度），推理仍在 FP16 Tensor Core 上跑。
+  path: ""
+  # 必须与导出时的 imgsz 一致（见 env/export_logo_onnx.py）
+  input_size: 640
+  # 只保留这一个类别的框；-1 = 不限
+  class_filter: 0
+  # 必须与模型 metadata 里的 names 严格一致（本模型是 {0: MEIC_logo}）。
+  # 数量对不上时节点会拒绝出框：把 80 类通用模型的 class 0 当成 logo 会直接驱动底盘
+  class_names: ["MEIC_logo"]
+  # 检测器类型：
+  #   detect = 普通 YOLO 检测（bbox -> 方位估计）。**默认**，现有行为不变
+  #   pose   = YOLO11 Pose（bbox + 固定关键点 -> 平面 PnP -> 米制距离 + 双闭环）
+  # 必须显式声明，不做"自动识别"：Pose 张量比 detect 多 3*k 个属性，用 detect 的
+  # 解码器去解不会报错，只会给出"框对、姿态全错"的结果。
+  detector_type: detect
+  # OpenCV 推理线程数。0 = 用默认（所有核心）。
+  # 实测本机（YOLO11n 640）：1 线程 96 ms / 2 线程 61 ms / 4 线程 42 ms / 8 线程 44 ms。
+  # 实机上若同时跑定位/行为树，建议限到 2–4，别把整机 CPU 吃满
+  num_threads: 0
+  # 部署使用系统 TensorRT + CUDA：首次 ONNX->FP16 engine，后续直接加载引擎。
+  # tensorrt 不可用会明确拒绝启动，不会悄悄以 CPU 25 ms/帧运行。
+  # 开发机需要兼容回退时才改为 auto；仅排查模型时可改为 opencv。
+  backend: tensorrt
+  device: gpu
+  cuda_device_id: 0
+  # 空字符串 = $XDG_CACHE_HOME/nvwa_tr_servo（推荐，不污染 install/ 源码树）。
+  engine_cache_dir: ""
+
+postproc:
+  # 置信度阈值：低于它的检测直接丢。偏高偏安全（漏检比误检便宜：漏了就慢一点，误检会推着车走）
+  conf_threshold: 0.35
+  iou_threshold: 0.45
+  max_detections: 8
+  # v8/v11 没有 objectness 分支，保持 false
+  has_objectness: false
+
+topics:
+  image: /nuwa/camera_head/rgb
+  camera_info: /nuwa/camera_head/camera_info
+  logo_offset: /nuwa/vision/logo_offset
+  servo_velocity: /nuwa/br/cmd_vel_servo
+  twist: /nuwa/br/cmd_vel_logo
+  # 仅 detector_type=pose 时发布：米制距离、双闭环状态、关键点质量
+  pose_status: /nuwa/vision/logo_pose_status
+
+input:
+  # 图像时间戳比当前时刻旧多少即视为过期（相机掉线/发布端卡住时必须立刻停）
+  stale_image_ms: 300
+  # 连续多少帧都有检测才允许发力（单帧误检不得推动底盘）
+  min_stable_frames: 3
+  # 多少毫秒没有有效检测就判 LOST 并停车
+  lost_timeout_ms: 200
+
+# 没有 camera_info 时用的兜底内参。真机必须用 calib_intrinsics 标定后填这里
+intrinsics:
+  fx: 600.0
+  fy: 600.0
+  cx: 320.0
+  cy: 240.0
+  width: 640
+  height: 480
+
+geometry:
+  # logo 的物理宽度（米）。这是**唯一**能把像素宽换成距离的量，必须实测
+  # 0 表示不用距离闭环（只做转向对齐）
+  logo_width_m: 0.20
+  # 像素宽小于此值就不再输出距离（太远/太糊，估出来没意义）
+  min_width_px: 40.0
+  # PnP 重投影误差上限（像素）。超限即弃用 PnP 位姿、回退方位估计（禁止硬做 PnP）
+  max_reprojection_error_px: 3.0
+  # 期望对齐距离（米）：TR 交接时 BR 应该停在这个距离
+  target_range_m: 0.80
+  # 距离死区（米）
+  range_tolerance_m: 0.03
+
+# 转向环（输入是弧度误差，输出是 wz）。初值给保守值，实机必须先慢速试
+pid_yaw:
+  kp: 1.20
+  ki: 0.05
+  kd: 0.10
+  out_limit: 0.40          # rad/s，同时被 control.max_wz_radps 夹住
+  i_limit: 0.15
+  d_filter_hz: 8.0
+  slew_limit_per_s: 2.0    # rad/s^2：不允许速度阶跃，保护底盘
+  max_dt_s: 0.20
+
+# 距离环（输入是米误差，输出是 vx）
+pid_range:
+  kp: 0.30
+  ki: 0.02
+  kd: 0.00
+  out_limit: 0.15          # m/s
+  i_limit: 0.05
+  d_filter_hz: 5.0
+  slew_limit_per_s: 0.80
+  max_dt_s: 0.20
+
+control:
+  # 进入该角度死区即认为"转向已对齐"
+  yaw_deadband_deg: 0.5
+  max_wz_radps: 0.40
+  max_vx_mps: 0.15
+  # 相机镜像安装（图像左右与实际相反）时置 true
+  invert_yaw: false
+  # 只做转向对齐时置 false（此时不需要 logo_width_m）
+  enable_range_loop: true
+  # ---- 双闭环（detector_type=pose 时生效）----
+  # 水平视线角超过该值时抑制前进：车还横着往前拱，只会让目标更快出画。0=关闭抑制
+  inhibit_forward_angle_deg: 10.0
+  # 距离误差进入该值以内时按"接近段"限速（米）
+  approach_slowdown_m: 0.15
+  approach_max_vx_mps: 0.05
+  # 联合完成（水平+距离）需要连续满足的帧数：单帧到位不能算完成
+  joint_confirm_frames: 3
+
+serial:
+  # 默认关闭：先把 ROS 话题跑通再接串口。打开前确认 device 与下位机一致。
+  # 权限：把用户加进 dialout 组（sudo usermod -aG dialout $USER）或用 udev 规则，
+  # 不要在节点里 sudo（会卡在密码输入上，systemd 下必然失败）
+  enabled: false
+  # 线上格式：
+  #   struct = 结构体直发，一次 write 就是一个 16 字节结构体（magic 0x5A），下位机最省事
+  #   framed = 0xAA55 + LEN + CMD + SEQ + CRC16 帧（见 docs/serial_protocol.md）
+  mode: struct
+  device: /dev/ttyUSB0
+  # 下位机若用 460800（RoboMaster 常见配置），把这里和 MCU 一起改
+  baud: 115200
+  # 速度帧 / 像素差帧 的上限频率（Hz）。下位机看门狗 200 ms，20 Hz 留了 4 倍余量
+  velocity_rate_hz: 20.0
+  offset_rate_hz: 20.0
+
+runtime:
+  enable: true
+  # true = 闭环沙盘：不需要相机与模型，目标固定、机器人按本节点输出做一阶积分，
+  # 用来验证 PID/话题/串口整条链路（不用于调参）
+  mock: false
+  mock_target_bearing_rad: 0.15
+  mock_target_range_m: 1.00
+  mock_start_bearing_rad: -0.10
+
+# ---------------------------------------------------------------------------
+# YOLO11 Pose 链路（只有 model.detector_type=pose 时才被使用）
+# ---------------------------------------------------------------------------
+# 前置条件（缺一条都不能开启，见 README「Pose 模式」）：
+#   1. 一个**真正按 Pose 任务导出**的 ONNX（输出属性数 = 4 + nc + 3*k）；
+#      本仓库 env/export_logo_onnx.py 目前只导出 detect，需先补 task=pose；
+#   2. logo_model.keypoints 填成实测米制坐标（下面默认注释掉）；
+#   3. model.backend 必须是 opencv 或 ort —— TensorRT 后端拿不到原始张量，
+#      pose 模式下会被明确拒绝（本仓库中 pose + TensorRT **未**验证）。
+# ---- 相机安装标定（光轴系 -> 车体系）----
+# declared=false（默认）：位姿按 camera_optical_frame 原样发布(x右/y下/z前)，
+#   **禁止**把它的 x 当车前向、y 当车左向 —— 这是改造前的错误用法。
+# declared=true：必须同时给出实测的 yaw_deg / pitch_deg（用卷尺+水平仪测，不许猜），
+#   此时 /nuwa/vision/logo_relative_pose 的 x_m/y_m 变成车体系 x前/y左，frame_id=base_link。
+# 相机外参：**完整刚体变换** base_link <- camera_optical_frame（R3.1）。
+#
+#   p_base = Rz(yaw)·Ry(pitch)·Rx(roll) · R_nominal · p_camera + (x_m, y_m, z_m)
+#
+# 为什么必须有平移：只做旋转时，相机光心若在车前 10 cm，PnP 距离再准，
+# 发布出去的目标位置也带 10 cm 系统偏差 —— 那是把坐标系原点搞错了。
+#
+# 三个字段一起决定"可用性"，缺一不可：
+#   declared=true + 六自由度齐全 + origin 非空   -> 位姿按 base_link 发布
+#   任一不满足                                   -> 位姿按 camera_optical_frame 发布
+#
+# **当前仓库没有任何实测值**：下面全是 0，且 declared=false。填之前先量。
+camera_mount:
+  declared: false          # 改成 true 之前必须先填真实测量值 + origin
+  source: "static"         # "static"=离线实测；"tf"=运行时按采集时刻向 tf2 查询
+  x_m: 0.0                 # 相机光心在 base_link 下的位置（车前为正）
+  y_m: 0.0                 # 车左为正
+  z_m: 0.0                 # 车上为正
+  roll_deg: 0.0            # 绕车体 x，右手定则
+  pitch_deg: 0.0           # 绕车体 y，正值=镜头向下俯
+  yaw_deg: 0.0             # 绕车体 z，逆时针(向左)为正
+  target_frame: "base_link"
+  source_frame: "camera_optical_frame"
+  # 外参来源（标定文件名或"谁在什么时候量的"）。为空 -> 不可追溯 -> 不可用，
+  # 防止有人只把 declared 改成 true 就宣布位姿已在车体系。
+  origin: ""
+
+pose:
+  # 训练时的关键点数（Ultralytics kpt_shape[0]）。必须与导出模型一致
+  keypoint_count: 8
+  # 关键点分数阈值：低于此值的点不参与 PnP（置 NaN，不当作 (0,0)）
+  keypoint_conf: 0.30
+  # PnP 门控
+  min_points: 4
+  min_inliers: 4
+  max_reprojection_error_px: 3.0
+  min_coverage: 0.15
+  min_planarity: 0.05
+  # 相邻帧跳变上限。实机不允许关掉（关掉等于放任单帧错解驱动底盘）
+  max_jump_m: 0.30
+  max_jump_deg: 20.0
+  # 平面二义性容差（像素）：两解 RMS 差小于它即认为"分不清"
+  ambiguity_margin_px: 0.5
+
+logo_model:
+  # 参考点：距离与水平误差都以这个关键点为口径。pose 模式**必须**指定
+  reference_id: 0
+  # 米制尺寸下限：最大两两距离小于它即认为"尺寸没填"
+  min_span_m: 0.02
+  # 关键点编号 <-> logo 局部系米制坐标（单位 m，x 向右 / y 向下 / z 垂直纸面向外）。
+  # 约定：id 必须从 0 连续编号，个数必须等于 pose.keypoint_count。
+  #
+  # 下面**故意保持注释**：这些数字只是结构示例，不是本项目的实测尺寸。
+  # 填上假尺寸会让 metric_ready=true，于是"距离算得出来但是错的" —— 那是最坏的一种
+  # 错误，比算不出来危险得多。请用卡尺/标定板量过之后再填。
+  #
+  # keypoints:
+  #   - {id: 0, x_m: -0.100, y_m: -0.050}
+  #   - {id: 1, x_m:  0.100, y_m: -0.050}
+  #   - {id: 2, x_m:  0.100, y_m:  0.050}
+  #   - {id: 3, x_m: -0.100, y_m:  0.050}
+  #   - {id: 4, x_m: -0.050, y_m:  0.000}
+  #   - {id: 5, x_m:  0.050, y_m:  0.000}
+  #   - {id: 6, x_m:  0.000, y_m: -0.030}
+  #   - {id: 7, x_m:  0.000, y_m:  0.030}

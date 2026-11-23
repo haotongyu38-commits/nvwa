@@ -1,0 +1,267 @@
+# 迁移清单：旧路径 -> 新路径 -> 状态 -> 证据
+#
+# 状态词与 docs/acceptance/acceptance_matrix.md 完全一致，不许自创。
+# 「只读」一栏记录源仓库是否被改动：迁移脚本只做 shutil 复制，源仓库全程只读。
+meta:
+  generated_by: 手工维护（迁移动作由 scripts/migrate_*.py 执行，本清单是结果登记）
+  source_repositories:
+    - name: nvwa_vision
+      role: R7 主干（C++ 视觉栈）
+      commit: 7b176a05
+      branch: integration/w1
+      readonly: true
+    - name: nvwa_update
+      role: R8（Python 位姿/分类/采集）
+      commit: 716dd040
+      branch: main
+      readonly: true
+  counts:
+    r7_packages_migrated: 10
+    r8_files_migrated: 22
+    cpp_tests: 1222          # colcon test-result 收集到的
+    pure_cpp_tests: 34       # 普通 CMake 包，用 ctest 单独跑（colcon 不收集）
+    python_tests: 146
+
+packages:
+  - id: NVWA-MIG-001
+    from: nvwa_vision:src/common/meic_vision_common
+    to: nvwa_common/nvwa_facts
+    new_package: nvwa_facts
+    namespace: {old: meic_vision_common, new: "nvwa::facts"}
+    method: scripts/migrate_r7_package.py（整包复制 + 包名/命名空间/include 路径重命名）
+    tests_migrated: 139
+    status: VERIFIED
+    evidence: colcon build + colcon test（nvwa_facts 139 用例全绿）
+    notes:
+      - "非算法改动仅两处路径回退（src/action/bringup/... -> nvwa_br/nvwa_br_bringup/...），由 scripts/post_migration_fixes.py 保证幂等"
+      - "环境变量 MEIC_VISION_CONFIG 保持不变（兼容现场脚本），登记为技术债 NVWA-DEBT-002"
+      - "几何/颜色/标定仍在本包内，未拆到 nvwa_geometry，登记为技术债 NVWA-DEBT-003"
+
+  - id: NVWA-MIG-002
+    from: nvwa_vision:src/custom/interfaces/meic_vision_msgs
+    to: nvwa_common/nvwa_interfaces
+    new_package: nvwa_interfaces
+    method: 同上
+    status: VERIFIED
+    evidence: colcon build；下游 8 个包链接通过
+    notes: ["msg/srv/action 定义原文未改；接口层整改项见 docs/migration/interface_migration.md"]
+
+  - id: NVWA-MIG-003
+    from: nvwa_vision:src/custom/perception/meic_vision_core
+    to: nvwa_br/nvwa_br_perception/nvwa_br_perception_core
+    new_package: nvwa_br_perception_core
+    namespace: {old: meic_vision_core, new: "nvwa::perception"}
+    tests_migrated: 304
+    status: VERIFIED
+    evidence: 304 用例全绿
+
+  - id: NVWA-MIG-004
+    from: nvwa_vision:src/custom/perception/meic_vision_detector
+    to: nvwa_br/nvwa_br_perception/nvwa_br_detector
+    new_package: nvwa_br_detector
+    namespace: {old: meic_vision_detector, new: "nvwa::detector"}
+    tests_migrated: 138
+    status: VERIFIED
+    changes:
+      - "整改：删除 geometry_msgs/Twist 直发，改为只发 ServoVelocity 请求（acceptance F03）"
+    evidence: 138 用例全绿
+
+  - id: NVWA-MIG-005
+    from: nvwa_vision:src/custom/perception/meic_vision_devtools
+    to: tools/diagnostics/nvwa_devtools
+    new_package: nvwa_devtools
+    tests_migrated: 6
+    status: VERIFIED
+
+  - id: NVWA-MIG-006
+    from: nvwa_vision:src/action/bringup/meic_vision_bringup
+    to: nvwa_br/nvwa_br_bringup
+    new_package: nvwa_br_bringup
+    tests_migrated: 53
+    status: VERIFIED
+    notes: ["config/vision.yaml 与 launch 一并迁入；nvwa_facts 的配置回退路径指向这里"]
+
+  - id: NVWA-MIG-007
+    from: nvwa_vision:src/custom/control/meic_vision_servo
+    to: nvwa_tr/nvwa_tr_perception/nvwa_tr_servo
+    new_package: nvwa_tr_servo
+    namespace: {old: meic_vision_servo, new: "nvwa::servo"}
+    tests_migrated: 160
+    status: VERIFIED
+    moves_out:
+      - file: velocity_arbiter.{hpp,cpp} + test
+        to: nvwa_br/nvwa_br_navigation/nvwa_velocity_arbiter
+        reason: 全系统唯一速度出口，不属于 TR 感知层（工作书 §4）
+        status: VERIFIED
+        evidence: 4 个原用例随文件迁移后仍全绿，另加 3 个对位请求用例
+
+  - id: NVWA-MIG-008
+    from: nvwa_vision:src/custom/perception/meic_logo_pnp
+    to: nvwa_tr/nvwa_tr_perception/meic_logo_pnp
+    new_package: meic_logo_pnp
+    namespace: {old: meic_logo_pnp, new: "nvwa::logo"}
+    status: MIGRATED
+    notes:
+      - "包名保留 meic_logo_pnp：MEIC LOGO 是赛题专有标识，改名反而丢信息"
+      - "它复用 servo 的 geometry/pose_decode/yolo_postproc 源码，改相对路径为兄弟目录（见 post_migration_fixes.py）"
+
+  - id: NVWA-MIG-009
+    from: nvwa_vision:src/custom/perception/meic_vision_stone
+    to: nvwa_tr/nvwa_tr_perception/nvwa_tr_stone
+    new_package: nvwa_tr_stone
+    status: MIGRATED
+    notes: ["该包原本没有测试，迁移时保持零测试；补测试登记为 NVWA-DEBT-004"]
+
+  - id: NVWA-MIG-010
+    from: nvwa_vision:src/custom/mission/nuwa_mission_runner
+    to: nvwa_br/nvwa_br_mission/nvwa_br_mission_runner
+    new_package: nvwa_br_mission_runner
+    namespace: {old: nuwa_mission_runner, new: "nvwa::mission"}
+    tests_migrated: 327
+    status: VERIFIED
+
+new_packages:
+  - id: NVWA-NEW-001
+    path: nvwa_br/nvwa_br_navigation/nvwa_velocity_arbiter
+    origin: 从 nvwa_tr_servo 迁出（不是新写）
+    status: VERIFIED
+    tests: 7
+
+  - id: NVWA-NEW-002
+    path: nvwa_br/nvwa_br_navigation/nvwa_align_request_bridge
+    origin: 新写（工作书要求"视觉只发请求"的落地通道）
+    status: MIGRATED
+    tests: 4
+    notes: ["节点本体需与真实 Nav2 联调后才能升 VERIFIED（acceptance F04）"]
+
+  - id: NVWA-NEW-003
+    path: nvwa_common/nvwa_tracking
+    origin: 新写（工作书要求的三身份塔）
+    status: VERIFIED
+    tests: 12
+    acceptance_ref: E01
+    notes:
+      - "tower_site_NN / tower_NN_reference / tower_NN_observed 三身份 + 名字反查，防止下游冒用身份"
+      - "参考快照只允许 freeze/clear 改变；时间戳倒灌直接拒绝；相同时间戳连续出现报 FROZEN_TIMESTAMP"
+      - "普通 CMake + gtest，无 ROS 依赖（验收 C05）"
+
+  - id: NVWA-NEW-004
+    path: nvwa_br/nvwa_br_mission/nvwa_event_manager
+    origin: 新写（工作书 §7 中断式事件调度）
+    status: VERIFIED
+    tests: 10
+    acceptance_ref: E03/E04/E05
+    notes:
+      - "状态机 RUNNING→PREEMPT_REQUESTED→CANCELLING→INTERRUPTED→RESUMING→RUNNING，跳步被拒"
+      - "四道保护：去重窗口（回声）、过期窗口（连续计数归零）、修复冷却、优先级上限"
+      - "LogicalState 不含速度/路径/轨迹：恢复只带逻辑状态，类型层面禁止回放"
+      - "踩坑记录：去重窗口当过期间隔会让正常连续帧被清零，已拆成 dedupe_window_s 与 stale_window_s"
+
+  - id: NVWA-NEW-005
+    path: nvwa_br/nvwa_br_world/nvwa_change_detector
+    origin: 新写（工作书要求"塔动了"必须三项分别验证）
+    status: VERIFIED
+    tests: 12
+    acceptance_ref: E02
+    notes:
+      - "结构（层数+颜色顺序）/ 位置（平移+偏航）/ 塔顶朝向三项各给 UNCHANGED/CHANGED/UNKNOWN"
+      - "观测无效或置信度不足时三项全 UNKNOWN：看不见不等于没变"
+
+r8_assets:
+  - id: NVWA-R8-001
+    from: r8/capture/*
+    to: tools/rgbd_capture/
+    status: VERIFIED
+    evidence: pytest（采集参数与场景配置用例）
+  - id: NVWA-R8-002
+    from: r8/evaluation/*, r8/scripts/make_subset.py
+    to: tools/dataset_validation/
+    status: VERIFIED
+  - id: NVWA-R8-003
+    from: r8/taxonomy/*
+    to: nvwa_br/nvwa_br_perception/tower_structure/
+    status: VERIFIED
+    evidence: 30 类体系 + 生成物；tests/tower/ 交叉校验
+  - id: NVWA-R8-004
+    from: r8/pose/*
+    to: nvwa_common/nvwa_geometry/reference/
+    status: VERIFIED
+    notes: ["Python 参考实现与测试原样带入；C++ 版尚未实现（acceptance D03）"]
+  - id: NVWA-R8-005
+    from: r8/docs/{keypoint_pose_spec,tower_taxonomy,annotation_guidelines,reference_frame}.md
+    to: docs/r8_reference/
+    status: VERIFIED
+
+rules_and_field:
+  - id: NVWA-LAW-001
+    path: field/official_reference/rules_v3.yaml
+    status: VERIFIED
+    evidence: gen_rules.py --check（72 条常量）+ tests/rules/
+    notes: ["镜像生成而非反向生成 C++：rules.hpp 已有 13 个快照测试钉死，重写会破坏已验证的规则层"]
+  - id: NVWA-LAW-002
+    path: field/official_reference/tower_classes_official.yaml
+    status: VERIFIED
+    evidence: gen_tower_classes.py --check + tests/tower/
+  - id: NVWA-LAW-003
+    path: field/official_reference/field_v3.yaml
+    from: r8/datasets/tower_pose_68k/metadata/config_snapshot/field_v3.yaml
+    status: VERIFIED
+    notes: ["采集时快照的原值，未经改动"]
+
+technical_debt:
+  - id: NVWA-DEBT-001
+    what: 塔身份注册表已实现（NVWA-NEW-003），但尚未接入 ROS 节点/行为树
+    status: MIGRATED
+    acceptance_ref: E06
+  - id: NVWA-DEBT-002
+    what: 环境变量仍为 MEIC_VISION_CONFIG（未改 NVWA_VISION_CONFIG）
+    status: MIGRATED
+  - id: NVWA-DEBT-003
+    what: nvwa_geometry（新几何优化层）尚未建包，R7 几何仍在 nvwa_facts 内
+    status: NOT_IMPLEMENTED
+    acceptance_ref: D03/D04
+  - id: NVWA-DEBT-004
+    what: nvwa_tr_stone 迁入时无测试
+    status: NOT_VERIFIED
+  - id: NVWA-DEBT-005
+    what: 纯算法层仍依赖 ament_cmake，未验证"无 ROS 机器可构建"
+    status: NOT_VERIFIED
+    acceptance_ref: C05
+  - id: NVWA-DEBT-006
+    what: 事件中断调度器纯库已完成（NVWA-NEW-004），ROS/行为树接线未做
+    status: MIGRATED
+    acceptance_ref: E06
+  - id: NVWA-DEBT-007
+    what: 塔变化检测纯库已完成（NVWA-NEW-005），尚未消费 R7 tracking 的实时输出
+    status: MIGRATED
+    acceptance_ref: E07
+  - id: NVWA-DEBT-008
+    what: 纯 CMake 包的 ctest 结果不被 colcon 收集，靠 scripts/test_all.sh 单独跑
+    status: VERIFIED
+    acceptance_ref: C05
+    notes:
+      - 替代方案（改成 ament 包）会破坏「无 ROS 也能构建」的验证，故保留普通 CMake 并在脚本里显式跑 ctest
+
+renames:
+  packages:
+    meic_vision_common: nvwa_facts
+    meic_vision_msgs: nvwa_interfaces
+    meic_vision_core: nvwa_br_perception_core
+    meic_vision_detector: nvwa_br_detector
+    meic_vision_devtools: nvwa_devtools
+    meic_vision_servo: nvwa_tr_servo
+    meic_vision_stone: nvwa_tr_stone
+    meic_vision_bringup: nvwa_br_bringup
+    meic_logo_pnp: meic_logo_pnp   # 保留：赛题专有名称
+    nuwa_mission_runner: nvwa_br_mission_runner
+  namespaces:
+    meic_vision_common: "nvwa::facts"
+    meic_vision_core: "nvwa::perception"
+    meic_vision_detector: "nvwa::detector"
+    meic_vision_servo: "nvwa::servo"
+    meic_vision_devtools: "nvwa::devtools"
+    meic_vision_bringup: "nvwa::bringup"
+    meic_vision_stone: "nvwa::stone"
+    meic_logo_pnp: "nvwa::logo"
+    nuwa_mission_runner: "nvwa::mission"
+  alias_rule: "`namespace common = meic_vision_common;` -> `namespace common = nvwa::facts;`（保留别名，避免 5 万行里满屏限定名）"

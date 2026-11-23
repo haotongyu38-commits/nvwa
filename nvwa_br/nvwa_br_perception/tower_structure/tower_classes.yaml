@@ -1,0 +1,278 @@
+note: 本文件由 r8/taxonomy/tower_taxonomy.py 生成，不要手改；改逻辑去改代码。
+n_classes: 30
+yolo_classes:
+  0: block350_red
+  1: block350_blue
+  2: top200
+kpt_shape:
+- 8
+- 3
+classes:
+- name: R
+  layers:
+  - R
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 1
+  color_order: R
+  describe: 1层红
+- name: B
+  layers:
+  - B
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 1
+  color_order: B
+  describe: 1层蓝
+- name: RR
+  layers:
+  - R
+  - R
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 2
+  color_order: RR
+  describe: 1层红；2层红
+- name: RB
+  layers:
+  - R
+  - B
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 2
+  color_order: RB
+  describe: 1层红；2层蓝
+- name: BR
+  layers:
+  - B
+  - R
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 2
+  color_order: BR
+  describe: 1层蓝；2层红
+- name: BB
+  layers:
+  - B
+  - B
+  top_face: null
+  mixed_red_axis: null
+  n_layers: 2
+  color_order: BB
+  describe: 1层蓝；2层蓝
+- name: RR_TOP_R
+  layers:
+  - R
+  - R
+  top_face: R
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：纯红面朝上
+- name: RR_TOP_B
+  layers:
+  - R
+  - R
+  top_face: B
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：纯蓝面朝上
+- name: RR_TOP_MIXED_RED_POS_X
+  layers:
+  - R
+  - R
+  top_face: M
+  mixed_red_axis: +X
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 +X
+- name: RR_TOP_MIXED_RED_NEG_X
+  layers:
+  - R
+  - R
+  top_face: M
+  mixed_red_axis: -X
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 -X
+- name: RR_TOP_MIXED_RED_POS_Y
+  layers:
+  - R
+  - R
+  top_face: M
+  mixed_red_axis: +Y
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 +Y
+- name: RR_TOP_MIXED_RED_NEG_Y
+  layers:
+  - R
+  - R
+  top_face: M
+  mixed_red_axis: -Y
+  n_layers: 3
+  color_order: RR
+  describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 -Y
+- name: RB_TOP_R
+  layers:
+  - R
+  - B
+  top_face: R
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：纯红面朝上
+- name: RB_TOP_B
+  layers:
+  - R
+  - B
+  top_face: B
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：纯蓝面朝上
+- name: RB_TOP_MIXED_RED_POS_X
+  layers:
+  - R
+  - B
+  top_face: M
+  mixed_red_axis: +X
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 +X
+- name: RB_TOP_MIXED_RED_NEG_X
+  layers:
+  - R
+  - B
+  top_face: M
+  mixed_red_axis: -X
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 -X
+- name: RB_TOP_MIXED_RED_POS_Y
+  layers:
+  - R
+  - B
+  top_face: M
+  mixed_red_axis: +Y
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 +Y
+- name: RB_TOP_MIXED_RED_NEG_Y
+  layers:
+  - R
+  - B
+  top_face: M
+  mixed_red_axis: -Y
+  n_layers: 3
+  color_order: RB
+  describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 -Y
+- name: BR_TOP_R
+  layers:
+  - B
+  - R
+  top_face: R
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：纯红面朝上
+- name: BR_TOP_B
+  layers:
+  - B
+  - R
+  top_face: B
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：纯蓝面朝上
+- name: BR_TOP_MIXED_RED_POS_X
+  layers:
+  - B
+  - R
+  top_face: M
+  mixed_red_axis: +X
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 +X
+- name: BR_TOP_MIXED_RED_NEG_X
+  layers:
+  - B
+  - R
+  top_face: M
+  mixed_red_axis: -X
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 -X
+- name: BR_TOP_MIXED_RED_POS_Y
+  layers:
+  - B
+  - R
+  top_face: M
+  mixed_red_axis: +Y
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 +Y
+- name: BR_TOP_MIXED_RED_NEG_Y
+  layers:
+  - B
+  - R
+  top_face: M
+  mixed_red_axis: -Y
+  n_layers: 3
+  color_order: BR
+  describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 -Y
+- name: BB_TOP_R
+  layers:
+  - B
+  - B
+  top_face: R
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：纯红面朝上
+- name: BB_TOP_B
+  layers:
+  - B
+  - B
+  top_face: B
+  mixed_red_axis: null
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：纯蓝面朝上
+- name: BB_TOP_MIXED_RED_POS_X
+  layers:
+  - B
+  - B
+  top_face: M
+  mixed_red_axis: +X
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 +X
+- name: BB_TOP_MIXED_RED_NEG_X
+  layers:
+  - B
+  - B
+  top_face: M
+  mixed_red_axis: -X
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 -X
+- name: BB_TOP_MIXED_RED_POS_Y
+  layers:
+  - B
+  - B
+  top_face: M
+  mixed_red_axis: +Y
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 +Y
+- name: BB_TOP_MIXED_RED_NEG_Y
+  layers:
+  - B
+  - B
+  top_face: M
+  mixed_red_axis: -Y
+  n_layers: 3
+  color_order: BB
+  describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 -Y

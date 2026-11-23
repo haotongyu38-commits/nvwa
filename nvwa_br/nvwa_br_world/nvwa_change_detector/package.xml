@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_change_detector</name>
+  <version>2.0.0</version>
+  <description>
+    塔变化检测：结构 / 位置 / 塔顶朝向三项分别判定，三值语义（UNCHANGED/CHANGED/UNKNOWN），
+    UNKNOWN 不可被当作"没变"。纯 C++17，不依赖 ROS。
+  </description>
+  <maintainer email="wojiaoyuhaotong@qq.com">yht</maintainer>
+  <license>Apache-2.0</license>
+
+  <depend>nvwa_tracking</depend>
+  <test_depend>libgtest-dev</test_depend>
+
+  <export>
+    <build_type>cmake</build_type>
+  </export>
+</package>

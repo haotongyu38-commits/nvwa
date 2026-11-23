@@ -1,0 +1,56 @@
+# colcon / cmake 产物
+build/
+install/
+log/
+*.o
+*.so
+*.a
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+
+# python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# 采集数据与实验资产（体积大，不入库；只入库脚本、规范与清单）
+records/
+records_*/
+reports/
+datasets/
+raw/
+runs/
+*.bag
+*.bag3/
+*.db3
+*.mcap
+*.mkv
+*.mp4
+*.avi
+
+# 模型权重（入库只入 manifest 与校验和；权重本身走 release/本地放置）
+models/weights/*
+!models/weights/.gitkeep
+models/weights/**/*.pt
+models/weights/**/*.onnx
+models/weights/**/*.engine
+*.engine
+*.onnx
+*.pt
+
+# 旧仓库副本：只读参考，绝不入库（见 docs/migration/source_inventory.md）
+legacy_r7/
+legacy_r8/
+research/**/_legacy_copy/
+
+# 二进制文档：只入库提取文本 + 校验和清单
+*.pdf
+*.docx
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store

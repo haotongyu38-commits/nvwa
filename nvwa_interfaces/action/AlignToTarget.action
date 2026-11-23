@@ -1,0 +1,19 @@
+# 四舵轮对位动作（M7）。由底盘/机械臂动作服务器执行，视觉只提供事实与容差。
+# 视觉节点**不直接**发底盘速度：速度只从唯一仲裁器（VelocityArbiter）出。
+
+# ---- goal ----
+string target_id
+geometry_msgs/Pose2D target_pose    # x前 y左 yaw；坐标系由 frame_id 约定（base_link）
+float64[3] tolerances               # (x, y, yaw) 容差（米/弧度）
+float64 timeout_s                   # 超时秒数，超时即停并返回 TIMEOUT
+---
+# ---- result ----
+# 0=SUCCESS 1=TIMEOUT 2=UNOBSERVABLE 3=COLLISION_RISK 4=TF_UNAVAILABLE 5=PREEMPTED
+uint8 status
+string message
+---
+# ---- feedback ----
+float64 error_x_m                   # 当前横向误差（x）
+float64 error_y_m                   # 当前横向误差（y）
+float64 error_yaw_rad               # 当前偏航误差
+uint8 phase                         # 0=ROTATE 1=TRANSLATE 2=FINE 3=DONE

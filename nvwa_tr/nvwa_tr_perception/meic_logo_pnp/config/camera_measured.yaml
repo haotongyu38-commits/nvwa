@@ -1,0 +1,11 @@
+# 由 camera_calibration 标定生成（tools/ost_to_camera.py）
+# 分辨率 1280x960 —— 运行时采集尺寸必须一致，否则内参失效。
+calibrated: true
+image_width: 1280
+image_height: 960
+camera_matrix: [690.422565358, 0, 626.73231978,
+                0, 690.604650644, 508.628112521,
+                0, 0, 1]
+distortion_model: plumb_bob
+dist_coeffs: [0.0200218422206, -0.0413700862696, 0.000595092224111, -0.000456885865005, 0]
+frame_id: camera_optical_frame

@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_br_bringup</name>
+  <version>2.0.0</version>
+  <description>
+    一键启动与参数中心：launch 文件、vision.yaml，以及五个 C++ 现场工具
+    （内参校准 / 外参标定 / 色度阈值 / 数据集采集 / 台架假里程计）。
+    本包不含任何视觉算法：标定判据在 nvwa_facts::calibration，
+    这里只负责接 ROS、取数据、打印判据与落盘。
+  </description>
+  <maintainer email="team@example.invalid">MEIC</maintainer>
+  <license>Apache-2.0 AND MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>builtin_interfaces</depend>
+  <depend>tf2_ros</depend>
+  <depend>nvwa_facts</depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>nvwa_interfaces</exec_depend>
+
+  <!-- 需要 OpenCV >= 4.7：ArUco 从 4.7 起才并入 objdetect；且必须与推理侧同为 4.10 -->
+  <depend>opencv</depend>
+  <depend>yaml-cpp</depend>
+
+  <!-- launch 文件保持 Python（ROS 2 的约定），launch 包只是运行时依赖 -->
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
