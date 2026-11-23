@@ -8,11 +8,13 @@
 > - `NOT_IMPLEMENTED` —— 没有
 > - `BLOCKED_*` —— 外部条件缺失（硬件 / 依赖 / 规则澄清）
 >
-> 最近一次全量证据（2026-11-23）：
-> * `colcon test-result --all` = **1222 tests, 0 errors, 0 failures**
+> 最近一次全量证据（合并远端协作者实现后，分支 `pr/migrate-r7-r8`，18 个包）：
+> * `colcon test-result --all` = **1219 tests, 0 errors, 0 failures**
 > * 纯 CMake 包（colcon 不收集其 ctest 结果，`scripts/test_all.sh` 单独跑）= **34 个用例全过**
 >   （`nvwa_tracking` 12 / `nvwa_event_manager` 10 / `nvwa_change_detector` 12）
-> * `python3 -m pytest` = **146 passed**
+> * `python3 -m pytest` = **147 passed**（我这一侧）
+> * `scripts/check.sh`（远端协作包）= **21 个 unittest 全过**
+> * 合并审查：`docs/migration/remote_collaborator_review.md`（保留 8 / 需改 7 / 裁决 3）
 
 ## A. 迁移与工程骨架
 

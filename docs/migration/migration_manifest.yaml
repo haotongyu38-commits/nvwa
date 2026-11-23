@@ -15,12 +15,18 @@ meta:
       commit: 716dd040
       branch: main
       readonly: true
+  merge_target:
+    branch: pr/migrate-r7-r8
+    base: origin/main @ 3f55169   # 远端协作者的 14 次提交，全部保留
+    packages_total: 18            # 远端 4 + 迁移 14
+    review_doc: docs/migration/remote_collaborator_review.md
   counts:
     r7_packages_migrated: 10
     r8_files_migrated: 22
-    cpp_tests: 1222          # colcon test-result 收集到的
+    cpp_tests: 1219          # 合并后 colcon test-result 收集到的
     pure_cpp_tests: 34       # 普通 CMake 包，用 ctest 单独跑（colcon 不收集）
-    python_tests: 146
+    python_tests: 147        # 我这一侧 pytest
+    collaborator_python_tests: 21  # 远端 unittest（scripts/check.sh）
 
 packages:
   - id: NVWA-MIG-001
