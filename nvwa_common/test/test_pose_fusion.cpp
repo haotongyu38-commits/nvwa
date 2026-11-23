@@ -7,7 +7,7 @@ int main() {
   nvwa::CameraIntrinsics K{650,650,640,360};
   Eigen::Isometry3d truth=Eigen::Isometry3d::Identity();
   truth.linear()=Eigen::AngleAxisd(0.18,Eigen::Vector3d::UnitY()).toRotationMatrix();
-  truth.translation()={0.12,-0.06,1.50};
+  truth.translation()=Eigen::Vector3d(0.12,-0.06,1.50);
   std::vector<nvwa::CornerMeasurement> measurements;
   for(auto& P:nvwa::cuboidCorners(.35)) {
     auto cam=truth*P;
