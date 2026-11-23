@@ -1,0 +1,5 @@
+# Persistent tower site ID and independent short-lived block tracks
+Algorithm: nvwa_common/tower_tracks.hpp, C++17. Site ID 1..8 comes ONLY from official field prior. Every observation must first be transformed from BR camera frame to map with correct timestamp. siteFor uses XY radius and rejects ambiguous two-site matches; track association uses 3D distance, class, TTL and time monotonicity; per-site blocks only become confirmed after repeated hits.
+The 3 classes are 350mm red/blue and 200mm top; full 34 structural combinations MUST be parsed by separate rule-verified layered assembly, NOT by treating class IDs or stable track_id as tower structure.
+**Limits:** simple nearest-neighbor block matching can swap same-color neighboring instances in adversarial crowding. Add global one-to-one assignment, velocity and covariance gating for real play. No fabricated tower pose or top orientation. Site coordinates are not populated in repo; no automatic tower registry updates are performed until measured prior is available.
+This pure C++ baseline has synthetic eight-site unit tests and can be integrated with ROS2 CuboidPose metadata without Python.
