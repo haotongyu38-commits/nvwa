@@ -2,6 +2,9 @@ name: NVWA C++17 ROS2 Humble
 on:
   push:
   pull_request:
+concurrency:
+  group: nvwa-cpp-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build_and_test:
     runs-on: ubuntu-22.04
