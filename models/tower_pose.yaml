@@ -1,0 +1,13 @@
+task: pose
+architecture: yolo11n-pose
+classes: [block350_red, block350_blue, top200]
+keypoint_shape: [8, 3]
+coordinate_origin: bottom_center
+object_edge_m: [0.350, 0.350, 0.200]
+model_file: null
+tracking:
+  short_term: botsort
+  alternative: bytetrack
+structure_taxonomy:
+  expected_count: 34
+  verified_config: null # legacy R8 has 30, audit before activating

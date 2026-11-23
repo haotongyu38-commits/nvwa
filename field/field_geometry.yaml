@@ -1,0 +1,12 @@
+# Fill strictly from official V3 field diagrams and allowed pre-loaded field priors.
+frame_id: map
+resolution_m: 0.05
+origin_xy: null
+bounds_polygon: []
+elevation_zones: []
+step_edges: []
+ramp_planes: []
+tower_sites: []  # exactly eight when populated
+green_polygons: []
+pillars: []  # lower-level + third-level pillar among other geometry landmarks
+topological_edges: []

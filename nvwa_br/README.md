@@ -1,0 +1,11 @@
+# NVWA BR
+Fully autonomous, one onboard computer; **both RGB-D cameras on BR**.
+Responsibilities: YOLO11-Pose three-class tower / eight keypoints, depth plane-line-corner fusion, BoT-SORT/ByteTrack, persistent tower ID, MEIC LOGO PnP fine docking, known-radius ball fit, visual tower-change events, Point-LIO + terrain + geometric field localization, Nav2 and behavior-tree operations.
+Interfaces to wheels/manipulator are **requests**; electrical team owns low-level control.
+Reference future package layout:
+- perception/{tower_pose,depth_geometry,meic_logo,stone,top_orientation}
+- world/{tower_registry,tower_tf,tower_change_monitor}
+- localization/{point_lio_adapter,field_features,map_odom}
+- navigation/{field_prior,terrain_costmap,nav2,docking}
+- mission/{mission_bt,interrupt_dispatcher,checkpoint,repair,recovery,ball_pick,ball_place}
+- bridge/{velocity_arbiter,operation_actions}
