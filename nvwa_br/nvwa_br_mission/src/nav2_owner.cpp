@@ -96,7 +96,7 @@ private:
       }
       pending_cancel_=Cancel{d.sequence,d.operation,d.world_version,now()};
       client_->async_cancel_goal(active_handle_,
-        [this](typename GoalHandle::CancelResponse::SharedPtr response){
+        [this](rclcpp_action::Client<Navigation>::CancelResponse::SharedPtr response){
           if(!pending_cancel_)return;
           if(!response || response->goals_canceling.empty()) {
             failCancel("NAV2_CANCEL_REJECTED");
