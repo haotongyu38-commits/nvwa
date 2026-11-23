@@ -1,29 +1,25 @@
-# NVWA — MEIC ROBOCON 双机器人系统
-Unified ROS 2 Humble project for **TR (remote-controlled + optional vision assist)** and **BR (fully autonomous)**.
+# NVWA — MEIC 双机器人 C++17 工程
 
-Both RGB-D cameras, Azure Kinect (primary) and RealSense D455 (secondary), are on BR; each robot has its own small computer. Livox MID360 drives BR odometry/terrain. The robots do not communicate during matches.
+所有正式生产算法、ROS 2 节点采用 **C++17 / rclcpp / ament_cmake**，Launch 采用 XML。
 
-## Repository
-- nvwa_common/ — testable geometry, semantic tower registry, safe interrupt reference
-- nvwa_br/ — BR perception/navigation/mission integration plans
-- nvwa_tr/ — light TR camera/MEIC LOGO assisted operation
-- nvwa_interfaces/ — ROS 2 custom messages
-- field/ — source-of-truth geometric field prior (no assumed coordinates)
-- tests/ — synthetic unit tests
-- docs/ — detailed architecture and honest status
+- `nvwa_common`: C++17 Eigen 几何、球体拟合、区域包含、塔变化和抢占调度、路径规划
+- `nvwa_interfaces`: ROS 2 msg/action
+- `nvwa_br/nvwa_br_monitor`: 塔的静态参考 TF、动态实际观测 TF、事件检测
+- `nvwa_tr/nvwa_tr_assist`: MEIC LOGO 单目 PnP 辅助（无电机控制）
+- `field`: 待核实的 V3 场地几何数据
+- `research/r7_reference`: 历史 R7 C++ 源码
+- `research/r8_reference`: 历史 R8 Python 实验文件，仅作参考，不运行
 
-Read [architecture](docs/ARCHITECTURE.md), [migration audit](docs/MIGRATION_AUDIT.md), [status](docs/STATUS.md).
+TR 和 BR 分别安装小电脑；Azure Kinect 与 D455 都在 BR；TR 由遥控器驾驶，可选单目相机。两个机器人比赛时不互通数据。
 
-## Quick check
-```bash
-python3 -m pip install numpy
-python3 -m unittest discover -s tests -v
-```
-
-ROS interface build (on Ubuntu 22.04 with ROS2 Humble):
 ```bash
 source /opt/ros/humble/setup.bash
-colcon build --base-paths nvwa_interfaces
+colcon build
+colcon test --packages-select nvwa_common
+colcon test-result --verbose
+source install/setup.bash
+ros2 launch nvwa_br_monitor tower_monitor.launch.xml
+ros2 launch nvwa_tr_assist tr_meic_logo.launch.xml
 ```
 
-Do NOT enable robot motor commands based on reference code. Hardware adapters and real-world acceptance remain pending.
+这些代码尚未完成 TensorRT、Nav2 和机械动作实车集成，不能直接让机器人自主运动。详细状态见 docs/STATUS.md。
