@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -10,7 +12,7 @@
 #include <vector>
 
 namespace nvwa::serial {
-// PROVISIONAL wire format. Replace with the actual STM32-approved protocol.
+// USART format v1: 200Hz MEIC 4-byte literal header, no CRC per specification.
 // Fixed little-endian serialization: never memcpy a C++ struct to UART.
 // All distances = metres, velocities = m/s, angles = radians.
 // validity bits indicate data presence, not permission for autonomous actuation.
@@ -22,7 +24,7 @@ constexpr uint8_t kFeedbackType=2;
 constexpr uint8_t kTowerCount=8;
 enum Valid : uint32_t {
   ODOM=1u<<0, CMD_VEL=1u<<1, CUBOID=1u<<2, LOGO=1u<<3,
-  LOCALIZATION=1u<<4, TOWERS=1u<<5, TARGET=1u<<6, MISSION=1u<<7
+  LOCALIZATION=1u<<4, TOWERS=1u<<5, TARGET=1u<<6, MISSION=1u<<7, CONTROLLER_COMMAND=1u<<8
 };
 struct Pose3 {
   float x=0,y=0,z=0,yaw=0;
@@ -93,13 +95,14 @@ class Reader {
  private:
   const std::vector<uint8_t>& d;size_t i=0;
 };
+// Four independent literal header bytes; no checksum (user-specified).
 inline std::vector<uint8_t> wrap(uint8_t type,const std::vector<uint8_t>& payload) {
   if(payload.size()>4096)throw std::invalid_argument("payload too large");
   Writer w;
-  for(auto byte:kHeader)w.u8(byte);
+  for(const auto x:kHeader)w.u8(x);
   w.u8(kVersion);w.u8(type);w.u16(uint16_t(payload.size()));
   w.buf.insert(w.buf.end(),payload.begin(),payload.end());
-  return std::move(w.buf); // No checksum: protocol requested by owner.
+  return std::move(w.buf);
 }
 inline std::vector<uint8_t> encode(const Telemetry& t) {
   Writer w;
@@ -126,53 +129,53 @@ inline std::vector<uint8_t> encode(const Feedback& f) {
   w.u8(f.operation_completed);w.u8(f.physical_result_verified);w.u16(f.fault_code);
   return wrap(kFeedbackType,w.buf);
 }
-// Robust fixed header and CRC, tolerates arbitrary partial serial reads.
-// consume returns complete payload only when frame type matches.
-inline bool decodeFeedback(const std::vector<uint8_t>& bytes,Feedback& f) {
-  // Four literal frame bytes, version, type, length, twelve payload bytes.
+// 8-byte prefix + 12-byte feedback; no CRC or other checksum.
+inline bool decodeFeedback(const std::vector<uint8_t>& bytes,Feedback& output) {
   if(bytes.size()!=20)return false;
   try{
     Reader r(bytes);
-    for(uint8_t expected:kHeader)if(r.u8()!=expected)return false;
+    for(const uint8_t letter:kHeader)if(r.u8()!=letter)return false;
     if(r.u8()!=kVersion||r.u8()!=kFeedbackType||r.u16()!=12)return false;
-    Feedback result;
-    result.sequence=r.u32();result.operation=r.u8();
-    result.command_received=r.u8();result.actuator_stopped=r.u8();
-    result.controller_healthy=r.u8();result.operation_completed=r.u8();
-    result.physical_result_verified=r.u8();result.fault_code=r.u16();
-    if(r.position()!=bytes.size() || result.operation>2 ||
-       result.command_received>1 || result.actuator_stopped>1 ||
-       result.controller_healthy>1 || result.operation_completed>1 ||
-       result.physical_result_verified>1)return false;
-    f=result;return true;
+    Feedback f;
+    f.sequence=r.u32();f.operation=r.u8();f.command_received=r.u8();
+    f.actuator_stopped=r.u8();f.controller_healthy=r.u8();
+    f.operation_completed=r.u8();f.physical_result_verified=r.u8();
+    f.fault_code=r.u16();
+    if(f.operation>2||f.command_received>1||f.actuator_stopped>1||
+       f.controller_healthy>1||f.operation_completed>1||
+       f.physical_result_verified>1||r.position()!=bytes.size())return false;
+    output=f;return true;
   }catch(const std::exception&){return false;}
 }
-// Frame boundaries can be lost when a UART read starts mid-packet.
-// This parser retains partial data and searches for the literal M,E,I,C sequence.
-class FrameParser {
+class FeedbackDeframer {
 public:
-  void push(const uint8_t* p,size_t n){
-    if(n>8192){p+=n-8192;n=8192;}
-    if(p && n)buf_.insert(buf_.end(),p,p+n);
-    if(buf_.size()>16384)buf_.erase(buf_.begin(),buf_.end()-8192);
+  void append(const uint8_t* p,size_t n) {
+    if(!p && n>0)throw std::invalid_argument("null data");
+    if(!n)return;
+    bytes_.insert(bytes_.end(),p,p+n);
+    if(bytes_.size()>2048)bytes_.erase(bytes_.begin(),bytes_.end()-2048);
   }
-  bool nextFeedback(Feedback& out){
-    while(buf_.size()>=8) {
-      auto it=std::search(buf_.begin(),buf_.end(),kHeader.begin(),kHeader.end());
-      if(it!=buf_.begin())buf_.erase(buf_.begin(),it);
-      if(buf_.size()<8)return false;
-      if(buf_[4]!=kVersion || buf_[5]!=kFeedbackType ||
-         buf_[6]!=12 || buf_[7]!=0){buf_.erase(buf_.begin());continue;}
-      constexpr size_t frame_size=20;
-      if(buf_.size()<frame_size)return false;
-      std::vector<uint8_t> frame(buf_.begin(),buf_.begin()+frame_size);
-      if(!decodeFeedback(frame,out)){buf_.erase(buf_.begin());continue;}
-      buf_.erase(buf_.begin(),buf_.begin()+frame_size);
-      return true;
+  bool next(Feedback& out) {
+    while(bytes_.size()>=4) {
+      if(!std::equal(kHeader.begin(),kHeader.end(),bytes_.begin())) {
+        bytes_.erase(bytes_.begin());continue;
+      }
+      if(bytes_.size()<8)return false;
+      if(bytes_[4]!=kVersion||bytes_[5]!=kFeedbackType||
+         bytes_[6]!=12||bytes_[7]!=0) {
+        bytes_.erase(bytes_.begin());continue;
+      }
+      if(bytes_.size()<20)return false;
+      std::vector<uint8_t> frame(bytes_.begin(),bytes_.begin()+20);
+      if(decodeFeedback(frame,out)) {
+        bytes_.erase(bytes_.begin(),bytes_.begin()+20);
+        return true;
+      }
+      bytes_.erase(bytes_.begin());
     }
     return false;
   }
 private:
-  std::vector<uint8_t> buf_;
+  std::vector<uint8_t> bytes_;
 };
 } // namespace nvwa::serial
