@@ -46,6 +46,8 @@ public:
     if(confirmations_<2)throw std::runtime_error("Require >=2 independent observations");
     publisher_=create_publisher<State>("/br/tower/observed",10);
     rejected_=create_publisher<State>("/br/tower/rejected_observation",10);
+    reference_sub_=create_subscription<State>("/br/tower/finished_reference",10,
+      [this](State::ConstSharedPtr msg){onReference(*msg);});
     subscription_=create_subscription<Evidence>("/br/world/tower_verification_evidence",10,
       [this](Evidence::ConstSharedPtr msg){handle(*msg);});
     RCLCPP_INFO(get_logger(),"Tower verifier enabled with %zu identified rule patterns",
@@ -54,6 +56,24 @@ public:
 private:
   static double time(const builtin_interfaces::msg::Time& t) {
     return double(t.sec)+double(t.nanosec)*1e-9;
+  }
+  void onReference(const State& s) {
+    if(!s.verified || s.header.frame_id!="map" ||
+       s.tower_id<1 || s.tower_id>8 ||
+       s.top_orientation=="UNKNOWN" || s.layers_bottom_to_top.empty())return;
+    nvwa::TowerEvidence evidence;
+    evidence.tower_id=s.tower_id;
+    evidence.layers=s.layers_bottom_to_top;
+    evidence.top_direction=s.top_orientation;
+    evidence.confidence=s.confidence;
+    evidence.pose_valid=true;
+    evidence.geometry_valid=true;
+    evidence.top_direction_frame_verified=true;
+    if(rulebook_.classify(evidence,min_confidence_).decision!=nvwa::RuleDecision::MATCHED)
+      return;
+    auto it=references_.find(s.tower_id);
+    if(it!=references_.end() && s.state_version<=it->second.state_version)return;
+    references_[s.tower_id]=s;
   }
   void handle(const Evidence& e) {
     const State& s=e.state;
@@ -79,11 +99,25 @@ private:
     const auto match=rulebook_.classify(semantic,min_confidence_);
     // Do NOT auto-certify an unknown sequence or a flipped/noncanonical state.
     // A separate trusted reference-based anomaly verifier is needed for that.
-    if(match.decision!=nvwa::RuleDecision::MATCHED){
+    // For opponent tampering a VERIFIED observation can differ from every legal
+    // arrangement. Compare against an independently completed tower baseline.
+    // Never infer a complete tower merely from the short-lived world candidates.
+    const auto reference=references_.find(s.tower_id);
+    const bool rule_valid=match.decision==nvwa::RuleDecision::MATCHED;
+    const bool reference_aware_anomaly=
+       reference!=references_.end() &&
+       s.layers_bottom_to_top.size()==reference->second.layers_bottom_to_top.size() &&
+       !s.layers_bottom_to_top.empty() &&
+       s.top_orientation!="UNKNOWN" &&
+       e.top_semantics_verified && e.coordinate_frame_verified &&
+       e.all_layers_visible && e.geometry_consistent;
+    if(!rule_valid && !reference_aware_anomaly) {
       State rejected=s;rejected.verified=false;rejected_->publish(rejected);return;
     }
     auto& last=history_[s.tower_id];
-    std::string signature=match.rule_id+":"+s.top_orientation;
+    std::string signature=(rule_valid?match.rule_id:"ALTERED_FULL_TOWER");
+    for(const auto& layer:s.layers_bottom_to_top)signature+=":"+layer;
+    signature+=":"+s.top_orientation;
     double timestamp=time(e.header.stamp);
     if(timestamp<=last.timestamp)return;
     if(signature!=last.signature || timestamp-last.timestamp>0.5) {
@@ -101,8 +135,10 @@ private:
   double min_confidence_=0.8,max_rmse_=4;
   int confirmations_=3;
   std::map<int,Confirm> history_;
+  std::map<int,State> references_;
   rclcpp::Publisher<State>::SharedPtr publisher_,rejected_;
   rclcpp::Subscription<Evidence>::SharedPtr subscription_;
+  rclcpp::Subscription<State>::SharedPtr reference_sub_;
 };
 int main(int argc,char** argv) {
   rclcpp::init(argc,argv);
