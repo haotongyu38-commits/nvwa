@@ -4,6 +4,7 @@
   <arg name="camera_info_topic" default="/br/camera/color/camera_info"/>
   <arg name="aligned_depth_topic" default="/br/camera/aligned_depth"/>
   <arg name="field_yaml" default=""/>
+  <arg name="enable_world" default="false"/>
   <include file="$(find-pkg-share nvwa_br_tensorrt)/launch/br_tensorrt_pose.launch.xml">
     <arg name="engine_path" value="$(var engine_path)"/>
     <arg name="image_topic" value="$(var image_topic)"/>
@@ -16,7 +17,7 @@
     <param name="depth_scale_16uc1_m" value="0.001"/>
     <param name="max_reprojection_rmse_px" value="6.0"/>
   </node>
-  <node if="$(eval field_yaml != '')" pkg="nvwa_br_world"
+  <node if="$(var enable_world)" pkg="nvwa_br_world"
     exec="br_tower_world" name="br_tower_world" output="screen">
     <param name="field_yaml" value="$(var field_yaml)"/>
   </node>
