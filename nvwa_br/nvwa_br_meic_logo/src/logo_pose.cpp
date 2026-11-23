@@ -9,29 +9,30 @@
 using Corners=nvwa_interfaces::msg::LogoCorners;
 class LogoPoseNode : public rclcpp::Node {
 public:
-  LogoPoseNode():Node("meic_logo_pose") {
+  LogoPoseNode():Node("br_meic_logo_pose") {
     width_=declare_parameter<double>("logo_width_m",0.0);
     height_=declare_parameter<double>("logo_height_m",0.0);
     min_conf_=declare_parameter<double>("min_confidence",0.8);
     max_error_=declare_parameter<double>("max_reprojection_error_px",4.0);
     camera_=create_subscription<sensor_msgs::msg::CameraInfo>(
-      "/tr/camera/camera_info",10,
+      "/br/camera/camera_info",10,
       [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
         for(int i=0;i<9;++i)K_.at<double>(i/3,i%3)=msg->k[i];
         D_=cv::Mat(msg->d).clone().reshape(1,1);
         frame_=msg->header.frame_id;
         ready_=K_.at<double>(0,0)>0 && K_.at<double>(1,1)>0;
       });
-    corners_=create_subscription<Corners>("/tr/vision/meic_logo_corners",10,
+    corners_=create_subscription<Corners>("/br/vision/meic_logo_corners",10,
       [this](Corners::ConstSharedPtr msg){handle(*msg);});
     pose_=create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
-      "/tr/vision/meic_logo_pose",10);
+      "/br/vision/meic_logo_pose",10);
     if(width_<=0||height_<=0)RCLCPP_WARN(get_logger(),"MEIC dimensions missing: pose disabled");
   }
 private:
   void handle(const Corners& msg) {
     if(!ready_||width_<=0||height_<=0||msg.label!="MEIC_LOGO"||
        msg.confidence<min_conf_||msg.header.frame_id!=frame_)return;
+    // A calibrated BR camera observes the MEIC LOGO on TR; this is BR-side perception.
     const double x=width_/2,y=height_/2;
     std::vector<cv::Point3d> xyz{{-x,-y,0},{x,-y,0},{x,y,0},{-x,y,0}};
     std::vector<cv::Point2d> uv;

@@ -9,3 +9,5 @@ Reference future package layout:
 - navigation/{field_prior,terrain_costmap,nav2,docking}
 - mission/{mission_bt,interrupt_dispatcher,checkpoint,repair,recovery,ball_pick,ball_place}
 - bridge/{velocity_arbiter,operation_actions}
+
+**MEIC LOGO IPPE PnP (BR only):** `nvwa_br_meic_logo` consumes BR-side camera observations of the MEIC LOGO mounted on TR. Never run this algorithm on TR.

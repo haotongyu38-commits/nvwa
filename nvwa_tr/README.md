@@ -1,4 +1,3 @@
-# NVWA TR
-Manual robot operated by remote control and its own onboard mini PC. No mandatory GUI.
-Optional USB / industrial monocular RGB camera runs calibrated MEIC LOGO detection and PnP assistance.
-Optional hold-to-align is **disabled by default** pending competition rule verification and physical RC override interface. No BR runtime data exchange. No RGB-D camera installed on TR.
+# NVWA TR — 遥控与可选辅助
+TR 小电脑运行遥控信号接收、状态检查及可选工业 USB RGB 相机辅助。**MEIC LOGO 单目 PnP 属于 BR，不部署在 TR。** 所有 MEIC 对接几何计算由 BR 上的摄像头获取 TR 上的实体标志完成。TR 上是否另有独立视觉辅助任务需按实际需求实现，不默认运行 Logo 估计。
+不依赖独立 GUI；遥控器优先；不与 BR 建立比赛期间的软件通信。
