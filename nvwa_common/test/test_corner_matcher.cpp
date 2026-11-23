@@ -6,7 +6,7 @@ int main() {
   const auto cad=nvwa::cuboidCorners(.35);
   nvwa::CameraIntrinsics K{700,700,640,360};
   Eigen::Isometry3d truth=Eigen::Isometry3d::Identity();
-  truth.translation()={.05,-.04,1.5};
+  truth.translation()=Eigen::Vector3d(.05,-.04,1.5);
   std::array<Eigen::Vector2d,8> keypoints;
   std::array<double,8> confidence{};
   for(int j=0;j<8;++j) {
