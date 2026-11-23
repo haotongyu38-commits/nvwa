@@ -4,6 +4,8 @@
 #include <nvwa_interfaces/msg/mission_ack.hpp>
 #include <nvwa_interfaces/msg/mission_checkpoint.hpp>
 #include <nvwa_common/interrupt.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <chrono>
 #include <memory>
 #include <string>
 using TowerEvent=nvwa_interfaces::msg::TowerEvent;
@@ -14,6 +16,9 @@ class EventDispatcher final:public rclcpp::Node {
 public:
   EventDispatcher():Node("br_event_dispatcher") {
     directive_pub_=create_publisher<Directive>("/br/mission/directives",10);
+    fault_pub_=create_publisher<std_msgs::msg::String>("/br/mission/fault",10);
+    ack_timeout_s_=declare_parameter<double>("ack_timeout_s",10.0);
+    watchdog_=create_wall_timer(std::chrono::milliseconds(250),[this](){checkAckTimeout();});
     event_sub_=create_subscription<TowerEvent>("/br/tower/events",10,
       [this](TowerEvent::ConstSharedPtr m){onEvent(*m);});
     ack_sub_=create_subscription<Ack>("/br/mission/ack",10,
@@ -34,9 +39,22 @@ private:
     d.task_name=task;
     d.world_version=version;
     waiting_=operation;
+    sent_at_=now();
     directive_pub_->publish(d);
   }
+  void fault(const std::string& reason) {
+    if(fault_latched_)return;
+    fault_latched_=true;
+    std_msgs::msg::String msg;msg.data=reason;fault_pub_->publish(msg);
+    RCLCPP_ERROR(get_logger(),"Mission halted: %s",reason.c_str());
+  }
+  void checkAckTimeout() {
+    if(!fault_latched_ && !waiting_.empty() &&
+       (now()-sent_at_).seconds()>ack_timeout_s_)
+      fault("ACK_TIMEOUT:"+waiting_);
+  }
   void onCheckpoint(const Checkpoint& m) {
+    if(fault_latched_)return;
     if(mission_.phase()!=nvwa::MissionPhase::IDLE) {
       RCLCPP_WARN(get_logger(),"Refusing checkpoint overwrite while task/repair active");
       return;
@@ -45,6 +63,7 @@ private:
     mission_.start({m.task_name,m.target_id,m.world_version});
   }
   void onEvent(const TowerEvent& m) {
+    if(fault_latched_)return;
     if(m.event_id.empty() || m.tower_id<1||m.tower_id>8)return;
     if(!mission_.pushEvent({m.event_id,m.tower_id}))return;
     if(mission_.phase()==nvwa::MissionPhase::CANCEL_PENDING &&
@@ -55,11 +74,13 @@ private:
     }
   }
   void onAck(const Ack& m) {
+    if(fault_latched_)return;
     // Ignore a stale or spoofed-by-bug ACK from a prior directive.
     if(waiting_.empty() || m.sequence!=sequence_ || m.operation!=waiting_)return;
     if(!m.success) {
       RCLCPP_ERROR(get_logger(),"Mission adapter rejected %s: %s",
                   m.operation.c_str(),m.reason.c_str());
+      fault("DIRECTIVE_NACK:"+m.operation+":"+m.reason);
       waiting_.clear();
       return; // fail closed: never start repair or release hold
     }
@@ -90,6 +111,11 @@ private:
   }
   nvwa::InterruptManager mission_;
   uint64_t sequence_=0;
+  bool fault_latched_=false;
+  double ack_timeout_s_=10.0;
+  rclcpp::Time sent_at_{0,0,RCL_ROS_TIME};
+  rclcpp::TimerBase::SharedPtr watchdog_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr fault_pub_;
   std::string waiting_,active_event_id_;
   rclcpp::Publisher<Directive>::SharedPtr directive_pub_;
   rclcpp::Subscription<TowerEvent>::SharedPtr event_sub_;
