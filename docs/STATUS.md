@@ -1,4 +1,4 @@
-# Honest implementation status
-Created: repository, pure Python geometry functions, tower change confirmation, interrupt scheduling reference, ROS2 message definition, migration and architecture docs.
-Not built yet: production C++ pointcloud fusion, TensorRT YOLO runtime, actual ROS camera/topic adapters, Nav2 deployment and field localization, hardware action bridge, hardware-verified behavior trees, official V3 field map. No hardware motion code is enabled.
-These are starter modules for incremental integration, not a claim of a finished race robot.
+# Verified status (2026-11-23)
+GitHub main contains an installable ROS 2 interface package, ROS Python core package, and BR tower monitor node, plus R8 source baselines. CI tests run pure Python geometry, ball fitting, green polygon containment, tower event confirmation and legacy R8 pose/taxonomy regression. GitHub CI success does NOT prove ROS Humble colcon build or hardware timing.
+Not yet built: live YOLO11-Pose TensorRT pipeline, actual two RGB-D camera integration, plane-edge-corner SE(3) fused estimator, map->odom field-feature localizer, full Nav2 configuration, BT/ROS Action cancellation, low-level controller bridge, full 8 tower / stone physical workflow. Missing real official field dimensions, complete 34-class taxonomy, camera extrinsics and controller protocol.
+Prohibit automatic robot movement until hardware and rules gate.

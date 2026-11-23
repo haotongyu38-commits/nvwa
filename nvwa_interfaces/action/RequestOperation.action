@@ -1,0 +1,9 @@
+string operation_type
+int32 target_tower_id
+geometry_msgs/PoseStamped target_pose
+---
+bool success
+string reason
+---
+string phase
+float32 progress

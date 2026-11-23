@@ -9,6 +9,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/TowerState.msg"
   "msg/FeatureObservation.msg"
   "msg/LocalizationHealth.msg"
+  "action/VisualAlign.action"
+  "action/RequestOperation.action"
   DEPENDENCIES std_msgs geometry_msgs
 )
 ament_export_dependencies(rosidl_default_runtime)

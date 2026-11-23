@@ -1,0 +1,13 @@
+geometry_msgs/PoseStamped target_pose
+float32 tolerance_xy_m
+float32 tolerance_yaw_rad
+float32 timeout_s
+---
+bool success
+string reason
+float32 final_xy_error_m
+float32 final_yaw_error_rad
+---
+float32 xy_error_m
+float32 yaw_error_rad
+string mode
