@@ -1,0 +1,10 @@
+std_msgs/Header header
+uint64 sequence
+string operation
+int32 tower_id
+bool command_received
+bool actuator_stopped
+bool controller_healthy
+bool operation_completed
+bool physical_result_verified
+string fault

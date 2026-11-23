@@ -19,6 +19,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/TopFaceObservation.msg"
  "msg/NavigationTarget.msg"
  "msg/NavigationOutcome.msg"
+ "msg/TowerVerificationEvidence.msg"
+ "msg/ControllerCommand.msg"
+ "msg/ControllerFeedback.msg"
  "action/VisualAlign.action"
  "action/RequestOperation.action"
  DEPENDENCIES std_msgs geometry_msgs sensor_msgs
