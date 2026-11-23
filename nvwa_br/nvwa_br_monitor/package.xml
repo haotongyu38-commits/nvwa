@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<package format="3"><name>nvwa_br_monitor</name><version>0.1.0</version><description>BR tower geometry and change events</description>
+<maintainer email="nvwa@example.invalid">MEIC</maintainer><license>Apache-2.0</license>
+<buildtool_depend>ament_python</buildtool_depend>
+<exec_depend>rclpy</exec_depend><exec_depend>nvwa_common</exec_depend>
+<exec_depend>nvwa_interfaces</exec_depend><exec_depend>geometry_msgs</exec_depend>
+<exec_depend>tf2_ros</exec_depend></package>

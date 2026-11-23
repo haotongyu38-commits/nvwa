@@ -4,5 +4,6 @@ int32 site_id
 string[] layers_bottom_to_top
 string top_orientation
 geometry_msgs/PoseWithCovariance observed_pose
+float32 confidence
 uint64 state_version
 bool verified
