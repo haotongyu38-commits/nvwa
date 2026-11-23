@@ -17,7 +17,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y libeigen3-dev libopencv-dev libyaml-cpp-dev ros-humble-rosidl-default-generators ros-humble-rclcpp ros-humble-tf2-ros ros-humble-nav2-msgs ros-humble-tf2-geometry-msgs ros-humble-geometry-msgs ros-humble-sensor-msgs
+          sudo apt-get install -y libeigen3-dev libopencv-dev libyaml-cpp-dev ros-humble-rosidl-default-generators ros-humble-rclcpp ros-humble-tf2-ros ros-humble-nav2-msgs ros-humble-tf2-geometry-msgs ros-humble-geometry-msgs ros-humble-nav-msgs ros-humble-sensor-msgs
       - name: Build C++ ROS2 packages
         shell: bash
         run: |
