@@ -88,6 +88,7 @@ class BRPoseFusion final : public rclcpp::Node {
        m.confidence<0.5f){status("INVALID_KEYPOINT_INPUT");return;}
     const double edge=m.class_id==2?0.20:0.35;
     const auto cad=nvwa::cuboidCorners(edge);
+    const bool rectified=(distortion_.empty() || cv::norm(distortion_,cv::NORM_INF)<1e-9);
     std::vector<cv::Point3d> model;
     std::vector<cv::Point2d> pixels;
     std::array<Eigen::Vector2d,8> uv;
@@ -121,7 +122,7 @@ class BRPoseFusion final : public rclcpp::Node {
     // Depth is only accepted when from the SAME camera and within timestamp gate.
     if(last_depth_ && last_depth_->header.frame_id==frame_ &&
        std::abs(stamp(m.header.stamp)-stamp(last_depth_->header.stamp))<=max_age_ &&
-       distortion_.total()==0) {
+       rectified) {
       // This prototype uses rectified image pixels for backprojection.
       auto depth=decodeDepth(*last_depth_);
       if(depth) {
@@ -159,14 +160,24 @@ class BRPoseFusion final : public rclcpp::Node {
         }
       }
     }
-    const auto refined=nvwa::refinePose(evidence,K_,initial);
+    // The current analytic refinement uses a pinhole projection model.
+    // With nonzero lens distortion do NOT feed raw keypoints to that solver.
+    nvwa::PoseFusionResult refined;
+    if(rectified) refined=nvwa::refinePose(evidence,K_,initial);
     const auto pose=refined.valid?refined.camera_object:initial;
+    cv::Mat optimized_R(3,3,CV_64F);
+    for(int i=0;i<3;++i)for(int j=0;j<3;++j)
+      optimized_R.at<double>(i,j)=pose.linear()(i,j);
+    cv::Mat optimized_rvec;
+    cv::Rodrigues(optimized_R,optimized_rvec);
+    cv::Mat optimized_tvec=(cv::Mat_<double>(3,1)<<
+      pose.translation().x(),pose.translation().y(),pose.translation().z());
+    std::vector<cv::Point2d> projected;
+    cv::projectPoints(model,optimized_rvec,optimized_tvec,intrinsics_cv_,distortion_,projected);
     double sq=0;
-    for(size_t i=0;i<8;++i)if(evidence[i].yolo_pixel){
-      const auto p=pose*cad[i];
-      if(p.z()<=0){status("INVALID_POSE_DEPTH");return;}
-      const Eigen::Vector2d q(K_.fx*p.x()/p.z()+K_.cx,K_.fy*p.y()/p.z()+K_.cy);
-      sq+=(q-uv[i]).squaredNorm();
+    for(size_t i=0;i<pixels.size();++i){
+      auto diff=projected[i]-pixels[i];
+      sq+=diff.dot(diff);
     }
     double rmse=std::sqrt(sq/double(model.size()));
     if(!std::isfinite(rmse)||rmse>max_reproj_){
