@@ -5,13 +5,14 @@ find_package(rosidl_default_generators REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
-  "msg/TowerEvent.msg"
-  "msg/TowerState.msg"
-  "msg/FeatureObservation.msg"
-  "msg/LocalizationHealth.msg"
-  "action/VisualAlign.action"
-  "action/RequestOperation.action"
-  DEPENDENCIES std_msgs geometry_msgs
+ "msg/TowerEvent.msg"
+ "msg/TowerState.msg"
+ "msg/FeatureObservation.msg"
+ "msg/LocalizationHealth.msg"
+ "msg/LogoCorners.msg"
+ "action/VisualAlign.action"
+ "action/RequestOperation.action"
+ DEPENDENCIES std_msgs geometry_msgs
 )
 ament_export_dependencies(rosidl_default_runtime)
 ament_package()
