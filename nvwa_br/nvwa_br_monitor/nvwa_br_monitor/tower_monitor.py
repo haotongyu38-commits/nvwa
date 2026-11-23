@@ -8,7 +8,7 @@ import math
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import TransformStamped
-from tf2_ros import TransformBroadcaster
+from tf2_ros import TransformBroadcaster, StaticTransformBroadcaster
 from nvwa_interfaces.msg import TowerState, TowerEvent
 from nvwa_common.tower import TowerObservation, TowerRegistry
 
@@ -29,6 +29,18 @@ def valid_pose(msg):
     return (all(math.isfinite(x) for x in v) and
             abs(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w-1.0)<0.1)
 
+
+def to_transform(msg, child):
+    transform=TransformStamped()
+    transform.header=msg.header
+    transform.child_frame_id=child
+    pose=msg.observed_pose.pose
+    transform.transform.translation.x=pose.position.x
+    transform.transform.translation.y=pose.position.y
+    transform.transform.translation.z=pose.position.z
+    transform.transform.rotation=pose.orientation
+    return transform
+
 class TowerMonitor(Node):
     def __init__(self):
         super().__init__("nvwa_tower_monitor")
@@ -39,6 +51,7 @@ class TowerMonitor(Node):
             min_confidence=float(self.get_parameter("min_confidence").value))
         self.events=self.create_publisher(TowerEvent,"/br/tower/events",10)
         self.broadcaster=TransformBroadcaster(self)
+        self.static_broadcaster=StaticTransformBroadcaster(self)
         self.create_subscription(TowerState,"/br/tower/finished_reference",self.on_finished,10)
         self.create_subscription(TowerState,"/br/tower/observed",self.on_observed,10)
         self.get_logger().info("Tower monitor ready: observations are not actions")
@@ -47,7 +60,13 @@ class TowerMonitor(Node):
         if not msg.verified or not 1 <= msg.tower_id <= 8:
             self.get_logger().warning("Rejected unverified tower reference")
             return
+        if msg.header.frame_id!="map" or not valid_pose(msg):
+            self.get_logger().warning("Cannot save immutable reference outside verified map frame")
+            return
         self.registry.finish(to_observation(msg))
+        version=self.registry.version[msg.tower_id]
+        immutable_frame="tower_%02d_reference_v%d" % (msg.tower_id,version)
+        self.static_broadcaster.sendTransform(to_transform(msg,immutable_frame))
 
     def on_observed(self,msg):
         if (not msg.verified or not 1 <= msg.tower_id <= 8 or
@@ -56,15 +75,8 @@ class TowerMonitor(Node):
         obs=to_observation(msg)
         event=self.registry.observe(obs)
         if obs.confidence>=self.registry.min_confidence and valid_pose(msg):
-            tf=TransformStamped()
-            tf.header=msg.header
-            tf.child_frame_id="tower_%02d_observed" % msg.tower_id
-            p=msg.observed_pose.pose
-            tf.transform.translation.x=p.position.x
-            tf.transform.translation.y=p.position.y
-            tf.transform.translation.z=p.position.z
-            tf.transform.rotation=p.orientation
-            self.broadcaster.sendTransform(tf)
+            self.broadcaster.sendTransform(
+                to_transform(msg,"tower_%02d_observed" % msg.tower_id))
         if event is not None:
             out=TowerEvent()
             out.header=msg.header
