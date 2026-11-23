@@ -1,0 +1,8 @@
+# BR owned Nav2 Action client — C++17
+
+nvwa_br_mission/br_nav2_owner is the **sole owner** of Nav2 goals sent through /br/mission/navigation_target. It holds each returned GoalHandle and sends NavigateToPose over the standard Nav2 action protocol. It rejects competing goals and starts disabled (enable_navigation=false).
+ROS2 messages: NavigationTarget (task name/id/world_version + PoseStamped target), NavigationOutcome, MissionDirective, MissionAck, MissionCheckpoint.
+When dispatcher requests CANCEL_CURRENT_NAV, this action client requests cancel for its exact GoalHandle; it **only** replies ACK success on action RESULT CANCELED (not merely when cancellation was requested/accepted). NACK on no owned goal, Nav2 rejected cancel, timeout, or action didn't return CANCELED. The separate safe-hold owner must independently confirm chassis actually stopped before mission dispatcher starts repair.
+On RESUME_REPLAN the adapter finds saved target geometry (not previous Nav2 path), calls the standard Nav2 action with fresh timestamp, and ACKs only after Nav2 accepts. Missing original target → NACK.
+Current limits: (1) goal map stored in RAM, not persisted across process restarts; (2) does not own any external Nav2 client — all BR navigation must route through this single owner or cancellation safety cannot be guaranteed; (3) does not implement chassis safe hold, legal repair BT, or manipulator actions; (4) no hardware navigation enabled by default. Thus it does not make physical tower repair autonomous.
+To test without real motors, use a fake NavigateToPose action server and verify goal acceptance, cancel result, retry, timeout, stale ACK and replan semantics first.

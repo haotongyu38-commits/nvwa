@@ -17,6 +17,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/MissionAck.msg"
  "msg/MissionCheckpoint.msg"
  "msg/TopFaceObservation.msg"
+ "msg/NavigationTarget.msg"
+ "msg/NavigationOutcome.msg"
  "action/VisualAlign.action"
  "action/RequestOperation.action"
  DEPENDENCIES std_msgs geometry_msgs sensor_msgs
