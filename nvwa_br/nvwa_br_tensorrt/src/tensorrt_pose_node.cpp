@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iostream>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
