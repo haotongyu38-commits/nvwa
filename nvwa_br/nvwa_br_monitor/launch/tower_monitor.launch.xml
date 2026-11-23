@@ -1,0 +1,10 @@
+<launch>
+  <arg name="field_yaml" default=""/>
+  <node pkg="nvwa_br_monitor" exec="tower_site_frames" name="tower_site_frames" output="screen">
+    <param name="field_yaml" value="$(var field_yaml)"/>
+  </node>
+  <node pkg="nvwa_br_monitor" exec="tower_monitor" name="tower_monitor" output="screen">
+    <param name="confirmations" value="3"/>
+    <param name="min_confidence" value="0.8"/>
+  </node>
+</launch>
