@@ -17,4 +17,4 @@ jobs:
           sudo apt-get install -y python3-numpy ros-humble-rosidl-default-generators ros-humble-tf2-ros
           source /opt/ros/humble/setup.bash
           colcon list
-          colcon build --symlink-install
+          colcon build
