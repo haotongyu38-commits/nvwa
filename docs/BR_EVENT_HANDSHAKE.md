@@ -1,0 +1,7 @@
+# BR C++ event preemption handshake
+Message types MissionCheckpoint, MissionDirective, MissionAck, TowerEvent. Node nvwa_br_mission.
+Current BT mission publishes /br/mission/current_checkpoint with logical task, target, world version.
+Confirmed TowerEvent triggers /br/mission/directives operation CANCEL_CURRENT_NAV (sequence N). The **real Nav2 action adapter** must cancel its owned NavigateToPose goal, await cancel/result and only then emit /br/mission/ack matching sequence and operation.
+The dispatcher next publishes CONFIRM_SAFE_HOLD (sequence N+1). The electrical/chassis safety bridge must confirm zero/hold with feedback; it then replies with matching sequence. The dispatcher then calls the core C++ cancellationAndStopAcknowledged and publishes REPAIR_TOWER. This operation must be executed by a verified BT task with fresh perception, legal action constraints and mechanical feedback. REPAIR_TOWER ACK success means FULL verified tower recheck after repair; otherwise never auto-resume.
+When repair verified, pending tower events are handled before the original saved checkpoint is resumed with RESUME_REPLAN, which must request a fresh route from current pose.
+**This module does not implement the Nav2 action adapter or manipulator action** and does not issue any motor commands. An external adapter MUST NOT send success ACK until actual outcomes are confirmed. Failed ACK leaves scheduler held; explicit manual fault handling still needed. It is a bridge/state machine, not a claimed end-to-end match-ready BT.

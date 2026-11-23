@@ -13,6 +13,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/LogoCorners.msg"
  "msg/CuboidKeypoints.msg"
  "msg/CuboidPose.msg"
+ "msg/MissionDirective.msg"
+ "msg/MissionAck.msg"
+ "msg/MissionCheckpoint.msg"
  "action/VisualAlign.action"
  "action/RequestOperation.action"
  DEPENDENCIES std_msgs geometry_msgs sensor_msgs
