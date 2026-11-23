@@ -6,7 +6,10 @@
 - `nvwa_interfaces`: ROS 2 msg/action
 - `nvwa_br/nvwa_br_monitor`: 塔的静态参考 TF、动态实际观测 TF、事件检测
 - `nvwa_br/nvwa_br_meic_logo`: BR 观察 TR 标志，MEIC LOGO 单目 PnP（无电机控制）
+- `nvwa_br/nvwa_br_tensorrt`: TensorRT 10 C++ YOLO11-Pose 推理，GPU 上可选编译
 - `nvwa_br/nvwa_br_pose_fusion`: 8 角点 + 对齐深度图的 C++ ROS 2 位姿融合
+- `nvwa_br/nvwa_br_world`: map 坐标下八塔的长期候选 ID 与构件轨迹
+- `nvwa_br/nvwa_br_mission`: 塔变化事件、带序号的取消/驻停/修复/重新规划协商
 - `field`: 待核实的 V3 场地几何数据
 - `research/r7_reference`: 历史 R7 C++ 源码
 - `research/r8_reference`: 历史 R8 Python 实验文件，仅作参考，不运行
@@ -24,4 +27,4 @@ ros2 launch nvwa_br_meic_logo br_meic_logo.launch.xml
 ros2 launch nvwa_br_pose_fusion br_pose_fusion.launch.xml
 ```
 
-这些代码尚未完成 TensorRT、Nav2 和机械动作实车集成，不能直接让机器人自主运动。详细状态见 docs/STATUS.md。
+TensorRT C++ 推理节点已写好，但必须在 BR NVIDIA 小电脑上用真实 engine 编译和验证；Nav2 动作取消、机械执行与完整行为树仍未接上，不能直接让机器人自主运动。详细状态见 docs/STATUS.md。

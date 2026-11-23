@@ -1,16 +1,22 @@
 # NVWA implementation status — 2026-11-23
-## Ownership / deployment
-- TR: independent RC-driven robot, optional monocular assistance, no MEIC LOGO PnP executable.
-- BR: both Azure Kinect + RealSense D455, MID360, MEIC LOGO PnP observing the logo mounted on TR, and all tower perception/navigation.
-- All new production nodes and algorithm cores use C++17, rclcpp, ament_cmake, XML launch; archived R8 Python research source is not linked to production.
+## Hardware ownership
+TR: separate RC manual mini PC, optional monocular assistance. MEIC LOGO pose is exclusively computed by BR.
+BR: its own mini PC, both RGB-D cameras (Azure Kinect + D455), MID360, field localization, C++ vision and autonomous mission software.
+All production source is C++17 / rclcpp / ament_cmake / XML launch. Archived R8 Python experiments are reference only.
 
-## Source implemented
-- nvwa_common: cuboid CAD, 3-plane corner, Kabsch, RANSAC multi-plane, plane/edge/3D corner intersection, corner DP association, robust pose optimization, aligned RGB-D ROI depth, YOLO11-Pose raw output decoder, ball sphere fit, convex green polygon test, landmark geometry, route graph, tower state transition verification and interrupt core.
-- nvwa_br_monitor: fixed and completed-reference static TF, measured dynamic TF, confirmed tower-change event.
-- nvwa_br_meic_logo: BR-side planar OpenCV IPPE PnP, produces only relative pose.
-- nvwa_br_pose_fusion: ROS2 subscription of CuboidKeypoints, CameraInfo and aligned Depth. Produces pose with PNP_ONLY or GEOMETRIC_FUSION quality; no real TensorRT detector/publisher yet.
-- nvwa_field_tools: C++ artificial field geometry to Nav2 PGM/metadata (official dimensions must be provided).
+## Implemented in source
+- nvwa_br_tensorrt: TensorRT 10 C++ runtime load/infer, image letterbox RGB CHW and 31-channel 3-class/8-keypoint output decoding, NMS, publishing CuboidKeypoints with frame-scoped detection index. GPU executable opt-in only.
+- nvwa_br_pose_fusion: C++ ROS2 PnP + aligned RGB-D plane/edge/corner attempts, robust 2D+3D SE3 refinement, per-detection CuboidPose output and quality flags.
+- nvwa_br_world: refuses missing eight-site official prior, uses historical map<-camera TF to generate 3D site-associated short-term block tracks and partial TowerState candidates with verified=false.
+- nvwa_common/top_face.hpp: top face perspective warp/HSV red-blue canonical direction with synthetic unit tests; not yet connected to real camera/world top orientation.
+- nvwa_br_monitor: completed immutable reference TF, observed dynamic TF and change event after repeated verified observations.
+- nvwa_br_mission: sequenced directive/ACK C++ event dispatcher for CANCEL_CURRENT_NAV, CONFIRM_SAFE_HOLD, REPAIR_TOWER and RESUME_REPLAN, NOT a real Nav2/actuator Action adapter.
+- nvwa_br_meic_logo: BR-side OpenCV IPPE MEIC LOGO PnP.
+- nvwa_field_tools: official geometry template -> Nav2 2D occupancy PGM (no invented dimensions).
+- nvwa_common: pure geometry, RANSAC, global corner association, pose fusion, RGB-D ROI, ball sphere fitting, tower state, field localization and route graph.
 
-## Validation boundaries
-Historical CI was green for older Python revision, NOT evidence that current C++ branch passes. Latest C++ GitHub Actions running, some earlier C++ revisions had confirmed Eigen/OpenCV compiler errors and were patched. C++ unit tests use synthetic data only; camera models and real field map have not passed real hardware validation.
-Known missing: trained TensorRT engine integration; real camera inputs and distortion-aware depth preprocessing; measured keypoint index validation; box symmetry/corner candidate handling; robust actual 3D observation; tower track/world-model association; official field dimensions and verified 34 classes; full Point-LIO/Nav2/BT/ROS Action cancel-resume; low-level controller protocol. Robot motion is never enabled by current code.
+## Validation
+C++ ROS2 Humble CI was successful for commits bf3d22ac, a6a2925c, 76f0ee57 and 00d817c6, covering earlier foundations. Latest commits are still running or queued on GitHub Actions and must not be claimed as passed.
+TensorRT 10 GPU executable is disabled in CI because the runner lacks CUDA and TensorRT. Actual RTX BR hardware, engine input/output bindings, USB camera depth alignment, model accuracy and runtime latency are NOT verified.
+No real Nav2 cancel acknowledgement, chassis safe-hold acknowledgement, repair action or BehaviorTree.CPP task tree is connected. No physical motion bridge enabled. Official V3 field geometry and authoritative 34-structure taxonomy are missing, so no confirmed 8-tower repair trigger can be executed from raw pose.
+Current world output is partial candidate, verified=false. Do NOT automatically publish it to /br/tower/observed or let it interrupt gameplay.
