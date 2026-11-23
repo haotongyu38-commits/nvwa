@@ -1,4 +1,16 @@
-# Verified status (2026-11-23)
-GitHub main contains an installable ROS 2 interface package, ROS Python core package, and BR tower monitor node, plus R8 source baselines. CI tests run pure Python geometry, ball fitting, green polygon containment, tower event confirmation and legacy R8 pose/taxonomy regression. GitHub CI success does NOT prove ROS Humble colcon build or hardware timing.
-Not yet built: live YOLO11-Pose TensorRT pipeline, actual two RGB-D camera integration, plane-edge-corner SE(3) fused estimator, map->odom field-feature localizer, full Nav2 configuration, BT/ROS Action cancellation, low-level controller bridge, full 8 tower / stone physical workflow. Missing real official field dimensions, complete 34-class taxonomy, camera extrinsics and controller protocol.
-Prohibit automatic robot movement until hardware and rules gate.
+# NVWA implementation status — 2026-11-23
+## Ownership / deployment
+- TR: independent RC-driven robot, optional monocular assistance, no MEIC LOGO PnP executable.
+- BR: both Azure Kinect + RealSense D455, MID360, MEIC LOGO PnP observing the logo mounted on TR, and all tower perception/navigation.
+- All new production nodes and algorithm cores use C++17, rclcpp, ament_cmake, XML launch; archived R8 Python research source is not linked to production.
+
+## Source implemented
+- nvwa_common: cuboid CAD, 3-plane corner, Kabsch, RANSAC multi-plane, plane/edge/3D corner intersection, corner DP association, robust pose optimization, aligned RGB-D ROI depth, YOLO11-Pose raw output decoder, ball sphere fit, convex green polygon test, landmark geometry, route graph, tower state transition verification and interrupt core.
+- nvwa_br_monitor: fixed and completed-reference static TF, measured dynamic TF, confirmed tower-change event.
+- nvwa_br_meic_logo: BR-side planar OpenCV IPPE PnP, produces only relative pose.
+- nvwa_br_pose_fusion: ROS2 subscription of CuboidKeypoints, CameraInfo and aligned Depth. Produces pose with PNP_ONLY or GEOMETRIC_FUSION quality; no real TensorRT detector/publisher yet.
+- nvwa_field_tools: C++ artificial field geometry to Nav2 PGM/metadata (official dimensions must be provided).
+
+## Validation boundaries
+Historical CI was green for older Python revision, NOT evidence that current C++ branch passes. Latest C++ GitHub Actions running, some earlier C++ revisions had confirmed Eigen/OpenCV compiler errors and were patched. C++ unit tests use synthetic data only; camera models and real field map have not passed real hardware validation.
+Known missing: trained TensorRT engine integration; real camera inputs and distortion-aware depth preprocessing; measured keypoint index validation; box symmetry/corner candidate handling; robust actual 3D observation; tower track/world-model association; official field dimensions and verified 34 classes; full Point-LIO/Nav2/BT/ROS Action cancel-resume; low-level controller protocol. Robot motion is never enabled by current code.

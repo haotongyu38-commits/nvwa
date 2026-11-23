@@ -5,7 +5,8 @@
 - `nvwa_common`: C++17 Eigen 几何、球体拟合、区域包含、塔变化和抢占调度、路径规划
 - `nvwa_interfaces`: ROS 2 msg/action
 - `nvwa_br/nvwa_br_monitor`: 塔的静态参考 TF、动态实际观测 TF、事件检测
-- `nvwa_br/nvwa_br_meic_logo`: MEIC LOGO 单目 PnP 辅助（无电机控制）
+- `nvwa_br/nvwa_br_meic_logo`: BR 观察 TR 标志，MEIC LOGO 单目 PnP（无电机控制）
+- `nvwa_br/nvwa_br_pose_fusion`: 8 角点 + 对齐深度图的 C++ ROS 2 位姿融合
 - `field`: 待核实的 V3 场地几何数据
 - `research/r7_reference`: 历史 R7 C++ 源码
 - `research/r8_reference`: 历史 R8 Python 实验文件，仅作参考，不运行
@@ -20,6 +21,7 @@ colcon test-result --verbose
 source install/setup.bash
 ros2 launch nvwa_br_monitor tower_monitor.launch.xml
 ros2 launch nvwa_br_meic_logo br_meic_logo.launch.xml
+ros2 launch nvwa_br_pose_fusion br_pose_fusion.launch.xml
 ```
 
 这些代码尚未完成 TensorRT、Nav2 和机械动作实车集成，不能直接让机器人自主运动。详细状态见 docs/STATUS.md。
