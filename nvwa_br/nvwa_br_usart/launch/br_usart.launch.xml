@@ -1,0 +1,13 @@
+<launch>
+  <arg name="enable_serial" default="false"/>
+  <arg name="device" default=""/>
+  <arg name="baud" default="2000000"/>
+  <node pkg="nvwa_br_usart" exec="br_usart_bridge" name="br_usart_bridge"
+        output="screen">
+    <param name="enable_serial" value="$(var enable_serial)"/>
+    <param name="device" value="$(var device)"/>
+    <param name="baud" value="$(var baud)"/>
+    <param name="allow_velocity_data" value="false"/>
+    <param name="send_period_ms" value="5"/>
+  </node>
+</launch>
