@@ -1,0 +1,12 @@
+<launch>
+  <arg name="enable_serial" default="false"/>
+  <arg name="serial_device" default="/dev/ttyUSB0"/>
+  <arg name="send_velocity" default="false"/>
+  <node pkg="nvwa_br_serial" exec="br_meic_serial" name="br_meic_serial" output="screen">
+    <param name="enable_serial" value="$(var enable_serial)"/>
+    <param name="serial_device" value="$(var serial_device)"/>
+    <param name="baud_rate" value="921600"/>
+    <param name="tx_period_ms" value="5"/>
+    <param name="send_velocity" value="$(var send_velocity)"/>
+  </node>
+</launch>
