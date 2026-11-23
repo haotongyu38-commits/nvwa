@@ -1,5 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nvwa_interfaces/msg/cuboid_keypoints.hpp>
+#include <nvwa_interfaces/msg/cuboid_pose.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
@@ -33,6 +34,8 @@ class BRPoseFusion final : public rclcpp::Node {
     max_age_=declare_parameter<double>("max_depth_age_s",0.055);
     depth_scale_=declare_parameter<double>("depth_scale_16uc1_m",0.001);
     max_reproj_=declare_parameter<double>("max_reprojection_rmse_px",6.0);
+    rich_pub_=create_publisher<nvwa_interfaces::msg::CuboidPose>(
+      "/br/vision/cuboid_poses",10);
     pose_pub_=create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
       "/br/vision/cuboid_pose",10);
     state_pub_=create_publisher<std_msgs::msg::String>(
@@ -60,7 +63,7 @@ class BRPoseFusion final : public rclcpp::Node {
     K_=nvwa::CameraIntrinsics{c.k[0],c.k[4],c.k[2],c.k[5]};
     frame_=c.header.frame_id;
     intrinsics_cv_=(cv::Mat_<double>(3,3)<<c.k[0],0,c.k[2],0,c.k[4],c.k[5],0,0,1);
-    distortion_=cv::Mat(c.d).clone().reshape(1,1);
+    distortion_=c.d.empty()?cv::Mat():cv::Mat(c.d).clone().reshape(1,1);
   }
   std::optional<nvwa::DepthFrame> decodeDepth(const Image& m) const {
     if(m.width==0 || m.height==0 || m.is_bigendian)return std::nullopt;
@@ -195,8 +198,20 @@ class BRPoseFusion final : public rclcpp::Node {
     out.pose.pose.orientation.w=q.w();
     // Conservative diagnostic covariance (NOT calibrated statistical precision).
     for(size_t i=0;i<6;++i)out.pose.covariance[7*i]=1.0;
-    pose_pub_->publish(out);
-    status(accepted_depth_corners>0 && refined.valid?"GEOMETRIC_FUSION":"PNP_ONLY");
+    pose_pub_->publish(out); // old single-object compatibility topic
+    nvwa_interfaces::msg::CuboidPose detail;
+    detail.header=m.header;
+    detail.detection_index=m.detection_index;
+    detail.class_id=m.class_id;
+    detail.detection_confidence=m.confidence;
+    detail.bbox=m.bbox;
+    detail.pose=out.pose;
+    detail.reprojection_rmse_px=static_cast<float>(rmse);
+    detail.measured_3d_corner_count=static_cast<uint8_t>(accepted_depth_corners);
+    detail.quality=accepted_depth_corners>0 && refined.valid?"GEOMETRIC_FUSION":"PNP_ONLY";
+    detail.pose_valid=true;
+    rich_pub_->publish(detail);
+    status(detail.quality);
   }
   nvwa::CameraIntrinsics K_;
   std::string frame_;
@@ -206,6 +221,7 @@ class BRPoseFusion final : public rclcpp::Node {
   rclcpp::Subscription<CameraInfo>::SharedPtr info_sub_;
   rclcpp::Subscription<Image>::SharedPtr depth_sub_;
   rclcpp::Subscription<Keypoints>::SharedPtr key_sub_;
+  rclcpp::Publisher<nvwa_interfaces::msg::CuboidPose>::SharedPtr rich_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr pose_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
 };

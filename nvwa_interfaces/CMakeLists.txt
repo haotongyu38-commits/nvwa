@@ -12,6 +12,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/LocalizationHealth.msg"
  "msg/LogoCorners.msg"
  "msg/CuboidKeypoints.msg"
+ "msg/CuboidPose.msg"
  "action/VisualAlign.action"
  "action/RequestOperation.action"
  DEPENDENCIES std_msgs geometry_msgs sensor_msgs

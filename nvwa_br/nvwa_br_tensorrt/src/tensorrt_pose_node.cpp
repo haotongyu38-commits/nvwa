@@ -156,10 +156,12 @@ public:
           const nvwa::PoseTensorView view{raw.data(),engine_->anchors,31,engine_->channels_first};
           auto boxes=nvwa::decodeYolo11Pose(view,input.info,
               float(threshold_),float(iou_),100);
+          uint32_t detection_index=0;
           for(const auto& b:boxes){
             nvwa_interfaces::msg::CuboidKeypoints out;
             out.header=image->header;
             out.class_id=static_cast<uint8_t>(b.class_id);
+            out.detection_index=detection_index++;
             out.confidence=b.score;
             out.bbox.x_offset=uint32_t(std::max(0.f,b.x1));
             out.bbox.y_offset=uint32_t(std::max(0.f,b.y1));
