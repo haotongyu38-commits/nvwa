@@ -1,0 +1,7 @@
+<launch>
+  <arg name="enable_controller_bridge" default="false"/>
+  <node pkg="nvwa_br_mission" exec="br_hold_bridge" name="br_hold_bridge" output="screen">
+    <param name="enable_controller_bridge" value="$(var enable_controller_bridge)"/>
+    <param name="feedback_timeout_s" value="3.0"/>
+  </node>
+</launch>
