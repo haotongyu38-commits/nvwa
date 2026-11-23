@@ -81,7 +81,7 @@ inline PoseFusionResult refinePose(
     const auto sv=solver.eigenvalues();
     if(sv[0]<1e-10)return result; // underconstrained: do not fake a full pose
     information=H;
-    auto step=(H+1e-5*Eigen::Matrix<double,6,6>::Identity()).ldlt().solve(-g);
+    Eigen::Matrix<double,6,1> step=(H+1e-5*Eigen::Matrix<double,6,6>::Identity()).ldlt().solve(-g);
     if(!step.allFinite())return result;
     // Prevent unstable optimizer steps from escaping local PnP initialization.
     double scale=std::min(1.0,0.05/std::max(step.head<3>().norm(),1e-12));

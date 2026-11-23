@@ -1,0 +1,6 @@
+# Synthetic fixture only, NOT the official game field!
+resolution_m: 0.1
+origin_xy: [0.0, 0.0]
+bounds_polygon: [[0.0,0.0],[2.0,0.0],[2.0,1.0],[0.0,1.0]]
+obstacle_polygons:
+  - [[0.4,0.3],[0.8,0.3],[0.8,0.6],[0.4,0.6]]
