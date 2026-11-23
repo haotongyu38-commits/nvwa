@@ -83,6 +83,9 @@ private:
       }
     } else if(waiting_=="RESUME_REPLAN") {
       waiting_.clear();
+      // An opponent may change another tower while the old goal is being re-planned.
+      if(mission_.phase()==nvwa::MissionPhase::CANCEL_PENDING)
+        send("CANCEL_CURRENT_NAV",-1,"",0);
     }
   }
   nvwa::InterruptManager mission_;
