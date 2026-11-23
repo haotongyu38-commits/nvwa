@@ -19,6 +19,15 @@ int main() {
   assert(!reg.observe({1,2,{"red","top"},"BLUE",1.0}));
   assert(reg.observe({1,3,{"red","top"},"BLUE",1.0}).has_value());
   assert(!reg.observe({1,4,{"red","top"},"BLUE",1.0}));
+  // A second opponent flip while the top is ALREADY incorrect is another event.
+  assert(!reg.observe({1,5,{"red","top"},"MIXED",1.0}));
+  assert(!reg.observe({1,6,{"red","top"},"MIXED",1.0}));
+  auto next_flip=reg.observe({1,7,{"red","top"},"MIXED",1.0});
+  assert(next_flip && next_flip->kind=="TOP_FLIPPED");
+  assert(!reg.observe({1,8,{"red","top"},"RED",1.0}));
+  assert(!reg.observe({1,9,{"red","top"},"RED",1.0}));
+  auto restored=reg.observe({1,10,{"red","top"},"RED",1.0});
+  assert(restored && restored->kind=="TOWER_RECOVERED");
   nvwa::InterruptManager mission;
   mission.start({"build",6,1});
   mission.pushEvent({"e1",2});
