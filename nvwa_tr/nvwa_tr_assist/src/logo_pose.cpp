@@ -48,7 +48,8 @@ private:
       bool visible=true;
       for(const auto& p:xyz){
         cv::Mat pos=(cv::Mat_<double>(3,1)<<p.x,p.y,p.z);
-        if((R*pos+translations[i]).at<double>(2,0)<=0)visible=false;
+        cv::Mat transformed=R*pos+translations[i];
+        if(transformed.at<double>(2,0)<=0)visible=false;
       }
       if(!visible)continue;
       std::vector<cv::Point2d> reprojected;
