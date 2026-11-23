@@ -1,0 +1,20 @@
+name: ROS 2 Humble build
+on:
+  push:
+  pull_request:
+jobs:
+  ros_build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ros-tooling/setup-ros@v0.7
+        with:
+          required-ros-distributions: humble
+      - name: Install dependencies and build
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-numpy ros-humble-rosidl-default-generators ros-humble-tf2-ros
+          source /opt/ros/humble/setup.bash
+          colcon list
+          colcon build --symlink-install --packages-up-to nvwa_br_monitor
