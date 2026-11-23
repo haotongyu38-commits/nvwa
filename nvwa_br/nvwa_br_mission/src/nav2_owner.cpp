@@ -137,9 +137,8 @@ private:
     typename rclcpp_action::Client<Navigation>::SendGoalOptions opts;
     opts.goal_response_callback=
       [this,reply,version=target.world_version](
-        std::shared_future<GoalHandle::SharedPtr> future){
+        GoalHandle::SharedPtr handle){
         sending_=false;
-        auto handle=future.get();
         if(!handle) {
           publishOutcome("REJECTED","NAV2_REJECTED_GOAL");
           active_task_.reset();
