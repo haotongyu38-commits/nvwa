@@ -13,6 +13,7 @@ tests=(
   test_controller_command_window
   test_material_sequence
   test_repair_opportunity
+  test_repair_event_gate
   test_main_task_window
   test_mustika_sequence
   test_mission_rank

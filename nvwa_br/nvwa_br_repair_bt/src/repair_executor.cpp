@@ -6,6 +6,9 @@
 #include <nvwa_interfaces/msg/controller_command.hpp>
 #include <nvwa_interfaces/msg/controller_feedback.hpp>
 #include <nvwa_interfaces/msg/tower_state.hpp>
+#include <nvwa_interfaces/msg/eight_tower_world.hpp>
+#include <nvwa_interfaces/msg/localization_health.hpp>
+#include <nvwa_common/repair_event_gate.hpp>
 #include <chrono>
 #include <algorithm>
 #include <cmath>
@@ -21,6 +24,8 @@ using Ack=nvwa_interfaces::msg::MissionAck;
 using Command=nvwa_interfaces::msg::ControllerCommand;
 using Feedback=nvwa_interfaces::msg::ControllerFeedback;
 using State=nvwa_interfaces::msg::TowerState;
+using World=nvwa_interfaces::msg::EightTowerWorld;
+using Health=nvwa_interfaces::msg::LocalizationHealth;
 
 namespace {
 using Clock=std::chrono::steady_clock;
@@ -55,7 +60,7 @@ public:
     const auto it=s_->baseline.find(tower);
     if(tower<1||tower>8||it==s_->baseline.end()||!it->second.verified||
        it->second.header.frame_id!="map"||(it->second.top_orientation!="RED_UP"&&it->second.top_orientation!="BLUE_UP")||
-       it->second.layers_bottom_to_top.empty()){
+       it->second.layers_bottom_to_top.empty()||it->second.state_version!=s_->active->reference_version){
       s_->failure="NO_TRUSTED_FINISHED_REFERENCE";
       return BT::NodeStatus::FAILURE;
     }
@@ -189,6 +194,12 @@ public:
            m->operation=="REPAIR_TOWER" &&
            m->tower_id==shared_->active->tower_id)shared_->feedback=*m;
       });
+    world_sub_=create_subscription<World>("/br/world/eight_towers",10,[this](World::ConstSharedPtr m){
+      if(m->header.frame_id=="map"&&fresh(m->header,.5)&&(!world_||m->world_revision>=world_->world_revision))world_=m;
+    });
+    health_sub_=create_subscription<Health>("/br/localization/health",10,[this](Health::ConstSharedPtr m){
+      if(m->header.frame_id=="map"&&fresh(m->header,.5))health_=m;
+    });
     directives_=create_subscription<Directive>("/br/mission/directives",10,
       [this](Directive::ConstSharedPtr m){onDirective(*m);});
     factory_.registerBuilder<CheckTrustedReference>("CheckTrustedReference",
@@ -205,6 +216,23 @@ public:
                 enabled_?"true":"false");
   }
 private:
+  bool fresh(const std_msgs::msg::Header& h,double ttl){
+    const double t=stamp(h.stamp),n=now().seconds();
+    return h.stamp.sec>=0&&h.stamp.nanosec<1000000000u&&t>0&&t<=n&&n-t<=ttl;
+  }
+  bool healthy(){return health_&&fresh(health_->header,.5)&&health_->odom_valid&&health_->global_pose_valid;}
+  static nvwa::TowerFact fact(const State& t){
+    return {t.tower_id,t.site_id,t.state_version,stamp(t.header.stamp),t.confidence,t.top_orientation,t.layers_bottom_to_top,t.verified};
+  }
+  bool currentEvent(const Directive& d){
+    nvwa::RepairEventIdentity e{d.tower_id,d.reference_version,d.change_event_version,d.source_event_id};
+    if(!nvwa::validRepairEvent(e)||!world_||!fresh(world_->header,.5)||!healthy()||
+       !d.world_version||world_->world_revision<d.world_version)return false;
+    const size_t i=e.tower-1;
+    const auto& a=world_->finished_reference[i];const auto& b=world_->observed[i];
+    return world_->reference_exists[i]&&world_->observed_fresh[i]&&a.header.frame_id=="map"&&b.header.frame_id=="map"&&
+      nvwa::currentRepairEvent(e,fact(a),fact(b),world_->change_event_version[i],world_->unresolved_change[i],now().seconds());
+  }
   void sendAck(const Directive& d,bool success,const std::string& reason){
     Ack msg;msg.header.stamp=now();msg.operation=d.operation;
     msg.sequence=d.sequence;msg.success=success;msg.reason=reason;
@@ -218,7 +246,7 @@ private:
     if(!enabled_) {sendAck(d,false,"REPAIR_EXECUTOR_DISABLED");return;}
     if(shared_->active){sendAck(d,false,"REPAIR_ALREADY_ACTIVE");return;}
     const double age=now().seconds()-stamp(d.header.stamp);
-    if(d.tower_id<1||d.tower_id>8||d.sequence<=last_sequence_||d.sequence>UINT32_MAX||d.source_event_id.empty()||age<0||age>.5){sendAck(d,false,"INVALID_TOWER_OR_SEQUENCE");return;}
+    if(d.tower_id<1||d.tower_id>8||d.sequence<=last_sequence_||d.sequence>UINT32_MAX||d.header.frame_id!="map"||!fresh(d.header,.5)||!currentEvent(d)||age<0||age>.5){sendAck(d,false,"INVALID_TOWER_OR_SEQUENCE");return;}
     last_sequence_=d.sequence;shared_->frozen_baseline.reset();
     shared_->active=d;
     shared_->failure.clear();
@@ -228,6 +256,8 @@ private:
   void tick(){
     if(!shared_->active)return;
     try {
+      if(!healthy())throw std::runtime_error("LOCALIZATION_LOST_STOP_UNCONFIRMED");
+      if(!shared_->frozen_baseline&&!currentEvent(*shared_->active))throw std::runtime_error("REPAIR_EVENT_CHANGED_BEFORE_COMMAND");
       if(shared_->frozen_baseline){auto ref=shared_->baseline.find(shared_->active->tower_id);if(ref==shared_->baseline.end()||ref->second.state_version!=shared_->frozen_baseline->state_version)throw std::runtime_error("REFERENCE_CHANGED_STOP_UNCONFIRMED");}
       const auto result=tree_->tickRoot();
       if(result==BT::NodeStatus::RUNNING)return;
@@ -243,6 +273,8 @@ private:
       shared_->active.reset();
     }
   }
+  World::ConstSharedPtr world_;Health::ConstSharedPtr health_;
+  rclcpp::Subscription<World>::SharedPtr world_sub_;rclcpp::Subscription<Health>::SharedPtr health_sub_;
   uint64_t last_sequence_=0;
   bool enabled_=false;
   std::shared_ptr<Shared> shared_;

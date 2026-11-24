@@ -61,6 +61,7 @@ private:
     if(target.task_name.empty()||target.target_id<0||
        target.target_pose.header.frame_id.empty()||
        target.target_pose.header.stamp.sec<0) return;
+    if(hold_latched_)return;
     if(!enabled_) {
       RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),3000,
         "Navigation disabled by default: will not send Nav2 goals");
@@ -77,6 +78,8 @@ private:
   }
   void onDirective(const Directive& d) {
     if(d.operation=="CANCEL_CURRENT_NAV") {
+      // No V1 release confirmation exists. Block subsequent goals even if cancel fails.
+      hold_latched_=true;
       if(!enabled_) {
         publishAck(d.sequence,d.operation,false,"NAVIGATION_DISABLED",d.world_version);
         return;
@@ -104,19 +107,7 @@ private:
           // ACK only after wrapped Action result says CANCELED, NOT here.
         });
     } else if(d.operation=="RESUME_REPLAN") {
-      if(!enabled_ || active_handle_ || sending_ || pending_cancel_) {
-        publishAck(d.sequence,d.operation,false,"NAV2_NOT_READY_FOR_REPLAN",d.world_version);
-        return;
-      }
-      auto it=catalog_.find(Key{d.task_name,d.tower_id});
-      if(it==catalog_.end()) {
-        publishAck(d.sequence,d.operation,false,"ORIGINAL_TARGET_NOT_REGISTERED",d.world_version);
-        return;
-      }
-      auto target=it->second;
-      target.world_version=d.world_version;
-      // Reusing the GEOMETRIC GOAL is legitimate; Nav2 makes a fresh path.
-      sendGoal(target,std::make_optional(std::make_pair(d.sequence,d.operation)));
+      publishAck(d.sequence,d.operation,false,"HOLD_RELEASE_NOT_CONFIRMED",d.world_version);
     }
     // CONFIRM_SAFE_HOLD belongs exclusively to the independent chassis safety owner.
     // REPAIR_TOWER belongs to an operation/behavior-tree owner.
@@ -190,7 +181,7 @@ private:
     uint64_t world_version;
     rclcpp::Time started;
   };
-  bool enabled_=false,sending_=false;
+  bool enabled_=false,sending_=false,hold_latched_=false;
   double timeout_s_=4;
   std::string action_name_;
   std::optional<NavTarget> active_task_;
