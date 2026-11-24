@@ -16,3 +16,11 @@ string evidence_origin
 string semantic_up_color
 string semantic_color_source
 geometry_msgs/Vector3 red_axis_map
+
+# V2 task certification: distinct from all-six-face legacy evidence.
+# Candidate producers must leave these false. A spatial clearance producer
+# must establish the bounded task region independently of detector count.
+bool task_exterior_verified
+bool task_clearance_verified
+geometry_msgs/Point verified_site_origin_map
+float32 verified_site_radius_m

@@ -29,3 +29,6 @@ uint8 depth_face_supported_mask
 uint32[6] depth_face_expected_samples
 float32[6] depth_face_coverage
 float32[6] depth_face_occlusion_ratio
+
+# Task exterior coverage is not equivalent to all_faces_observed.
+bool task_exterior_observed
