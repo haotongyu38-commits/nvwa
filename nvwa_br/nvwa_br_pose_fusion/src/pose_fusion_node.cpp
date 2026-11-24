@@ -69,7 +69,7 @@ class BRPoseFusion final : public rclcpp::Node {
     info_sub_=create_subscription<CameraInfo>(info_topic,rclcpp::SensorDataQoS(),
       [this](CameraInfo::ConstSharedPtr m){onCameraInfo(*m);});
     depth_sub_=create_subscription<Image>(depth_topic,rclcpp::SensorDataQoS(),
-      [this](Image::ConstSharedPtr m){onDepth(*m);});
+      [this](Image::ConstSharedPtr m){onDepth(m);});
     key_sub_=create_subscription<Keypoints>(key_topic,10,
       [this](Keypoints::ConstSharedPtr m){onKeypoints(*m);});
     const auto frame_status_topic=declare_parameter<std::string>("frame_status_topic","/br/diagnostics/cuboid_frame_status");
