@@ -43,7 +43,11 @@ public:
     min_confidence_=declare_parameter<double>("min_evidence_confidence",0.80);
     max_rmse_=declare_parameter<double>("max_reprojection_rmse_px",4.0);
     confirmations_=declare_parameter<int>("required_consistent_frames",3);
-    if(confirmations_<2)throw std::runtime_error("Require >=2 independent observations");
+    max_age_=declare_parameter<double>("max_evidence_age_s",0.5);
+    if(!std::isfinite(max_age_)||max_age_<=0||!std::isfinite(min_confidence_)||
+       min_confidence_<0.8||min_confidence_>1||!std::isfinite(max_rmse_)||max_rmse_<=0)
+      throw std::runtime_error("Invalid evidence thresholds");
+    if(confirmations_<3)throw std::runtime_error("Require >=3 independent observations");
     publisher_=create_publisher<State>("/br/tower/observed",10);
     rejected_=create_publisher<State>("/br/tower/rejected_observation",10);
     reference_sub_=create_subscription<State>("/br/tower/finished_reference",10,
@@ -59,7 +63,7 @@ private:
   }
   void onReference(const State& s) {
     if(!s.verified || s.header.frame_id!="map" ||
-       s.tower_id<1 || s.tower_id>8 ||
+       s.tower_id<1 || s.tower_id>8 || s.site_id!=s.tower_id || s.state_version==0 ||
        s.top_orientation=="UNKNOWN" || s.layers_bottom_to_top.empty())return;
     nvwa::TowerEvidence evidence;
     evidence.tower_id=s.tower_id;
@@ -77,7 +81,8 @@ private:
   }
   void handle(const Evidence& e) {
     const State& s=e.state;
-    const bool trusted=e.header.frame_id=="map" && s.header.frame_id=="map" &&
+    const double age=now().seconds()-time(e.header.stamp);
+    const bool trusted=std::isfinite(age) && age>=-0.05 && age<=max_age_ &&e.header.frame_id=="map" && s.header.frame_id=="map" &&
       s.tower_id>=1 && s.tower_id<=8 && s.site_id==s.tower_id &&
       time(e.header.stamp)>0 &&
       std::abs(time(e.header.stamp)-time(s.header.stamp))<.08 &&
@@ -85,10 +90,10 @@ private:
       e.coordinate_frame_verified && e.top_semantics_verified &&
       e.occlusion_free && !s.layers_bottom_to_top.empty() &&
       s.top_orientation!="UNKNOWN" &&
-      s.confidence>=min_confidence_ &&
+      std::isfinite(s.confidence) && s.confidence>=min_confidence_ && s.confidence<=1.0 &&
       std::isfinite(e.reprojection_rmse_px) &&
       e.reprojection_rmse_px>=0 && e.reprojection_rmse_px<=max_rmse_;
-    if(!trusted) {State rejected=s;rejected.verified=false;rejected_->publish(rejected);return;}
+    if(!trusted) {history_.erase(s.tower_id);State rejected=s;rejected.verified=false;rejected_->publish(rejected);return;}
     nvwa::TowerEvidence semantic;
     semantic.tower_id=s.tower_id;semantic.confidence=s.confidence;
     semantic.layers=s.layers_bottom_to_top;
@@ -112,6 +117,7 @@ private:
        e.top_semantics_verified && e.coordinate_frame_verified &&
        e.all_layers_visible && e.geometry_consistent;
     if(!rule_valid && !reference_aware_anomaly) {
+      history_.erase(s.tower_id);
       State rejected=s;rejected.verified=false;rejected_->publish(rejected);return;
     }
     auto& last=history_[s.tower_id];
@@ -132,7 +138,7 @@ private:
   }
   struct Confirm {std::string signature;double timestamp=0;int count=0;};
   nvwa::TowerRulebook rulebook_;
-  double min_confidence_=0.8,max_rmse_=4;
+  double min_confidence_=0.8,max_rmse_=4,max_age_=0.5;
   int confirmations_=3;
   std::map<int,Confirm> history_;
   std::map<int,State> references_;
