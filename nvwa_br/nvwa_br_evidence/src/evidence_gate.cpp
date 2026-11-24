@@ -79,6 +79,7 @@ private:
     out.geometry_consistent=true;
     out.coordinate_frame_verified=true;
     out.top_semantics_verified=true;
+    // For V2 this means the configured sampled task region, not continuous free space.
     out.occlusion_free=true;
     out.reprojection_rmse_px=static_cast<float>(checked.max_reprojection_px);
     out.evidence_source=in.evidence_origin;

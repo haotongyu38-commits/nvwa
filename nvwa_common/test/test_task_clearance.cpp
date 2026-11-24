@@ -14,4 +14,17 @@ int main(){
   r.min=Eigen::Vector3d(-.05,-.05,.85);r.max=Eigen::Vector3d(.05,.05,.95);
   v=check();assert(!v.evaluated&&!v.all_samples_free&&v.excluded_model>0);
   r.resolution_m=0;assert(!check().evaluated);
+  ClearanceAccumulator acc;
+  ClearanceWitness w;w.cells={1,0,2};w.sampled=2;w.free=1;w.unknown=1;w.excluded_model=1;w.evaluated=true;
+  auto q=acc.add(w,{a},Eigen::Vector3d::UnitZ(),10);
+  assert(q.free==1&&!q.all_samples_free);
+  w.cells={0,1,2};q=acc.add(w,{a},Eigen::Vector3d::UnitZ(),10.1);
+  assert(q.free==2&&!q.all_samples_free);
+  assert(!acc.add(w,{a},Eigen::Vector3d::UnitZ(),10.1).evaluated);
+  q=acc.add(w,{a},Eigen::Vector3d::UnitZ(),10.2);assert(q.all_samples_free);
+  a.pose.translation().x()+=.02;q=acc.add(w,{a},Eigen::Vector3d::UnitZ(),10.3);
+  assert(q.free==1&&!q.all_samples_free&&acc.frames()==1);
+  w.cells={2,1,0};q=acc.add(w,{a},Eigen::Vector3d::UnitZ(),10.4);
+  assert(q.free==1&&!q.all_samples_free&&acc.frames()==1);
+  acc.reset();assert(acc.frames()==0);
 }

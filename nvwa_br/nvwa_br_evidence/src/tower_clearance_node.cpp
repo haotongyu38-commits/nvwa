@@ -1,6 +1,8 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nvwa_interfaces/msg/tower_layer_evidence_array.hpp>
 #include <nvwa_interfaces/msg/tower_clearance_evidence.hpp>
+#include <nvwa_interfaces/msg/localization_health.hpp>
+#include <chrono>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <tf2_ros/buffer.h>
@@ -18,10 +20,12 @@ using Image=sensor_msgs::msg::Image;
 class ClearanceNode final:public rclcpp::Node{
 public:
   ClearanceNode():Node("br_tower_clearance"){
+    enable_certification_=declare_parameter<bool>("enable_task_certification",false);
     const auto path=declare_parameter<std::string>("regions_yaml","");
     if(path.empty())throw std::invalid_argument("Measured task regions YAML required");
     auto root=YAML::LoadFile(path);
     if(root["frame_id"].as<std::string>()!="map"||!root["measured_config"].as<bool>())throw std::invalid_argument("Unmeasured task regions");
+    if(enable_certification_&&(!root["task_scope_reviewed"]||!root["task_scope_reviewed"].as<bool>()))throw std::invalid_argument("Explicitly reviewed task scope required");
     const auto sites=root["sites"];
     if(!sites.IsSequence()||sites.size()!=8)throw std::invalid_argument("Eight measured regions required");
     for(const auto& s:sites){
@@ -29,9 +33,21 @@ public:
       nvwa::ClearanceRegion r;r.min=xyz(s["min_xyz_m"]);r.max=xyz(s["max_xyz_m"]);
       if(id<1||id>8||regions_.count(id)||(r.max.array()<=r.min.array()).any())throw std::invalid_argument("Invalid site region");
       regions_[id]=r;
+      if(enable_certification_){
+        Site site;site.origin=xyz(s["site_origin_xyz_m"]);site.radius=s["association_radius_m"].as<double>();
+        if(!std::isfinite(site.radius)||site.radius<=0||site.radius>.65||
+           (site.origin.array()<r.min.array()).any()||(site.origin.array()>r.max.array()).any())throw std::invalid_argument("Invalid reviewed site origin/radius");
+        sites_[id]=site;
+      }
     }
     buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
     listener_=std::make_shared<tf2_ros::TransformListener>(*buffer_);
+    full_=create_publisher<Input>("/br/vision/full_tower_layers",10);
+    health_sub_=create_subscription<nvwa_interfaces::msg::LocalizationHealth>("/br/localization/health",10,
+      [this](nvwa_interfaces::msg::LocalizationHealth::ConstSharedPtr m){
+        health_=m;health_receipt_=std::chrono::steady_clock::now();
+        if(!healthy(now().nanoseconds()))accumulators_.clear();
+      });
     pub_=create_publisher<Report>("/br/vision/tower_clearance_evidence",10);
     info_=create_subscription<sensor_msgs::msg::CameraInfo>(declare_parameter<std::string>("camera_info_topic","/br/camera/color/camera_info"),rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m){
@@ -49,6 +65,16 @@ public:
     if(!std::isfinite(scale_)||scale_<=0)throw std::invalid_argument("Invalid depth scale");
   }
 private:
+  struct Site{Eigen::Vector3d origin;double radius=0;};
+  bool healthy(int64_t acquisition){
+    if(!health_||!health_->odom_valid||!health_->global_pose_valid||health_->header.frame_id!="map"||
+       health_->header.stamp.sec<0||health_->header.stamp.nanosec>=1000000000u||
+       !std::isfinite(health_->position_std_m)||health_->position_std_m<0||health_->position_std_m>.05||
+       !std::isfinite(health_->yaw_std_rad)||health_->yaw_std_rad<0||health_->yaw_std_rad>.0872664626)return false;
+    const auto stamp=ns(health_->header.stamp),n=now().nanoseconds();
+    return stamp>0&&stamp<=n&&n-stamp<=250000000&&std::abs(acquisition-stamp)<=250000000&&
+      std::chrono::duration<double>(std::chrono::steady_clock::now()-health_receipt_).count()<=.25;
+  }
   static int64_t ns(const builtin_interfaces::msg::Time& t){return int64_t(t.sec)*1000000000LL+t.nanosec;}
   static Eigen::Vector3d xyz(const YAML::Node& n){
     if(!n.IsSequence()||n.size()!=3)throw std::invalid_argument("Invalid xyz");
@@ -69,7 +95,7 @@ private:
   }
   void check(const Input& in){
     Report out;out.header=in.header;out.site_id=in.site_id;out.source_camera_frame=in.source_camera_frame;
-    auto reject=[&](const std::string& reason){out.reason=reason;pub_->publish(out);};
+    auto reject=[&](const std::string& reason){accumulators_.erase(in.site_id);out.reason=reason;pub_->publish(out);};
     if(in.header.frame_id!="map"||in.site_id!=in.tower_id||!regions_.count(in.site_id)||
        in.evidence_origin!="pose_assembly_candidate"||!in.known_site||!in.camera_to_map_tf_verified||
        in.header.stamp.sec<0||in.header.stamp.nanosec>=1000000000u){reject("INVALID_CANDIDATE");return;}
@@ -99,6 +125,10 @@ private:
       Eigen::Quaterniond rot(q.w,q.x,q.y,q.z);
       if(!rot.coeffs().allFinite()||std::abs(rot.norm()-1)>.05){reject("INVALID_LAYER_POSE");return;}
       l.pose.linear()=rot.normalized().toRotationMatrix();l.pose.translation()=Eigen::Vector3d(p.x,p.y,p.z);
+      for(int k=0;k<6;++k)if((m.depth_face_supported_mask&(1u<<k))&&m.depth_face_expected_samples[k]>=30&&
+        std::isfinite(m.depth_face_coverage[k])&&m.depth_face_coverage[k]>=.8&&m.depth_face_coverage[k]<=1&&
+        std::isfinite(m.depth_face_occlusion_ratio[k])&&m.depth_face_occlusion_ratio[k]>=0&&m.depth_face_occlusion_ratio[k]<=.05)
+        l.depth_faces|=uint8_t(1u<<k);
       layers.push_back(l);
     }
     nvwa::CameraIntrinsics K{camera_->k[0],camera_->k[4],camera_->k[2],camera_->k[5]};
@@ -106,7 +136,49 @@ private:
     out.sampled=w.sampled;out.excluded_model=w.excluded_model;out.free_samples=w.free;out.unknown_samples=w.unknown;
     out.evaluated=w.evaluated;out.all_samples_free=w.all_samples_free;
     out.reason=w.all_samples_free?"SAMPLED_CLEARANCE_ONLY":"CLEARANCE_UNKNOWN";pub_->publish(out);
+    if(!enable_certification_)return;
+    if(!healthy(ns(in.header.stamp))){accumulators_.clear();return;}
+    const auto& site=sites_.at(in.site_id);const auto& axis=in.red_axis_map;
+    Eigen::Vector3d red(axis.x,axis.y,axis.z);
+    const auto geometry=nvwa::checkTaskTower(layers,site.origin,site.radius,red,in.semantic_up_color,in.semantic_color_source);
+    if(!geometry.valid||in.upward_top_color!=in.semantic_up_color){accumulators_.erase(in.site_id);return;}
+    // The reviewed region must contain every observed block, with the upper
+    // clearance margin remaining inside it. Do not certify arbitrary tiny ROIs.
+    const auto& region=regions_.at(in.site_id);
+    for(const auto& l:layers)for(const auto& p:nvwa::cuboidCorners(nvwa::taskLayerEdge(l.type))){
+      const Eigen::Vector3d q=l.pose*p;
+      if((q.array()<region.min.array()).any()||(q.array()>region.max.array()).any()||
+         q.z()+.04>region.max.z()){accumulators_.erase(in.site_id);return;}
+    }
+    for(const auto& l:in.measured_layers_bottom_to_top)if(!l.depth_surface_supported||!l.depth_surface_evaluated){
+      accumulators_.erase(in.site_id);return;
+    }
+    const auto accumulated=accumulators_[in.site_id].add(w,layers,red,ns(in.header.stamp)*1e-9);
+    Report merged=out;merged.sampled=accumulated.sampled;merged.excluded_model=accumulated.excluded_model;
+    merged.free_samples=accumulated.free;merged.unknown_samples=accumulated.unknown;merged.evaluated=accumulated.evaluated;
+    merged.all_samples_free=accumulated.all_samples_free;
+    merged.reason=merged.all_samples_free?"BOUNDED_TASK_SAMPLES_FREE":"MULTIVIEW_CLEARANCE_PENDING";
+    pub_->publish(merged);
+    if(!accumulated.all_samples_free)return;
+    Input certified=in;
+    certified.evidence_origin="task_exterior_v2";
+    certified.task_exterior_verified=true;certified.task_clearance_verified=true;
+    certified.verified_site_origin_map.x=site.origin.x();certified.verified_site_origin_map.y=site.origin.y();certified.verified_site_origin_map.z=site.origin.z();
+    certified.verified_site_radius_m=site.radius;
+    certified.expected_layers_bottom_to_top.clear();
+    for(auto& l:certified.measured_layers_bottom_to_top){
+      l.task_exterior_observed=true;certified.expected_layers_bottom_to_top.push_back(l.class_name);
+    }
+    // Names are observed stack order, NOT the commanded build target.
+    // Downstream verifier owns rule checks; reference builder owns goal matching.
+    full_->publish(certified);
   }
+  bool enable_certification_=false;
+  std::map<int,Site> sites_;std::map<int,nvwa::ClearanceAccumulator> accumulators_;
+  nvwa_interfaces::msg::LocalizationHealth::ConstSharedPtr health_;
+  std::chrono::steady_clock::time_point health_receipt_{};
+  rclcpp::Subscription<nvwa_interfaces::msg::LocalizationHealth>::SharedPtr health_sub_;
+  rclcpp::Publisher<Input>::SharedPtr full_;
   double scale_=.001;std::map<int,nvwa::ClearanceRegion> regions_;
   nvwa::AcquisitionCache<Image::ConstSharedPtr> cache_{16};
   sensor_msgs::msg::CameraInfo::ConstSharedPtr camera_;

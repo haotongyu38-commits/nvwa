@@ -2,5 +2,8 @@
 # Region choice must cover the task-relevant possible additional material.
 frame_id: map
 measured_config: false
+task_scope_reviewed: false
 # Eight entries: id, min_xyz_m, max_xyz_m.
+# When certification is enabled: site_origin_xyz_m, association_radius_m.
+# Cross-check against field_geometry.yaml. Region covers stack and possible extra blocks.
 sites: []
