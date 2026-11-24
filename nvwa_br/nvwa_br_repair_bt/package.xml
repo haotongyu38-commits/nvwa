@@ -4,7 +4,7 @@
 <description>BR BehaviorTree.CPP v3 repair operation with actual STM32 feedback and visual re-verification</description>
 <maintainer email="nvwa@example.invalid">MEIC</maintainer><license>Apache-2.0</license>
 <buildtool_depend>ament_cmake</buildtool_depend>
-<depend>rclcpp</depend><depend>nvwa_interfaces</depend>
+<depend>rclcpp</depend><depend>ament_index_cpp</depend><depend>nvwa_interfaces</depend>
 <exec_depend>behaviortree_cpp_v3</exec_depend>
 <export><build_type>ament_cmake</build_type></export>
 </package>

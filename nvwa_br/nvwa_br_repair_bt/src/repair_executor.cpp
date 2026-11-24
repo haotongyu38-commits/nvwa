@@ -1,5 +1,6 @@
 #include <behaviortree_cpp_v3/bt_factory.h>
 #include <rclcpp/rclcpp.hpp>
+#include <ament_index_cpp/get_package_share_directory.hpp>
 #include <nvwa_interfaces/msg/mission_directive.hpp>
 #include <nvwa_interfaces/msg/mission_ack.hpp>
 #include <nvwa_interfaces/msg/controller_command.hpp>
@@ -49,7 +50,7 @@ public:
     const auto tower=s_->active->tower_id;
     const auto it=s_->baseline.find(tower);
     if(tower<1||tower>8||it==s_->baseline.end()||!it->second.verified||
-       it->second.header.frame_id!="map"||it->second.top_orientation=="UNKNOWN"||
+       it->second.header.frame_id!="map"||(it->second.top_orientation!="RED_UP"&&it->second.top_orientation!="BLUE_UP")||
        it->second.layers_bottom_to_top.empty()){
       s_->failure="NO_TRUSTED_FINISHED_REFERENCE";
       return BT::NodeStatus::FAILURE;
@@ -159,7 +160,10 @@ public:
     refs_=create_subscription<State>("/br/tower/finished_reference",10,
       [this](State::ConstSharedPtr m){
         if(!m->verified||m->tower_id<1||m->tower_id>8||
-           m->header.frame_id!="map"||m->top_orientation=="UNKNOWN")return;
+           m->site_id!=m->tower_id||m->state_version==0||
+           m->confidence<.8f||m->header.stamp.sec<=0||
+           m->header.frame_id!="map"||
+           (m->top_orientation!="RED_UP"&&m->top_orientation!="BLUE_UP"))return;
         auto it=shared_->baseline.find(m->tower_id);
         if(it!=shared_->baseline.end()&&m->state_version<=it->second.state_version)return;
         shared_->baseline[m->tower_id]=*m;
@@ -182,10 +186,9 @@ public:
       [s=shared_](const auto& n,const auto& c){return std::make_unique<RequestRepair>(n,c,s);});
     factory_.registerBuilder<VerifyRecovery>("VerifyVisualRecovery",
       [s=shared_](const auto& n,const auto& c){return std::make_unique<VerifyRecovery>(n,c,s);});
-    tree_=std::make_unique<BT::Tree>(factory_.createTreeFromText(
-      "<root main_tree_to_execute=\"RepairTower\"><BehaviorTree ID=\"RepairTower\">"
-      "<Sequence><CheckTrustedReference/><RequestRepairAndWaitForHardware/>"
-      "<VerifyVisualRecovery/></Sequence></BehaviorTree></root>"));
+    const auto file=ament_index_cpp::get_package_share_directory("nvwa_br_repair_bt")+
+      "/trees/repair.xml";
+    tree_=std::make_unique<BT::Tree>(factory_.createTreeFromFile(file));
     timer_=create_wall_timer(std::chrono::milliseconds(50),[this]{tick();});
     RCLCPP_WARN(get_logger(),"BR repair BT enabled=%s (requires actual ReceiveData feedback)",
                 enabled_?"true":"false");
@@ -195,13 +198,15 @@ private:
     Ack msg;msg.header.stamp=now();msg.operation=d.operation;
     msg.sequence=d.sequence;msg.success=success;msg.reason=reason;
     msg.world_version=d.world_version;
+    if(success && shared_->observation)
+      msg.world_version=std::max(msg.world_version,shared_->observation->state_version);
     ack_pub_->publish(msg);
   }
   void onDirective(const Directive& d){
     if(d.operation!="REPAIR_TOWER")return;
     if(!enabled_) {sendAck(d,false,"REPAIR_EXECUTOR_DISABLED");return;}
     if(shared_->active){sendAck(d,false,"REPAIR_ALREADY_ACTIVE");return;}
-    if(d.tower_id<1||d.tower_id>8){sendAck(d,false,"INVALID_TOWER_ID");return;}
+    if(d.tower_id<1||d.tower_id>8||d.sequence==0||d.sequence>UINT32_MAX){sendAck(d,false,"INVALID_TOWER_OR_SEQUENCE");return;}
     shared_->active=d;
     shared_->failure.clear();
     shared_->observation.reset();
