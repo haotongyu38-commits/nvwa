@@ -59,8 +59,8 @@ jobs:
           source /opt/ros/humble/setup.bash
           source install/setup.bash
           python3 scripts/test_main_mission_integration.py --generated
-      - name: Test rendered RGB-D build evidence chain
-        timeout-minutes: 3
+      - name: Test rendered RGB-D build and repair evidence chain
+        timeout-minutes: 5
         shell: bash
         run: |
           source /opt/ros/humble/setup.bash
