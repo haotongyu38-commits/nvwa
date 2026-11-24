@@ -1,6 +1,9 @@
 <launch>
   <arg name="cameras_yaml" default=""/>
   <arg name="engine_path" default=""/>
+  <arg name="enable_mustika" default="false"/>
+  <arg name="mustika_engine_path" default=""/>
+  <arg name="mustika_radius_m" default="0.0"/>
   <arg name="enable_logo" default="false"/>
   <arg name="logo_engine_path" default=""/>
   <arg name="logo_image_topic" default="/br/camera/color/image_raw"/>
@@ -38,6 +41,12 @@
       <arg name="camera_info_topic" value="$(var logo_camera_info_topic)"/>
       <arg name="target_u_px" value="$(var target_u_px)"/>
       <arg name="target_v_px" value="$(var target_v_px)"/>
+    </include>
+  </group>
+  <group if="$(var enable_mustika)">
+    <include file="$(find-pkg-share nvwa_br_pose_fusion)/launch/br_mustika.launch.xml">
+      <arg name="engine_path" value="$(var mustika_engine_path)"/>
+      <arg name="measured_radius_m" value="$(var mustika_radius_m)"/>
     </include>
   </group>
   <group if="$(var enable_world)">
