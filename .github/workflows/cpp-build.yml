@@ -59,6 +59,13 @@ jobs:
           source /opt/ros/humble/setup.bash
           source install/setup.bash
           python3 scripts/test_main_mission_integration.py --generated
+      - name: Test rendered RGB-D build evidence chain
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          python3 scripts/test_rendered_build_integration.py
       - name: Test isolated ROS recovery advisory
         timeout-minutes: 2
         shell: bash
