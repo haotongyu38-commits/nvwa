@@ -61,10 +61,16 @@ public:
        !std::isfinite(f.action_completion_stamp)||f.action_completion_stamp<=started_||
        !std::isfinite(f.first_evidence_stamp)||f.first_evidence_stamp<=f.action_completion_stamp||
        f.first_evidence_stamp>f.stamp){fail("INCOMPLETE_TERMINAL_EVIDENCE");return false;}
-    completed_.insert(active_->candidate.identity);phase_=MainTaskPhase::Done;
+    completed_.insert(active_->candidate.identity);last_completion_receipt_=ros;phase_=MainTaskPhase::Done;
     reason_="TASK_TERMINAL_EVIDENCE_CONFIRMED";return true;
   }
   void interrupt(){if(phase_==MainTaskPhase::Running){phase_=MainTaskPhase::Interrupted;reason_="INTERRUPTED_STOP_UNCONFIRMED";}}
+  // A plan acquired before confirmed completion cannot start the next task,
+  // even if DDS delivers it after the behavior tree returns to Idle.
+  bool acceptsBatchStamp(double stamp)const{
+    return std::isfinite(stamp)&&stamp>0&&stamp>last_completion_receipt_;
+  }
+  double lastCompletionReceipt()const{return last_completion_receipt_;}
   bool consume(){if(phase_!=MainTaskPhase::Done)return false;active_.reset();phase_=MainTaskPhase::Idle;return true;}
   MainTaskPhase phase()const{return phase_;}
   uint64_t sequence()const{return sequence_;}
@@ -76,7 +82,31 @@ private:
   MainTaskPhase phase_=MainTaskPhase::Idle;std::optional<MissionRank> active_;
   std::set<std::string> completed_;
   uint64_t sequence_=0,revision_=0,last_revision_=0;
-  double started_=0,last_ros_=0,last_steady_=0,last_feedback_=0,deadline_=0;
+  double started_=0,last_ros_=0,last_steady_=0,last_feedback_=0,deadline_=0,last_completion_receipt_=0;
   std::string reason_;
+};
+// Store only advisory repair intent, never an executable candidate/recipe.
+// A subsequent fresh planning batch must establish current eligibility again.
+class DeferredRepairWindow {
+public:
+  bool observe(const std::optional<MissionRank>& ranked,uint64_t revision,double stamp,
+               const MainTaskWindow& current){
+    if(current.phase()!=MainTaskPhase::Running||!current.active()||
+       current.active()->candidate.task=="REPAIR_TOWER"||!revision||
+       revision<current.revision()||!std::isfinite(stamp)||stamp<=last_seen_)return false;
+    last_seen_=stamp;
+    if(!ranked||ranked->candidate.task!="REPAIR_TOWER"||
+       ranked->candidate.identity.empty()||ranked->candidate.target_id<1||
+       ranked->candidate.target_id>8){intent_.reset();return false;}
+    intent_=ranked->candidate.identity;return true;
+  }
+  const std::optional<std::string>& intent()const{return intent_;}
+  bool requiresFreshPlan(const MainTaskWindow& current)const{
+    return bool(intent_)&&current.phase()==MainTaskPhase::Done;
+  }
+  void clear(){intent_.reset();}
+private:
+  std::optional<std::string> intent_;
+  double last_seen_=0;
 };
 }

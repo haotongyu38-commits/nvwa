@@ -32,9 +32,33 @@ struct Shared {
   std::optional<Batch> batch;std::optional<Health> health;std::optional<World> world;
   bool auto_plan=false;nvwa::MaterialSourceLedger ledger;std::optional<nvwa_interfaces::msg::MissionCandidate> selected_recipe;
   bool enabled=false,latched=false;double last_batch_stamp=0;
+  nvwa::DeferredRepairWindow deferred;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr scheduling;
   rclcpp::Publisher<Status>::SharedPtr pub;
   bool healthy()const{
-    return health&&fresh(health->header,node->now().seconds())&&health->odom_valid&&health->global_pose_valid;
+    return health&&health->header.frame_id=="map"&&fresh(health->header,node->now().seconds())&&health->odom_valid&&health->global_pose_valid;
+  }
+  void reportScheduling(const std::string& reason){
+    std_msgs::msg::String m;m.data=reason;
+    if(deferred.intent())m.data+=":"+*deferred.intent();
+    scheduling->publish(m);
+  }
+  void observeRunningBatch(const Batch& b){
+    if(!auto_plan||!window.active()||window.active()->candidate.task=="REPAIR_TOWER")return;
+    const double now=node->now().seconds();
+    std::vector<nvwa::MissionCandidate> repair;
+    std::set<std::string> ids;
+    bool valid=b.approved_inputs&&b.safe_to_start&&healthy();
+    for(const auto& c:b.candidates){
+      if(c.identity.empty()||!ids.insert(c.identity).second){valid=false;break;}
+      if(c.task!="REPAIR_TOWER"||!repairReady(c,b.world_revision))continue;
+      repair.push_back({c.task,c.identity,c.target_id,c.expected_score,c.success_probability,c.travel_s,c.operation_s,
+        c.legal,c.evidence_fresh,c.reachable,c.hardware_ready});
+    }
+    const auto best=nvwa::rankMission(repair,b.remaining_s-(now-stamp(b.header)),b.reserve_s,valid,valid);
+    if(deferred.observe(best,b.world_revision,stamp(b.header),window))
+      reportScheduling("REPAIR_DEFERRED_UNTIL_VERIFIED_TASK_BOUNDARY");
+    else if(!deferred.intent())reportScheduling("NO_CURRENT_DEFERRED_REPAIR");
   }
   bool repairReady(const nvwa_interfaces::msg::MissionCandidate& c,uint64_t revision)const{
     if(!nvwa::validRepairRecipe(c.target_id,c.reference_version,c.change_event_version,c.repair_action,c.identity,c.target_up_color)||
@@ -73,7 +97,7 @@ public:
     if(!s_->enabled||s_->latched||!s_->batch||!s_->healthy())return BT::NodeStatus::FAILURE;
     const auto b=*s_->batch;s_->batch.reset();
     const double now=s_->node->now().seconds();
-    if(!fresh(b.header,now)||!b.approved_inputs||!b.safe_to_start)return BT::NodeStatus::FAILURE;
+    if(!fresh(b.header,now)||!s_->window.acceptsBatchStamp(stamp(b.header))||!b.approved_inputs||!b.safe_to_start)return BT::NodeStatus::FAILURE;
     std::vector<nvwa::MissionCandidate> items;
     std::set<std::string> ids;
     for(const auto& c:b.candidates){
@@ -89,6 +113,11 @@ public:
       if(it==b.candidates.end()||(it->task=="REPAIR_TOWER"?!s_->repairReady(*it,b.world_revision):!s_->ledger.claim(recipe(*it)))){s_->window.interrupt();s_->latched=true;s_->publish("FAULT_OR_INTERRUPTED");return BT::NodeStatus::FAILURE;}
       s_->selected_recipe=*it;
     }
+    if(s_->deferred.intent()){
+      const bool selected=s_->window.active()->candidate.identity==*s_->deferred.intent();
+      s_->reportScheduling(selected?"DEFERRED_REPAIR_REVALIDATED_AND_SELECTED":"FRESH_PLAN_SELECTED_OTHER_TASK");
+      s_->deferred.clear();
+    }
     s_->publish("SELECTED");return BT::NodeStatus::SUCCESS;
   }
 private:std::shared_ptr<Shared> s_;
@@ -102,9 +131,13 @@ public:
     s_->publish("AWAIT_TASK_ADAPTER");return BT::NodeStatus::RUNNING;
   }
   BT::NodeStatus onRunning()override{
-    if(s_->window.phase()==nvwa::MainTaskPhase::Done){s_->publish("DONE");s_->window.consume();return BT::NodeStatus::SUCCESS;}
+    if(s_->window.phase()==nvwa::MainTaskPhase::Done){
+      if(s_->deferred.requiresFreshPlan(s_->window))s_->reportScheduling("VERIFIED_BOUNDARY_REQUIRE_FRESH_PLAN");
+      s_->batch.reset();s_->publish("DONE");s_->window.consume();s_->selected_recipe.reset();
+      return BT::NodeStatus::SUCCESS;
+    }
     if(!s_->window.tick(s_->node->now().seconds(),steady(),s_->healthy()&&!s_->latched)){
-      s_->latched=true;s_->publish("FAULT_OR_INTERRUPTED");return BT::NodeStatus::FAILURE;
+      s_->latched=true;s_->deferred.clear();s_->publish("FAULT_OR_INTERRUPTED");return BT::NodeStatus::FAILURE;
     }
     return BT::NodeStatus::RUNNING;
   }
@@ -118,10 +151,15 @@ public:
     s_=std::make_shared<Shared>();s_->node=this;s_->enabled=declare_parameter<bool>("enable_shadow",false);
     s_->auto_plan=declare_parameter<bool>("automatic_material_plan",false);
     s_->pub=create_publisher<Status>("/br/diagnostics/main_task_status",10);
+    s_->scheduling=create_publisher<std_msgs::msg::String>("/br/diagnostics/mission_scheduling",10);
     batch_=create_subscription<Batch>("/br/diagnostics/mission_candidates",10,[this](Batch::ConstSharedPtr m){
-      if(!s_->enabled||s_->latched||s_->window.phase()!=nvwa::MainTaskPhase::Idle||m->header.frame_id!="map"||
+      if(!s_->enabled||s_->latched||m->header.frame_id!="map"||
          !fresh(m->header,now().seconds())||stamp(m->header)<=s_->last_batch_stamp||m->candidates.size()>64)return;
-      s_->last_batch_stamp=stamp(m->header);s_->batch=*m;
+      s_->last_batch_stamp=stamp(m->header);
+      if(s_->window.phase()==nvwa::MainTaskPhase::Running){s_->observeRunningBatch(*m);return;}
+      if(s_->window.phase()!=nvwa::MainTaskPhase::Idle)return;
+      if(!s_->window.acceptsBatchStamp(stamp(m->header))){s_->reportScheduling("REJECT_PRE_BOUNDARY_BATCH");return;}
+      s_->batch=*m;
     });
     world_=create_subscription<World>("/br/world/eight_towers",10,[this](World::ConstSharedPtr m){
       if(m->header.frame_id=="map"&&fresh(m->header,now().seconds())&&(!s_->world||m->world_revision>=s_->world->world_revision))s_->world=*m;
@@ -153,7 +191,7 @@ public:
 private:
   void stop(){
     if(!s_->enabled||s_->latched)return;
-    s_->latched=true;s_->batch.reset();s_->window.interrupt();
+    s_->latched=true;s_->batch.reset();s_->deferred.clear();s_->window.interrupt();
     if(tree_)tree_->haltTree();s_->publish("INTERRUPTED_STOP_UNCONFIRMED");
   }
   std::shared_ptr<Shared> s_;BT::BehaviorTreeFactory factory_;std::unique_ptr<BT::Tree> tree_;

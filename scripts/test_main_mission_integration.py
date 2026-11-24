@@ -30,6 +30,7 @@ TOPICS = (
     "/br/mission/directives", "/br/mission/fault", "/br/tower/finished_reference",
     "/br/world/eight_towers", "/br/tower/observed", "/br/vision/top_flip_candidates",
     "/br/diagnostics/flip_stage", "/br/diagnostics/flip_stage_feedback",
+    "/br/diagnostics/mission_scheduling",
 )
 
 
@@ -43,6 +44,7 @@ def run(automatic=False):
     subscriptions = []
     pubs = []
     main_events, material_events, ball_events, terminals, flip_events = [], [], [], [], []
+    scheduling_events = []
     health_enabled = True
     next_health = 0.
 
@@ -89,6 +91,7 @@ def run(automatic=False):
         flip_feedback = pub(FlipStageFeedback, "/br/diagnostics/flip_stage_feedback")
         interrupts = pub(MissionDirective, "/br/mission/directives")
         sub(FlipStageStatus, "/br/diagnostics/flip_stage", flip_events.append)
+        sub(String, "/br/diagnostics/mission_scheduling", lambda m: scheduling_events.append(m.data))
 
     def pump(seconds):
         nonlocal next_health
@@ -294,6 +297,8 @@ def run(automatic=False):
                 pump(.15)
                 assert not find(main_events, "phase", "SELECTED", 2)
                 assert not flip_events
+                wait(lambda: any(x.startswith("REPAIR_DEFERRED_UNTIL_VERIFIED_TASK_BOUNDARY:") for x in scheduling_events),
+                     "Missing deferred repair diagnostic")
             material_ack(s, held)
         s = phase(material_events, "stage", "VERIFY", 1)
         material_observation(s, selected.header.stamp)
@@ -305,6 +310,21 @@ def run(automatic=False):
             assert not any(x.sequence == 1 and x.completed for x in terminals)
         material_observation(s)
         terminal(1)
+        if automatic:
+            assert any(x.startswith("VERIFIED_BOUNDARY_REQUIRE_FRESH_PLAN:") for x in scheduling_events)
+            # A candidate acquired during CARRY but delivered after DONE must
+            # not be selected, even if it still falls within the freshness TTL.
+            # Use the terminal feedback stamp (no later than the boundary receipt).
+            old = MissionCandidateBatch()
+            old.header.frame_id = "map"
+            old.header.stamp = next(x.header.stamp for x in terminals if x.sequence == 1 and x.completed)
+            old.world_revision = 2
+            old.remaining_s, old.reserve_s = 60., 2.
+            old.approved_inputs = old.safe_to_start = True
+            old.candidates = [candidate("TRANSFER", "pre-boundary-replay", 9)]
+            batches.publish(old)
+            pump(.1)
+            assert not find(main_events, "phase", "SELECTED", 2)
         print("PASS: transfer task, wrong stage/target rejection, post-release evidence", flush=True)
 
         # The completed identity must not be allocated again.
