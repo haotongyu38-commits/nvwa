@@ -7,6 +7,7 @@
 #include <tf2_ros/transform_listener.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <nvwa_common/top_orientation.hpp>
+#include <nvwa_common/flip_grasp_geometry.hpp>
 #include <nvwa_common/tower_tracks.hpp>
 #include <nvwa_interfaces/msg/mission_directive.hpp>
 #include <nvwa_interfaces/msg/tower_state.hpp>
@@ -46,6 +47,8 @@ public:
       }
       tracker_=std::make_unique<nvwa::SiteTowerTracker>(sites);
     }
+    const auto grasp_path=declare_parameter<std::string>("grasp_yaml","");
+    if(!grasp_path.empty())loadGrasp(grasp_path);
     refs_=create_subscription<nvwa_interfaces::msg::TowerState>("/br/tower/finished_reference",10,[this](nvwa_interfaces::msg::TowerState::ConstSharedPtr s){
       if(!s->verified||s->header.frame_id!="map"||s->tower_id<1||s->tower_id>8||s->site_id!=s->tower_id||s->state_version==0||
          !std::isfinite(s->confidence)||s->confidence<.8||s->confidence>1||
@@ -85,6 +88,47 @@ public:
     });
   }
 private:
+  static Eigen::Vector3d xyz(const YAML::Node& n){
+    if(!n||!n.IsSequence()||n.size()!=3)throw std::invalid_argument("Expected xyz vector");
+    Eigen::Vector3d v(n[0].as<double>(),n[1].as<double>(),n[2].as<double>());
+    if(!v.allFinite())throw std::invalid_argument("Nonfinite xyz");return v;
+  }
+  static nvwa::ClearanceBox box(const YAML::Node& n){
+    nvwa::ClearanceBox b{xyz(n["min_xyz_m"]),xyz(n["max_xyz_m"])};
+    if(!b.valid())throw std::invalid_argument("Invalid clearance box");return b;
+  }
+  void loadGrasp(const std::string& path){
+    const auto root=YAML::LoadFile(path);
+    if(root["frame_id"].as<std::string>()!="map")throw std::invalid_argument("Grasp config must use map");
+    if(!root["measured_config"].as<bool>())return;
+    if(!tracker_)throw std::invalid_argument("Measured grasp config needs field_yaml");
+    const auto tool=root["tool"];
+    auto scalar=[&](const char* key){
+      const double x=tool[key].as<double>();
+      if(!std::isfinite(x))throw std::invalid_argument("Nonfinite tool dimension");
+      return x;
+    };
+    nvwa::FlipGraspConfig common;common.measured_config=true;
+    common.min_jaw_opening_m=scalar("min_jaw_opening_m");
+    common.max_jaw_opening_m=scalar("max_jaw_opening_m");
+    common.jaw_approach_margin_m=scalar("jaw_approach_margin_m");
+    common.rotating_envelope_radius_m=scalar("rotating_envelope_radius_m");
+    common.clearance_m=scalar("clearance_m");common.max_lift_m=scalar("max_lift_m");
+    const auto sites=root["sites"];
+    if(!sites||!sites.IsSequence()||sites.size()!=8)throw std::invalid_argument("Eight grasp sites required");
+    for(const auto& row:sites){
+      const int id=row["id"].as<int>();
+      if(id<1||id>8||grasp_configs_.count(id))throw std::invalid_argument("Invalid grasp site ID");
+      auto c=common;c.support_z_m=row["support_z_m"].as<double>();
+      if(!std::isfinite(c.support_z_m))throw std::invalid_argument("Invalid support height");
+      c.workspace=box(row["workspace"]);
+      const auto obstacles=row["obstacles"];
+      if(!obstacles||!obstacles.IsSequence())throw std::invalid_argument("Explicit obstacle list required");
+      for(const auto& obstacle:obstacles)c.obstacles.push_back(box(obstacle));
+      grasp_configs_.emplace(id,std::move(c));
+    }
+  }
+  template<class T> static void setXYZ(T& out,const Eigen::Vector3d& p){out.x=p.x();out.y=p.y();out.z=p.z();}
   static double steadySeconds(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
   static Key key(const std_msgs::msg::Header& h,uint32_t i){return {h.frame_id,h.stamp.sec,h.stamp.nanosec,i};}
   bool fresh(const std_msgs::msg::Header& h,bool require_frame=true){
@@ -169,11 +213,26 @@ private:
       c.target_object_pose_map.position.x=position.x();c.target_object_pose_map.position.y=position.y();c.target_object_pose_map.position.z=position.z();
       c.target_object_pose_map.orientation.x=g.x();c.target_object_pose_map.orientation.y=g.y();
       c.target_object_pose_map.orientation.z=g.z();c.target_object_pose_map.orientation.w=g.w();
+      c.static_grasp_screen_reason="UNVERIFIED_CONFIGURATION";
+      if(candidate.angle_rad<=1e-7)c.static_grasp_screen_reason="NO_FLIP_REQUIRED";
+      else if(auto config=grasp_configs_.find(out.tower_id);config!=grasp_configs_.end()){
+        Eigen::Isometry3d object=Eigen::Isometry3d::Identity();
+        object.linear()=R;object.translation()=origin;
+        const auto gcheck=nvwa::screenFlipGrasp(object,candidate,config->second);
+        c.static_grasp_screen_passed=gcheck.feasible;c.static_grasp_screen_reason=gcheck.reason;
+        if(gcheck.feasible){
+          setXYZ(c.jaw_axis_map,gcheck.jaw_axis_map);
+          setXYZ(c.contact_a_map,gcheck.contact_a_map);setXYZ(c.contact_b_map,gcheck.contact_b_map);
+          setXYZ(c.rotation_center_map,gcheck.rotation_center_map);
+          c.jaw_opening_m=gcheck.jaw_opening_m;c.required_lift_m=gcheck.required_lift_m;
+        }
+      }
       out.candidates.push_back(c);
     }
     out.geometry_valid=true;out.reason="GEOMETRIC_CANDIDATES_ONLY";pub_->publish(out);
   }
   std::unique_ptr<nvwa::SiteTowerTracker> tracker_;
+  std::map<int,nvwa::FlipGraspConfig> grasp_configs_;
   std::map<int,nvwa_interfaces::msg::TowerState> references_;
   nvwa::FlipTaskWindow window_;
   double task_timeout_=45.;bool fault_latched_=false;
