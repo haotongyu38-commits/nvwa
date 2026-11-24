@@ -10,6 +10,7 @@
 #include <yaml-cpp/yaml.h>
 #include <chrono>
 #include <map>
+#include <set>
 #include <tuple>
 #include <memory>
 using Pose=nvwa_interfaces::msg::CuboidPose;
@@ -129,6 +130,13 @@ private:
       std::isfinite(layer.surface_occlusion)&&layer.surface_occlusion>=0&&
       layer.surface_occlusion<=.05&&std::isfinite(layer.surface_rmse_m)&&
       layer.surface_rmse_m>=0&&layer.surface_rmse_m<=.02;
+    layer.face_samples=m.depth_face_expected_samples;
+    layer.face_coverage=m.depth_face_coverage;layer.face_occlusion=m.depth_face_occlusion_ratio;
+    for(int i=0;i<6;++i)if((m.depth_face_supported_mask&(1u<<i))&&
+      layer.face_samples[i]>=30&&std::isfinite(layer.face_coverage[i])&&
+      layer.face_coverage[i]>=.8&&layer.face_coverage[i]<=1&&
+      std::isfinite(layer.face_occlusion[i])&&layer.face_occlusion[i]>=0&&layer.face_occlusion[i]<=.05)
+      layer.face_supported_mask|=uint8_t(1u<<i);
     auto& group=f.sites[*site];
     if(group.size()>=3){f.invalid=true;return;}
     group.push_back(layer);
@@ -145,7 +153,8 @@ private:
       for(const auto& group:f.sites)for(const auto& layer:group.second)
         if(layer.class_id==2&&!f.faces.count(layer.detection_index))waiting_face=true;
       if(!f.invalid&&(!complete||waiting_face)&&t-f.arrival<std::chrono::milliseconds(350)){++it;continue;}
-      if(!f.invalid&&complete)for(const auto& site:tracker_->sites()){
+      const auto age=(now()-rclcpp::Time(f.header.stamp,get_clock()->get_clock_type())).seconds();
+      if(!f.invalid&&complete&&age>=-.05&&age<=.5)for(const auto& site:tracker_->sites()){
         auto group=f.sites.find(site.id);if(group==f.sites.end())continue;
         auto result=nvwa::assembleTowerFrame(site,group->second);
         if(!result.geometry_consistent)continue;
@@ -160,7 +169,7 @@ private:
         const auto& top=result.layers.back();
         auto face=f.faces.find(top.observation.detection_index);
         if(top.observation.class_id==2&&top.geometry.tilt_rad<=.0872664626&&
-           top.observation.depth_supported&&face!=f.faces.end()){
+           top.observation.depth_supported&&(top.observation.face_supported_mask&(1u<<4))&&face!=f.faces.end()){
           out.top_surface_horizontal_verified=true;
           out.upward_top_color_measured=true;
           out.upward_top_color=face->second.orientation;
@@ -180,6 +189,10 @@ private:
           m.depth_surface_coverage=l.observation.surface_coverage;
           m.depth_occlusion_ratio=l.observation.surface_occlusion;
           m.depth_surface_rmse_m=l.observation.surface_rmse_m;
+          m.depth_face_supported_mask=l.observation.face_supported_mask;
+          m.depth_face_expected_samples=l.observation.face_samples;
+          m.depth_face_coverage=l.observation.face_coverage;
+          m.depth_face_occlusion_ratio=l.observation.face_occlusion;
           const auto& pose=l.observation.map_object;
           const Eigen::Quaterniond rotation(pose.linear());
           m.object_pose_map.position.x=pose.translation().x();

@@ -2,6 +2,7 @@
 #include <nvwa_common/layer_geometry.hpp>
 #include <nvwa_common/tower_tracks.hpp>
 #include <cstdint>
+#include <array>
 #include <set>
 #include <string>
 namespace nvwa {
@@ -11,6 +12,9 @@ struct FrameLayer {
   Eigen::Isometry3d map_object=Eigen::Isometry3d::Identity();
   double confidence=0, reprojection_px=0;
   bool depth_supported=false;
+  uint8_t face_supported_mask=0;
+  std::array<uint32_t,6> face_samples{};
+  std::array<float,6> face_coverage{},face_occlusion{};
   bool surface_evaluated=false;
   uint32_t surface_samples=0;
   double surface_coverage=0, surface_occlusion=0, surface_rmse_m=0;

@@ -5,31 +5,52 @@
 #include <array>
 #include <limits>
 namespace nvwa {
-struct SurfaceEvidence {
+struct SurfaceCounts {
   size_t expected=0,matched=0,occluded=0,missing=0,behind=0;
   double coverage=0,occlusion=0,rmse_m=0;
   bool evaluated=false;
   bool supported=false;
 };
+struct SurfaceEvidence : SurfaceCounts {
+  std::array<SurfaceCounts,6> faces{};
+};
+struct CuboidRayHit { double depth; int face; };
 // Ray-box intersection: ray parameter is optical Z, not Euclidean range.
-inline std::optional<double> predictedCuboidDepth(const Eigen::Vector3d& origin,
+inline std::optional<CuboidRayHit> predictedCuboidHit(const Eigen::Vector3d& origin,
     const Eigen::Vector3d& ray,double edge){
   if(!origin.allFinite()||!ray.allFinite()||!std::isfinite(edge)||edge<=0)
     return std::nullopt;
   const Eigen::Vector3d lo(-edge/2,-edge/2,0),hi(edge/2,edge/2,edge);
   double enter=0,exit=std::numeric_limits<double>::infinity();
+  int face=-1;
   for(int i=0;i<3;++i){
     if(std::abs(ray[i])<1e-12){
       if(origin[i]<lo[i]||origin[i]>hi[i])return std::nullopt;
       continue;
     }
     double a=(lo[i]-origin[i])/ray[i],b=(hi[i]-origin[i])/ray[i];
-    if(a>b)std::swap(a,b);
-    enter=std::max(enter,a);exit=std::min(exit,b);
+    int near_face=2*i+1;
+    if(a>b){std::swap(a,b);near_face=2*i;}
+    if(a>enter){enter=a;face=near_face;}
+    exit=std::min(exit,b);
     if(exit<enter)return std::nullopt;
   }
-  if(!std::isfinite(enter)||enter<=0)return std::nullopt;
-  return enter;
+  if(!std::isfinite(enter)||enter<=0||face<0)return std::nullopt;
+  return CuboidRayHit{enter,face};
+}
+inline std::optional<double> predictedCuboidDepth(const Eigen::Vector3d& origin,
+    const Eigen::Vector3d& ray,double edge){
+  const auto hit=predictedCuboidHit(origin,ray,edge);
+  if(!hit)return std::nullopt;
+  return hit->depth;
+}
+inline void finalizeSurface(SurfaceCounts& r,double sq){
+  if(r.expected<30)return;
+  r.evaluated=true;
+  r.coverage=double(r.matched)/r.expected;
+  r.occlusion=double(r.occluded)/r.expected;
+  if(r.matched)r.rmse_m=std::sqrt(sq/r.matched);
+  r.supported=r.coverage>=.8&&r.occlusion<=.05&&r.matched>=30;
 }
 // Compare actual aligned depth against the nearest predicted visible model surface.
 // Does not certify semantic identity, hidden faces or complete tower visibility.
@@ -53,26 +74,23 @@ inline SurfaceEvidence checkDepthSurface(const DepthFrame& depth,const CameraInt
   // Clipped silhouettes cannot be classified as adequately observed.
   if(x0<0||y0<0||x1>=double(depth.width)||y1>=double(depth.height))return r;
   const Eigen::Vector3d origin=-R.transpose()*camera_object.translation();
-  double sq=0;
+  double sq=0;std::array<double,6> face_sq{};
   for(size_t y=size_t(std::ceil(y0));y<=size_t(std::floor(y1));y+=size_t(stride))
     for(size_t x=size_t(std::ceil(x0));x<=size_t(std::floor(x1));x+=size_t(stride)){
       const Eigen::Vector3d ray=R.transpose()*Eigen::Vector3d((double(x)-K.cx)/K.fx,(double(y)-K.cy)/K.fy,1);
-      const auto z=predictedCuboidDepth(origin,ray,edge);
-      if(!z)continue;
-      ++r.expected;
+      const auto hit=predictedCuboidHit(origin,ray,edge);
+      if(!hit)continue;
+      auto& face=r.faces[hit->face];
+      ++r.expected;++face.expected;
       const double d=depth.meters[y*depth.width+x];
-      if(!std::isfinite(d)||d<=0){++r.missing;continue;}
-      const double error=d-*z;
-      if(std::abs(error)<=tolerance){++r.matched;sq+=error*error;}
-      else if(error<0)++r.occluded;
-      else ++r.behind;
+      if(!std::isfinite(d)||d<=0){++r.missing;++face.missing;continue;}
+      const double error=d-hit->depth;
+      if(std::abs(error)<=tolerance){++r.matched;++face.matched;sq+=error*error;face_sq[hit->face]+=error*error;}
+      else if(error<0){++r.occluded;++face.occluded;}
+      else {++r.behind;++face.behind;}
     }
-  if(r.expected<30)return r;
-  r.evaluated=true;
-  r.coverage=double(r.matched)/r.expected;
-  r.occlusion=double(r.occluded)/r.expected;
-  if(r.matched)r.rmse_m=std::sqrt(sq/r.matched);
-  r.supported=r.coverage>=.8&&r.occlusion<=.05&&r.matched>=30;
+  finalizeSurface(r,sq);
+  for(int i=0;i<6;++i)finalizeSurface(r.faces[i],face_sq[i]);
   return r;
 }
 }

@@ -157,6 +157,10 @@ private:
        p->reprojection_rmse_px<0||p->reprojection_rmse_px>4){reject("POSE_EVIDENCE_INSUFFICIENT");return;}
     std::vector<nvwa::FaceColorObservation> obs;
     for(int i=0;i<6;++i){
+      if(!(p->depth_face_supported_mask&(1u<<i))||p->depth_face_expected_samples[i]<30||
+         !std::isfinite(p->depth_face_coverage[i])||p->depth_face_coverage[i]<.8||
+         p->depth_face_coverage[i]>1||!std::isfinite(p->depth_face_occlusion_ratio[i])||
+         p->depth_face_occlusion_ratio[i]<0||p->depth_face_occlusion_ratio[i]>.05)continue;
       if(!std::isfinite(f->face_confidences[i])||f->face_confidences[i]<.85||f->face_confidences[i]>1)continue;
       const auto& s=f->face_colors[i];
       Color c=s=="RED"?Color::Red:s=="BLUE"?Color::Blue:s=="MIXED"?Color::Mixed:Color::Unknown;

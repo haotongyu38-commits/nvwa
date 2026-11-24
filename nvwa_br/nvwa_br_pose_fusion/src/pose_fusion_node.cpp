@@ -225,6 +225,13 @@ class BRPoseFusion final : public rclcpp::Node {
         detail.depth_surface_coverage=surface.coverage;
         detail.depth_occlusion_ratio=surface.occlusion;
         detail.depth_surface_rmse_m=surface.rmse_m;
+        for(int i=0;i<6;++i){
+          const auto& face=surface.faces[i];
+          if(face.supported)detail.depth_face_supported_mask|=uint8_t(1u<<i);
+          detail.depth_face_expected_samples[i]=face.expected;
+          detail.depth_face_coverage[i]=face.coverage;
+          detail.depth_face_occlusion_ratio[i]=face.occlusion;
+        }
       }
     }
     rich_pub_->publish(detail);

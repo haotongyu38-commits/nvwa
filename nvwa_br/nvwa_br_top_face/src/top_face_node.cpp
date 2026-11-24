@@ -114,6 +114,10 @@ private:
       std::vector<nvwa::FaceColorObservation> observations;
       for(int face=0;face<6;++face){
         result.face_colors[face]="UNKNOWN";
+        if(!(p->depth_face_supported_mask&(1u<<face))||p->depth_face_expected_samples[face]<30||
+           !std::isfinite(p->depth_face_coverage[face])||p->depth_face_coverage[face]<.8||
+           p->depth_face_coverage[face]>1||!std::isfinite(p->depth_face_occlusion_ratio[face])||
+           p->depth_face_occlusion_ratio[face]<0||p->depth_face_occlusion_ratio[face]>.05)continue;
         if(nvwa::faceVisibilityCos(camera_object,face,.2)<visibility_)continue;
         std::array<cv::Point2f,4> polygon;
         bool valid=true;
