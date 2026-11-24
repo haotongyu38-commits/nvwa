@@ -53,6 +53,7 @@ private:
       }
       cap_.set(cv::CAP_PROP_FRAME_WIDTH,width_);
       cap_.set(cv::CAP_PROP_FRAME_HEIGHT,height_);
+      cap_.set(cv::CAP_PROP_FPS,fps_);
       cap_.set(cv::CAP_PROP_BUFFERSIZE,1);
     }
     cv::Mat frame;
@@ -78,7 +79,7 @@ private:
     info.d={k1_,k2_,p1_,p2_,k3_};
     info.k={fx_,0.,cx_,0.,fy_,cy_,0.,0.,1.};
     info.r={1.,0.,0.,0.,1.,0.,0.,0.,1.};
-    info.p={fx_,0.,cx_,0.,0.,fy_,cy_,0.,0.,0.,0.,1.,0.};
+    info.p={fx_,0.,cx_,0.,0.,fy_,cy_,0.,0.,0.,1.,0.};
     info_pub_->publish(info);
   }
   std::string path_,frame_,image_topic_,info_topic_;
