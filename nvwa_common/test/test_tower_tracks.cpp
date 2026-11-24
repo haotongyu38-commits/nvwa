@@ -19,5 +19,21 @@ int main(){
   assert(!tracker.siteFor(Eigen::Vector3d(3,0,0))); // unknown region
   auto invalid=tracker.observe({Eigen::Vector3d(0,0,0),0,.9,.8});
   assert(!invalid);
-  std::cout<<"Eight-site, 3D matching, TTL and stable site-ID tests passed\n";
+
+  // Camera contributions are independent: losing Azure must not erase D455.
+  nvwa::SiteTowerTracker fused(sites,.18,2.0,3);
+  for(int i=1;i<=3;++i){
+    nvwa::BlockDetection a;a.class_id=0;a.score=.9;a.stamp_s=i*.1;
+    a.map_xyz=Eigen::Vector3d(2.1,0,.01);a.camera_frame="azure_color_optical_frame";
+    assert(fused.observe(a));
+    nvwa::BlockDetection b=a;b.stamp_s=i*.1+.02;b.camera_frame="d455_color_optical_frame";
+    assert(fused.observe(b));
+  }
+  assert(fused.confirmed(1,.4).size()==1);
+  assert(fused.invalidateCamera("azure_color_optical_frame")==1);
+  auto from_d455=fused.confirmed(1,.4);
+  assert(from_d455.size()==1&&from_d455[0].camera_observations.size()==1);
+  assert(fused.invalidateCamera("d455_color_optical_frame")==1);
+  assert(fused.confirmed(1,.4).empty());
+  std::cout<<"Eight-site, camera-isolated tracking, invalidation and TTL tests passed\n";
 }

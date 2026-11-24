@@ -59,13 +59,20 @@ jobs:
           source /opt/ros/humble/setup.bash
           source install/setup.bash
           python3 scripts/test_main_mission_integration.py --generated
-      - name: Test rendered RGB-D build evidence chain
-        timeout-minutes: 3
+      - name: Test rendered RGB-D build and repair evidence chain
+        timeout-minutes: 5
         shell: bash
         run: |
           source /opt/ros/humble/setup.bash
           source install/setup.bash
           python3 scripts/test_rendered_build_integration.py
+      - name: Test rendered RGB-D transfer evidence chain
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          python3 scripts/test_rendered_build_integration.py --transfer
       - name: Test isolated ROS recovery advisory
         timeout-minutes: 2
         shell: bash
@@ -73,3 +80,10 @@ jobs:
           source /opt/ros/humble/setup.bash
           source install/setup.bash
           python3 scripts/test_material_recovery_integration.py
+      - name: Test rendered RGB-D Mustika evidence chain
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          python3 scripts/test_rendered_mustika_integration.py

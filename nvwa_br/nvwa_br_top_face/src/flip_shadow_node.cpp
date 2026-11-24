@@ -54,16 +54,29 @@ public:
       if(m->header.frame_id=="map"&&fresh(m->header)&&(!world_value_||m->world_revision>=world_value_->world_revision))world_value_=m;
     });
     selection_sub_=create_subscription<Selection>("/br/diagnostics/main_task_status",10,[this](Selection::ConstSharedPtr m){
-      if(!enabled_||!bind_main_||fault_latched_||!fresh(m->header)||m->header.frame_id!="map"||!m->diagnostic_only||m->execution_authorized)return;
+      const bool repair_selected=m->task=="REPAIR_TOWER"&&m->phase=="SELECTED";
+      if(!enabled_||!bind_main_||fault_latched_){
+        if(repair_selected)RCLCPP_WARN(get_logger(),"Repair selection rejected: shadow disabled, unbound, or fault-latched");
+        return;
+      }
+      if(!fresh(m->header)||m->header.frame_id!="map"||!m->diagnostic_only||m->execution_authorized){
+        if(repair_selected)RCLCPP_WARN(get_logger(),"Repair selection rejected: stale/non-map/non-diagnostic/authorized selection");
+        return;
+      }
       if(m->phase=="INTERRUPTED"||m->phase=="INTERRUPTED_STOP_UNCONFIRMED"||m->phase=="FAULT_OR_INTERRUPTED"){
         fault_latched_=true;cancel();return;
       }
-      if(m->phase!="SELECTED"||m->task!="REPAIR_TOWER"||!m->automatic_plan||active_||m->sequence<=last_sequence_||
-         !healthy()||!current(*m))return;
+      if(!repair_selected||!m->automatic_plan)return;
+      if(active_){RCLCPP_WARN(get_logger(),"Repair selection rejected: another shadow operation is active");return;}
+      if(m->sequence<=last_sequence_){RCLCPP_WARN(get_logger(),"Repair selection rejected: sequence is not increasing");return;}
+      if(!healthy()){RCLCPP_WARN(get_logger(),"Repair selection rejected: localization health is stale/invalid");return;}
+      if(!current(*m)){RCLCPP_WARN(get_logger(),"Repair selection rejected: world/reference/change event is not current");return;}
       const auto& ref=world_value_->finished_reference.at(size_t(m->target_id-1));
       selection_=*m;id_={m->sequence,m->reference_version,m->target_id,m->identity,m->target_up_color};
       baseline_=ref;last_sequence_=m->sequence;active_=true;sequence_=nvwa::FlipSequence{};
       received_at_=steady();directive_stamp_=seconds(m->header);release_stamp_=first_evidence_=0;
+      RCLCPP_INFO(get_logger(),"Repair selection accepted: sequence=%s tower=%d reference=%s",
+        std::to_string(id_.sequence).c_str(),id_.tower_id,std::to_string(id_.reference_version).c_str());
     });
     directives_=create_subscription<Directive>("/br/mission/directives",10,[this](Directive::ConstSharedPtr d){
       if(bind_main_||!enabled_||fault_latched_||active_||d->operation!="REPAIR_TOWER"||
@@ -176,21 +189,56 @@ private:
     return r.coeffs().allFinite()&&std::abs(r.norm()-1)<.01&&Eigen::Vector3d(t.x,t.y,t.z).allFinite();
   }
   void onPlan(const Plan& p){
-    if(!active_||sequence_.phase()!=Phase::Idle||!p.geometry_valid||p.execution_authorized||
-       p.header.frame_id!="map"||!fresh(p.header)||p.mission_sequence!=id_.sequence||
-       p.reference_version!=id_.reference_version||p.operation_id!=id_.operation_id||
-       p.tower_id!=id_.tower_id||p.target_up_color!=id_.target_color||
-       rclcpp::Time(p.header.stamp,get_clock()->get_clock_type()).seconds()<=directive_stamp_||
-       !validPose(p.current_object_pose_map)||p.candidates.empty())return;
-    if(candidate_index_<0&&p.candidates.size()!=1)return;
-    size_t i=candidate_index_<0?0:static_cast<size_t>(candidate_index_);
-    if(i>=p.candidates.size())return;
+    auto reject=[&](const char* reason){RCLCPP_WARN(get_logger(),"Flip plan rejected: %s",reason);};
+    RCLCPP_INFO(get_logger(),"Flip plan received: sequence=%s tower=%d frame=%s candidates=%zu",
+      std::to_string(p.mission_sequence).c_str(),p.tower_id,p.header.frame_id.c_str(),p.candidates.size());
+    if(!active_){reject("NO_ACTIVE_REPAIR_SELECTION");return;}
+    if(sequence_.phase()!=Phase::Idle){reject("SEQUENCE_NOT_IDLE");return;}
+    if(!p.geometry_valid){reject("GEOMETRY_NOT_VALID");return;}
+    if(p.execution_authorized){reject("SHADOW_PLAN_MARKED_EXECUTABLE");return;}
+    if(p.header.frame_id!="map"){reject("PLAN_NOT_IN_MAP_FRAME");return;}
+    if(!fresh(p.header)){reject("STALE_PLAN_HEADER");return;}
+    if(p.mission_sequence!=id_.sequence||p.reference_version!=id_.reference_version||
+       p.operation_id!=id_.operation_id||p.tower_id!=id_.tower_id||p.target_up_color!=id_.target_color){
+      reject("PLAN_IDENTITY_MISMATCH");return;
+    }
+    if(rclcpp::Time(p.header.stamp,get_clock()->get_clock_type()).seconds()<=directive_stamp_){
+      reject("PLAN_NOT_NEWER_THAN_SELECTION");return;
+    }
+    if(!validPose(p.current_object_pose_map)){reject("INVALID_CURRENT_OBJECT_POSE");return;}
+    if(p.candidates.empty()){reject("NO_FLIP_CANDIDATES");return;}
+    if(candidate_index_<0&&p.candidates.size()!=1){reject("CANDIDATE_NOT_UNIQUE");return;}
+    const size_t i=candidate_index_<0?0:static_cast<size_t>(candidate_index_);
+    if(i>=p.candidates.size()){reject("CANDIDATE_INDEX_OUT_OF_RANGE");return;}
     const auto& c=p.candidates[i];
     Eigen::Vector3d axis(c.axis_map.x,c.axis_map.y,c.axis_map.z);
-    if(!validPose(c.target_object_pose_map)||!axis.allFinite()||!std::isfinite(c.angle_rad)||
-       (c.angle_rad>1e-7&&std::abs(axis.norm()-1)>.01))return;
-    if(bind_main_&&(!selection_||!healthy()||!current(*selection_)||!c.static_grasp_screen_passed||!nvwa::repairAngleMatches(selection_->repair_action,c.angle_rad)))return;
-    if(sequence_.start(id_,c.angle_rad,steady(),timeout_)){candidate_=c;publish();}
+    if(!validPose(c.target_object_pose_map)){
+      const auto& q=c.target_object_pose_map.orientation;const auto& t=c.target_object_pose_map.position;
+      const double q_norm=std::sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w);
+      RCLCPP_WARN(get_logger(),"Candidate pose invalid: q=(%.6f,%.6f,%.6f,%.6f) norm=%.6f t=(%.6f,%.6f,%.6f)",
+        q.x,q.y,q.z,q.w,q_norm,t.x,t.y,t.z);
+      reject("TARGET_OBJECT_POSE_INVALID");return;
+    }
+    if(!axis.allFinite()){reject("ROTATION_AXIS_NONFINITE");return;}
+    if(!std::isfinite(c.angle_rad)){reject("ROTATION_ANGLE_NONFINITE");return;}
+    const double axis_norm=axis.norm();
+    if(c.angle_rad>1e-7&&std::abs(axis_norm-1)>.01){
+      RCLCPP_WARN(get_logger(),"Candidate axis invalid: axis=(%.6f,%.6f,%.6f) norm=%.6f angle=%.6f",
+        axis.x(),axis.y(),axis.z(),axis_norm,c.angle_rad);
+      reject("ROTATION_AXIS_NOT_UNIT");return;
+    }
+    if(bind_main_){
+      if(!selection_){reject("MISSING_MAIN_SELECTION");return;}
+      if(!healthy()){reject("LOCALIZATION_HEALTH_INVALID");return;}
+      if(!current(*selection_)){reject("WORLD_REFERENCE_CHANGED");return;}
+      if(!c.static_grasp_screen_passed){reject("STATIC_GRASP_SCREEN_FAILED");return;}
+      if(!nvwa::repairAngleMatches(selection_->repair_action,c.angle_rad)){reject("REPAIR_ANGLE_MISMATCH");return;}
+    }
+    if(sequence_.start(id_,c.angle_rad,steady(),timeout_)){
+      candidate_=c;publish();
+      RCLCPP_INFO(get_logger(),"Flip ALIGN started: sequence=%s stage=%u angle=%.6f",
+        std::to_string(id_.sequence).c_str(),sequence_.stageSequence(),c.angle_rad);
+    }else reject("SEQUENCE_START_REJECTED");
   }
   void publish(const std::string& override_reason=""){
     Status s;s.header.stamp=now();s.header.frame_id="map";

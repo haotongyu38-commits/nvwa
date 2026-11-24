@@ -23,6 +23,10 @@ tests=(
   test_logo_decode
   test_acquisition_cache
   test_depth_wait_budget
+  test_fair_camera_scheduler
+  test_vision_frame_tracker
+  test_latest_camera_frame_queue
+  test_frame_age_gate
   test_tower_rules
   test_eight_tower_history
   test_repair_verification

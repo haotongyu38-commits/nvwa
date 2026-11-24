@@ -24,7 +24,8 @@ from nvwa_interfaces.msg import (
     LocalizationHealth, MainTaskStatus, MainTaskFeedback, MaterialStageStatus,
     MaterialStageFeedback, MaterialPlacementEvidence, TowerLayerEvidenceArray,
     TowerLayerMeasurement, TowerClearanceEvidence, TowerVerificationEvidence,
-    TowerBuildTarget, TowerBuildCompletion, TowerState,
+    TowerBuildTarget, TowerBuildCompletion, TowerState, TowerEvent, EightTowerWorld,
+    TopFlipPlan, TopFlipCandidate, FlipStageStatus, FlipStageFeedback, CuboidPose,
 )
 
 W, H, F = 320, 240, 300.
@@ -35,6 +36,8 @@ BASE = (np.array([-.175, -.175, 0.]), np.array([.175, .175, .35]))
 TOP = (np.array([-.1, -.1, .35]), np.array([.1, .1, .55]))
 EXTRA = (np.array([.22, -.05, .1]), np.array([.29, .05, .22]))
 ANGLES = [0., math.pi/4, math.pi/2, 3*math.pi/4]
+# A deliberately complementary simulated pair; not measured BR mounting angles.
+PAIR = (0, 3)
 NAMES = ["block350_red", "top200"]
 TOPICS = (
     "/tf", "/tf_static", "/br/camera/color/camera_info", "/br/camera/aligned_depth",
@@ -47,6 +50,10 @@ TOPICS = (
     "/br/vision/tower_clearance_evidence", "/br/vision/full_tower_layers",
     "/br/world/tower_verification_evidence", "/br/mission/build_target",
     "/br/controller/build_completion", "/br/tower/finished_reference", "/br/tower/reference_builder_status",
+    "/br/tower/observed", "/br/tower/rejected_observation", "/br/tower/events", "/br/world/eight_towers",
+    "/br/mission/directives", "/br/mission/ack", "/br/vision/top_flip_candidates",
+    "/br/diagnostics/flip_stage", "/br/diagnostics/flip_stage_feedback",
+    "/br/vision/cuboid_poses",
 )
 
 def view(index):
@@ -54,7 +61,7 @@ def view(index):
     forward = np.array([-math.cos(a), -math.sin(a), 0.])
     right = np.cross(forward, [0., 0., 1.])
     down = np.cross(forward, right)
-    return np.stack([right, down, forward]), np.array([1.2*math.cos(a), 1.2*math.sin(a), .275])
+    return np.stack([right, down, forward]), np.array([1.2*math.cos(a), 1.2*math.sin(a), .35])
 
 def render(index, boxes):
     rotation, origin = view(index)
@@ -69,7 +76,7 @@ def render(index, boxes):
         depth = np.minimum(depth, np.where((near > 0) & (far >= near), near, 3.))
     return np.ascontiguousarray(depth, dtype="<f4")
 
-def run(directory):
+def run(directory, transfer_only=False):
     token = uuid.uuid4().hex
     prefix = "/nvwa_rendered_" + token
     mapped = {x: prefix+x for x in TOPICS}
@@ -78,6 +85,7 @@ def run(directory):
     node = rclpy.create_node("rendered_test_"+token)
     children = []
     stages, terminals, placements, reports, refs, statuses, verification = [], [], [], [], [], [], []
+    observed, events, worlds, flips = [], [], [], []
     subscriptions = []
     publishers = []
     next_health = 0.
@@ -142,6 +150,9 @@ def run(directory):
     full_pub = pub(TowerLayerEvidenceArray,"/br/vision/tower_layer_candidates")
     target_pub = pub(TowerBuildTarget,"/br/mission/build_target")
     completion_pub = pub(TowerBuildCompletion,"/br/controller/build_completion")
+    flip_plan_pub = pub(TopFlipPlan,"/br/vision/top_flip_candidates")
+    flip_feedback_pub = pub(FlipStageFeedback,"/br/diagnostics/flip_stage_feedback")
+    cuboid_pub = pub(CuboidPose,"/br/vision/cuboid_poses",discover=transfer_only)
     tf_pub = pub(TFMessage,"/tf_static",QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
     watched = [
         sub(MaterialStageStatus,"/br/diagnostics/material_stage",stages.append),
@@ -151,6 +162,10 @@ def run(directory):
         sub(TowerState,"/br/tower/finished_reference",refs.append),
         sub(String,"/br/tower/reference_builder_status",lambda x: statuses.append(x.data)),
         sub(TowerVerificationEvidence,"/br/world/tower_verification_evidence",verification.append),
+        sub(TowerState,"/br/tower/observed",observed.append),
+        sub(TowerEvent,"/br/tower/events",events.append),
+        sub(EightTowerWorld,"/br/world/eight_towers",worlds.append),
+        sub(FlipStageStatus,"/br/diagnostics/flip_stage",flips.append),
     ]
     # Test-only site coordinates and rule, never installed or used as field defaults.
     regions = Path(directory)/"synthetic_regions.yaml"
@@ -158,6 +173,9 @@ def run(directory):
         "".join(f"  - id: {i}\n    min_xyz_m: [{3*(i-1)-.30}, -.30, 0.]\n"
                 f"    max_xyz_m: [{3*(i-1)+.30}, .30, .60]\n    site_origin_xyz_m: [{3*(i-1)}, 0., 0.]\n"
                 "    association_radius_m: .40\n    placement_xy_tolerance_m: .03\n" for i in range(1,9)))
+    transfer_regions = Path(directory)/"synthetic_transfer.yaml"
+    transfer_regions.write_text("frame_id: map\nmeasured_config: true\ntask_scope_reviewed: true\n"
+                                "targets:\n  - id: 9\n    min_xyz_m: [-.30, -.30, 0.]\n    max_xyz_m: [.30, .30, .60]\n")
     rules = Path(directory)/"synthetic_rules.yaml"
     rules.write_text("approved: true\nsource_document: SYNTHETIC_TEST_ONLY\nsource_revision: fixture-v1\n"
                      "rules:\n  - id: fixture-rule\n    layers_bottom_to_top: [block350_red, top200]\n"
@@ -209,6 +227,14 @@ def run(directory):
         if exact:
             depth_pub.publish(depth)
         pump(.018)
+        # A different camera's calibration may arrive before this detector result.
+        # Its frame must not overwrite the current candidate's calibration/depth.
+        other=CameraInfo()
+        stamp(other,frames[3 if index==0 else 0],t)
+        other.width,other.height=W,H
+        other.k=[F,0.,CX,0.,F,CY,0.,0.,1.]
+        other.d=[0.]*5;other.distortion_model="plumb_bob"
+        info_pub.publish(other);pump(.005)
         m=TowerLayerEvidenceArray()
         stamp(m,"map",t)
         m.first_evidence_header=m.header
@@ -269,7 +295,7 @@ def run(directory):
         # Complete six or more acquisitions within repeated bounded windows.
         # Wait for actual state progression instead of publishing a success message.
         for i in range(24):
-            t,r=frame(n,i%4)
+            t,r=frame(n,PAIR[i%2])
             pump(.005)
             if any(x.stage_sequence>s.stage_sequence or x.stage=="WAIT_COMMITTED_REFERENCE" for x in stages):
                 break
@@ -285,10 +311,15 @@ def run(directory):
     try:
         launch("nvwa_br_mission","br_material_task_adapter",["enable_shadow:=true","automatic_material_plan:=true"])
         launch("nvwa_br_evidence","br_tower_clearance",["enable_placement_evidence:=true",
-               "enable_task_certification:=true","regions_yaml:="+str(regions)])
+               "enable_task_certification:=true","regions_yaml:="+str(regions)]+
+               (["transfer_regions_yaml:="+str(transfer_regions)] if transfer_only else []))
         launch("nvwa_br_evidence","br_evidence_gate",[])
         launch("nvwa_br_world","br_finished_reference_builder",["enable_reference_publication:=true",
                "rules_yaml:="+str(rules),"reference_store_path:="+str(journal)])
+        launch("nvwa_br_verifier","br_tower_verifier",["rules_yaml:="+str(rules)])
+        launch("nvwa_br_monitor","tower_monitor",[])
+        launch("nvwa_br_world_state","br_world_state",["publish_interval_ms:=40"])
+        launch("nvwa_br_top_face","br_flip_shadow",["enable_shadow:=true","bind_main_task:=true","stage_timeout_s:=15.0"])
         wait(lambda: all(p.get_subscription_count()>0 for p in publishers) and
              all(node.count_publishers(x)>0 for x in watched),"DDS discovery",25.)
         tf=TFMessage()
@@ -306,6 +337,69 @@ def run(directory):
             tf.transforms.append(t)
         tf_pub.publish(tf)
         pump(.15)
+        if transfer_only:
+            identity="goal:fixture-transfer"
+            m=MainTaskStatus()
+            m.sequence,m.world_revision,m.target_id=1,1,9
+            m.task,m.phase,m.identity="TRANSFER","SELECTED",identity
+            m.goal_id="fixture-transfer";m.objects=["block350_red"];m.source_item_ids=["fixture-transfer-base"]
+            m.automatic_plan=m.diagnostic_only=True
+            send(selection_pub,m)
+            for name,held in (("ACQUIRE",False),("ALIGN",False),("GRASP",True),("CARRY",True),
+                              ("PLACE",True),("RELEASE",False)):
+                s=stage(0,name);pump(.025)
+                f=MaterialStageFeedback()
+                f.mission_sequence,f.operation_id,f.stage_sequence=1,identity,s.stage_sequence
+                f.stage,f.object,f.source_item_id=s.stage,s.object,s.source_item_id
+                f.healthy=f.completed=f.confirmed=f.actuator_stopped=f.possession_known=f.target_bound=True
+                f.holding=held;stamp(f);f.evidence_header=f.header
+                feedback_pub.publish(f)
+            verify=stage(0,"VERIFY");pump(.025)
+            def transfer_frame(index, *, bad=None):
+                a=ANGLES[index];rotation,origin=view(index)
+                t=node.get_clock().now().to_msg()
+                info=CameraInfo();stamp(info,frames[index],t);info.width,info.height=W,H
+                info.k=[F,0.,CX,0.,F,CY,0.,0.,1.];info.d=[0.]*5;info.distortion_model="plumb_bob"
+                info_pub.publish(info);pump(.012)
+                depth=Image();stamp(depth,frames[index],t)
+                depth.width,depth.height,depth.step,depth.encoding=W,H,4*W,"32FC1"
+                offset=np.array([.2,0.,0.]) if bad=="outside" else np.zeros(3)
+                boxes=[(BASE[0]+offset,BASE[1]+offset)]
+                if bad=="obstacle":boxes.append(EXTRA)
+                depth.data=(np.zeros((H,W),dtype="<f4") if bad=="zero" else render(index,boxes)).tobytes()
+                if bad!="missing":depth_pub.publish(depth)
+                pump(.018)
+                msg=CuboidPose();stamp(msg,frames[index],t)
+                msg.pose_valid=True;msg.class_id=1 if bad=="class" else 0
+                msg.frame_detection_count=2 if bad=="ambiguous" else 1
+                msg.detection_confidence=.99;msg.reprojection_rmse_px=1.
+                p=rotation@(offset-origin)
+                msg.pose.pose.position.x,msg.pose.pose.position.y,msg.pose.pose.position.z=map(float,p)
+                c,s=math.cos(a/2),math.sin(a/2)
+                # Inverse of map<-optical static rotation (camera<-map).
+                q=msg.pose.pose.orientation
+                q.x,q.y,q.z,q.w=(c-s)/2,(c+s)/2,-(c+s)/2,(c-s)/2
+                before=len(placements);cuboid_pub.publish(msg)
+                result=wait(lambda:next((x for x in placements[before:] if x.header.stamp==t),None),
+                            "No transfer placement evidence")
+                return result
+            for _ in range(3):assert not transfer_frame(0).independently_verified
+            for bad in ("class","ambiguous","outside","missing","zero"):
+                assert not transfer_frame(0,bad=bad).independently_verified
+            for i in range(8):assert not transfer_frame(PAIR[i%2],bad="obstacle").independently_verified
+            assert not any(x.completed for x in terminals)
+            pump(.55)
+            for i in range(32):
+                out=transfer_frame(PAIR[i%2])
+                if any(x.completed for x in terminals):break
+                pump(.005)
+            done=wait(lambda:next((x for x in terminals if x.completed),None),"No transfer terminal")
+            assert done.task=="TRANSFER" and done.hardware_confirmed and done.vision_confirmed and done.empty_tool_confirmed
+            assert done.target_id==9 and done.identity==identity
+            positives=[x for x in placements if x.independently_verified]
+            assert len(positives)>=3 and all(x.source_item_id=="fixture-transfer-base" and x.destination_verified for x in positives)
+            print("PASS: transfer real depth -> bounded region -> material adapter terminal",flush=True)
+            return
         target=TowerBuildTarget()
         target.mission_sequence,target.site_id,target.operation_id=1,1,identity
         target.rule_id,target.target_up_color= "fixture-rule","RED_UP"
@@ -332,7 +426,7 @@ def run(directory):
         wait(lambda: "WAITING_POST_ACTION_VISION" in statuses,"Build completion not accepted")
         frame(2,0,missing=True)
         for i in range(24):
-            frame(2,i%4)
+            frame(2,PAIR[i%2])
             pump(.01)
             if any(x.completed for x in terminals):
                 break
@@ -344,6 +438,88 @@ def run(directory):
         assert terminal.hardware_confirmed and terminal.vision_confirmed and terminal.empty_tool_confirmed
         assert any(x.evidence_source=="task_exterior_v2" for x in verification)
         print("PASS: rendered RGB-D -> clearance -> evidence gate -> journal -> terminal",flush=True)
+
+        # Re-use the actual committed build reference. No direct TowerState,
+        # TowerEvent, EightTowerWorld or terminal feedback publisher in this test.
+        # The opposing BLUE_UP tower has identical cube geometry; only the
+        # synthetic upstream color-axis label differs from the reference.
+        frame(2,0,missing=True)
+        def changed_world():
+            if not worlds:return None
+            w=worlds[-1]
+            age=node.get_clock().now().nanoseconds-(w.observed[0].header.stamp.sec*10**9+
+                                                    w.observed[0].header.stamp.nanosec)
+            if w.reference_exists[0] and w.observed_fresh[0] and w.unresolved_change[0] and \
+               w.repair_suggestion[0]=="FLIP_180_CANDIDATE" and 0<=age<250000000:
+                return w
+        for i in range(40):
+            frame(2,PAIR[i%2],wrong_color=True)
+            pump(.01)
+            if changed_world():break
+        w=wait(changed_world,"No genuine changed world")
+        change=next(x for x in events if x.event_type=="TOP_FLIPPED")
+        assert change.reference_version==ref.state_version and change.tower_id==1
+        assert w.change_event_version[0]==change.current_version
+        m=MainTaskStatus()
+        m.sequence,m.world_revision,m.target_id=2,w.world_revision,1
+        m.task,m.phase="REPAIR_TOWER","SELECTED"
+        m.reference_version,m.change_event_version=ref.state_version,change.current_version
+        m.repair_action,m.target_up_color="FLIP_180_CANDIDATE","RED_UP"
+        m.identity=f"repair:1:{m.reference_version}:{m.change_event_version}:{m.repair_action}"
+        m.automatic_plan=m.diagnostic_only=True
+        send(selection_pub,m)
+        pump(.04)
+        plan=TopFlipPlan()
+        plan.mission_sequence,plan.reference_version,plan.tower_id=2,ref.state_version,1
+        plan.operation_id,plan.target_up_color=m.identity,"RED_UP"
+        plan.current_up_color="BLUE_UP";plan.geometry_valid=True
+        plan.current_object_pose_map.orientation.w=1.
+        c=TopFlipCandidate();c.angle_rad=math.pi;c.axis_map.x=1.
+        c.target_object_pose_map.orientation.x=1.
+        c.static_grasp_screen_passed=True;plan.candidates=[c]
+        send(flip_plan_pub,plan)
+        def flip_stage(phase):
+            s=wait(lambda:next((x for x in flips if x.mission_sequence==2 and x.phase==phase),None),
+                   "Missing flip "+phase)
+            assert s.diagnostic_only
+            return s
+        for phase,held in (("ALIGN",False),("GRASP",True),("LIFT",True),
+                           ("ROTATE",True),("PLACE",True),("RELEASE",False)):
+            s=flip_stage(phase);pump(.025)
+            f=FlipStageFeedback()
+            f.mission_sequence,f.reference_version,f.tower_id=s.mission_sequence,s.reference_version,s.tower_id
+            f.operation_id,f.target_up_color,f.stage_sequence,f.phase=s.operation_id,s.target_up_color,s.stage_sequence,s.phase
+            f.healthy=f.completed=f.confirmed=f.actuator_stopped=f.possession_known=True
+            f.holding=held
+            send(flip_feedback_pub,f)
+        verify=flip_stage("VERIFY")
+        pump(.03)
+        # Post-release wrong color, no exact depth, zero depth and extra object
+        # are not allowed to produce a completed repair.
+        for i in range(8):frame(2,PAIR[i%2],wrong_color=True)
+        frame(2,0,exact=False)
+        frame(2,0,missing=True)
+        for i in range(8):frame(2,PAIR[i%2],extra=True)
+        assert not any(x.sequence==2 and x.completed for x in terminals)
+        assert not any(x.event_type=="TOWER_RECOVERED" for x in events)
+        # Force an independent post-release window before the restored geometry.
+        frame(2,0,missing=True)
+        for i in range(40):
+            frame(2,PAIR[i%2])
+            pump(.01)
+            if any(x.sequence==2 and x.completed for x in terminals) and \
+               any(x.event_type=="TOWER_RECOVERED" for x in events):break
+        repaired=wait(lambda:next((x for x in terminals if x.sequence==2 and x.completed),None),
+                      "No real post-release repair terminal")
+        recovered=wait(lambda:next((x for x in events if x.event_type=="TOWER_RECOVERED"),None),
+                       "No recovered event")
+        assert repaired.hardware_confirmed and repaired.vision_confirmed and repaired.empty_tool_confirmed
+        def ns(h):return h.stamp.sec*10**9+h.stamp.nanosec
+        assert ns(repaired.first_evidence_header)>ns(verify.header)
+        assert recovered.reference_version==ref.state_version
+        wait(lambda:worlds and worlds[-1].reference_exists[0] and not worlds[-1].unresolved_change[0] and
+             worlds[-1].change_event_version[0]==recovered.current_version,"World not recovered")
+        print("PASS: actual reference -> altered RGB-D -> event/world -> repair -> restored RGB-D -> recovered",flush=True)
     finally:
         for p in children:
             if p.poll() is None:
@@ -358,5 +534,9 @@ def run(directory):
         rclpy.shutdown()
 
 if __name__=="__main__":
+    import argparse
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--transfer",action="store_true")
+    args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="nvwa_rendered_fixture_") as path:
-        run(path)
+        run(path,transfer_only=args.transfer)
