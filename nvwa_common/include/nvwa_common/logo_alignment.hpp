@@ -4,6 +4,9 @@
 #include <cmath>
 #include <optional>
 namespace nvwa {
+inline bool validLogoTargetPixel(double value){
+  return std::isfinite(value)&&(value==-1.0||value>=0.0);
+}
 // Ordered corners of a convex logo quadrilateral in ORIGINAL image pixels.
 // Perspective preserves line incidence, so diagonal intersection gives the
 // projection of the physical rectangle center (unlike averaging vertices).

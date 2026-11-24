@@ -22,7 +22,7 @@ public:
     max_age_=declare_parameter<double>("max_observation_age_s",.15);
     min_conf_=declare_parameter<double>("min_confidence",.8);
     if(!std::isfinite(max_age_)||max_age_<=0||!std::isfinite(min_conf_)||min_conf_<0||min_conf_>1||
-       !std::isfinite(target_u_)||!std::isfinite(target_v_)||target_u_<-1||target_v_<-1)
+       !nvwa::validLogoTargetPixel(target_u_)||!nvwa::validLogoTargetPixel(target_v_))
       throw std::invalid_argument("Invalid logo alignment parameters");
     pub_=create_publisher<Alignment>("/br/vision/meic_logo_alignment",1);
     auto info_topic=declare_parameter<std::string>("camera_info_topic","/br/camera/color/camera_info");

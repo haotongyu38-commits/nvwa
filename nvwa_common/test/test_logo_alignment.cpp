@@ -1,8 +1,15 @@
 #include <nvwa_common/logo_alignment.hpp>
 #include <nvwa_common/logo_camera_binding.hpp>
 #include <cassert>
+#include <limits>
 int main(){
   using V=Eigen::Vector2d;
+  assert(nvwa::validLogoTargetPixel(-1.0));
+  assert(nvwa::validLogoTargetPixel(0.0));
+  assert(nvwa::validLogoTargetPixel(127.5));
+  assert(!nvwa::validLogoTargetPixel(-0.5));
+  assert(!nvwa::validLogoTargetPixel(-2.0));
+  assert(!nvwa::validLogoTargetPixel(std::numeric_limits<double>::quiet_NaN()));
   std::array<V,4> p{V(100,100),V(200,100),V(200,200),V(100,200)};
   auto c=nvwa::logoCenter(p,640,480);assert(c&&c->isApprox(V(150,150)));
   p={V(100,100),V(300,100),V(250,200),V(150,200)};
