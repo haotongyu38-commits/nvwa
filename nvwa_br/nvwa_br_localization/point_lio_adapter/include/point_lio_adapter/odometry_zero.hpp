@@ -85,6 +85,9 @@ public:
   /// 重新开始归零（例如任务重启、机器人被搬动）。
   void reset();
 
+  /// 带参数重置：节点运行时改参数后调用。
+  void reset(const Options & options);
+
 private:
   Options options_{};
   Status status_{};

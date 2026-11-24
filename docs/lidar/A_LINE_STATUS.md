@@ -9,8 +9,8 @@
 |---|---|---|---|
 | A01 | pb2025 依赖引入 + Humble 编译 | **完成** | 19 个上游包已入库并编译通过（point_lio / small_gicp / terrain_analysis / pb_nav2_plugins 等），52 包全绿 |
 | A02 | MID360 + Point-LIO 接入 | **完成（合成数据）** | `scripts/g1_odometry_check.sh` T1–T5 通过：`/aft_mapped_to_init` 10.005 Hz、`/lidar_odometry` 10.000 Hz、`/odometry` 10.009 Hz、静止漂移 3.2–4.5 mm/25–60 s。**实机未验证** |
-| A02b | 开机归零（odometry zero） | **核心完成，节点未接** | `point_lio_adapter`：11 用例（未冻结即 UNKNOWN、静止才允许冻结、断流/时间倒流/非法位姿清零、过期拒用） |
-| A03 | 两种定位运行模式 | **核心完成，节点未接** | `makeLocalizationOutput` 规则表 + 12 用例（纯里程计永不给速度、重定位失效禁止降级、故障优先、切换不携带遗留速度） |
+| A02b | 开机归零（odometry zero） | **完成（端到端）** | 11 用例 + ROS 节点；实测 `t0=(2,1,yaw0.3)` 归零后 `odometry_zero` 输出 `frame_id=zero`、位置全 0、姿态为单位四元数 |
+| A03 | 两种定位运行模式 | **完成（端到端）** | 12 用例 + ROS 节点；实测 `odom_only` → `health.state=1` 且 `velocity_cmd` 全 0；`prior_gicp` 无全局位姿 → `state=3 (DEGRADED)`、`global_pose_valid=false`、速度全 0（**未降级**） |
 | A03 | 三维 TF 统一 | **部分** | URDF 生成 + `robot_state_publisher` 通路打通；`base_footprint→front_mid360` 实测 `[0.050, 0.094, 0.512]`；`gimbal_yaw_fake` 自变换已修。**多相机外参未标定** |
 | A04 | 手工先验 PCD 生成 | **未开始** | 阻塞于 C02：`field/field_geometry.yaml` 目前全空（状态 UNKNOWN），无尺寸可生成 |
 | A05 | 天花板/无效点云过滤 | **完成（端到端）** | 库 22 用例 + ROS 2 节点；真实 ROS 图实测：输入 3 点 → 输出 1 点，`removed_self=1`、`removed_height=1`、`ceiling_filter_active=1` |
@@ -146,6 +146,17 @@
 最关键一条：**`prior_gicp` 失效时禁止自动降级成 `odom_only` 的运动控制。**
 降级会让下位机以为坐标系没变，而 map 已经不可信 —— 车会朝错误方向走。
 正确行为是速度置无效、由上位机安全取消导航，并且**把上一帧速度清零**（不是保留）。
+
+### 节点实测量化（真实 ROS 图）
+
+| 场景 | 观测 |
+|---|---|
+| `odom_only` + `t0=(2,1,yaw0.3)` 静止 10 帧 | `odometry_zero`: `frame_id=zero`, position `(0,0,0)`, orientation 单位四元数 |
+| `odom_only` 健康状态 | `state=1 (ODOM_ONLY)`, `odom_valid=true`, `velocity_cmd` 全 0 |
+| `prior_gicp` 无全局位姿 | `state=3 (DEGRADED)`, `global_pose_valid=false`, `reason=GLOBAL_POSE_UNAVAILABLE`, `velocity_cmd` 全 0 |
+
+最后一行是要点：重定位拿不到全局位姿时，节点**没有**退回纯里程计运动控制，
+而是把速度全部置 0 并报 DEGRADED。
 
 ## 下一步
 

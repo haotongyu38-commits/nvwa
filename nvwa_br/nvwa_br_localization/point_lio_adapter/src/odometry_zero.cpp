@@ -15,14 +15,18 @@ bool poseUsable(const Eigen::Isometry3d & T)
 }
 }  // namespace
 
-void OdometryZero::reset()
+void OdometryZero::reset(const Options & options)
 {
-  const Options keep = options_;
-  options_ = keep;
+  options_ = options;
   status_ = Status{};
   T_odom_base_at_freeze_.setIdentity();
   has_previous_ = false;
   previous_stamp_s_ = 0.0;
+}
+
+void OdometryZero::reset()
+{
+  reset(options_);
 }
 
 bool OdometryZero::observe(
