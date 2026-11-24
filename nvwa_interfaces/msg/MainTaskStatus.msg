@@ -1,0 +1,11 @@
+std_msgs/Header header
+uint64 sequence
+uint64 world_revision
+string identity
+string task
+int32 target_id
+float64 utility
+string phase
+bool execution_authorized
+bool diagnostic_only
+string reason

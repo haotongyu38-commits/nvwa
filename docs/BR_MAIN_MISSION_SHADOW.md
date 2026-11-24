@@ -1,0 +1,9 @@
+# Main mission BT shadow
+
+Runs BehaviorTree.CPP v3 using main_mission_shadow.xml. SelectMissionTask ranks a fresh bounded batch with approved inputs, current localization and safe-start assertions. AwaitTaskAdapter publishes the chosen BUILD_TOWER, REPAIR_TOWER, TRANSFER or COLLECT_MUSTIKA identity on /br/diagnostics/main_task_status, waits for a matching diagnostic terminal feedback, and never publishes motor, Nav2, mission ACK, or hardware requests. Selection is frozen during execution. Completed identities cannot be selected again during this process. New candidate batches must be fresh; no stale path is retained. A mission cancellation or fault latches the shadow rather than resuming a carrying task. This is not the production executor; actual adapter feedback, task-specific post-operation vision and safe-stop confirmation remain mandatory. No default scoring, geometry or real firmware interface.
+
+Launch: ros2 launch nvwa_br_repair_bt br_main_mission_shadow.launch.xml enable_shadow:=true
+
+Inputs: /br/diagnostics/mission_candidates, /br/localization/health, /br/diagnostics/main_task_feedback; observes /br/mission/directives and /br/mission/fault only for stopping. The existing event dispatcher is the only production interruption owner. A terminal adapter must report genuine hardware and visual completion, stopped actuators and empty tool before the next task is considered. The first evidence timestamp check here is after task start; task-specific adapters must additionally ensure evidence is acquired after physical action completion. Restart is not physical recovery. Synthetic diagnostics must never be remapped to production control topics.
+
+The main task window regression covers ranking, duplicate candidates, replay, stale evidence, localization loss and interruption. No real execution or full competition acceptance claimed.

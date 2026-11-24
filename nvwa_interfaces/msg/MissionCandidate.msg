@@ -1,0 +1,11 @@
+string task
+string identity
+int32 target_id
+float64 expected_score
+float64 success_probability
+float64 travel_s
+float64 operation_s
+bool legal
+bool evidence_fresh
+bool reachable
+bool hardware_ready

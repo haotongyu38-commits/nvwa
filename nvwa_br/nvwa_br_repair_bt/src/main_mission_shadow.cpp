@@ -1,0 +1,123 @@
+#include <behaviortree_cpp_v3/bt_factory.h>
+#include <rclcpp/rclcpp.hpp>
+#include <ament_index_cpp/get_package_share_directory.hpp>
+#include <nvwa_common/main_task_window.hpp>
+#include <nvwa_interfaces/msg/mission_candidate_batch.hpp>
+#include <nvwa_interfaces/msg/main_task_feedback.hpp>
+#include <nvwa_interfaces/msg/main_task_status.hpp>
+#include <nvwa_interfaces/msg/localization_health.hpp>
+#include <nvwa_interfaces/msg/mission_directive.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <chrono>
+#include <memory>
+using Batch=nvwa_interfaces::msg::MissionCandidateBatch;
+using Feedback=nvwa_interfaces::msg::MainTaskFeedback;
+using Status=nvwa_interfaces::msg::MainTaskStatus;
+using Health=nvwa_interfaces::msg::LocalizationHealth;
+namespace {
+double stamp(const std_msgs::msg::Header& h){return double(h.stamp.sec)+h.stamp.nanosec*1e-9;}
+bool fresh(const std_msgs::msg::Header& h,double now){
+  return h.stamp.sec>=0&&h.stamp.nanosec<1000000000u&&stamp(h)>0&&now>=stamp(h)&&now-stamp(h)<=.5;
+}
+double steady(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+struct Shared {
+  rclcpp::Node* node=nullptr;nvwa::MainTaskWindow window;
+  std::optional<Batch> batch;std::optional<Health> health;
+  bool enabled=false,latched=false;double last_batch_stamp=0;
+  rclcpp::Publisher<Status>::SharedPtr pub;
+  bool healthy()const{
+    return health&&fresh(health->header,node->now().seconds())&&health->odom_valid&&health->global_pose_valid;
+  }
+  void publish(const std::string& phase){
+    Status m;m.header.stamp=node->now();m.header.frame_id="map";
+    m.sequence=window.sequence();m.world_revision=window.revision();m.phase=phase;
+    m.execution_authorized=false;m.diagnostic_only=true;m.reason=window.reason();
+    if(window.active()){
+      const auto& r=*window.active();m.identity=r.candidate.identity;m.task=r.candidate.task;
+      m.target_id=r.candidate.target_id;m.utility=r.utility;
+    }
+    pub->publish(m);
+  }
+};
+class SelectTask final:public BT::SyncActionNode{
+public:
+  SelectTask(const std::string& n,const BT::NodeConfiguration& c,std::shared_ptr<Shared> s):BT::SyncActionNode(n,c),s_(std::move(s)){}
+  static BT::PortsList providedPorts(){return {};}
+  BT::NodeStatus tick()override{
+    if(!s_->enabled||s_->latched||!s_->batch||!s_->healthy())return BT::NodeStatus::FAILURE;
+    const auto b=*s_->batch;s_->batch.reset();
+    const double now=s_->node->now().seconds();
+    if(!fresh(b.header,now)||!b.approved_inputs||!b.safe_to_start)return BT::NodeStatus::FAILURE;
+    std::vector<nvwa::MissionCandidate> items;
+    for(const auto& c:b.candidates)items.push_back({c.task,c.identity,c.target_id,c.expected_score,c.success_probability,c.travel_s,c.operation_s,c.legal,c.evidence_fresh,c.reachable,c.hardware_ready});
+    if(!s_->window.select(items,b.world_revision,now,steady(),b.remaining_s-(now-stamp(b.header)),b.reserve_s,true,true))
+      return BT::NodeStatus::FAILURE;
+    s_->publish("SELECTED");return BT::NodeStatus::SUCCESS;
+  }
+private:std::shared_ptr<Shared> s_;
+};
+class RunTask final:public BT::StatefulActionNode{
+public:
+  RunTask(const std::string& n,const BT::NodeConfiguration& c,std::shared_ptr<Shared> s):BT::StatefulActionNode(n,c),s_(std::move(s)){}
+  static BT::PortsList providedPorts(){return {};}
+  BT::NodeStatus onStart()override{
+    if(!s_->window.active()||!nvwa::supportedMissionTask(s_->window.active()->candidate.task))return BT::NodeStatus::FAILURE;
+    s_->publish("AWAIT_TASK_ADAPTER");return BT::NodeStatus::RUNNING;
+  }
+  BT::NodeStatus onRunning()override{
+    if(s_->window.phase()==nvwa::MainTaskPhase::Done){s_->publish("DONE");s_->window.consume();return BT::NodeStatus::SUCCESS;}
+    if(!s_->window.tick(s_->node->now().seconds(),steady(),s_->healthy()&&!s_->latched)){
+      s_->latched=true;s_->publish("FAULT_OR_INTERRUPTED");return BT::NodeStatus::FAILURE;
+    }
+    return BT::NodeStatus::RUNNING;
+  }
+  void onHalted()override{if(s_->window.phase()==nvwa::MainTaskPhase::Running){s_->window.interrupt();s_->latched=true;s_->publish("INTERRUPTED");}}
+private:std::shared_ptr<Shared> s_;
+};
+}
+class MainShadow final:public rclcpp::Node{
+public:
+  MainShadow():Node("br_main_mission_shadow"){
+    s_=std::make_shared<Shared>();s_->node=this;s_->enabled=declare_parameter<bool>("enable_shadow",false);
+    s_->pub=create_publisher<Status>("/br/diagnostics/main_task_status",10);
+    batch_=create_subscription<Batch>("/br/diagnostics/mission_candidates",10,[this](Batch::ConstSharedPtr m){
+      if(!s_->enabled||s_->latched||s_->window.phase()!=nvwa::MainTaskPhase::Idle||m->header.frame_id!="map"||
+         !fresh(m->header,now().seconds())||stamp(m->header)<=s_->last_batch_stamp||m->candidates.size()>64)return;
+      s_->last_batch_stamp=stamp(m->header);s_->batch=*m;
+    });
+    health_=create_subscription<Health>("/br/localization/health",10,[this](Health::ConstSharedPtr m){s_->health=*m;});
+    feedback_=create_subscription<Feedback>("/br/diagnostics/main_task_feedback",10,[this](Feedback::ConstSharedPtr m){
+      if(!s_->enabled||s_->latched||!s_->healthy()||!fresh(m->header,now().seconds())||
+         m->header.frame_id!="map"||m->first_evidence_header.frame_id!="map"||
+         m->first_evidence_header.stamp.sec<0||m->first_evidence_header.stamp.nanosec>=1000000000u)return;
+      s_->window.feedback({m->sequence,m->world_revision,m->identity,m->task,m->target_id,stamp(m->header),
+        stamp(m->first_evidence_header),m->healthy,m->completed,m->hardware_confirmed,m->vision_confirmed,
+        m->actuator_stopped,m->empty_tool_confirmed},now().seconds(),steady());
+    });
+    interrupt_=create_subscription<nvwa_interfaces::msg::MissionDirective>("/br/mission/directives",10,
+      [this](nvwa_interfaces::msg::MissionDirective::ConstSharedPtr m){
+        if(m->operation=="CANCEL_CURRENT_NAV"&&fresh(m->header,now().seconds()))stop();
+      });
+    fault_=create_subscription<std_msgs::msg::String>("/br/mission/fault",10,[this](std_msgs::msg::String::ConstSharedPtr){stop();});
+    factory_.registerBuilder<SelectTask>("SelectMissionTask",[s=s_](const auto& n,const auto& c){return std::make_unique<SelectTask>(n,c,s);});
+    factory_.registerBuilder<RunTask>("AwaitTaskAdapter",[s=s_](const auto& n,const auto& c){return std::make_unique<RunTask>(n,c,s);});
+    tree_=std::make_unique<BT::Tree>(factory_.createTreeFromFile(ament_index_cpp::get_package_share_directory("nvwa_br_repair_bt")+"/trees/main_mission_shadow.xml"));
+    timer_=create_wall_timer(std::chrono::milliseconds(50),[this]{
+      if(!s_->enabled||s_->latched)return;
+      try{auto result=tree_->tickRoot();if(result!=BT::NodeStatus::RUNNING)tree_->haltTree();}
+      catch(const std::exception& e){RCLCPP_ERROR(get_logger(),"Main BT: %s",e.what());stop();}
+    });
+  }
+private:
+  void stop(){
+    if(!s_->enabled||s_->latched)return;
+    s_->latched=true;s_->batch.reset();s_->window.interrupt();
+    if(tree_)tree_->haltTree();s_->publish("INTERRUPTED_STOP_UNCONFIRMED");
+  }
+  std::shared_ptr<Shared> s_;BT::BehaviorTreeFactory factory_;std::unique_ptr<BT::Tree> tree_;
+  rclcpp::Subscription<Batch>::SharedPtr batch_;rclcpp::Subscription<Health>::SharedPtr health_;
+  rclcpp::Subscription<Feedback>::SharedPtr feedback_;
+  rclcpp::Subscription<nvwa_interfaces::msg::MissionDirective>::SharedPtr interrupt_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr fault_;rclcpp::TimerBase::SharedPtr timer_;
+};
+int main(int argc,char** argv){rclcpp::init(argc,argv);try{rclcpp::spin(std::make_shared<MainShadow>());}catch(const std::exception& e){RCLCPP_FATAL(rclcpp::get_logger("br_main_mission_shadow"),"%s",e.what());rclcpp::shutdown();return 1;}rclcpp::shutdown();return 0;}
