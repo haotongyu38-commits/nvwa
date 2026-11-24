@@ -7,6 +7,10 @@
 #include <tf2_ros/transform_listener.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <nvwa_common/top_orientation.hpp>
+#include <nvwa_common/tower_tracks.hpp>
+#include <nvwa_interfaces/msg/mission_directive.hpp>
+#include <nvwa_interfaces/msg/tower_state.hpp>
+#include <yaml-cpp/yaml.h>
 #include <map>
 #include <tuple>
 #include <memory>
@@ -21,6 +25,35 @@ public:
     verified_=declare_parameter<bool>("opposite_red_blue_split_model_verified",false);
     target_=declare_parameter<std::string>("target_up_color","RED_UP");
     if(target_!="RED_UP"&&target_!="BLUE_UP")throw std::invalid_argument("Invalid target color");
+    const auto field=declare_parameter<std::string>("field_yaml","");
+    if(!field.empty()){
+      auto root=YAML::LoadFile(field);auto rows=root["tower_sites"];
+      if(!root["frame_id"]||root["frame_id"].as<std::string>()!="map"||!rows||!rows.IsSequence()||rows.size()!=8)
+        throw std::invalid_argument("Eight measured map-frame sites required");
+      std::vector<nvwa::TowerSite> sites;
+      for(const auto& row:rows){
+        auto xyz=row["xyz_m"];
+        if(!xyz||!xyz.IsSequence()||xyz.size()!=3)throw std::invalid_argument("Invalid site coordinates");
+        nvwa::TowerSite s;s.id=row["id"].as<int>();
+        s.xyz=Eigen::Vector3d(xyz[0].as<double>(),xyz[1].as<double>(),xyz[2].as<double>());
+        s.association_radius_m=row["association_radius_m"]?row["association_radius_m"].as<double>():.65;
+        if(!std::isfinite(s.association_radius_m))throw std::invalid_argument("Invalid radius");
+        sites.push_back(s);
+      }
+      tracker_=std::make_unique<nvwa::SiteTowerTracker>(sites);
+    }
+    refs_=create_subscription<nvwa_interfaces::msg::TowerState>("/br/tower/finished_reference",10,[this](nvwa_interfaces::msg::TowerState::ConstSharedPtr s){
+      if(!s->verified||s->header.frame_id!="map"||s->tower_id<1||s->tower_id>8||s->site_id!=s->tower_id||s->state_version==0||
+         !std::isfinite(s->confidence)||s->confidence<.8||s->confidence>1||
+         (s->top_orientation!="RED_UP"&&s->top_orientation!="BLUE_UP"))return;
+      auto it=references_.find(s->tower_id);
+      if(it==references_.end()||s->state_version>it->second.state_version)references_[s->tower_id]=*s;
+    });
+    directives_=create_subscription<nvwa_interfaces::msg::MissionDirective>("/br/mission/directives",10,[this](nvwa_interfaces::msg::MissionDirective::ConstSharedPtr d){
+      if(d->operation!="REPAIR_TOWER"||d->tower_id<1||d->tower_id>8||d->sequence==0||d->source_event_id.empty()||!fresh(d->header))return;
+      if(active_&&d->sequence<=active_->sequence)return;
+      active_=*d;
+    });
     buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
     listener_=std::make_shared<tf2_ros::TransformListener>(*buffer_);
     pub_=create_publisher<Plan>("/br/vision/top_flip_candidates",10);
@@ -89,8 +122,19 @@ private:
     }
     Eigen::Matrix3d R=rot.normalized().toRotationMatrix();
     out.current_object_pose_map=mapped.pose;
+    if(tracker_){
+      const auto site=tracker_->siteFor(origin+R*Eigen::Vector3d(0,0,.1));
+      if(!site){reject("AMBIGUOUS_TOWER_SITE");return;}
+      out.tower_id=*site;
+    }
+    if(active_&&fresh(active_->header)&&active_->tower_id==out.tower_id){
+      auto ref=references_.find(out.tower_id);
+      if(ref==references_.end()){reject("NO_FINISHED_REFERENCE");return;}
+      out.mission_sequence=active_->sequence;out.operation_id=active_->source_event_id;
+      out.reference_version=ref->second.state_version;out.target_up_color=ref->second.top_orientation;
+    }
     out.current_up_color=name(nvwa::inferredUpColor(R,h));
-    const auto plans=nvwa::planTopFlip(R,h,target_=="RED_UP"?Color::Red:Color::Blue);
+    const auto plans=nvwa::planTopFlip(R,h,out.target_up_color=="RED_UP"?Color::Red:Color::Blue);
     if(plans.empty()){reject("NO_GEOMETRIC_PLAN");return;}
     const Eigen::Vector3d half(0,0,.1);
     const Eigen::Vector3d center=origin+R*half;
@@ -109,6 +153,11 @@ private:
     }
     out.geometry_valid=true;out.reason="GEOMETRIC_CANDIDATES_ONLY";pub_->publish(out);
   }
+  std::unique_ptr<nvwa::SiteTowerTracker> tracker_;
+  std::map<int,nvwa_interfaces::msg::TowerState> references_;
+  std::optional<nvwa_interfaces::msg::MissionDirective> active_;
+  rclcpp::Subscription<nvwa_interfaces::msg::TowerState>::SharedPtr refs_;
+  rclcpp::Subscription<nvwa_interfaces::msg::MissionDirective>::SharedPtr directives_;
   bool verified_=false;std::string target_;
   std::map<Key,Pose::ConstSharedPtr> pose_cache_;
   std::map<Key,Face::ConstSharedPtr> face_cache_;

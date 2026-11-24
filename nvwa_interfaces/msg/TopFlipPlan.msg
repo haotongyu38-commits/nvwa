@@ -9,3 +9,9 @@ bool geometry_valid
 # Diagnostic only; never authorizes actuation.
 bool execution_authorized
 string reason
+
+# Zero means no uniquely associated tower site.
+int32 tower_id
+uint64 mission_sequence
+uint64 reference_version
+string operation_id
