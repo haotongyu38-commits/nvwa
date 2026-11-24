@@ -10,6 +10,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/TrDetections.msg"
  "msg/TowerLayerMeasurement.msg"
  "msg/TowerLayerEvidenceArray.msg"
+ "msg/EightTowerWorld.msg"
  "msg/TowerEvent.msg"
  "msg/TowerState.msg"
  "msg/FeatureObservation.msg"

@@ -1,0 +1,7 @@
+std_msgs/Header header
+nvwa_interfaces/TowerState[8] observed
+nvwa_interfaces/TowerState[8] finished_reference
+bool[8] observed_fresh
+bool[8] reference_exists
+bool[8] unresolved_change
+uint64 world_revision
