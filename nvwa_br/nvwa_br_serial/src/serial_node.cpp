@@ -142,7 +142,7 @@ private:
   void closePort() {
     if(fd_>=0){::close(fd_);fd_=-1;}
     pending_bytes_.clear();write_offset_=0;
-    parser_=wire::FrameParser{};
+    parser_=wire::FeedbackDeframer{};
   }
   bool openPort(){
     if(fd_>=0)return true;
@@ -168,13 +168,13 @@ private:
     uint8_t data[512];
     for(int rounds=0;rounds<8;++rounds){
       const auto n=::read(fd_,data,sizeof(data));
-      if(n>0){parser_.push(data,size_t(n));continue;}
+      if(n>0){parser_.append(data,size_t(n));continue;}
       if(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR))break;
       if(n==0)break;
       closePort();return;
     }
     wire::Feedback result;
-    while(parser_.nextFeedback(result)){
+    while(parser_.next(result)){
       nvwa_interfaces::msg::ControllerFeedback out;
       out.header.stamp=now();
       out.sequence=result.sequence;
@@ -258,7 +258,7 @@ private:
   uint32_t seq_=0;
   size_t write_offset_=0,skipped_frames_=0;
   std::vector<uint8_t> pending_bytes_;
-  wire::FrameParser parser_;
+  wire::FeedbackDeframer parser_;
   wire::Telemetry telemetry_;
   const std::chrono::steady_clock::time_point start_=std::chrono::steady_clock::now();
   std::chrono::steady_clock::time_point retry_at_{};
