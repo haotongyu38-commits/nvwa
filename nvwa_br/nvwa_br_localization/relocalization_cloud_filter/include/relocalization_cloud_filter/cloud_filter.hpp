@@ -13,6 +13,7 @@
 #ifndef RELOCALIZATION_CLOUD_FILTER__CLOUD_FILTER_HPP_
 #define RELOCALIZATION_CLOUD_FILTER__CLOUD_FILTER_HPP_
 
+#include <array>
 #include <cstddef>
 #include <string>
 
@@ -38,8 +39,14 @@ struct FilterParams
   double self_radius_m = 0.35;
   /// 体素下采样边长；<= 0 表示不降采样。
   double voxel_size_m = 0.0;
-  /// 最大距离（以传感器原点为中心）；<= 0 表示不限。
+  /// 最大距离；<= 0 表示不限。
   double max_range_m = 0.0;
+  /// 自车中心在**点云坐标系**中的位置。
+  ///
+  /// 点云在雷达自身坐标系时这是 (0,0,0)；一旦转到重力对齐的 odom/map 系，
+  /// 自车就不再位于原点，此时必须由调用方用 TF 填入真实位置，
+  /// 否则"去除自车"会删错地方（删掉场地、留下机器人自己）。
+  std::array<double, 3> self_center{{0.0, 0.0, 0.0}};
 };
 
 /// 过滤统计。用于发布诊断与"这次配准到底看了多少点"的可解释性。

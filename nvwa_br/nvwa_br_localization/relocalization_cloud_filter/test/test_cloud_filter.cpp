@@ -71,6 +71,24 @@ TEST(CloudFilter, RemovesSelfPointsInsideRadius)
   EXPECT_FLOAT_EQ(result.cloud->points[0].x, 3.0f);
 }
 
+TEST(CloudFilter, SelfCenterFollowsRobotInGravityFrame)
+{
+  // 点云已经在 odom 系：机器人在 (10, 5, 0)，自车点云在 (10,5,0) 附近，
+  // 场地结构在 (3,1,0)。若仍按原点算半径，会删掉场地、留下机器人自己。
+  Cloud cloud;
+  addPoint(cloud, 10.0f, 5.0f, 0.1f);   // 自车
+  addPoint(cloud, 3.0f, 1.0f, 0.0f);    // 场地
+
+  FilterParams params;
+  params.self_radius_m = 0.5;
+  params.self_center = {{10.0, 5.0, 0.0}};
+
+  const auto result = filterCloud(cloud, params, 0.0);
+  EXPECT_EQ(result.stats.removed_self, 1u);
+  ASSERT_EQ(result.cloud->size(), 1u);
+  EXPECT_FLOAT_EQ(result.cloud->points[0].x, 3.0f);
+}
+
 TEST(CloudFilter, RemovesCeilingAndFloorRelativeToPlatform)
 {
   Cloud cloud;

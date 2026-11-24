@@ -36,6 +36,11 @@ std::string validateParams(const FilterParams & params)
   if (!std::isfinite(params.max_range_m) || params.max_range_m < 0.0) {
     return "max_range_m 非法（用 0 表示不限）";
   }
+  for (double v : params.self_center) {
+    if (!std::isfinite(v)) {
+      return "self_center 必须是有限数（TF 拿不到就别调这个函数）";
+    }
+  }
   return "";
 }
 
@@ -58,6 +63,9 @@ FilterResult filterCloud(const Cloud & input, const FilterParams & params, doubl
   const double z_max = platform_z + params.ceiling_height_m;
   const double z_min = platform_z - params.floor_cut_m;
   const double self_sq = params.self_radius_m * params.self_radius_m;
+  const double fx = params.self_center[0];
+  const double fy = params.self_center[1];
+  const double fz = params.self_center[2];
   const double range_sq = params.max_range_m > 0.0 ? params.max_range_m * params.max_range_m : -1.0;
 
   result.cloud->reserve(input.size());
@@ -68,8 +76,11 @@ FilterResult filterCloud(const Cloud & input, const FilterParams & params, doubl
       continue;
     }
 
-    // 2) 自车：点云在传感器自身坐标系下，原点是雷达中心
-    const double d2 = p.x * p.x + p.y * p.y + p.z * p.z;
+    // 2) 自车：以 self_center 为球心（雷达自身系时它是原点）
+    const double dx = p.x - fx;
+    const double dy = p.y - fy;
+    const double dz = p.z - fz;
+    const double d2 = dx * dx + dy * dy + dz * dz;
     if (self_sq > 0.0 && d2 < self_sq) {
       ++result.stats.removed_self;
       continue;
@@ -85,7 +96,7 @@ FilterResult filterCloud(const Cloud & input, const FilterParams & params, doubl
       }
     }
 
-    // 4) 距离
+    // 4) 距离：同样以自车中心为球心
     if (range_sq > 0.0 && d2 > range_sq) {
       ++result.stats.removed_range;
       continue;
