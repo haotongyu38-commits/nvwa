@@ -89,7 +89,17 @@ private:
     layer.detection_index=m.detection_index;layer.class_id=m.class_id;
     layer.map_object.translation()=xyz;layer.map_object.linear()=rot.normalized().toRotationMatrix();
     layer.confidence=m.detection_confidence;layer.reprojection_px=m.reprojection_rmse_px;
-    layer.depth_supported=m.quality=="GEOMETRIC_FUSION"&&m.measured_3d_corner_count>0;
+    layer.surface_evaluated=m.depth_surface_evaluated;
+    layer.surface_samples=m.depth_expected_samples;
+    layer.surface_coverage=m.depth_surface_coverage;
+    layer.surface_occlusion=m.depth_occlusion_ratio;
+    layer.surface_rmse_m=m.depth_surface_rmse_m;
+    layer.depth_supported=m.depth_surface_evaluated&&m.depth_surface_supported&&
+      m.depth_expected_samples>=30&&std::isfinite(layer.surface_coverage)&&
+      layer.surface_coverage>=.8&&layer.surface_coverage<=1&&
+      std::isfinite(layer.surface_occlusion)&&layer.surface_occlusion>=0&&
+      layer.surface_occlusion<=.05&&std::isfinite(layer.surface_rmse_m)&&
+      layer.surface_rmse_m>=0&&layer.surface_rmse_m<=.02;
     auto& group=f.sites[*site];
     if(group.size()>=3){f.invalid=true;return;}
     group.push_back(layer);
@@ -124,6 +134,12 @@ private:
           m.half_extent_m=l.geometry.edge_m/2;m.confidence=l.observation.confidence;
           m.reprojection_rmse_px=l.observation.reprojection_px;
           m.rgbd_depth_verified=false;m.all_faces_observed=false;
+          m.depth_surface_evaluated=l.observation.surface_evaluated;
+          m.depth_surface_supported=l.observation.depth_supported;
+          m.depth_expected_samples=l.observation.surface_samples;
+          m.depth_surface_coverage=l.observation.surface_coverage;
+          m.depth_occlusion_ratio=l.observation.surface_occlusion;
+          m.depth_surface_rmse_m=l.observation.surface_rmse_m;
           const auto& pose=l.observation.map_object;
           const Eigen::Quaterniond rotation(pose.linear());
           m.object_pose_map.position.x=pose.translation().x();

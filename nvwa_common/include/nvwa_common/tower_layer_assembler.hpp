@@ -11,6 +11,9 @@ struct FrameLayer {
   Eigen::Isometry3d map_object=Eigen::Isometry3d::Identity();
   double confidence=0, reprojection_px=0;
   bool depth_supported=false;
+  bool surface_evaluated=false;
+  uint32_t surface_samples=0;
+  double surface_coverage=0, surface_occlusion=0, surface_rmse_m=0;
 };
 struct AssembledLayer {
   FrameLayer observation;

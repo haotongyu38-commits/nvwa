@@ -14,3 +14,11 @@ geometry_msgs/Vector3 offset_from_lower_m
 float32 vertical_gap_m
 float32 projected_overlap_m2
 float32 projected_support_ratio
+
+# Visible surface diagnostics; not proof of all faces or full tower visibility.
+bool depth_surface_evaluated
+bool depth_surface_supported
+uint32 depth_expected_samples
+float32 depth_surface_coverage
+float32 depth_occlusion_ratio
+float32 depth_surface_rmse_m
