@@ -1,4 +1,5 @@
 #include <nvwa_common/logo_alignment.hpp>
+#include <nvwa_common/logo_camera_binding.hpp>
 #include <cassert>
 int main(){
   using V=Eigen::Vector2d;
@@ -8,4 +9,16 @@ int main(){
   c=nvwa::logoCenter(p,640,480);assert(c&&c->isApprox(V(200,166.6666666667),1e-8));
   std::swap(p[1],p[2]);assert(!nvwa::logoCenter(p,640,480));
   p[0].x()=-1;assert(!nvwa::logoCenter(p,640,480));
+
+  nvwa::LogoCameraBinding binding;binding.setExpectedFrame("front_optical");
+  assert(binding.update("rear_optical",640,480)==nvwa::LogoCameraInfoUpdate::Ignored);
+  assert(!binding.ready());
+  assert(binding.update("front_optical",640,480)==nvwa::LogoCameraInfoUpdate::Ready);
+  assert(binding.matches("front_optical",640,480));
+  assert(binding.update("rear_optical",1280,720)==nvwa::LogoCameraInfoUpdate::Ignored);
+  assert(binding.matches("front_optical",640,480));
+  assert(binding.update("front_optical",1280,720)==nvwa::LogoCameraInfoUpdate::ResolutionChanged);
+  assert(binding.matches("front_optical",1280,720));
+  assert(binding.update("front_optical",0,720)==nvwa::LogoCameraInfoUpdate::Invalid);
+  assert(!binding.ready());
 }
