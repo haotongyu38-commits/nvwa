@@ -1,0 +1,18 @@
+# Sensor drivers must already publish these topics. Every camera owns its own frames.
+cameras:
+  - id: head
+    kind: rgbd
+    enabled: true
+    priority: 0
+    optical_frame: azure_color_optical_frame
+    rgb_topic: /br/head/color/image_raw
+    camera_info_topic: /br/head/color/camera_info
+    aligned_depth_topic: /br/head/aligned_depth
+  - id: wrist
+    kind: rgbd
+    enabled: true
+    priority: 10
+    optical_frame: d455_color_optical_frame
+    rgb_topic: /br/wrist/color/image_raw
+    camera_info_topic: /br/wrist/color/camera_info
+    aligned_depth_topic: /br/wrist/aligned_depth

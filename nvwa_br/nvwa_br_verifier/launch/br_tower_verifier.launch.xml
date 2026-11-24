@@ -1,0 +1,9 @@
+<launch>
+  <arg name="rules_yaml" default=""/>
+  <node pkg="nvwa_br_verifier" exec="br_tower_verifier" output="screen">
+    <param name="rules_yaml" value="$(var rules_yaml)"/>
+    <param name="min_evidence_confidence" value="0.80"/>
+    <param name="max_reprojection_rmse_px" value="4.0"/>
+    <param name="required_consistent_frames" value="3"/>
+  </node>
+</launch>

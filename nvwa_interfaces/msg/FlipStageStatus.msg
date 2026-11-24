@@ -1,0 +1,11 @@
+std_msgs/Header header
+uint64 mission_sequence
+uint64 reference_version
+int32 tower_id
+string operation_id
+string target_up_color
+uint32 stage_sequence
+string phase
+nvwa_interfaces/TopFlipCandidate candidate
+bool diagnostic_only
+string reason

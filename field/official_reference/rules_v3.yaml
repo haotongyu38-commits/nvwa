@@ -1,10 +1,10 @@
 # 本文件由 field/generators/gen_rules.py 自动生成，禁止手改。
-# 编译期来源：nvwa_common/nvwa_facts/{include/nvwa_facts/rules.hpp,src/rules.cpp}
+# 编译期来源：nvwa_facts/{include/nvwa_facts/rules.hpp,src/rules.cpp}
 # 校验：python3 field/generators/gen_rules.py --check
 meta:
   rulebook: V3
   revision_date: '2026-11-05'
-  source_of_truth: nvwa_common/nvwa_facts/include/nvwa_facts/rules.hpp
+  source_of_truth: nvwa_facts/include/nvwa_facts/rules.hpp
   generator: field/generators/gen_rules.py
   generated: true
   note: 自动生成的镜像，禁止手改；改规则请改 rules.hpp/rules.cpp 后重新 --emit。

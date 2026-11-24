@@ -1,0 +1,9 @@
+<launch>
+  <arg name="enable_repair_execution" default="false"/>
+  <node pkg="nvwa_br_repair_bt" exec="br_repair_bt" name="br_repair_bt" output="screen">
+    <param name="enable_repair_execution" value="$(var enable_repair_execution)"/>
+    <param name="controller_timeout_s" value="12.0"/>
+    <param name="vision_timeout_s" value="8.0"/>
+    <param name="required_visual_frames" value="3"/>
+  </node>
+</launch>

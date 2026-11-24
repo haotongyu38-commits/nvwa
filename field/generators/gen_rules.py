@@ -35,7 +35,7 @@ from typing import Any
 import yaml
 
 REPO = Path(__file__).resolve().parent.parent.parent
-PKG = REPO / "nvwa_common/nvwa_facts"
+PKG = REPO / "nvwa_facts"
 RULES_HPP = PKG / "include/nvwa_facts/rules.hpp"
 RULES_CPP = PKG / "src/rules.cpp"
 RULES_YAML = REPO / "field/official_reference/rules_v3.yaml"
@@ -257,7 +257,7 @@ def build_document() -> dict[str, Any]:
         "meta": {
             "rulebook": "V3",
             "revision_date": "2026-11-05",
-            "source_of_truth": "nvwa_common/nvwa_facts/include/nvwa_facts/rules.hpp",
+            "source_of_truth": "nvwa_facts/include/nvwa_facts/rules.hpp",
             "generator": "field/generators/gen_rules.py",
             "generated": True,
             "note": "自动生成的镜像，禁止手改；改规则请改 rules.hpp/rules.cpp 后重新 --emit。",
@@ -270,7 +270,7 @@ def build_document() -> dict[str, Any]:
 def render(document: dict[str, Any]) -> str:
     header = (
         "# 本文件由 field/generators/gen_rules.py 自动生成，禁止手改。\n"
-        "# 编译期来源：nvwa_common/nvwa_facts/{include/nvwa_facts/rules.hpp,src/rules.cpp}\n"
+        "# 编译期来源：nvwa_facts/{include/nvwa_facts/rules.hpp,src/rules.cpp}\n"
         "# 校验：python3 field/generators/gen_rules.py --check\n"
     )
     return header + yaml.safe_dump(document, allow_unicode=True, sort_keys=False, width=100)

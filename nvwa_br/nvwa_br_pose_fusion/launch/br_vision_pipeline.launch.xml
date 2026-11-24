@@ -1,0 +1,41 @@
+<launch>
+  <arg name="engine_path" default=""/>
+  <arg name="image_topic" default="/br/camera/color/image_raw"/>
+  <arg name="camera_info_topic" default="/br/camera/color/camera_info"/>
+  <arg name="aligned_depth_topic" default="/br/camera/aligned_depth"/>
+  <arg name="field_yaml" default=""/>
+  <arg name="enable_world" default="false"/>
+  <arg name="enable_evidence_gate" default="false"/>
+  <arg name="enable_verifier" default="false"/>
+  <arg name="rules_yaml" default=""/>
+  <arg name="enable_eight_tower_world" default="false"/>
+  <arg name="enable_top_face" default="true"/>
+  <include file="$(find-pkg-share nvwa_br_tensorrt)/launch/br_tensorrt_pose.launch.xml">
+    <arg name="engine_path" value="$(var engine_path)"/>
+    <arg name="image_topic" value="$(var image_topic)"/>
+  </include>
+  <node pkg="nvwa_br_pose_fusion" exec="br_pose_fusion" name="br_pose_fusion" output="screen">
+    <param name="keypoints_topic" value="/br/vision/cuboid_keypoints"/>
+    <param name="camera_info_topic" value="$(var camera_info_topic)"/>
+    <param name="aligned_depth_topic" value="$(var aligned_depth_topic)"/>
+    <param name="max_depth_age_s" value="0.055"/>
+    <param name="depth_scale_16uc1_m" value="0.001"/>
+    <param name="max_reprojection_rmse_px" value="6.0"/>
+  </node>
+  <node if="$(var enable_top_face)" pkg="nvwa_br_top_face"
+    exec="br_top_face" name="br_top_face" output="screen">
+    <param name="image_topic" value="$(var image_topic)"/>
+  </node>
+  <node if="$(var enable_world)" pkg="nvwa_br_world"
+    exec="br_tower_world" name="br_tower_world" output="screen">
+    <param name="field_yaml" value="$(var field_yaml)"/>
+  </node>
+  <include if="$(var enable_evidence_gate)"
+    file="$(find-pkg-share nvwa_br_evidence)/launch/br_evidence_gate.launch.xml"/>
+  <include if="$(var enable_verifier)"
+    file="$(find-pkg-share nvwa_br_verifier)/launch/br_tower_verifier.launch.xml">
+    <arg name="rules_yaml" value="$(var rules_yaml)"/>
+  </include>
+  <include if="$(var enable_eight_tower_world)"
+    file="$(find-pkg-share nvwa_br_world_state)/launch/br_world_state.launch.xml"/>
+</launch>

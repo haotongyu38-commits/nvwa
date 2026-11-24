@@ -1,9 +1,9 @@
 # Architecture V6 — NVWA
 ## Hardware
-TR: single computer, RC manual, optionally one USB/industrial RGB camera for MEIC LOGO PnP and rule-permitted hold-to-assist.
+TR: single computer, RC manual, optionally one USB/industrial RGB camera for independent driver assistance. The MEIC LOGO marker is mounted on TR but **pose estimation runs solely on BR**. No TR-side Logo PnP.
 BR: separate computer, Azure Kinect main RGB-D camera, RealSense D455 secondary RGB-D camera, Livox MID360. Optional second LiDAR only if needed. No TR↔BR data link.
 ## Perception
-YOLO11-Pose 3 classes red350/blue350/top200 and 8 ordered image corners -> candidate PnP -> depth ROI -> RANSAC planes -> pairwise intersections as real 3D edges -> edge/triple-plane corners -> associate YOLO corners to CAD model and observed geometry -> robust SE(3) optimization with uncertainty. Never invent occluded points as measurements. Ball: detect+known sphere radius/depth point fitting. MEIC LOGO: calibrated corners and pose, not image center alone.
+YOLO11-Pose 3 classes red350/blue350/top200 and 8 ordered image corners -> candidate PnP -> depth ROI -> RANSAC planes -> pairwise intersections as real 3D edges -> edge/triple-plane corners -> associate YOLO corners to CAD model and observed geometry -> robust SE(3) optimization with uncertainty. Never invent occluded points as measurements. Ball: detect+known sphere radius/depth point fitting. BR MEIC LOGO: calibrated corners and planar IPPE pose from BR camera observing TR marker, not image center alone.
 ## Tracking and tower state
 BoT-SORT/ByteTrack for short-lived tracks; 3D spatial association with eight fixed tower sites for persistent IDs. Parse bottom-up layers and tower top semantics using verified 34-type lookup; R8 taxonomy is currently 30 and must be reconciled. Completed tower reference in registry; site static frame plus live observed frame. Re-observe and compare structure/pose/top with hysteresis, provenance and uncertainty.
 ## Navigation

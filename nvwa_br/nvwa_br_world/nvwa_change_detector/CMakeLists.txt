@@ -10,14 +10,14 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# 观测/记录结构体来自 nvwa_tracking（三身份注册表），不重复定义一份。
-find_package(nvwa_tracking REQUIRED)
+# 观测/记录结构体来自 nvwa_common（三身份注册表），不重复定义一份。
+find_package(nvwa_common REQUIRED)
 
 add_library(${PROJECT_NAME} src/tower_change_detector.cpp)
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
-target_link_libraries(${PROJECT_NAME} PUBLIC nvwa::nvwa_tracking)
+target_link_libraries(${PROJECT_NAME} PUBLIC nvwa_common::nvwa_common_tracking)
 set_target_properties(${PROJECT_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 include(GNUInstallDirs)
@@ -31,7 +31,7 @@ install(EXPORT ${PROJECT_NAME}Targets
   NAMESPACE nvwa::
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME})
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
-  "include(\\"\\${CMAKE_CURRENT_LIST_DIR}/nvwa_trackingConfig.cmake\\")\n"
+
   "include(\\"\\${CMAKE_CURRENT_LIST_DIR}/${PROJECT_NAME}Targets.cmake\\")\n")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME})

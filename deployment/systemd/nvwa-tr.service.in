@@ -1,0 +1,14 @@
+[Unit]
+Description=NVWA TR Intel OpenVINO visual assistance (NO motor activation)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+WorkingDirectory=@NVWA_ROOT@
+ExecStart=/bin/bash @NVWA_ROOT@/scripts/run_tr.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=8
+KillMode=control-group
+[Install]
+WantedBy=default.target

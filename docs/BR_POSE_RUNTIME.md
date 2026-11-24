@@ -1,0 +1,8 @@
+# BR YOLO11 Pose → RGB-D 6DoF ROS2 interface
+Production package: nvwa_br/nvwa_br_pose_fusion (C++17 rclcpp).
+
+Consumes `/br/vision/cuboid_keypoints` (nvwa_interfaces/CuboidKeypoints with 3 class IDs / 8 labeled points), `/br/camera/color/camera_info`, and `/br/camera/aligned_depth` with 32FC1 meters or 16UC1 configurable metric scale. CameraInfo and optical frames must agree and RGB-aligned depth timestamps must be within 55 ms (configured).
+
+Calculates initial solvePnPRansac + solvePnPRefineLM with known 350mm or 200mm cube dimensions. Backprojects foreground ROI and tests whether 3 plane RANSAC/three-plane intersection yields a supported 3D corner. Uses semantic one-to-one corner matcher and robust 2D/3D SE(3) refinement. Publishes camera-optical-frame pose to `/br/vision/cuboid_pose` and a status string `/br/vision/cuboid_pose_quality`; otherwise `PNP_ONLY` fallback. Does not publish any hardware velocity.
+
+IMPORTANT limitations: Basic PnP initialization does not yet resolve all cube symmetry hypotheses; a pure color cube can have uncertain absolute yaw. RGB-D path assumes rectified pixels and therefore currently requires camera distortion coefficient array empty; otherwise it explicitly degrades to PnP. Its depth foreground selection can pick an occluder; don't treat single-corner refinement as validated geometry. Covariance is conservative nonstatistical placeholder, not true precision. The high-level tracker and world model must not interpret a single pose as a newly verified tower. Need actual D455/Azure camera adapters, data validation, multi-cuboid identities and real-world calibration before live use.

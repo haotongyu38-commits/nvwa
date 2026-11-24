@@ -1,0 +1,21 @@
+# Fill using actual measured BR parallel-jaw geometry and surveyed map coordinates.
+# This is a diagnostic static envelope, NOT an executable motion configuration.
+frame_id: map
+measured_config: false
+tool:
+  min_jaw_opening_m: null
+  max_jaw_opening_m: null
+  jaw_approach_margin_m: null
+  rotating_envelope_radius_m: null
+  clearance_m: null
+  max_lift_m: null
+# Add 8 distinct sites using this structure:
+# - id: 1
+#   support_z_m: <measured top of supporting layer>
+#   workspace:
+#     min_xyz_m: [x, y, z]
+#     max_xyz_m: [x, y, z]
+#   obstacles:
+#     - min_xyz_m: [x, y, z]
+#       max_xyz_m: [x, y, z]
+sites: []

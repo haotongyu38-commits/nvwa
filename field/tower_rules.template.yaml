@@ -1,0 +1,11 @@
+# ATTENTION: template only. NOT the contest's official 34 tower patterns.
+# Approved must remain false until every pattern is checked against the official
+# V3 task book, including red/blue top direction semantics and physical layer order.
+approved: false
+source_document: ""
+source_revision: ""
+rules: []
+# Example schema (not a real rule):
+# - id: T01
+#   layers_bottom_to_top: [block350_blue, block350_red, top200]
+#   allowed_top_directions: [RED_LEFT]

@@ -1,0 +1,6 @@
+<launch>
+<node pkg="nvwa_br_world_state" exec="br_world_state" name="br_world_state" output="screen">
+<param name="observation_ttl_s" value="1.5"/>
+<param name="publish_interval_ms" value="200"/>
+</node>
+</launch>

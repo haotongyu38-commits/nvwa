@@ -1,0 +1,8 @@
+<launch>
+  <arg name="enable_navigation" default="false"/>
+  <node pkg="nvwa_br_mission" exec="br_nav2_owner" name="br_nav2_owner" output="screen">
+    <param name="enable_navigation" value="$(var enable_navigation)"/>
+    <param name="nav2_action_name" value="navigate_to_pose"/>
+    <param name="cancel_timeout_s" value="4.0"/>
+  </node>
+</launch>

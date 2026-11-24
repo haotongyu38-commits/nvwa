@@ -5,11 +5,12 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <std_msgs/msg/string.hpp>
-#include <nvwa_geometry/geometry.hpp>
-#include <nvwa_inference/rgbd.hpp>
-#include <nvwa_geometry/plane_geometry.hpp>
-#include <nvwa_geometry/corner_matcher.hpp>
-#include <nvwa_geometry/pose_fusion.hpp>
+#include <nvwa_common/geometry.hpp>
+#include <nvwa_common/rgbd.hpp>
+#include <nvwa_common/depth_surface.hpp>
+#include <nvwa_common/plane_geometry.hpp>
+#include <nvwa_common/corner_matcher.hpp>
+#include <nvwa_common/pose_fusion.hpp>
 #include <opencv2/calib3d.hpp>
 #include <Eigen/Geometry>
 #include <algorithm>
@@ -34,7 +35,9 @@ class BRPoseFusion final : public rclcpp::Node {
       "aligned_depth_topic","/br/camera/aligned_depth");
     max_age_=declare_parameter<double>("max_depth_age_s",0.055);
     depth_scale_=declare_parameter<double>("depth_scale_16uc1_m",0.001);
-    max_reproj_=declare_parameter<double>("max_reprojection_rmse_px",3.0); // R8: >3px 必须降级
+    // R8：重投影 >3px 必须降级。上游默认 6px 比 R8 规则宽一倍，
+    // 会把"看着还行"的位姿当合格结果放给世界模型，所以这里收回 3.0。
+    max_reproj_=declare_parameter<double>("max_reprojection_rmse_px",3.0);
     symmetry_margin_px_=declare_parameter<double>("symmetry_margin_px",3.0);
     max_depth_residual_m_=declare_parameter<double>("max_depth_residual_m",0.05);
     rich_pub_=create_publisher<nvwa_interfaces::msg::CuboidPose>(
@@ -63,12 +66,13 @@ class BRPoseFusion final : public rclcpp::Node {
     if(c.distortion_model!="plumb_bob" && c.distortion_model!="rational_polynomial"){
       status("INVALID_CAMERA_MODEL");return;
     }
-    K_=nvwa::geometry::CameraIntrinsics{c.k[0],c.k[4],c.k[2],c.k[5]};
+    K_=nvwa::CameraIntrinsics{c.k[0],c.k[4],c.k[2],c.k[5]};
     frame_=c.header.frame_id;
+    calibrated_width_=c.width;calibrated_height_=c.height;
     intrinsics_cv_=(cv::Mat_<double>(3,3)<<c.k[0],0,c.k[2],0,c.k[4],c.k[5],0,0,1);
     distortion_=c.d.empty()?cv::Mat():cv::Mat(c.d).clone().reshape(1,1);
   }
-  std::optional<nvwa::inference::DepthFrame> decodeDepth(const Image& m) const {
+  std::optional<nvwa::DepthFrame> decodeDepth(const Image& m) const {
     if(m.width==0 || m.height==0 || m.is_bigendian)return std::nullopt;
     size_t bytes=0;
     if(m.encoding=="32FC1")bytes=4;
@@ -76,7 +80,7 @@ class BRPoseFusion final : public rclcpp::Node {
     else return std::nullopt;
     if(m.step<size_t(m.width)*bytes || m.data.size()<size_t(m.step)*m.height)
       return std::nullopt;
-    nvwa::inference::DepthFrame result;
+    nvwa::DepthFrame result;
     result.width=m.width;result.height=m.height;
     result.meters.resize(size_t(m.width)*m.height);
     for(size_t y=0;y<result.height;++y)
@@ -93,17 +97,17 @@ class BRPoseFusion final : public rclcpp::Node {
     if(!K_.valid()||m.header.frame_id!=frame_||m.class_id>2||
        m.confidence<0.5f){status("INVALID_KEYPOINT_INPUT");return;}
     const double edge=m.class_id==2?0.20:0.35;
-    const auto cad=nvwa::geometry::cuboidCorners(edge);
+    const auto cad=nvwa::cuboidCorners(edge);
     const bool rectified=(distortion_.empty() || cv::norm(distortion_,cv::NORM_INF)<1e-9);
     std::vector<cv::Point3d> model;
     std::vector<cv::Point2d> pixels;
     std::array<Eigen::Vector2d,8> uv;
     std::array<double,8> conf;
-    std::vector<nvwa::geometry::CornerMeasurement> evidence;
+    std::vector<nvwa::CornerMeasurement> evidence;
     for(size_t i=0;i<8;++i) {
       const auto& q=m.keypoints[i];
       uv[i]={q.x,q.y};conf[i]=m.keypoint_confidence[i];
-      nvwa::geometry::CornerMeasurement e;e.point_object=cad[i];
+      nvwa::CornerMeasurement e;e.point_object=cad[i];
       if(conf[i]>=0.3 && uv[i].allFinite()) {
         e.yolo_pixel=uv[i];e.weight_2d=conf[i];
         model.emplace_back(cad[i].x(),cad[i].y(),cad[i].z());
@@ -126,30 +130,30 @@ class BRPoseFusion final : public rclcpp::Node {
     }
     int accepted_depth_corners=0;
     // Depth is only accepted when from the SAME camera and within timestamp gate.
-    if(last_depth_ && last_depth_->header.frame_id==frame_ &&
+    if(last_depth_ && last_depth_->width==calibrated_width_ && last_depth_->height==calibrated_height_ && last_depth_->header.frame_id==frame_ &&
        std::abs(stamp(m.header.stamp)-stamp(last_depth_->header.stamp))<=max_age_ &&
        rectified) {
       // This prototype uses rectified image pixels for backprojection.
       auto depth=decodeDepth(*last_depth_);
       if(depth) {
-        nvwa::inference::PixelRoi roi{int(m.bbox.x_offset),int(m.bbox.y_offset),
+        nvwa::PixelRoi roi{int(m.bbox.x_offset),int(m.bbox.y_offset),
                            int(m.bbox.width),int(m.bbox.height)};
         try {
-          auto cloud=nvwa::inference::extractForegroundRoi(*depth,K_,roi,.1f,4.f,.25f,.08f,2);
+          auto cloud=nvwa::extractForegroundRoi(*depth,K_,roi,.1f,4.f,.25f,.08f,2);
           if(cloud.accepted>=180) {
-            auto planes=nvwa::geometry::extractPlanes(cloud.points_camera,3,.007,50);
+            auto planes=nvwa::extractPlanes(cloud.points_camera,3,.007,50);
             if(planes.size()==3){
-              std::array<nvwa::geometry::Plane,3> equations;
+              std::array<nvwa::Plane,3> equations;
               for(int i=0;i<3;++i)
                 equations[i]<<planes[i].normal,planes[i].offset;
-              auto corner=nvwa::geometry::intersectThreePlanes(equations);
+              auto corner=nvwa::intersectThreePlanes(equations);
               if(corner) {
                 // A plane intersection is not necessarily physically visible!
                 size_t support=0;
                 for(const auto& p:cloud.points_camera)
                   if((p-*corner).norm()<.035)++support;
                 if(support>=3) {
-                  auto matches=nvwa::geometry::associateCorners({*corner},cad,uv,conf,K_,initial,
+                  auto matches=nvwa::associateCorners({*corner},cad,uv,conf,K_,initial,
                                                         .085,40);
                   if(matches.valid){
                     const auto idx=matches.pairs.front().model_index;
@@ -168,8 +172,8 @@ class BRPoseFusion final : public rclcpp::Node {
     }
     // The current analytic refinement uses a pinhole projection model.
     // With nonzero lens distortion do NOT feed raw keypoints to that solver.
-    nvwa::geometry::PoseFusionResult refined;
-    if(rectified) refined=nvwa::geometry::refinePose(evidence,K_,initial);
+    nvwa::PoseFusionResult refined;
+    if(rectified) refined=nvwa::refinePose(evidence,K_,initial);
     const auto pose=refined.valid?refined.camera_object:initial;
     cv::Mat optimized_R(3,3,CV_64F);
     for(int i=0;i<3;++i)for(int j=0;j<3;++j)
@@ -191,7 +195,7 @@ class BRPoseFusion final : public rclcpp::Node {
     }
 
     // ---- R8：纯色方块绕竖直轴 90° 对称，yaw 只有模 90° 的意义 ----
-    // 单解求解器会任选一个代表元，两解重投影几乎一样；不显式检查就会把
+    // 单解求解器会任选一个代表元，两个解的重投影几乎一样；不显式检查就会把
     // "数学上任一解"当成"唯一解"发出去，位姿整体转 90° 也没人发现。
     {
       Eigen::Matrix3d Rz;
@@ -209,10 +213,10 @@ class BRPoseFusion final : public rclcpp::Node {
       const double alt_rmse=std::sqrt(alt_sq/double(model.size()));
       if(std::isfinite(alt_rmse)&&alt_rmse<=max_reproj_&&
          std::abs(alt_rmse-rmse)<symmetry_margin_px_) {
-        // 只有深度能消解：重投影对整体转 90° 不敏感。
+        // 只有深度能消解：重投影对整体转 90° 基本不敏感。
         bool depth_resolves=false;
         for(const auto& e:evidence) {
-          if(e.weight_3d<=0)continue;
+          if(!e.depth_corner_camera)continue;
           const Eigen::Vector3d predicted=alt_R*e.point_object+pose.translation();
           if((predicted-e.depth_corner_camera.value()).norm()>max_depth_residual_m_)
             depth_resolves=true;
@@ -221,10 +225,11 @@ class BRPoseFusion final : public rclcpp::Node {
       }
     }
 
-    // ---- 深度证伪：深度是"证伪器"不是第二个测量 ----
+    // ---- 深度证伪：深度是"证伪器"，不是"第二个测量" ----
+    // 只要有一个已测量的角点与位姿预测差超过 50mm，就不能说"几何融合"。
     bool depth_consistent=true;
     for(const auto& e:evidence) {
-      if(e.weight_3d<=0)continue;
+      if(!e.depth_corner_camera)continue;
       const Eigen::Vector3d predicted=pose.linear()*e.point_object+pose.translation();
       if((predicted-e.depth_corner_camera.value()).norm()>max_depth_residual_m_)
         depth_consistent=false;
@@ -239,12 +244,14 @@ class BRPoseFusion final : public rclcpp::Node {
     out.pose.pose.orientation.y=q.y();
     out.pose.pose.orientation.z=q.z();
     out.pose.pose.orientation.w=q.w();
-    // 未标定：填 NaN 表示未知。填 1.0 会被下游当成"1 m 标准差"这种具体精度。
+    // 未标定就不许编数字：填 NaN = UNKNOWN。
+    // 填 1.0 会被下游当成"标准差 1 m"这种具体精度，违反"不可观测即 UNKNOWN"。
     for(size_t i=0;i<36;++i)out.pose.covariance[i]=std::numeric_limits<double>::quiet_NaN();
     pose_pub_->publish(out); // old single-object compatibility topic
     nvwa_interfaces::msg::CuboidPose detail;
     detail.header=m.header;
     detail.detection_index=m.detection_index;
+    detail.frame_detection_count=m.frame_detection_count;
     detail.class_id=m.class_id;
     detail.detection_confidence=m.confidence;
     detail.bbox=m.bbox;
@@ -254,11 +261,33 @@ class BRPoseFusion final : public rclcpp::Node {
     detail.quality=!depth_consistent?"PNP_ONLY_DEPTH_REJECTED":
       (accepted_depth_corners>0 && refined.valid?"GEOMETRIC_FUSION":"PNP_ONLY");
     detail.pose_valid=true;
+    if(rectified && last_depth_ && last_depth_->header.frame_id==frame_ &&
+       last_depth_->width==calibrated_width_ && last_depth_->height==calibrated_height_ &&
+       std::abs(stamp(m.header.stamp)-stamp(last_depth_->header.stamp))<=max_age_){
+      const auto depth=decodeDepth(*last_depth_);
+      if(depth){
+        const auto surface=nvwa::checkDepthSurface(*depth,K_,pose,edge);
+        detail.depth_surface_evaluated=surface.evaluated;
+        detail.depth_surface_supported=surface.supported;
+        detail.depth_expected_samples=static_cast<uint32_t>(surface.expected);
+        detail.depth_surface_coverage=surface.coverage;
+        detail.depth_occlusion_ratio=surface.occlusion;
+        detail.depth_surface_rmse_m=surface.rmse_m;
+        for(int i=0;i<6;++i){
+          const auto& face=surface.faces[i];
+          if(face.supported)detail.depth_face_supported_mask|=uint8_t(1u<<i);
+          detail.depth_face_expected_samples[i]=face.expected;
+          detail.depth_face_coverage[i]=face.coverage;
+          detail.depth_face_occlusion_ratio[i]=face.occlusion;
+        }
+      }
+    }
     rich_pub_->publish(detail);
     status(detail.quality);
   }
-  nvwa::geometry::CameraIntrinsics K_;
+  nvwa::CameraIntrinsics K_;
   std::string frame_;
+  uint32_t calibrated_width_=0,calibrated_height_=0;
   cv::Mat intrinsics_cv_,distortion_;
   double max_age_=0.055,depth_scale_=0.001,max_reproj_=3.0;
   double symmetry_margin_px_=3.0,max_depth_residual_m_=0.05;

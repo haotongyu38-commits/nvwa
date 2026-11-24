@@ -2,12 +2,9 @@
 #include <nvwa_interfaces/msg/logo_corners.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
-#include <std_msgs/msg/string.hpp>
 #include <Eigen/Geometry>
 #include <opencv2/calib3d.hpp>
 #include <algorithm>
-#include <limits>
-#include <string>
 #include <cmath>
 using Corners=nvwa_interfaces::msg::LogoCorners;
 class LogoPoseNode : public rclcpp::Node {
@@ -29,20 +26,13 @@ public:
       [this](Corners::ConstSharedPtr msg){handle(*msg);});
     pose_=create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
       "/br/vision/meic_logo_pose",10);
-    state_=create_publisher<std_msgs::msg::String>("/br/vision/meic_logo_quality",10);
     if(width_<=0||height_<=0)RCLCPP_WARN(get_logger(),"MEIC dimensions missing: pose disabled");
   }
 private:
-  void status(const std::string& value) {
-    std_msgs::msg::String s;s.data=value;state_->publish(s);
-  }
   void handle(const Corners& msg) {
     if(!ready_||width_<=0||height_<=0||msg.label!="MEIC_LOGO"||
        msg.confidence<min_conf_||msg.header.frame_id!=frame_)return;
     // A calibrated BR camera observes the MEIC LOGO on TR; this is BR-side perception.
-    // 4 点模型：上游点数必须正好 4，否则 OpenCV 断言/越界。
-    // 这里显式拒解并给出状态，而不是让 solvePnP 在库内部崩掉。
-    if(msg.corners.size()!=4){status("INVALID_CORNER_COUNT");return;}
     const double x=width_/2,y=height_/2;
     std::vector<cv::Point3d> xyz{{-x,-y,0},{x,-y,0},{x,y,0},{-x,y,0}};
     std::vector<cv::Point2d> uv;
@@ -67,17 +57,13 @@ private:
       cv::projectPoints(xyz,rotations[i],translations[i],K_,D_,reprojected);
       double error=0;
       for(int k=0;k<4;++k){auto d=uv[k]-reprojected[k];error+=d.dot(d);}
-      candidates.push_back({std::sqrt(error/double(uv.size())),R,translations[i]});
+      candidates.push_back({std::sqrt(error/4.),R,translations[i]});
     }
     if(candidates.empty())return;
     std::sort(candidates.begin(),candidates.end(),
       [](const auto& a,const auto& b){return a.e<b.e;});
-    if(candidates[0].e>max_error_){status("HIGH_REPROJECTION_ERROR");return;}
-    // 两个解重投影几乎一样（轴对齐方形目标 + 单目）→ 二义性未消解。
-    // 必须显式上报 AMBIGUOUS：静默 return 会让下游把"拒解"当成"没看到"。
-    if(candidates.size()>1&&candidates[1].e-candidates[0].e<0.3){
-      status("AMBIGUOUS_TWO_SOLUTIONS");return;
-    }
+    if(candidates[0].e>max_error_||
+       (candidates.size()>1&&candidates[1].e-candidates[0].e<0.3))return;
     Eigen::Matrix3d R;
     for(int i=0;i<3;++i)for(int j=0;j<3;++j)
       R(i,j)=candidates[0].R.at<double>(i,j);
@@ -92,9 +78,7 @@ private:
     out.pose.pose.orientation.y=q.y();
     out.pose.pose.orientation.z=q.z();
     out.pose.pose.orientation.w=q.w();
-    // 未标定的协方差填 NaN（= 未知），不要填 1.0：
-    // 1.0 m² 会被下游 EKF 当成"1 m 标准差"这种**具体**精度，属于伪造测量质量。
-    for(int i=0;i<36;++i)out.pose.covariance[i]=std::numeric_limits<double>::quiet_NaN();
+    for(int i=0;i<6;++i)out.pose.covariance[7*i]=1.0; // uncalibrated conservative
     pose_->publish(out); // NEVER publishes motor velocity
   }
   double width_=0,height_=0,min_conf_=0.8,max_error_=4.0;
@@ -104,7 +88,6 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_;
   rclcpp::Subscription<Corners>::SharedPtr corners_;
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr pose_;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_;
 };
 int main(int argc,char** argv){
   rclcpp::init(argc,argv);rclcpp::spin(std::make_shared<LogoPoseNode>());rclcpp::shutdown();

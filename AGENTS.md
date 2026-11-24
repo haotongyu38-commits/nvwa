@@ -7,3 +7,7 @@
 - All data are stamped/frame tagged; unobservable or stale -> UNKNOWN.
 - Mission interruption requires asynchronous cancel acknowledgement and safe stop; only restore task checkpoint, never stale velocity/path.
 - Never claim hardware testing when only synthetic tests passed.
+
+- BR owns MEIC LOGO PnP. TR does not run MEIC LOGO positioning.
+- GPU infer: fail on unsupported TensorRT raw binding shapes/types; no silent reinterpretation.
+- Never call partially detected tower candidates 'verified'; opponent top-flip requires semantic color and physical validation.

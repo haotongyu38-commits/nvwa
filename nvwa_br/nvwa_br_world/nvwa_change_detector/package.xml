@@ -10,7 +10,7 @@
   <maintainer email="wojiaoyuhaotong@qq.com">yht</maintainer>
   <license>Apache-2.0</license>
 
-  <depend>nvwa_tracking</depend>
+  <depend>nvwa_common</depend>
   <test_depend>libgtest-dev</test_depend>
 
   <export>

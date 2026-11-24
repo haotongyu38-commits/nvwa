@@ -1,0 +1,6 @@
+<launch>
+  <arg name="cameras_yaml" default=""/>
+  <node pkg="nvwa_br_camera_flex" exec="br_flexible_camera_hub" name="br_flexible_camera_hub" output="screen">
+    <param name="cameras_yaml" value="$(var cameras_yaml)"/>
+  </node>
+</launch>

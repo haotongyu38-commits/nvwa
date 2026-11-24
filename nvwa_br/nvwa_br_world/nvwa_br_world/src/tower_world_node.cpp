@@ -6,8 +6,8 @@
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
-#include <nvwa_tracking/tower_tracks.hpp>
-#include <nvwa_tracking/top_consensus.hpp>
+#include <nvwa_common/tower_tracks.hpp>
+#include <nvwa_common/top_consensus.hpp>
 #include <yaml-cpp/yaml.h>
 #include <Eigen/Dense>
 #include <algorithm>
@@ -18,18 +18,18 @@
 #include <string>
 #include <vector>
 namespace {
-std::vector<nvwa::tracking::TowerSite> readSites(const std::string& path) {
+std::vector<nvwa::TowerSite> readSites(const std::string& path) {
   if(path.empty()) throw std::invalid_argument("Provide measured official field_yaml");
   const auto root=YAML::LoadFile(path);
   const auto entries=root["tower_sites"];
   if(!entries || !entries.IsSequence() || entries.size()!=8)
     throw std::invalid_argument("Require exactly eight verified tower site locations");
-  std::vector<nvwa::tracking::TowerSite> sites;
+  std::vector<nvwa::TowerSite> sites;
   for(const auto& s:entries) {
     const auto xyz=s["xyz_m"];
     if(!xyz || !xyz.IsSequence()||xyz.size()!=3)
       throw std::invalid_argument("Each tower requires xyz_m 3-vector");
-    nvwa::tracking::TowerSite site;
+    nvwa::TowerSite site;
     site.id=s["id"].as<int>();
     site.xyz=Eigen::Vector3d(xyz[0].as<double>(),xyz[1].as<double>(),xyz[2].as<double>());
     site.association_radius_m=s["association_radius_m"]?
@@ -58,11 +58,11 @@ public:
     const auto maxDist=declare_parameter<double>("max_block_distance_m",.18);
     const auto ttl=declare_parameter<double>("block_ttl_s",2.0);
     const auto hits=declare_parameter<int>("min_hits",3);
-    top_consensus_=std::make_unique<nvwa::tracking::TopOrientationConsensus>(
+    top_consensus_=std::make_unique<nvwa::TopOrientationConsensus>(
       declare_parameter<int>("top_confirmation_frames",3),
       declare_parameter<double>("top_ttl_s",1.0),
       declare_parameter<double>("top_min_confidence",0.7));
-    tracker_=std::make_unique<nvwa::tracking::SiteTowerTracker>(std::move(sites),maxDist,ttl,hits);
+    tracker_=std::make_unique<nvwa::SiteTowerTracker>(std::move(sites),maxDist,ttl,hits);
     buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
     listener_=std::make_shared<tf2_ros::TransformListener>(*buffer_);
     pub_=create_publisher<nvwa_interfaces::msg::TowerState>("/br/world/tower_candidates",10);
@@ -105,7 +105,7 @@ private:
       return;
     }
     const auto& p=transformed.pose.position;
-    nvwa::tracking::BlockDetection detection;
+    nvwa::BlockDetection detection;
     detection.map_xyz=Eigen::Vector3d(p.x,p.y,p.z);
     detection.class_id=int(m.class_id);
     detection.score=m.detection_confidence;
@@ -135,8 +135,8 @@ private:
     for(int i=0;i<6;++i)out.observed_pose.covariance[7*i]=1.0;
     pub_->publish(out);
   }
-  std::unique_ptr<nvwa::tracking::SiteTowerTracker> tracker_;
-  std::unique_ptr<nvwa::tracking::TopOrientationConsensus> top_consensus_;
+  std::unique_ptr<nvwa::SiteTowerTracker> tracker_;
+  std::unique_ptr<nvwa::TopOrientationConsensus> top_consensus_;
   std::shared_ptr<tf2_ros::Buffer> buffer_;
   std::shared_ptr<tf2_ros::TransformListener> listener_;
   rclcpp::Subscription<nvwa_interfaces::msg::CuboidPose>::SharedPtr sub_;

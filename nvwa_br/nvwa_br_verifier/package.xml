@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<package format="3">
+<name>nvwa_br_verifier</name><version>0.1.0</version>
+<description>Fail-closed official tower rule and complete observation verifier</description>
+<maintainer email="nvwa@example.invalid">MEIC</maintainer><license>Apache-2.0</license>
+<buildtool_depend>ament_cmake</buildtool_depend>
+<depend>rclcpp</depend><depend>nvwa_interfaces</depend><depend>nvwa_common</depend>
+<depend>yaml-cpp</depend>
+<export><build_type>ament_cmake</build_type></export>
+</package>

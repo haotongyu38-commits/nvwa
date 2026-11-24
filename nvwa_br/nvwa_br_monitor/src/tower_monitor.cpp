@@ -1,7 +1,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nvwa_interfaces/msg/tower_state.hpp>
 #include <nvwa_interfaces/msg/tower_event.hpp>
-#include <nvwa_tracking/tower_events.hpp>
+#include <nvwa_common/tower.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
@@ -22,7 +22,7 @@ bool validPose(const TowerState& state) {
   return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z)&&
     std::isfinite(sum)&&std::abs(sum-1.0)<0.1;
 }
-nvwa::tracking::TowerEventObservation asObservation(const TowerState& state) {
+nvwa::TowerObservation asObservation(const TowerState& state) {
   const auto& p=state.observed_pose.pose.position;
   return {state.tower_id,stampSeconds(state.header.stamp),
           state.layers_bottom_to_top,state.top_orientation,state.confidence,
@@ -98,7 +98,7 @@ private:
     RCLCPP_WARN(get_logger(),"Confirmed tower event %s",event.event_id.c_str());
   }
   double min_confidence() const {return get_parameter("min_confidence").as_double();}
-  nvwa::tracking::TowerEventRegistry registry_;
+  nvwa::TowerRegistry registry_;
   std::unordered_map<int,uint64_t> completed_versions_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> dynamic_tf_;
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_;

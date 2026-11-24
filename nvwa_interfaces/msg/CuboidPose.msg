@@ -8,3 +8,21 @@ string quality
 float32 reprojection_rmse_px
 uint8 measured_3d_corner_count
 bool pose_valid
+
+# Number of detections in this acquisition after NMS; zero means unknown legacy source.
+uint32 frame_detection_count
+
+# Actual aligned depth compared to the predicted visible CAD silhouette.
+bool depth_surface_evaluated
+bool depth_surface_supported
+uint32 depth_expected_samples
+float32 depth_surface_coverage
+float32 depth_occlusion_ratio
+float32 depth_surface_rmse_m
+
+# Face order: +X,-X,+Y,-Y,+Z,-Z in the detection CAD frame.
+# Supported bit i requires independently matching visible depth samples on face i.
+uint8 depth_face_supported_mask
+uint32[6] depth_face_expected_samples
+float32[6] depth_face_coverage
+float32[6] depth_face_occlusion_ratio

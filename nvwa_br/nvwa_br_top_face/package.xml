@@ -5,6 +5,9 @@
 <maintainer email="nvwa@example.invalid">MEIC</maintainer><license>Apache-2.0</license>
 <buildtool_depend>ament_cmake</buildtool_depend>
 <depend>rclcpp</depend><depend>sensor_msgs</depend><depend>geometry_msgs</depend>
-<depend>nvwa_interfaces</depend><depend>nvwa_inference</depend><depend>opencv</depend>
+<depend>nvwa_interfaces</depend><depend>nvwa_common</depend><depend>opencv</depend>
+<depend>tf2_ros</depend><depend>tf2_geometry_msgs</depend>
+<depend>yaml-cpp</depend>
+<depend>std_msgs</depend>
 <export><build_type>ament_cmake</build_type></export>
 </package>

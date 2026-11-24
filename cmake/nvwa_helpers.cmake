@@ -3,7 +3,7 @@
 # 用 include(nvwa_helpers) 引入；调用方需先把本仓库的 cmake/ 目录加进 CMAKE_MODULE_PATH。
 #
 # 设计约束（见 AGENTS.md 第 2 节）：
-#   * 纯算法库（nvwa_facts / nvwa_geometry / nvwa_tracking / nvwa_inference）
+#   * 纯算法库（nvwa_facts / nvwa_common / nvwa_common / nvwa_common）
 #     只用这个文件里的 nvwa_add_library + nvwa_add_gtest，**不引入任何 ROS 依赖**；
 #   * 因此它们既能被 colcon 递归发现（package.xml 里 build_type=cmake），
 #     也能在没有 ROS 的机器上用 `cmake -S <pkg> -B build && ctest` 独立构建。

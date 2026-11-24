@@ -56,11 +56,22 @@ colcon test-result --test-result-base "$BUILD_BASE" --all 2>&1 | tail -2
 echo
 echo "== 2/3 纯 CMake 包 ctest =="
 fail=0
-for p in nvwa_tracking nvwa_event_manager nvwa_change_detector nvwa_route_planner \
-         nvwa_geometry nvwa_inference nvwa_field_localization; do
-  out=$(ctest --test-dir "$BUILD_BASE/$p" 2>/dev/null | grep -o "tests passed.*")
-  if [[ -z "$out" ]]; then echo "  $p: 缺失或失败"; fail=1; else echo "  $p: $out"; fi
+# 不再写死包名：谁在 build 目录里生成了 CTestTestfile 就测谁，
+# 但跳过原样复用的第三方包（它们的用例不属于本项目的质量门）。
+tested=0
+for d in "$BUILD_BASE"/*/; do
+  p="$(basename "$d")"
+  [[ -f "$d/CTestTestfile.cmake" ]] || continue
+  skip=0
+  for v in "${VENDORED[@]}"; do [[ "$p" == "$v" ]] && skip=1 && break; done
+  (( skip )) && continue
+  raw=$(ctest --test-dir "$d" 2>&1)
+  # 有 CTestTestfile 但没有注册用例的包（只装了 launch/头文件）不算失败
+  if grep -q "No tests were found" <<<"$raw"; then continue; fi
+  out=$(grep -o "tests passed.*" <<<"$raw")
+  if [[ -z "$out" ]]; then echo "  $p: 失败"; fail=1; else echo "  $p: $out"; tested=$((tested+1)); fi
 done
+echo "  （共 $tested 个 CMake 包）"
 
 echo
 echo "== 3/3 pytest =="
