@@ -44,18 +44,40 @@ inline std::optional<int> upwardFace(const Eigen::Matrix3d& R,double min_cos=.99
   return std::nullopt;
 }
 enum class FaceColor {Unknown,Red,Blue,Mixed};
-struct FaceColorObservation {int face=-1;FaceColor color=FaceColor::Unknown;};
+struct FaceColorObservation {
+  int face=-1;
+  FaceColor color=FaceColor::Unknown;
+  int red_direction_face=-1; // optional physical red axis from the mixed face
+};
+// Perspective warp corners map to (0,0),(1,0),(1,1),(0,1).
+inline std::optional<int> mixedRedDirection(int face,const std::string& orientation){
+  if(face<0||face>=6)return std::nullopt;
+  const auto faces=cuboidFaces();
+  const auto corners=cuboidCorners(1);
+  const auto& c=faces[face].corners;
+  Eigen::Vector3d direction;
+  if(orientation=="RED_RIGHT")direction=corners[c[1]]-corners[c[0]];
+  else if(orientation=="RED_LEFT")direction=corners[c[0]]-corners[c[1]];
+  else if(orientation=="RED_BOTTOM")direction=corners[c[3]]-corners[c[0]];
+  else if(orientation=="RED_TOP")direction=corners[c[0]]-corners[c[3]];
+  else return std::nullopt;
+  for(int i=0;i<6;++i)if(direction.dot(faces[i].normal)>.99)return i;
+  return std::nullopt;
+}
 // Enumerate physical red-face possibilities for a verified opposite-red/blue
 // model with four mixed sides. Never assume the detector corner labels encode color.
 inline std::vector<int> redFaceHypotheses(const std::vector<FaceColorObservation>& observed){
   std::vector<int> candidates;
-  for(const auto& o:observed)if(o.face<0||o.face>=6)return {};
+  for(const auto& o:observed)if(o.face<0||o.face>=6||o.red_direction_face< -1||
+     o.red_direction_face>=6||(o.red_direction_face>=0&&
+     (o.color!=FaceColor::Mixed||o.red_direction_face==o.face||o.red_direction_face==(o.face^1))))return {};
   for(int red=0;red<6;++red){
     bool consistent=true;
     for(const auto& o:observed){
       const auto expected=o.face==red?FaceColor::Red:
         o.face==(red^1)?FaceColor::Blue:FaceColor::Mixed;
-      if(o.color!=FaceColor::Unknown&&o.color!=expected){consistent=false;break;}
+      if((o.color!=FaceColor::Unknown&&o.color!=expected)||
+         (o.red_direction_face>=0&&o.red_direction_face!=red)){consistent=false;break;}
     }
     if(consistent)candidates.push_back(red);
   }

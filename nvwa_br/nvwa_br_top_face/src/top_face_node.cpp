@@ -59,6 +59,7 @@ public:
     auto topic=declare_parameter<std::string>("image_topic","/br/camera/color/image_raw");
     // Color must come from the exact acquisition, not a nearby RGB frame.
     visibility_=declare_parameter<double>("min_top_visibility_cos",0.18);
+    split_model_verified_=declare_parameter<bool>("opposite_red_blue_split_model_verified",false);
     min_conf_=declare_parameter<double>("min_semantic_confidence",0.45);
     output_=create_publisher<Face>("/br/vision/top_face_observations",10);
     images_=create_subscription<Image>(topic,rclcpp::SensorDataQoS(),
@@ -108,6 +109,7 @@ private:
       result.header=p->header;result.detection_index=p->detection_index;
       result.class_id=2;result.camera_pose=p->pose;
       result.orientation="UNKNOWN";
+      result.mixed_red_direction_faces.fill(-1);
       const auto faces=nvwa::cuboidFaces();
       std::vector<nvwa::FaceColorObservation> observations;
       for(int face=0;face<6;++face){
@@ -132,7 +134,15 @@ private:
         result.face_colors[face]=color==nvwa::FaceColor::Red?"RED":
           color==nvwa::FaceColor::Blue?"BLUE":"MIXED";
         result.face_confidences[face]=state.confidence;
-        observations.push_back({face,color});
+        int direction=-1;
+        // Only use directional inference when the actual physical color model is approved.
+        if(split_model_verified_&&color==nvwa::FaceColor::Mixed&&p->depth_surface_supported&&
+           state.confidence>=.85&&state.red_fraction>=.35&&state.blue_fraction>=.35){
+          const auto d=nvwa::mixedRedDirection(face,state.orientation);
+          if(d)direction=*d;
+        }
+        result.mixed_red_direction_faces[face]=direction;
+        observations.push_back({face,color,direction});
         if(face==4){
           result.orientation=state.orientation;result.confidence=state.confidence;
           result.red_fraction=state.red_fraction;result.blue_fraction=state.blue_fraction;
@@ -140,14 +150,15 @@ private:
         }
       }
       if(observations.empty())continue;
-      const auto hypotheses=nvwa::redFaceHypotheses(observations);
-      if(hypotheses.empty())continue;
+      const auto hypotheses=split_model_verified_?nvwa::redFaceHypotheses(observations):std::vector<int>{};
+      if(split_model_verified_&&hypotheses.empty())continue;
       result.red_face_hypotheses.assign(hypotheses.begin(),hypotheses.end());
       // Legacy valid means a directly observed CAD +Z face only.
       result.valid=result.orientation!="UNKNOWN";
       output_->publish(result);
     }
   }
+  bool split_model_verified_=false;
   double visibility_=0.18,min_conf_=0.45;
   std::deque<Image::ConstSharedPtr> images_cache_;
   std::deque<Keypoints::ConstSharedPtr> keypoints_cache_;
