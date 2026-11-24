@@ -12,6 +12,7 @@ struct MainTaskFeedback {
   double stamp=0,first_evidence_stamp=0;
   bool healthy=false,completed=false,hardware_confirmed=false,vision_confirmed=false;
   bool stopped=false,empty_tool_confirmed=false;
+  double action_completion_stamp=0;
 };
 inline bool supportedMissionTask(const std::string& task){
   return task=="BUILD_TOWER"||task=="REPAIR_TOWER"||task=="TRANSFER"||task=="COLLECT_MUSTIKA";
@@ -55,10 +56,10 @@ public:
     last_feedback_=f.stamp;
     if(!f.healthy){fail("TASK_ADAPTER_FAULT");return false;}
     if(!f.completed)return false;
-    // Task adapters must have already checked post-operation vision. The
-    // main window verifies provenance begins after task start, not completion.
+    // Terminal evidence must be entirely after physical completion.
     if(!f.hardware_confirmed||!f.vision_confirmed||!f.stopped||!f.empty_tool_confirmed||
-       !std::isfinite(f.first_evidence_stamp)||f.first_evidence_stamp<=started_||
+       !std::isfinite(f.action_completion_stamp)||f.action_completion_stamp<=started_||
+       !std::isfinite(f.first_evidence_stamp)||f.first_evidence_stamp<=f.action_completion_stamp||
        f.first_evidence_stamp>f.stamp){fail("INCOMPLETE_TERMINAL_EVIDENCE");return false;}
     completed_.insert(active_->candidate.identity);phase_=MainTaskPhase::Done;
     reason_="TASK_TERMINAL_EVIDENCE_CONFIRMED";return true;

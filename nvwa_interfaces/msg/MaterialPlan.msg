@@ -1,0 +1,11 @@
+std_msgs/Header header
+uint64 mission_sequence
+uint64 world_revision
+string identity
+string task
+string operation_id
+string rule_id
+string target_up_color
+int32 target_id
+string[] objects
+bool approved_plan

@@ -11,3 +11,6 @@ bool hardware_confirmed
 bool vision_confirmed
 bool actuator_stopped
 bool empty_tool_confirmed
+
+# Actual physical action completion, before the first independent visual evidence.
+std_msgs/Header action_completion_header

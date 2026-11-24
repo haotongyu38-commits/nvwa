@@ -1,4 +1,8 @@
 <launch>
+  <arg name="start_material_shadow" default="false"/>
+  <node if="$(var start_material_shadow)" pkg="nvwa_br_mission" exec="br_material_task_adapter" output="screen">
+    <param name="enable_shadow" value="true"/>
+  </node>
   <arg name="start_mustika_shadow" default="false"/>
   <node if="$(var start_mustika_shadow)" pkg="nvwa_br_mission" exec="br_mustika_shadow" output="screen">
     <param name="enable_shadow" value="true"/>

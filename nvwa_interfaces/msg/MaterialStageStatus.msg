@@ -1,0 +1,11 @@
+std_msgs/Header header
+uint64 mission_sequence
+string operation_id
+int32 target_id
+uint32 stage_sequence
+uint32 object_index
+string object
+string stage
+bool diagnostic_only
+bool execution_authorized
+string reason

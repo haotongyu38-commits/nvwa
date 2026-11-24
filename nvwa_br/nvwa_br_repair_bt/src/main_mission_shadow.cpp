@@ -92,7 +92,8 @@ public:
          m->first_evidence_header.stamp.sec<0||m->first_evidence_header.stamp.nanosec>=1000000000u)return;
       s_->window.feedback({m->sequence,m->world_revision,m->identity,m->task,m->target_id,stamp(m->header),
         stamp(m->first_evidence_header),m->healthy,m->completed,m->hardware_confirmed,m->vision_confirmed,
-        m->actuator_stopped,m->empty_tool_confirmed},now().seconds(),steady());
+        m->actuator_stopped,m->empty_tool_confirmed,
+        m->action_completion_header.frame_id=="map"&&m->action_completion_header.stamp.sec>=0&&m->action_completion_header.stamp.nanosec<1000000000u?stamp(m->action_completion_header):0.},now().seconds(),steady());
     });
     interrupt_=create_subscription<nvwa_interfaces::msg::MissionDirective>("/br/mission/directives",10,
       [this](nvwa_interfaces::msg::MissionDirective::ConstSharedPtr m){
