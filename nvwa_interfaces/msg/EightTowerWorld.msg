@@ -8,3 +8,6 @@ uint64 world_revision
 
 # Advisory only; requires current task/geometry/MCU authorization separately.
 string[8] repair_suggestion
+
+# Confirmed event revision bound to the current finished reference.
+uint64[8] change_event_version

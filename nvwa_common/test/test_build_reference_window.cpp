@@ -15,7 +15,7 @@ int main(){
   assert(!w.completion(f,10.3,100.3));
   f.stopped=true;f.stamp=10.3;assert(w.completion(f,10.3,100.3));
   o.stamp=10.2;assert(!w.observe(o,10.4,100.4));
-  o.stamp=10.35;assert(!w.observe(o,10.35,100.35)); // accumulated evidence predates completion
+  o.stamp=10.35;assert(!w.observe(o,10.4,100.4)); // accumulated evidence predates completion
   o.first_evidence_stamp=10.34;
   o.stamp=10.4;assert(!w.observe(o,10.4,100.4));
   assert(!w.observe(o,10.41,100.41));

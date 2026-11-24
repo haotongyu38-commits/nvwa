@@ -36,10 +36,9 @@ public:
     auto& r=records_[obs.id];
     r.reference=obs;
     r.confirmed=obs;
-    if(obs.stamp-r.last.stamp>max_gap_s_){r.pending.clear();r.pending_observation.reset();r.count=0;}
     r.last=obs;
     ++r.version;
-    r.pending.clear();
+    r.pending.clear();r.pending_observation.reset();
     r.count=0;
   }
   std::optional<TowerChange> observe(const TowerObservation& obs) {
@@ -49,6 +48,7 @@ public:
        obs.confidence>1.0)return std::nullopt;
     auto& r=it->second;
     if(obs.stamp<=r.last.stamp)return std::nullopt;
+    if(obs.stamp-r.last.stamp>max_gap_s_){r.pending.clear();r.pending_observation.reset();r.count=0;}
     r.last=obs;
     std::string change=difference(r.confirmed,obs);
     if(change.empty()) {

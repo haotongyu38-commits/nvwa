@@ -63,6 +63,7 @@ private:
       out.observed_fresh[i]=history_.observedFresh(id,secs(out.header.stamp),ttl_);
       out.reference_exists[i]=history_.referenceExists(id);
       out.unresolved_change[i]=history_.unresolved(id);
+      out.change_event_version[i]=history_.changeEventVersion(id);
       out.repair_suggestion[i]=nvwa::repairSuggestion(fact(reference_[i]),fact(current_[i]),out.observed_fresh[i],out.unresolved_change[i]);
       if(!out.observed_fresh[i])out.observed[i].verified=false;
       if(!out.reference_exists[i])out.finished_reference[i].verified=false;

@@ -52,6 +52,9 @@ public:
   bool unresolved(int tower_id) const {
     return goodId(tower_id)&&slots_[size_t(tower_id-1)].unresolved;
   }
+  uint64_t changeEventVersion(int tower_id)const {
+    return goodId(tower_id)?slots_[size_t(tower_id-1)].last_change_version:0;
+  }
   uint64_t revision()const {return revision_;}
 private:
   struct Slot {std::optional<TowerFact> reference,observed;bool unresolved=false;uint64_t last_change_version=0;};
