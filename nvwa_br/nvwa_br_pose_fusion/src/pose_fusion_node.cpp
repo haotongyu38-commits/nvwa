@@ -7,6 +7,7 @@
 #include <std_msgs/msg/string.hpp>
 #include <nvwa_common/geometry.hpp>
 #include <nvwa_common/rgbd.hpp>
+#include <nvwa_common/depth_surface.hpp>
 #include <nvwa_common/plane_geometry.hpp>
 #include <nvwa_common/corner_matcher.hpp>
 #include <nvwa_common/pose_fusion.hpp>
@@ -62,6 +63,7 @@ class BRPoseFusion final : public rclcpp::Node {
     }
     K_=nvwa::CameraIntrinsics{c.k[0],c.k[4],c.k[2],c.k[5]};
     frame_=c.header.frame_id;
+    calibrated_width_=c.width;calibrated_height_=c.height;
     intrinsics_cv_=(cv::Mat_<double>(3,3)<<c.k[0],0,c.k[2],0,c.k[4],c.k[5],0,0,1);
     distortion_=c.d.empty()?cv::Mat():cv::Mat(c.d).clone().reshape(1,1);
   }
@@ -123,7 +125,7 @@ class BRPoseFusion final : public rclcpp::Node {
     }
     int accepted_depth_corners=0;
     // Depth is only accepted when from the SAME camera and within timestamp gate.
-    if(last_depth_ && last_depth_->header.frame_id==frame_ &&
+    if(last_depth_ && last_depth_->width==calibrated_width_ && last_depth_->height==calibrated_height_ && last_depth_->header.frame_id==frame_ &&
        std::abs(stamp(m.header.stamp)-stamp(last_depth_->header.stamp))<=max_age_ &&
        rectified) {
       // This prototype uses rectified image pixels for backprojection.
@@ -211,11 +213,26 @@ class BRPoseFusion final : public rclcpp::Node {
     detail.measured_3d_corner_count=static_cast<uint8_t>(accepted_depth_corners);
     detail.quality=accepted_depth_corners>0 && refined.valid?"GEOMETRIC_FUSION":"PNP_ONLY";
     detail.pose_valid=true;
+    if(rectified && last_depth_ && last_depth_->header.frame_id==frame_ &&
+       last_depth_->width==calibrated_width_ && last_depth_->height==calibrated_height_ &&
+       std::abs(stamp(m.header.stamp)-stamp(last_depth_->header.stamp))<=max_age_){
+      const auto depth=decodeDepth(*last_depth_);
+      if(depth){
+        const auto surface=nvwa::checkDepthSurface(*depth,K_,pose,edge);
+        detail.depth_surface_evaluated=surface.evaluated;
+        detail.depth_surface_supported=surface.supported;
+        detail.depth_expected_samples=static_cast<uint32_t>(surface.expected);
+        detail.depth_surface_coverage=surface.coverage;
+        detail.depth_occlusion_ratio=surface.occlusion;
+        detail.depth_surface_rmse_m=surface.rmse_m;
+      }
+    }
     rich_pub_->publish(detail);
     status(detail.quality);
   }
   nvwa::CameraIntrinsics K_;
   std::string frame_;
+  uint32_t calibrated_width_=0,calibrated_height_=0;
   cv::Mat intrinsics_cv_,distortion_;
   double max_age_=0.055,depth_scale_=0.001,max_reproj_=6.0;
   Image::ConstSharedPtr last_depth_;
