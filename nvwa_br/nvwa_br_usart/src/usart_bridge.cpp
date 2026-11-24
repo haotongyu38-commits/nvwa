@@ -310,8 +310,11 @@ private:
       msg.physical_result_verified=f.physical_result_verified!=0;
       if(f.fault_code!=0)msg.fault="STM32_FAULT_"+std::to_string(f.fault_code);
       feedback_pub_->publish(msg);
-      if(msg.command_received && ((msg.operation=="STOP_HOLD" && msg.actuator_stopped) || msg.operation_completed ||
-          !msg.controller_healthy || !msg.fault.empty())){
+      if((!msg.controller_healthy || !msg.fault.empty()) ||
+          (msg.command_received &&
+           ((msg.operation=="STOP_HOLD" && msg.actuator_stopped) ||
+            (msg.operation=="REPAIR_TOWER" && msg.operation_completed &&
+             msg.physical_result_verified)))){
         telemetry_.valid&=~uint32_t(nvwa::serial::CONTROLLER_COMMAND);
         telemetry_.controller_operation=0;
         pending_command_.reset();
