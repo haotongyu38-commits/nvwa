@@ -24,3 +24,6 @@ bool task_exterior_verified
 bool task_clearance_verified
 geometry_msgs/Point verified_site_origin_map
 float32 verified_site_radius_m
+
+# Optical frame of the acquisition before transforming the tower to map.
+string source_camera_frame

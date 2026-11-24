@@ -1,0 +1,6 @@
+# Measured bounded task regions only; never invent dimensions.
+# Region choice must cover the task-relevant possible additional material.
+frame_id: map
+measured_config: false
+# Eight entries: id, min_xyz_m, max_xyz_m.
+sites: []

@@ -161,6 +161,7 @@ private:
         auto result=nvwa::assembleTowerFrame(site,group->second);
         if(!result.geometry_consistent)continue;
         Output out;out.header=f.header;out.header.frame_id="map";
+        out.source_camera_frame=f.header.frame_id;
         out.tower_id=site.id;out.site_id=site.id;out.known_site=true;
         out.camera_to_map_tf_verified=true;
         out.evidence_origin="pose_assembly_candidate";

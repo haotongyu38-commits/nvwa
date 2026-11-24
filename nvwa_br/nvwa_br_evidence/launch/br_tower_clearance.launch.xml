@@ -1,0 +1,6 @@
+<launch>
+  <arg name="regions_yaml"/>
+  <node pkg="nvwa_br_evidence" exec="br_tower_clearance" output="screen">
+    <param name="regions_yaml" value="$(var regions_yaml)"/>
+  </node>
+</launch>

@@ -11,6 +11,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/TowerLayerMeasurement.msg"
  "msg/TowerViewCoverage.msg"
  "msg/TowerLayerEvidenceArray.msg"
+ "msg/TowerClearanceEvidence.msg"
  "msg/EightTowerWorld.msg"
  "msg/TowerEvent.msg"
  "msg/TowerState.msg"
