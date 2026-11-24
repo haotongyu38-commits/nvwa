@@ -104,17 +104,22 @@ private:
     }
     if(v.directly_measured_up!="UNKNOWN"&&!(v.layers.back().mask&(1u<<4)))return false;
     if(v.red_axis_map){
-      if(!v.red_axis_map->allFinite()||std::abs(v.red_axis_map->norm()-1)>1e-6||
+      if((v.semantic_source!="DIRECT_TOP_FACE"&&v.semantic_source!="INFERRED_FROM_VISIBLE_FACE")||
+         (v.semantic_source=="DIRECT_TOP_FACE"&&!(v.layers.back().mask&(1u<<4)))||
+         !v.red_axis_map->allFinite()||std::abs(v.red_axis_map->norm()-1)>1e-6||
          (v.semantic_up!="RED_UP"&&v.semantic_up!="BLUE_UP"&&v.semantic_up!="MIXED")||!v.layers.back().mask)return false;
       const double z=v.red_axis_map->z();
       if((v.semantic_up=="RED_UP"&&z<.996194698)||(v.semantic_up=="BLUE_UP"&&z>-.996194698)||
          (v.semantic_up=="MIXED"&&std::abs(z)>.087155743))return false;
       if(v.directly_measured_up!="UNKNOWN"&&v.directly_measured_up!=v.semantic_up)return false;
-    }else if(v.semantic_up!="UNKNOWN")return false;
+    }else if(v.semantic_up!="UNKNOWN"||v.semantic_source!="UNKNOWN")return false;
     return true;
   }
   bool compatible(const TowerView& v)const{
     if(v.layers.size()!=anchor_->layers.size())return false;
+    // Without current color evidence, a symmetric cube could have been rotated
+    // invisibly. Do not extend a previously known semantic window.
+    if(result_.red_axis_map&&!v.red_axis_map)return false;
     if(result_.red_axis_map&&v.red_axis_map&&(result_.semantic_up!=v.semantic_up||
        result_.red_axis_map->dot(*v.red_axis_map)<.996194698))return false;
     if(result_.semantic_up!="UNKNOWN"&&v.directly_measured_up!="UNKNOWN"&&result_.semantic_up!=v.directly_measured_up)return false;

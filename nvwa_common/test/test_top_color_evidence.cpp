@@ -21,10 +21,14 @@ int main(){
   assert(a.valid&&a.source=="DIRECT_TOP_FACE");
   TowerView v;v.stamp=1;v.camera=Eigen::Vector3d(1,0,.5);
   v.layers.push_back({2,Eigen::Vector3d(0,0,.1),I,8});
-  v.semantic_up="MIXED";v.red_axis_map=Eigen::Vector3d::UnitX();
+  v.semantic_up="MIXED";v.semantic_source="INFERRED_FROM_VISIBLE_FACE";v.red_axis_map=Eigen::Vector3d::UnitX();
   TowerViewAccumulator acc;
   auto coverage=acc.add(v);assert(coverage.valid&&coverage.frames==1);
   v.stamp=1.1;v.red_axis_map=Eigen::Vector3d::UnitY();
   coverage=acc.add(v);assert(coverage.valid&&coverage.frames==1);
   v.stamp=1.2;coverage=acc.add(v);assert(coverage.frames==2);
+  v.stamp=1.3;v.red_axis_map.reset();v.semantic_up=v.semantic_source="UNKNOWN";
+  coverage=acc.add(v);assert(coverage.valid&&coverage.frames==1&&!coverage.red_axis_map&&coverage.semantic_up=="UNKNOWN");
+  v.stamp=1.4;v.red_axis_map=Eigen::Vector3d::UnitY();v.semantic_up="MIXED";
+  assert(!acc.add(v).valid);
 }

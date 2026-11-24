@@ -114,8 +114,6 @@ private:
     if(!xyz.allFinite()||!rot.coeffs().allFinite()||std::abs(rot.norm()-1)>.05){
       f.invalid=true;return;
     }
-    const auto site=tracker_->siteFor(xyz);
-    if(!site){f.invalid=true;return;}
     nvwa::FrameLayer layer;
     layer.detection_index=m.detection_index;layer.class_id=m.class_id;
     layer.map_object.translation()=xyz;layer.map_object.linear()=rot.normalized().toRotationMatrix();
@@ -138,6 +136,10 @@ private:
       layer.face_coverage[i]>=.8&&layer.face_coverage[i]<=1&&
       std::isfinite(layer.face_occlusion[i])&&layer.face_occlusion[i]>=0&&layer.face_occlusion[i]<=.05)
       layer.face_supported_mask|=uint8_t(1u<<i);
+    const auto upright=nvwa::uprightLayer(layer);
+    if(!upright){f.invalid=true;return;}
+    const auto site=tracker_->siteFor(upright->map_object.translation());
+    if(!site){f.invalid=true;return;}
     auto& group=f.sites[*site];
     if(group.size()>=3){f.invalid=true;return;}
     group.push_back(layer);
@@ -174,7 +176,8 @@ private:
         out.semantic_up_color="UNKNOWN";out.semantic_color_source="UNKNOWN";
         nvwa::TopColorEvidence semantic;
         auto original=f.camera_poses.find(top.observation.detection_index);
-        if(top.observation.class_id==2&&top.observation.depth_supported&&face!=f.faces.end()&&original!=f.camera_poses.end()){
+        const auto raw=std::find_if(group->second.begin(),group->second.end(),[&](const auto& l){return l.detection_index==top.observation.detection_index;});
+        if(top.observation.class_id==2&&top.observation.depth_supported&&face!=f.faces.end()&&original!=f.camera_poses.end()&&raw!=group->second.end()){
           const auto& a=original->second;const auto& b=face->second.camera_pose.pose;
           const Eigen::Vector3d pa(a.position.x,a.position.y,a.position.z),pb(b.position.x,b.position.y,b.position.z);
           const Eigen::Quaterniond qa(a.orientation.w,a.orientation.x,a.orientation.y,a.orientation.z);
@@ -183,8 +186,9 @@ private:
           if(pa.allFinite()&&pb.allFinite()&&qa.coeffs().allFinite()&&qb.coeffs().allFinite()&&
              std::abs(qa.norm()-1)<.05&&std::abs(qb.norm()-1)<.05&&
              (pa-pb).norm()<.001&&std::abs(qa.normalized().dot(qb.normalized()))>.99999){
-            semantic=nvwa::inferTopColorEvidence(top.observation.map_object.linear(),
-              top.observation.face_supported_mask,face->second.face_colors,face->second.face_confidences,
+            // Color and mixed-face direction indices still refer to the raw detector pose.
+            semantic=nvwa::inferTopColorEvidence(raw->map_object.linear(),
+              raw->face_supported_mask,face->second.face_colors,face->second.face_confidences,
               face->second.mixed_red_direction_faces,face->second.red_face_hypotheses);
           }
         }
