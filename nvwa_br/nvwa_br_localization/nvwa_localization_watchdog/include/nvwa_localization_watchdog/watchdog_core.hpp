@@ -44,6 +44,11 @@ struct WatchdogParams
   /// 值恒为 init_pose（默认单位阵）。TF 在更新、时间戳在走，看起来"活着"，
   /// 实际上一次配准都没发生。真配准的修正量几乎不可能连续几十帧恰好为零。
   int identity_correction_frames = 40;
+  /// 连续多少次"错误配准"就升级为 LOST。
+  ///
+  /// 单次突跳只判 DEGRADED（可能是正常的重定位收敛）；但**连续**突跳说明配准
+  /// 一直在失败或一直在锁错，这时候继续跑就是拿错误位姿导航。
+  int max_consecutive_bad_corrections = 3;
 };
 
 /// 监视器输出。`state` 直接映射到 nvwa_interfaces/LocalizationHealth.state。
@@ -60,6 +65,12 @@ struct WatchdogReport
   bool stationary = false;
   /// map->odom 连续为单位变换的帧数（无先验图/未配准的指纹）。
   int identity_frames = 0;
+  /// 连续错误配准次数（单次突跳 / 超阈修正）。
+  int consecutive_bad = 0;
+  /// 相邻更新的平均周期（诊断用：判断发布者是"真在算"还是定时器空转）。
+  double mean_period_s = 0.0;
+  /// 更新周期的抖动（最大-最小，诊断用）。
+  double period_jitter_s = 0.0;
   /// 0=UNINITIALIZED 1=ODOM_ONLY 2=GLOBAL_TRACKING 3=DEGRADED 4=LOST
   std::uint8_t state = 0;
   const char * reason = "NO_DATA";
@@ -104,6 +115,12 @@ private:
   Eigen::Isometry3d drift_anchor_ = Eigen::Isometry3d::Identity();
   int static_frames_ = 0;
   int identity_frames_ = 0;
+  int consecutive_bad_ = 0;
+  // 周期统计（只保留最近一段，避免无界增长）
+  double period_min_s_ = 0.0;
+  double period_max_s_ = 0.0;
+  double period_sum_s_ = 0.0;
+  std::uint64_t period_count_ = 0;
 };
 
 }  // namespace watchdog

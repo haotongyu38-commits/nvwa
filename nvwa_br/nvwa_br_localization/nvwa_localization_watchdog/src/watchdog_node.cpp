@@ -2,6 +2,7 @@
 //
 // 直接从 TF 读 map->odom，从 /Odometry 读速度；发布 LocalizationHealth 与诊断。
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -105,8 +106,14 @@ private:
     health.state = r.state;
     health.odom_valid = r.has_tf;
     health.global_pose_valid = (r.state == 2);
-    health.position_std_m = 0.0f;
-    health.yaw_std_rad = 0.0f;
+    // 没有可信协方差就填 **NaN**（= UNKNOWN），绝不能填 0。
+    //
+    // 填 0 的语义是"定位误差为零"，而下游（mission_generator / tower_clearance）
+    // 只把 `0 <= std <= 0.05` 当作可信——"未测量"会被当成"完美精度"放行，
+    // 直接污染五色石放置与塔体认证的判定。
+    // AGENTS.md：不可观测 -> UNKNOWN。未知误差必须表达成未知。
+    health.position_std_m = std::numeric_limits<float>::quiet_NaN();
+    health.yaw_std_rad = std::numeric_limits<float>::quiet_NaN();
     health.reason = r.reason;
     health_pub_->publish(health);
 

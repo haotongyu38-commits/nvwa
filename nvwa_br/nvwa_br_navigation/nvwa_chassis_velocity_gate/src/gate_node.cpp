@@ -35,6 +35,10 @@ public:
     GateParams params;
     params.command_timeout_s = declare_parameter<double>("command_timeout_s", 0.3);
     params.transform_timeout_s = declare_parameter<double>("transform_timeout_s", 0.3);
+    // 定位健康状态也会"过期"：定位节点崩溃后最后一条 GLOBAL_TRACKING 会一直留着。
+    params.localization_timeout_s = declare_parameter<double>("localization_timeout_s", 0.3);
+    params.max_future_skew_s = declare_parameter<double>("max_future_skew_s", 0.05);
+    params.max_yaw_offset_jump_rad = declare_parameter<double>("max_yaw_offset_jump_rad", 0.8);
     params.zero_eps = declare_parameter<double>("zero_eps", 1e-6);
     params.conservation_tol = declare_parameter<double>("conservation_tol", 1e-3);
     params.expected_spin_radps = declare_parameter<double>("expected_spin_radps", 0.0);
@@ -68,7 +72,12 @@ public:
     health_sub_ = create_subscription<nvwa_interfaces::msg::LocalizationHealth>(
       health_topic, rclcpp::QoS(10),
       [this](nvwa_interfaces::msg::LocalizationHealth::ConstSharedPtr msg) {
-        gate_.onLocalizationState(static_cast<int>(msg->state), now_s());
+        // 用消息自带的采集时间戳，而不是接收时间 now()：
+        // 用 now() 的话，"发布者还在发但内容早就不更新"这种情况永远检测不出来
+        // （B-09 就是同一个坑：拿 now() 当接收时间，历史数据会被当成新鲜数据）。
+        const double stamp_s = static_cast<double>(msg->header.stamp.sec) +
+          static_cast<double>(msg->header.stamp.nanosec) * 1e-9;
+        gate_.onLocalizationState(static_cast<int>(msg->state), stamp_s);
       });
     estop_sub_ = create_subscription<std_msgs::msg::Bool>(
       estop_topic, rclcpp::QoS(10),

@@ -23,9 +23,10 @@
                     └───────────┬──────────────┘
                                 │ /cmd_vel
                     ┌───────────▼──────────────┐      ┌─────────────────────┐
-                    │ nvwa_chassis_velocity_   │      │ nvwa_br_usart       │
-                    │ gate（本次新增）          │      │ usart_bridge        │
-                    │ 零速闩锁/失效即零         │      └──────────┬──────────┘
+                    │ nvwa_chassis_velocity_   │◀─────┤ /br/localization/   │
+                    │ gate（本次新增）          │      │ health（聚合器发布） │
+                    │ 零速闩锁/失效即零         │      └─────────────────────┘
+                    └───────────┬──────────────┘
                     └───────────┬──────────────┘                 │
                                 │ /br/controller/cmd_vel_requested│
                     ┌───────────▼──────────────┐                 │
@@ -141,3 +142,82 @@ Nav2 的在途命令还会继续到几帧，一看见非零就解锁，等于取
 
 > 说明：零速命令发出后的第一条样本可能仍是上一条命令（闸门 20 Hz 定时器在途），
 > 实测延迟 1 ms，远小于 300 ms 超时门限。这是发布周期固有延迟，不是漏放。
+
+## 七、缺陷审计后的加固（A-01 / A-02 / A-03）
+
+### A-01：健康状态本身会过期
+
+第一版闸门只在**收到**健康状态时更新 `localization_state_`，`resolve()` 里却
+从不看它有多老。后果：定位节点崩溃后，最后一条 `GLOBAL_TRACKING` 会一直留在
+闸门里，Nav2 发多少就放多少——车在"以为自己知道在哪"的状态下继续跑。
+
+现在补三条：
+
+| 检查 | 拒绝原因 |
+|---|---|
+| 没收到过健康状态 | `LOCALIZATION_UNKNOWN` |
+| 健康状态超过 `localization_timeout_s`（0.3 s） | `LOCALIZATION_STALE` |
+| 时间戳超前于 now（> 50 ms） | `LOCALIZATION_TIMESTAMP_INVALID` |
+
+第三条不是形式主义：超前时间戳会让 `now - stamp` 变负，"超时"判定**永远不成立**，
+等于把 dead-man 开关短路。
+
+### A-02：幅值守恒抓不到"同模长、不同方向"的重放
+
+原来只检查 `hypot(vx, vy)` 守恒。但 `v1=(1,0)` 与 `v2=(0,1)` 模长都是 1，
+运动方向却差 90°——若导航已切到 v2 而上游重放了 v1，幅值检查会放行一条
+**方向完全错误**的速度。
+
+补的是**旋转偏移连续性**：
+
+```
+offset = wrap(atan2(v_tf) - atan2(v_nav))     // = 底盘世界朝向
+```
+
+底盘朝向物理连续，20 Hz 下即使 3 rad/s 满速自转，一帧也才变 0.15 rad。
+偏移一帧跳超过 `max_yaw_offset_jump_rad`（0.8 rad）只可能是拿到了另一条命令的
+变换结果 -> `TRANSFORM_INCONSISTENT`。
+
+配套还有三条：
+
+- **控制权切换清历史**：急停/取消生效时清空导航与变换缓存，恢复后必须重新收命令；
+- **故障后重授权**：任何安全故障解除后，必须在**解除之后**收到新的导航命令才放行
+  （`AWAITING_REAUTH`），绝不拿故障前那条命令直接继续走；
+- **拒绝非有限数与未来时间戳**：NaN/Inf 不写入状态（写入会让"零速"和"超时"
+  检查同时失效），未来时间戳判 `*_TIMESTAMP_INVALID`。
+
+### A-03：健康状态原来没有统一出口
+
+| 节点 | 原来发到 | 谁在看 |
+|---|---|---|
+| `point_lio_adapter` | `/br/localization/health` | 12 个消费者 |
+| `localization_watchdog` | `/br/localization/wd_health` | **只有自己** |
+
+于是 Watchdog 明明从 TF 上看到全局定位漂了，它的结论**到不了**底盘速度闸门。
+
+现在新增 `nvwa_localization_health` 聚合器，独占发布权威出口：
+
+```
+point_lio_adapter   -> /br/localization/health_odom ─┐
+                                                       ├─> 聚合器 -> /br/localization/health
+localization_watchdog -> /br/localization/wd_health ─┘
+```
+
+12 个消费者**一行都不用改**，自动拿到融合结论。融合规则：
+
+1. 任一来源缺失/过期/时间戳非法 -> `UNINITIALIZED`（不知道 = 不可动）；
+   少一个来源就下结论，等于自己骗自己；
+2. 否则取**更坏**的那个状态（严重度 `GLOBAL_TRACKING < DEGRADED < ODOM_ONLY
+   < UNINITIALIZED < LOST`），越界状态归一化为 `LOST`；
+3. 不确定性：任一来源是 NaN 就传播 NaN，否则取较大值——未知不能被"另一条
+   看着还行"平均掉。
+
+### A-04：未知不确定性不得填零
+
+两处生产者在拿不到协方差时都写了 `0.0f`，注释还写着"填 0 表示未知"。
+但下游（`mission_generator` / `tower_clearance_node`）的判定是
+`isfinite(std) && 0 <= std <= 0.05`——**0 会被当成"完美精度"放行**，
+而实际是"从未测量"。
+
+现在两处都改成 `quiet_NaN()`，下游的 `isfinite` 检查自然拒掉，
+`tests/localization/test_health_uncertainty.py` 静态守住这条（谁改回 0.0 就红）。

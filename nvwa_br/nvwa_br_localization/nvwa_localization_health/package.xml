@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_localization_health</name>
+  <version>0.1.0</version>
+  <description>
+    定位健康状态的唯一权威出口。把 point_lio_adapter 的里程计健康与
+    localization_watchdog 的全局漂移判定合成一条 /br/localization/health，
+    取更坏者、缺失即未知、不确定性传播 NaN。
+  </description>
+  <maintainer email="agent@nvwa.invalid">NVWA</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>nvwa_interfaces</depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

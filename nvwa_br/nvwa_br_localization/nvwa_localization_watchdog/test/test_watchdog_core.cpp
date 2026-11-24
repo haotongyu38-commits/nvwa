@@ -204,3 +204,73 @@ TEST(Watchdog, IdentityRunResetsAfterRealCorrection)
   EXPECT_EQ(core.report().identity_frames, 0);
   EXPECT_EQ(core.report().state, 2);
 }
+
+// ---- A05：GICP 成功判据 ----
+//
+// 单靠"map->odom 是否恰好为单位阵"判断配准成功是个**代理指标**：
+// 真配准在初始位姿附近也会给出接近单位阵的结果。所以这里用两条互补约束：
+//   1. identity 判据用**精确零**（1e-9 m / 1e-12 rad）——真配准几乎不可能这么巧；
+//   2. 单次突跳只降级，**连续**突跳才升级为 LOST。
+
+TEST(Watchdog, SingleCorrectionJumpIsOnlyDegraded)
+{
+  WatchdogCore core;
+  core.onCorrection(at(0, 0), 1.0);
+  core.onCorrection(at(0.9, 0), 1.1);  // 单次突跳：可能只是重定位收敛
+  EXPECT_EQ(core.report().state, 3);
+  EXPECT_STREQ(core.report().reason, "CORRECTION_JUMP");
+  EXPECT_EQ(core.report().consecutive_bad, 1);
+}
+
+TEST(Watchdog, ConsecutiveCorrectionJumpsEscalateToLost)
+{
+  WatchdogCore core;
+  core.onCorrection(at(0, 0), 1.0);
+  for (int i = 1; i <= 3; ++i) {
+    core.onCorrection(at(0.9 * i, 0), 1.0 + 0.1 * i);
+  }
+  EXPECT_EQ(core.report().state, 4) << "连续突跳说明配准一直在锁错，不能再跑";
+  EXPECT_STREQ(core.report().reason, "CONSECUTIVE_BAD_CORRECTIONS");
+}
+
+TEST(Watchdog, GoodCorrectionResetsConsecutiveBadCounter)
+{
+  WatchdogCore core;
+  core.onCorrection(at(0, 0), 1.0);
+  core.onCorrection(at(0.9, 0), 1.1);  // 坏
+  core.onCorrection(at(1.0, 0), 1.2);  // 好（跳 0.1 m，在阈值内）
+  EXPECT_EQ(core.report().consecutive_bad, 0);
+  EXPECT_EQ(core.report().state, 2);
+}
+
+TEST(Watchdog, NearIdentityCorrectionCountsAsRealRegistration)
+{
+  // identity 判据判的是**精确零**。真实配准在初始位姿附近给出 1e-6 m 的修正，
+  // 那是一次真配准；把它当成"没配准"会让系统在正常工作时报 ODOM_ONLY。
+  WatchdogCore core;
+  core.onCorrection(at(1e-6, 1e-6), 1.0);
+  EXPECT_EQ(core.report().identity_frames, 0)
+    << "1e-6 m 的修正不是初始位姿直发";
+  EXPECT_EQ(core.report().state, 2);
+}
+
+TEST(Watchdog, ExactIdentityCorrectionAccumulatesFingerprint)
+{
+  // 反过来：恰好单位阵（init_pose 直发）必须被数出来。
+  WatchdogCore core;
+  for (int i = 0; i < 5; ++i) {
+    core.onCorrection(at(0, 0), 1.0 + 0.1 * i);
+  }
+  EXPECT_EQ(core.report().identity_frames, 5);
+}
+
+TEST(Watchdog, PeriodStatisticsAreReported)
+{
+  // 周期只作诊断量：真实配准耗时随点云波动，定时器空转几乎恒定。
+  WatchdogCore core;
+  core.onCorrection(at(0.1, 0), 1.0);
+  core.onCorrection(at(0.1, 0), 1.1);
+  core.onCorrection(at(0.1, 0), 1.3);
+  EXPECT_NEAR(core.report().mean_period_s, 0.15, 1e-9);
+  EXPECT_NEAR(core.report().period_jitter_s, 0.1, 1e-9);
+}

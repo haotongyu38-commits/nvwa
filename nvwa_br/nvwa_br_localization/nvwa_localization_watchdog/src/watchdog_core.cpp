@@ -28,6 +28,11 @@ void WatchdogCore::reset(const WatchdogParams & params)
   drift_anchor_.setIdentity();
   static_frames_ = 0;
   identity_frames_ = 0;
+  consecutive_bad_ = 0;
+  period_min_s_ = 0.0;
+  period_max_s_ = 0.0;
+  period_sum_s_ = 0.0;
+  period_count_ = 0;
 }
 
 void WatchdogCore::reset()
@@ -63,11 +68,28 @@ void WatchdogCore::onCorrection(const Eigen::Isometry3d & map_to_odom, double no
     report_.last_correction_m = d_trans;
     report_.last_correction_yaw_deg = d_yaw_deg;
 
+    // 周期统计：真实配准的耗时随点云/收敛情况波动，定时器空转则几乎恒定。
+    // 只作诊断量输出，**不**参与状态判定（判定需要真实配准信息，见 A05 文档）。
+    const double period = now_s - last_correction_time_s_;
+    if (period > 0.0) {
+      period_min_s_ = (period_count_ == 0) ? period : std::min(period_min_s_, period);
+      period_max_s_ = (period_count_ == 0) ? period : std::max(period_max_s_, period);
+      period_sum_s_ += period;
+      ++period_count_;
+      report_.mean_period_s = period_sum_s_ / static_cast<double>(period_count_);
+      report_.period_jitter_s = period_max_s_ - period_min_s_;
+    }
+
     if (d_trans > params_.max_correction_m || d_yaw_deg > params_.max_correction_yaw_deg) {
       ++report_.jump_count;
+      ++consecutive_bad_;
       // 突跳：冻结漂移基准，不让它污染累积漂移统计
       drift_anchor_valid_ = false;
+    } else {
+      // 这一次配准看起来正常：连续计数清零。
+      consecutive_bad_ = 0;
     }
+    report_.consecutive_bad = consecutive_bad_;
 
   }
 
@@ -163,6 +185,13 @@ void WatchdogCore::refresh(double now_s)
   if (report_.static_drift_m > params_.static_drift_limit_m) {
     report_.state = 3;  // DEGRADED：车没动但修正在涨
     report_.reason = "STATIC_DRIFT";
+    return;
+  }
+  // 连续错误配准：单次突跳可能只是重定位收敛，**连续**突跳就是配准在锁错。
+  // 这一条比单次突跳更硬——直接 LOST，不给"再试一次"的机会。
+  if (consecutive_bad_ >= std::max(1, params_.max_consecutive_bad_corrections)) {
+    report_.state = 4;  // LOST
+    report_.reason = "CONSECUTIVE_BAD_CORRECTIONS";
     return;
   }
   if (report_.jump_count > 0 && report_.last_correction_m > params_.max_correction_m) {

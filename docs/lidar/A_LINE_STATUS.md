@@ -20,7 +20,7 @@
 | A09 | 地形/台阶/坡道 | **未开始** | 上游 `terrain_analysis` 已入库可编译；NVWA 侧阈值（最大越阶高度、坡度）需机械组给数据 |
 | A10 | 多层平台拓扑规划 | **未开始** | 阻塞于 C02 |
 | A11 | 可选场地特征融合 | **完成（算法）** | `field_localization.hpp`（Gauss-Newton + Huber + 部分可观测性）在上游 main，测试通过；**按 V5.1 降为可选增强，不再阻塞导航** |
-| A12 | 定位导航回归测试 | **部分** | `scripts/test_all.sh`：colcon **1031** 用例（57 包）+ pytest **50 通过 / 1 跳过**，0 失败；**rosbag 回放未做**（无实车数据） |
+| A12 | 定位导航回归测试 | **部分** | `scripts/test_all.sh`：colcon **1061** 用例（58 包）+ pytest **62 通过 / 1 跳过**，0 失败；**rosbag 回放未做**（无实车数据） |
 
 ## A00：分支已推送
 
@@ -351,6 +351,99 @@ TF 在更新、时间戳在走，看起来"活着"，实际一次配准都没发
 - `map->odom` 连续 40 帧恰好为单位阵 → `state=1 ODOM_ONLY`，reason `NO_GLOBAL_CORRECTION`。
 
 两者都**永不放行 TRACKING**。闸门侧同步拦截：非 `GLOBAL_TRACKING` 一律零速。
+
+## 缺陷审计修复（第二轮）
+
+对照任务书与源码审计，A 线逐条处理。**不重构 Nav2、不改上游 vendored 源码、
+不动 STM32 协议。**
+
+### A-08：Livox SDK 让完整 CI 编译失败（P0，已修）
+
+`.gitignore` 有全局 `*.so` 规则，而 `livox_ros_driver2` 的 CMakeLists 硬编码去
+链接**仓库内**的 `Livox-SDK2/lib/<arch>/liblivox_lidar_sdk_shared.so`。结果：
+本机碰巧有这份 .so 时能编过，**干净检出必然链接失败**。
+
+按规则不改上游 CMakeLists，改成 `scripts/setup_livox_sdk.sh`：缺则从上游源码
+（固定 `v1.3.1`）构建后放回它期望的路径，CI 里作为独立步骤调用。
+已实测"移走 .so -> 脚本构建 -> 产物就位"整条路径。
+
+### A-01：定位健康状态过期仍放行（P0，已修）
+
+闸门记录了 `localization_stamp_s_`，但 `resolve()` 从来看它有多老。定位节点崩溃后
+最后一条 `GLOBAL_TRACKING` 会一直留着，车在"以为自己知道在哪"的状态下继续跑。
+
+补：健康状态超时（`LOCALIZATION_STALE`）、从未收到（`LOCALIZATION_UNKNOWN`）、
+时间戳超前（`LOCALIZATION_TIMESTAMP_INVALID`）。第三条尤其关键——超前时间戳让
+`now - stamp` 变负，"超时"判定永远不成立，等于把 dead-man 开关短路。
+
+### A-02：历史指令无法完全识别（P0，已修）
+
+幅值守恒抓不到 `v1=(1,0)` / `v2=(0,1)` 这种"同模长、不同方向"的重放。
+补**旋转偏移连续性**：`offset = atan2(v_tf) - atan2(v_nav)` = 底盘世界朝向，
+物理连续，一帧跳 > 0.8 rad 只可能是另一条命令的变换结果。
+
+配套：控制权切换清历史、故障后重授权（`AWAITING_REAUTH`）、拒绝 NaN/Inf
+与未来时间戳。
+
+### A-03：定位健康没有统一出口（P0，已修）
+
+Watchdog 的全局漂移判定发到 `/br/localization/wd_health`，而 12 个消费者订的是
+`/br/localization/health`——**Watchdog 白算**。
+
+新增 `nvwa_localization_health` 聚合器独占发布权威话题，Point-LIO 改发
+`health_odom`。12 个消费者一行不用改。融合取更坏者、缺失即未知、
+不确定性传播 NaN、越界状态归一化为 LOST。
+
+### A-04：不确定性被错误填零（P0，已修）
+
+`watchdog_node.cpp` 与 `point_lio_adapter/localization_node.cpp` 两处都写
+`position_std_m = 0.0f`，注释还写"填 0 表示未知"。但下游判定是
+`isfinite(std) && 0 <= std <= 0.05`——**0 = "完美精度"**，而实际从未测量。
+两处改成 `quiet_NaN()`，并加静态回归（谁改回 0.0 就红）。
+
+### A-05：GICP 成功判据不可靠（P0，部分修）
+
+"map->odom 是否恰好为单位阵"是**代理指标**，无法区分"配准成功且恰在初始位姿"
+与"从未配准"。真配准的 inlier 数 / 退化程度**只在配准器内部**，外围拿不到。
+
+已做：
+- identity 判据用**精确零**（1e-9 m / 1e-12 rad），并加测试证明 1e-6 m 的真实
+  修正不会被误判；
+- **连续错误配准**升级为 LOST（单次突跳只是 DEGRADED，可能只是重定位收敛；
+  连续突跳说明配准一直在锁错）；
+- 输出更新周期统计（均值/抖动）作诊断量。
+
+**仍缺（需要上游暴露，不是 A 线能自己补的）**：真实配准状态、inlier 数、
+H 矩阵退化程度。这三项要由 C 线推动上游 `small_gicp_relocalization` 发布，
+或在外部重写配准——后者违反"上游当教科书"的规则。
+
+### A-06：GICP 性能优化未达任务书（P1，未完成）
+
+现有优化是减少点云数量（体素 0.25→0.40、上限 40 万→10 万），
+P95 从 317.1 ms 降到 227.3 ms（−28.3%）。这是**用信息量换速度**，精度代价未测。
+
+任务书要求的独立线程、最新帧调度、配准超时、局部先验裁剪、GICP 不阻塞
+Point-LIO——这些都在上游 `small_gicp_relocalization` 内部，按规则不能改。
+**不能因为 227.3 ms 就认定 A06 完成。**
+
+### A-07：四舵轮约束（P1，部分）
+
+`scripts/nav_constraints.py` 把配置算成可核对的数字：
+
+| 量 | 值 |
+|---|---|
+| 最大线速度 | 2.50 m/s（vx/vy 对称） |
+| 最大角速度 | 3.00 rad/s |
+| 直线加速度 | 4.50 m/s² |
+| **满速制动距离** | **0.694 m** |
+| **停车净空需求** | **1.194 m**（含 0.2 s 反应时间） |
+
+**关键结论**：`yaw_goal_tolerance = 6.28 rad` 且 `enable_rotation` /
+`use_rotate_to_heading` 都是 `false`——**导航结束时的朝向是任意的**。
+所以**不能**假设导航结束时车身朝向满足视觉对齐所需的观测角度；
+若视觉需要特定朝向，必须由任务层显式下发转向。
+
+实车动力学（舵轮转向延迟、打滑、侧偏）仍然 UNKNOWN。
 
 ## 下一步
 

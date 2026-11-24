@@ -9,6 +9,7 @@
 // 速度指令单独一条：/br/localization/velocity_cmd（TwistStamped）。
 // 只有 velocity_cmd_valid 为 true 时才带非零值；**失效时发 0**，
 // 绝不"保持上一帧"——遗留速度是车突然冲出去的经典原因。
+#include <limits>
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -86,8 +87,11 @@ public:
       "/br/localization/odometry", rclcpp::SensorDataQoS());
     pub_zero_ = create_publisher<nav_msgs::msg::Odometry>(
       "/br/localization/odometry_zero", rclcpp::SensorDataQoS());
+    // 本节点只发**里程计侧**的健康（A-03）：它自己看不到全局漂移。
+    // 权威出口 `/br/localization/health` 由 nvwa_localization_health 聚合器独占发布，
+    // 它把这里的结论和 Watchdog 的全局漂移判定融合后再给 12 个消费者。
     pub_health_ = create_publisher<nvwa_interfaces::msg::LocalizationHealth>(
-      "/br/localization/health", 10);
+      declare_parameter<std::string>("health_topic", "/br/localization/health_odom"), 10);
     pub_cmd_ = create_publisher<geometry_msgs::msg::TwistStamped>(
       "/br/localization/velocity_cmd", 10);
 
@@ -273,9 +277,14 @@ private:
     msg.state = static_cast<std::uint8_t>(diag.state);
     msg.reason = diag.reason != nullptr ? diag.reason : "UNKNOWN";
 
-    // 没有可信协方差就填 0 表示未知，不编造精度数字
-    msg.position_std_m = 0.0f;
-    msg.yaw_std_rad = 0.0f;
+    // 没有可信协方差就填 **NaN**（= UNKNOWN），不能填 0。
+    //
+    // 填 0 的语义是"定位误差为零"，而下游（mission_generator / tower_clearance）
+    // 只把 `0 <= std <= 0.05` 当作可信——于是"未测量"会被当成"完美精度"放行，
+    // 直接污染五色石放置与塔体认证的判定。
+    // AGENTS.md：不可观测 -> UNKNOWN。未知误差必须表达成未知。
+    msg.position_std_m = std::numeric_limits<float>::quiet_NaN();
+    msg.yaw_std_rad = std::numeric_limits<float>::quiet_NaN();
 
     pub_health_->publish(msg);
   }
