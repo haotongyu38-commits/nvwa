@@ -110,8 +110,11 @@ private:
         if(it!=frame_queue_.stats().end()){
           add("input_frames_total",std::to_string(it->second.received));
           add("superseded_frames_total",std::to_string(it->second.superseded));
-          add("inference_frames_total",std::to_string(it->second.selected));
+          add("worker_selected_frames_total",std::to_string(it->second.selected));
         }
+        const auto completed=inference_completed_total_.find(image->header.frame_id);
+        if(completed!=inference_completed_total_.end())
+          add("inference_frames_total",std::to_string(completed->second));
       }
       out.status.push_back(std::move(s));frame_status_publisher_->publish(out);
     };
@@ -141,34 +144,40 @@ private:
       {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         detection_count_total_[image->header.frame_id]+=boxes.size();
+        ++inference_completed_total_[image->header.frame_id];
       }
       publishFrameStatus(boxes.empty()?diagnostic_msgs::msg::DiagnosticStatus::WARN:
         diagnostic_msgs::msg::DiagnosticStatus::OK,
         boxes.empty()?"NO_DETECTIONS":"DETECTIONS_READY",static_cast<uint32_t>(boxes.size()));
     }catch(const std::exception& e){
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        ++inference_completed_total_[image->header.frame_id];
+      }
       publishFrameStatus(diagnostic_msgs::msg::DiagnosticStatus::ERROR,"INFERENCE_ERROR",0);
       RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,"Inference rejected: %s",e.what());
     }
   }
   void publishStats(){
     std::map<std::string,nvwa::LatestCameraFrameQueue<Image::ConstSharedPtr>::Stats> snapshot;
-    std::map<std::string,uint64_t> detections;
+    std::map<std::string,uint64_t> detections,completed;
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
       snapshot=frame_queue_.stats();
       detections=detection_count_total_;
+      completed=inference_completed_total_;
     }
     const auto steady=steadyNs();
     diagnostic_msgs::msg::DiagnosticArray out;out.header.stamp=now();
     for(const auto& item:snapshot){
       auto& rate=rate_baselines_[item.first];
       if(!rate.sample_steady_ns){
-        rate.sample_steady_ns=steady;rate.received=item.second.received;rate.selected=item.second.selected;
+        rate.sample_steady_ns=steady;rate.received=item.second.received;rate.selected=completed[item.first];
       }else if(steady-rate.sample_steady_ns>=1000000000LL){
         const double elapsed=double(steady-rate.sample_steady_ns)*1e-9;
         rate.input_fps=double(item.second.received-rate.received)/elapsed;
-        rate.inference_fps=double(item.second.selected-rate.selected)/elapsed;
-        rate.sample_steady_ns=steady;rate.received=item.second.received;rate.selected=item.second.selected;
+        rate.inference_fps=double(completed[item.first]-rate.selected)/elapsed;
+        rate.sample_steady_ns=steady;rate.received=item.second.received;rate.selected=completed[item.first];
       }
       diagnostic_msgs::msg::DiagnosticStatus s;
       s.name="br_tensorrt_pose/camera_stats";s.hardware_id=item.first;
@@ -179,7 +188,8 @@ private:
       add("input_frames_total",std::to_string(item.second.received));
       add("superseded_frames_total",std::to_string(item.second.superseded));
       add("stale_frames_rejected_total",std::to_string(item.second.stale_rejected));
-      add("inference_frames_total",std::to_string(item.second.selected));
+      add("worker_selected_frames_total",std::to_string(item.second.selected));
+      add("inference_frames_total",std::to_string(completed[item.first]));
       add("keypoint_detections_total",std::to_string(detections[item.first]));
       add("input_fps",std::to_string(rate.input_fps));
       add("inference_fps",std::to_string(rate.inference_fps));
@@ -197,7 +207,7 @@ private:
   std::condition_variable queue_cv_;
   std::atomic<bool> stop_worker_{false};
   std::thread worker_;
-  std::map<std::string,uint64_t> detection_count_total_;
+  std::map<std::string,uint64_t> detection_count_total_,inference_completed_total_;
   std::map<std::string,RateBaseline> rate_baselines_;
   rclcpp::Subscription<Image>::SharedPtr subscriber_;
   rclcpp::Publisher<Keypoints>::SharedPtr publisher_;
