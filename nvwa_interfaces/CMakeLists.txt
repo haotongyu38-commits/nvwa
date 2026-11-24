@@ -6,6 +6,8 @@ find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
+ "msg/TrDetection.msg"
+ "msg/TrDetections.msg"
  "msg/TowerEvent.msg"
  "msg/TowerState.msg"
  "msg/FeatureObservation.msg"
