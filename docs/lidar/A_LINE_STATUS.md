@@ -20,7 +20,7 @@
 | A09 | 地形/台阶/坡道 | **未开始** | 上游 `terrain_analysis` 已入库可编译；NVWA 侧阈值（最大越阶高度、坡度）需机械组给数据 |
 | A10 | 多层平台拓扑规划 | **未开始** | 阻塞于 C02 |
 | A11 | 可选场地特征融合 | **完成（算法）** | `field_localization.hpp`（Gauss-Newton + Huber + 部分可观测性）在上游 main，测试通过；**按 V5.1 降为可选增强，不再阻塞导航** |
-| A12 | 定位导航回归测试 | **部分** | `scripts/test_all.sh`：colcon **1005** 用例 + pytest **48 通过 / 1 跳过**，0 失败；**rosbag 回放未做**（无实车数据） |
+| A12 | 定位导航回归测试 | **部分** | `scripts/test_all.sh`：colcon **1031** 用例（57 包）+ pytest **50 通过 / 1 跳过**，0 失败；**rosbag 回放未做**（无实车数据） |
 
 ## A00：分支已推送
 
@@ -284,6 +284,73 @@ RFC 允许 `~` `{}`、不允许 `<` `>`——所以这不是"看着别扭"，是
 `robot_base_frame` 必须是 `base_footprint_fake`（否则自变换）、控制器必须是全向插件
 （换回差速不会报错，只会悄悄失去横移）、局部 `odom` / 全局 `map` 不能写反、
 占位符必须经 launch 替换。
+
+## 安全回归：底盘速度出口（A08 收尾）
+
+阶段性验收通过后补的安全回归，**不重构 Nav2、不改上游算法、不动 STM32 协议**。
+
+### 1. 自转速度默认归零
+
+`fake_vel_transform::transformVelocity()` 对**每一条**角速度做加法：
+
+```cpp
+aft_tf_vel.angular.z = twist->angular.z + spin_speed_;
+```
+
+配置里 `init_spin_speed: 3.14` 意味着导航一给速度，底盘就额外自转 180°/s。
+上游自己的 simulation 配置早就改成 0.0 并注明"车原地打转不走"。
+
+**已改 0.0**，实测最终底盘角速度额外量 `+0.000000 rad/s`。
+
+顺带修了**静默无效参数**：`use_relative_base_footprint` 在源码里不存在
+（真名 `use_relative_gimbal_yaw`），一直被忽略。BR 无独立云台，已显式设 `false`，
+不再每帧做 `base_footprint<-base_footprint` 自变换查询。
+
+### 2 & 3. 零速闩锁与失效保护
+
+上游 `fake_vel_transform` **有状态**：缓存最后一条非零速度、在 `odom+local_plan`
+同步回调里反复重发，零速时只发一帧零、**不清缓存**。所以"车已停、导航已取消，
+底盘却又走一下"是真实失效模式。
+
+按规则不改上游源码，从外部加 `nvwa_chassis_velocity_gate`：
+**放行权来自导航命令本身，数值来自变换结果**。
+
+| 场景 | 期望 | 实测 |
+|---|---|---|
+| 非零命令 | 放行 | `vx=+0.600` ✅ |
+| **上游重放历史非零速度** | **零** | 30 条样本全 `+0.000` ✅ |
+| 导航取消 / 恢复 | 零 / 放行 | `NAV_CANCELED` → `PASS` ✅ |
+| 定位 LOST / 无先验图 / 仅里程计 / 退化 | 零 | 四种原因分别拦截 ✅ |
+| 导航命令超时 | 零 | `NAV_COMMAND_TIMEOUT` ✅ |
+| 急停 / 解除 | 零 / 放行 | `ESTOP` → `PASS` ✅ |
+
+**第一版写错过一次**：取消闩锁原本"来了新的非零命令就解除"。真实图上一测就露——
+取消之后 Nav2 的在途命令还会到几帧，一看见非零就解锁，等于取消没生效。
+现在改成**电平语义**：只有任务层显式发 `false` 才恢复。
+
+另有**幅值守恒检查**：绕 z 旋转不改 `hypot(vx,vy)` 的模，`wz` 只差期望自转。
+不满足说明拿到的不是当前命令的变换结果（历史重放），拒绝放行；自转参数配错也会
+在这里被拦下——宁可停，也不能让底盘默默转起来。
+
+### 4. 三个速度接口（已交接 C 线）
+
+见 `docs/lidar/VELOCITY_INTERFACES.md`。核心结论：**三条通路有两条是断的**。
+
+- `/br/controller/cmd_vel_requested` 原来**没有生产者**（`serial_node` 在空等）→
+  本次由闸门补上；
+- `/nvwa/br/cmd_vel` **没有消费者**（视觉对位请求到不了底盘）→ 待 C 线定。
+
+### 5. 无先验 PCD 不得当成重定位成功
+
+没有先验点云时，small_gicp 仍按固定频率发布 `map->odom`（值恒为 `init_pose`）。
+TF 在更新、时间戳在走，看起来"活着"，实际一次配准都没发生。
+
+`WatchdogCore` 增加两条硬约束（`prior_map_available` / `identity_correction_frames`）：
+
+- `prior_map_available=false` → `state=0 UNINITIALIZED`，reason `PRIOR_MAP_MISSING`；
+- `map->odom` 连续 40 帧恰好为单位阵 → `state=1 ODOM_ONLY`，reason `NO_GLOBAL_CORRECTION`。
+
+两者都**永不放行 TRACKING**。闸门侧同步拦截：非 `GLOBAL_TRACKING` 一律零速。
 
 ## 下一步
 

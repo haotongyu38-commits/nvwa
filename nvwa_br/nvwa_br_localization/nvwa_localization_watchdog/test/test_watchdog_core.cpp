@@ -147,3 +147,60 @@ TEST(Watchdog, ResetClearsState)
   EXPECT_EQ(core.report().updates, 0u);
   EXPECT_FALSE(core.report().has_tf);
 }
+
+// ---- 安全回归 5：没有先验点云时，不得把初始 map->odom 当成重定位成功 ----
+
+TEST(Watchdog, NoPriorMapNeverReportsTracking)
+{
+  // 没有先验 PCD 时，small_gicp 仍会按固定频率发布 map->odom（值恒为 init_pose）。
+  // TF 活着、时间戳在走，看起来一切正常——但一次配准都没发生。
+  WatchdogParams params;
+  params.prior_map_available = false;
+  WatchdogCore core(params);
+
+  // 即使修正量看起来"很健康"（非单位阵、无突跳），也不许报 TRACKING
+  for (int i = 0; i < 10; ++i) {
+    core.onCorrection(at(0.1 * i, 0.0), 1.0 + 0.1 * i);
+  }
+  EXPECT_EQ(core.report().state, 0) << "无先验图时必须 UNINITIALIZED";
+  EXPECT_STREQ(core.report().reason, "PRIOR_MAP_MISSING");
+  EXPECT_TRUE(core.report().has_tf) << "TF 是活的，但定位没成立";
+}
+
+TEST(Watchdog, IdentityCorrectionIsOdomOnly)
+{
+  // 有先验图配置，但 map->odom 恒为单位阵：只发布了初始位姿，没有真正配准。
+  WatchdogCore core;
+  const int frames = core.params().identity_correction_frames;
+  for (int i = 0; i < frames; ++i) {
+    core.onCorrection(at(0.0, 0.0), 1.0 + 0.05 * i);
+  }
+  EXPECT_EQ(core.report().state, 1) << "恒定单位修正只能是 ODOM_ONLY";
+  EXPECT_STREQ(core.report().reason, "NO_GLOBAL_CORRECTION");
+  EXPECT_EQ(core.report().identity_frames, frames);
+}
+
+TEST(Watchdog, RealCorrectionIsStillTracking)
+{
+  WatchdogCore core;
+  for (int i = 0; i < 10; ++i) {
+    core.onCorrection(at(0.02 * i, 0.01 * i), 1.0 + 0.05 * i);
+  }
+  EXPECT_EQ(core.report().state, 2);
+  EXPECT_STREQ(core.report().reason, "OK");
+  EXPECT_EQ(core.report().identity_frames, 0);
+}
+
+TEST(Watchdog, IdentityRunResetsAfterRealCorrection)
+{
+  WatchdogCore core;
+  // 先来一段单位修正（未达阈值）
+  for (int i = 0; i < 5; ++i) {
+    core.onCorrection(at(0.0, 0.0), 1.0 + 0.05 * i);
+  }
+  ASSERT_GT(core.report().identity_frames, 0);
+  // 一次真实修正就把连续计数清零
+  core.onCorrection(at(0.05, 0.02), 1.5);
+  EXPECT_EQ(core.report().identity_frames, 0);
+  EXPECT_EQ(core.report().state, 2);
+}

@@ -36,6 +36,11 @@ public:
     params.static_linear_eps = declare_parameter<double>("static_linear_eps", 0.02);
     params.static_frames = static_cast<int>(declare_parameter<int>("static_frames", 10));
     params.static_drift_limit_m = declare_parameter<double>("static_drift_limit_m", 0.15);
+    // 没有先验点云时 small_gicp 只发初始 map->odom，那不是重定位成功。
+    // 由启动层按"先验 PCD 是否存在"设置；为 false 时监视器永不放行 TRACKING。
+    params.prior_map_available = declare_parameter<bool>("prior_map_available", true);
+    params.identity_correction_frames = static_cast<int>(
+      declare_parameter<int>("identity_correction_frames", 40));
     core_.reset(params);
 
     tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());

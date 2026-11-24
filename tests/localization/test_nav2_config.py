@@ -123,3 +123,41 @@ def test_launch_declares_arguments() -> None:
     assert proc.returncode == 0, f"launch 解析失败：{proc.stderr[-800:]}"
     for arg in ("map", "prior_pcd_file", "params_file", "use_composition", "slam"):
         assert f"'{arg}'" in proc.stdout, f"启动层缺少参数 {arg}"
+
+
+def test_fake_vel_transform_spin_speed_is_zero(params: dict) -> None:
+    """自转速度必须为 0。
+
+    `fake_vel_transform::transformVelocity()` 把 `spin_speed_` **加到每一条**底盘
+    角速度上（`aft_tf_vel.angular.z = twist->angular.z + spin_speed_`）。
+    上游 reality 配置写的是 3.14，等于只要导航给速度，底盘就额外自转 180°/s；
+    上游自己的 simulation 配置早就改成 0.0 并注明"车原地打转不走"。
+    """
+    sub = params["fake_vel_transform"]["ros__parameters"]
+    assert sub["init_spin_speed"] == 0.0, (
+        f"init_spin_speed={sub['init_spin_speed']}，底盘会被额外叠加自转"
+    )
+
+
+def test_fake_vel_transform_uses_real_parameter_names(params: dict) -> None:
+    """只允许出现源码里真实 declare 过的参数名。
+
+    写错的参数名不会报错，只会被静默忽略、走默认值——本项目就踩过
+    `use_relative_base_footprint`（真名 `use_relative_gimbal_yaw`）被忽略。
+    """
+    source = (
+        REPO / "nvwa_br" / "nvwa_br_localization" / "fake_vel_transform"
+        / "src" / "fake_vel_transform.cpp"
+    ).read_text(encoding="utf-8")
+    declared = set()
+    for line in source.splitlines():
+        if "declare_parameter" in line:
+            start = line.find('"')
+            end = line.find('"', start + 1)
+            if start >= 0 and end > start:
+                declared.add(line[start + 1:end])
+    assert declared, "没有从源码里解析出任何 declare_parameter"
+
+    sub = params["fake_vel_transform"]["ros__parameters"]
+    unknown = sorted(set(sub) - declared - {"use_sim_time"})
+    assert not unknown, f"配置里有源码不认识的参数（会被静默忽略）：{unknown}"

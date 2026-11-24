@@ -27,6 +27,7 @@ void WatchdogCore::reset(const WatchdogParams & params)
   drift_anchor_valid_ = false;
   drift_anchor_.setIdentity();
   static_frames_ = 0;
+  identity_frames_ = 0;
 }
 
 void WatchdogCore::reset()
@@ -83,6 +84,15 @@ void WatchdogCore::onCorrection(const Eigen::Isometry3d & map_to_odom, double no
     }
   }
 
+  // "没有全局修正"的指纹：map->odom 恰好是单位变换（init_pose 直发）。
+  // 注意判的是**变换本身**，不是"它变了多少"——否则零速时也会误判。
+  constexpr double kIdentityEpsM = 1e-9;
+  constexpr double kIdentityEpsRad = 1e-12;
+  const bool identity = map_to_odom.translation().norm() < kIdentityEpsM &&
+                        std::abs(yawOf(map_to_odom)) < kIdentityEpsRad;
+  identity_frames_ = identity ? identity_frames_ + 1 : 0;
+  report_.identity_frames = identity_frames_;
+
   last_correction_ = map_to_odom;
   last_correction_time_s_ = now_s;
   has_last_correction_ = true;
@@ -135,6 +145,19 @@ void WatchdogCore::refresh(double now_s)
   if (report_.tf_stale) {
     report_.state = 4;  // LOST：全局定位没有输出了
     report_.reason = "MAP_ODOM_STALE";
+    return;
+  }
+  // 没有先验点云：不存在全局定位，绝不能报 TRACKING。
+  // 这是"初始 map->odom 不等于重定位成功"的硬约束。
+  if (!params_.prior_map_available) {
+    report_.state = 0;  // UNINITIALIZED
+    report_.reason = "PRIOR_MAP_MISSING";
+    return;
+  }
+  // TF 在更新但修正量恒为单位阵：只发布了初始位姿，没有真正配准。
+  if (identity_frames_ >= params_.identity_correction_frames) {
+    report_.state = 1;  // ODOM_ONLY
+    report_.reason = "NO_GLOBAL_CORRECTION";
     return;
   }
   if (report_.static_drift_m > params_.static_drift_limit_m) {

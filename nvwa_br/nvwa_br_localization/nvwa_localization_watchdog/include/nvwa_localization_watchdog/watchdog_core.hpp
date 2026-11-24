@@ -35,6 +35,15 @@ struct WatchdogParams
   int static_frames = 10;
   /// 静止期间累积修正量超过它判为漂移（米）。
   double static_drift_limit_m = 0.15;
+  /// 先验点云是否可用。为 false 时**永远不许**报 GLOBAL_TRACKING：
+  /// 没有先验图就没有全局定位，small_gicp 只会把初始位姿原样发成 map->odom。
+  bool prior_map_available = true;
+  /// map->odom 连续多少帧恰好等于单位变换就判为"没有全局修正"。
+  ///
+  /// 为什么需要它：没有先验点云时，small_gicp 仍然以固定频率发布 map->odom，
+  /// 值恒为 init_pose（默认单位阵）。TF 在更新、时间戳在走，看起来"活着"，
+  /// 实际上一次配准都没发生。真配准的修正量几乎不可能连续几十帧恰好为零。
+  int identity_correction_frames = 40;
 };
 
 /// 监视器输出。`state` 直接映射到 nvwa_interfaces/LocalizationHealth.state。
@@ -49,6 +58,8 @@ struct WatchdogReport
   std::uint64_t updates = 0;
   std::uint64_t jump_count = 0;
   bool stationary = false;
+  /// map->odom 连续为单位变换的帧数（无先验图/未配准的指纹）。
+  int identity_frames = 0;
   /// 0=UNINITIALIZED 1=ODOM_ONLY 2=GLOBAL_TRACKING 3=DEGRADED 4=LOST
   std::uint8_t state = 0;
   const char * reason = "NO_DATA";
@@ -92,6 +103,7 @@ private:
   bool drift_anchor_valid_ = false;
   Eigen::Isometry3d drift_anchor_ = Eigen::Isometry3d::Identity();
   int static_frames_ = 0;
+  int identity_frames_ = 0;
 };
 
 }  // namespace watchdog

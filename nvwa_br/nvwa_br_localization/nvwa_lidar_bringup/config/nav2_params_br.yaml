@@ -180,8 +180,18 @@ fake_vel_transform:
     input_cmd_vel_topic: "cmd_vel_nav2_result"
     output_cmd_vel_topic: "cmd_vel"
     cmd_spin_topic: "cmd_spin"
-    init_spin_speed: 3.14
-    use_relative_base_footprint: True       # 底盘自转时用 base<-gimbal 相对角补偿速度方向
+    # 自转速度必须为 0：fake_vel_transform 会把它**加到每一条**底盘角速度上
+    # （transformVelocity: aft_tf_vel.angular.z = twist.angular.z + spin_speed_）。
+    # 上游 reality 配置写的是 3.14——只要导航给速度，底盘就额外自转 180°/s；
+    # 上游自己的 simulation 配置早就改成 0.0 并注明"车原地打转不走"。
+    # 我们这台车没有"开局自转找塔"的需求，默认必须是 0。
+    init_spin_speed: 0.0
+    # 参数真名是 use_relative_gimbal_yaw，不是 use_relative_base_footprint
+    # （后者在源码里不存在，写了也被静默忽略、走默认值 true）。
+    # BR 没有独立云台，base_footprint 就是底盘本身，不需要 base<-gimbal 相对角补偿；
+    # 开着只会让每帧 odom 都做一次 base_footprint<-base_footprint 的自变换查询，
+    # 抛异常再兜底，白刷 WARN。
+    use_relative_gimbal_yaw: false
     tf_publish_lookahead: 0.05         # base_footprint->base_footprint_fake 的时间戳前视量
 
 small_gicp_relocalization:
