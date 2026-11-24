@@ -6,6 +6,8 @@
 #include <nvwa_common/interrupt.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <chrono>
+#include <cmath>
+#include <stdexcept>
 #include <memory>
 #include <string>
 using TowerEvent=nvwa_interfaces::msg::TowerEvent;
@@ -18,6 +20,9 @@ public:
     directive_pub_=create_publisher<Directive>("/br/mission/directives",10);
     fault_pub_=create_publisher<std_msgs::msg::String>("/br/mission/fault",10);
     ack_timeout_s_=declare_parameter<double>("ack_timeout_s",10.0);
+    repair_ack_timeout_s_=declare_parameter<double>("repair_ack_timeout_s",30.0);
+    if(!std::isfinite(ack_timeout_s_)||ack_timeout_s_<=0||!std::isfinite(repair_ack_timeout_s_)||repair_ack_timeout_s_<=0)
+      throw std::invalid_argument("Invalid ACK timeout");
     watchdog_=create_wall_timer(std::chrono::milliseconds(250),[this](){checkAckTimeout();});
     event_sub_=create_subscription<TowerEvent>("/br/tower/events",10,
       [this](TowerEvent::ConstSharedPtr m){onEvent(*m);});
@@ -50,7 +55,7 @@ private:
   }
   void checkAckTimeout() {
     if(!fault_latched_ && !waiting_.empty() &&
-       (now()-sent_at_).seconds()>ack_timeout_s_)
+       (now()-sent_at_).seconds()>(waiting_=="REPAIR_TOWER"?repair_ack_timeout_s_:ack_timeout_s_))
       fault("ACK_TIMEOUT:"+waiting_);
   }
   void onCheckpoint(const Checkpoint& m) {
@@ -114,7 +119,7 @@ private:
   uint64_t sequence_=0;
   int active_repair_tower_=-1;
   bool fault_latched_=false;
-  double ack_timeout_s_=10.0;
+  double ack_timeout_s_=10.0,repair_ack_timeout_s_=30.0;
   rclcpp::Time sent_at_{0,0,RCL_ROS_TIME};
   rclcpp::TimerBase::SharedPtr watchdog_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr fault_pub_;

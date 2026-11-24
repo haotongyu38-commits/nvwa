@@ -12,6 +12,10 @@
 #include <nvwa_interfaces/msg/tower_state.hpp>
 #include <yaml-cpp/yaml.h>
 #include <map>
+#include <chrono>
+#include <nvwa_common/flip_task_window.hpp>
+#include <nvwa_interfaces/msg/mission_ack.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <tuple>
 #include <memory>
 using Face=nvwa_interfaces::msg::TopFaceObservation;
@@ -49,10 +53,20 @@ public:
       auto it=references_.find(s->tower_id);
       if(it==references_.end()||s->state_version>it->second.state_version)references_[s->tower_id]=*s;
     });
+    task_timeout_=declare_parameter<double>("repair_task_timeout_s",45.0);
+    if(!std::isfinite(task_timeout_)||task_timeout_<=0)throw std::invalid_argument("Invalid task timeout");
+    acks_=create_subscription<nvwa_interfaces::msg::MissionAck>("/br/mission/ack",10,[this](nvwa_interfaces::msg::MissionAck::ConstSharedPtr a){
+      if(a->operation=="REPAIR_TOWER")window_.finish(a->sequence);
+    });
+    faults_=create_subscription<std_msgs::msg::String>("/br/mission/fault",10,[this](std_msgs::msg::String::ConstSharedPtr){window_.cancel();fault_latched_=true;});
+    watchdog_=create_wall_timer(std::chrono::milliseconds(100),[this]{window_.expire(steadySeconds());});
     directives_=create_subscription<nvwa_interfaces::msg::MissionDirective>("/br/mission/directives",10,[this](nvwa_interfaces::msg::MissionDirective::ConstSharedPtr d){
       if(d->operation!="REPAIR_TOWER"||d->tower_id<1||d->tower_id>8||d->sequence==0||d->source_event_id.empty()||!fresh(d->header))return;
-      if(active_&&d->sequence<=active_->sequence)return;
-      active_=*d;
+      if(fault_latched_)return;
+      window_.expire(steadySeconds());
+      auto ref=references_.find(d->tower_id);
+      if(ref==references_.end())return;
+      window_.start({d->sequence,ref->second.state_version,d->tower_id,d->source_event_id,ref->second.top_orientation},steadySeconds(),task_timeout_);
     });
     buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
     listener_=std::make_shared<tf2_ros::TransformListener>(*buffer_);
@@ -71,6 +85,7 @@ public:
     });
   }
 private:
+  static double steadySeconds(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
   static Key key(const std_msgs::msg::Header& h,uint32_t i){return {h.frame_id,h.stamp.sec,h.stamp.nanosec,i};}
   bool fresh(const std_msgs::msg::Header& h){
     if(h.frame_id.empty()||h.stamp.sec<0||h.stamp.nanosec>=1000000000u||
@@ -127,11 +142,16 @@ private:
       if(!site){reject("AMBIGUOUS_TOWER_SITE");return;}
       out.tower_id=*site;
     }
-    if(active_&&fresh(active_->header)&&active_->tower_id==out.tower_id){
+    window_.expire(steadySeconds());
+    if(fault_latched_){reject("MISSION_FAULT_LATCHED");return;}
+    const auto& active=window_.active();
+    if(active&&active->tower_id==out.tower_id){
       auto ref=references_.find(out.tower_id);
-      if(ref==references_.end()){reject("NO_FINISHED_REFERENCE");return;}
-      out.mission_sequence=active_->sequence;out.operation_id=active_->source_event_id;
-      out.reference_version=ref->second.state_version;out.target_up_color=ref->second.top_orientation;
+      if(ref==references_.end()||ref->second.state_version!=active->reference_version){
+        window_.cancel();reject("FINISHED_REFERENCE_CHANGED");return;
+      }
+      out.mission_sequence=active->sequence;out.operation_id=active->operation_id;
+      out.reference_version=active->reference_version;out.target_up_color=active->target_color;
     }
     out.current_up_color=name(nvwa::inferredUpColor(R,h));
     const auto plans=nvwa::planTopFlip(R,h,out.target_up_color=="RED_UP"?Color::Red:Color::Blue);
@@ -155,7 +175,11 @@ private:
   }
   std::unique_ptr<nvwa::SiteTowerTracker> tracker_;
   std::map<int,nvwa_interfaces::msg::TowerState> references_;
-  std::optional<nvwa_interfaces::msg::MissionDirective> active_;
+  nvwa::FlipTaskWindow window_;
+  double task_timeout_=45.;bool fault_latched_=false;
+  rclcpp::Subscription<nvwa_interfaces::msg::MissionAck>::SharedPtr acks_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr faults_;
+  rclcpp::TimerBase::SharedPtr watchdog_;
   rclcpp::Subscription<nvwa_interfaces::msg::TowerState>::SharedPtr refs_;
   rclcpp::Subscription<nvwa_interfaces::msg::MissionDirective>::SharedPtr directives_;
   bool verified_=false;std::string target_;
