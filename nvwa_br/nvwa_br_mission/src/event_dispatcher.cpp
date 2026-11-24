@@ -44,7 +44,7 @@ private:
     d.task_name=task;
     d.world_version=version;
     waiting_=operation;
-    sent_at_=now();
+    sent_at_=now();sent_steady_=std::chrono::steady_clock::now();
     directive_pub_->publish(d);
   }
   void fault(const std::string& reason) {
@@ -55,7 +55,7 @@ private:
   }
   void checkAckTimeout() {
     if(!fault_latched_ && !waiting_.empty() &&
-       (now()-sent_at_).seconds()>(waiting_=="REPAIR_TOWER"?repair_ack_timeout_s_:ack_timeout_s_))
+       (now()<sent_at_||std::chrono::duration<double>(std::chrono::steady_clock::now()-sent_steady_).count()>=(waiting_=="REPAIR_TOWER"?repair_ack_timeout_s_:ack_timeout_s_)))
       fault("ACK_TIMEOUT:"+waiting_);
   }
   void onCheckpoint(const Checkpoint& m) {
@@ -85,7 +85,9 @@ private:
   void onAck(const Ack& m) {
     if(fault_latched_)return;
     // Ignore a stale or spoofed-by-bug ACK from a prior directive.
-    if(waiting_.empty() || m.sequence!=sequence_ || m.operation!=waiting_)return;
+    if(waiting_.empty()||m.sequence!=sequence_||m.operation!=waiting_||m.header.stamp.sec<0||m.header.stamp.nanosec>=1000000000u)return;
+    const auto ts=rclcpp::Time(m.header.stamp,get_clock()->get_clock_type());
+    const double age=(now()-ts).seconds();if(ts<=sent_at_||age<0||age>.5)return;
     if(!m.success) {
       RCLCPP_ERROR(get_logger(),"Mission adapter rejected %s: %s",
                   m.operation.c_str(),m.reason.c_str());
@@ -126,6 +128,7 @@ private:
   bool fault_latched_=false;
   double ack_timeout_s_=10.0,repair_ack_timeout_s_=30.0;
   rclcpp::Time sent_at_{0,0,RCL_ROS_TIME};
+  std::chrono::steady_clock::time_point sent_steady_{};
   rclcpp::TimerBase::SharedPtr watchdog_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr fault_pub_;
   std::string waiting_,active_event_id_;
