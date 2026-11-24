@@ -187,6 +187,15 @@ class BRPoseFusion final : public rclcpp::Node {
   void onDepth(Image::ConstSharedPtr m){
     if(!m)return;
     const auto stamp=stampNs(m->header.stamp);
+    if(!m->header.frame_id.empty()&&stamp>0&&m->header.stamp.sec>=0&&
+       m->header.stamp.nanosec<1000000000u){
+      const auto age_state=nvwa::classifyFrameAge(stamp,now().nanoseconds(),350000000LL);
+      if(age_state==nvwa::FrameAgeState::Stale){status("STALE_DEPTH_TIMESTAMP");return;}
+      if(age_state==nvwa::FrameAgeState::Future){
+        cancelPendingForCamera(m->header.frame_id,stamp);
+        publishFrameInvalid(m->header,"FUTURE_DEPTH_TIMESTAMP");return;
+      }
+    }
     if(m->header.frame_id.empty()||stamp<=0||m->header.stamp.sec<0||m->header.stamp.nanosec>=1000000000u||
        m->width==0||m->height==0||m->width>4096||m->height>4096||m->is_bigendian||
        (m->encoding!="16UC1"&&m->encoding!="32FC1")){
@@ -194,13 +203,6 @@ class BRPoseFusion final : public rclcpp::Node {
         cancelPendingForCamera(m->header.frame_id,stamp);
         publishFrameInvalid(m->header,"INVALID_DEPTH_FRAME");
       }
-      return;
-    }
-    const auto age_state=nvwa::classifyFrameAge(stamp,now().nanoseconds(),350000000LL);
-    if(age_state!=nvwa::FrameAgeState::Fresh){
-      cancelPendingForCamera(m->header.frame_id,stamp);
-      publishFrameInvalid(m->header,age_state==nvwa::FrameAgeState::Future?
-        "FUTURE_DEPTH_TIMESTAMP":"STALE_DEPTH_TIMESTAMP");
       return;
     }
     const size_t bytes=m->encoding=="32FC1"?4u:2u;
