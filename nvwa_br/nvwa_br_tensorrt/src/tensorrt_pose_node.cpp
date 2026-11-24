@@ -3,12 +3,22 @@
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
-#include <map>
+#include <nvwa_common/latest_camera_frame_queue.hpp>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
+
+using Image=sensor_msgs::msg::Image;
+using Keypoints=nvwa_interfaces::msg::CuboidKeypoints;
 using nvwa_trt::Engine;
 using nvwa_trt::preprocess;
+
 class TensorRTPoseNode final : public rclcpp::Node {
 public:
   TensorRTPoseNode():Node("br_tensorrt_pose") {
@@ -22,71 +32,178 @@ public:
     engine_=std::make_unique<Engine>(path);
     check_only_=declare_parameter<bool>("check_model_only",false);
     if(check_only_){nvwa_trt::selfCheck(*engine_,declare_parameter<int>("model_check_runs",20));return;}
-    publisher_=create_publisher<nvwa_interfaces::msg::CuboidKeypoints>("/br/vision/cuboid_keypoints",10);
+    publisher_=create_publisher<Keypoints>("/br/vision/cuboid_keypoints",10);
     frame_status_publisher_=create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
       "/br/diagnostics/cuboid_frame_status",10);
-    subscriber_=create_subscription<sensor_msgs::msg::Image>(
+    stats_publisher_=create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
+      "/br/diagnostics/cuboid_inference_stats",10);
+    subscriber_=create_subscription<Image>(
       topic,rclcpp::SensorDataQoS().keep_last(1),
-      [this](sensor_msgs::msg::Image::ConstSharedPtr image){
-        const auto sequence=++frame_sequences_[image->header.frame_id];
-        auto publishFrameStatus=[&](uint8_t level,const std::string& message,uint32_t count){
-          diagnostic_msgs::msg::DiagnosticArray out;out.header=image->header;
-          diagnostic_msgs::msg::DiagnosticStatus s;
-          s.name="br_tensorrt_pose/frame";s.hardware_id=image->header.frame_id;
-          s.level=level;s.message=message;
-          auto add=[&](const std::string& key,const std::string& value){
-            diagnostic_msgs::msg::KeyValue v;v.key=key;v.value=value;s.values.push_back(std::move(v));
-          };
-          add("frame_sequence",std::to_string(sequence));
-          add("detection_count",std::to_string(count));
-          add("inference_completed_ns",std::to_string(now().nanoseconds()));
-          add("image_width",std::to_string(image->width));
-          add("image_height",std::to_string(image->height));
-          out.status.push_back(std::move(s));frame_status_publisher_->publish(out);
-        };
-        try {
-          auto input=preprocess(*image,engine_->width,engine_->height);
-          auto raw=engine_->infer(input.chw);
-          const nvwa::PoseTensorView view{raw.data(),engine_->anchors,31,engine_->channels_first};
-          auto boxes=nvwa::decodeYolo11Pose(view,input.info,float(threshold_),float(iou_),100);
-          uint32_t detection_index=0;
-          for(const auto& b:boxes){
-            nvwa_interfaces::msg::CuboidKeypoints out;
-            out.header=image->header;
-            out.class_id=static_cast<uint8_t>(b.class_id);
-            out.detection_index=detection_index++;
-            out.frame_detection_count=static_cast<uint32_t>(boxes.size());
-            out.confidence=b.score;
-            out.bbox.x_offset=uint32_t(std::max(0.f,b.x1));
-            out.bbox.y_offset=uint32_t(std::max(0.f,b.y1));
-            out.bbox.width=uint32_t(std::max(0.f,b.x2-b.x1));
-            out.bbox.height=uint32_t(std::max(0.f,b.y2-b.y1));
-            for(int k=0;k<8;++k){
-              out.keypoints[k].x=b.keypoints[k].x;
-              out.keypoints[k].y=b.keypoints[k].y;
-              out.keypoint_confidence[k]=b.keypoints[k].confidence;
-            }
-            publisher_->publish(out);
-          }
-          publishFrameStatus(boxes.empty()?diagnostic_msgs::msg::DiagnosticStatus::WARN:
-            diagnostic_msgs::msg::DiagnosticStatus::OK,
-            boxes.empty()?"NO_DETECTIONS":"DETECTIONS_READY",static_cast<uint32_t>(boxes.size()));
-        } catch(const std::exception& e){
-          publishFrameStatus(diagnostic_msgs::msg::DiagnosticStatus::ERROR,"INFERENCE_ERROR",0);
-          RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,"Inference rejected: %s",e.what());
-        }
-      });
-    RCLCPP_INFO(get_logger(),"TensorRT 10 Pose engine loaded, raw output = 31x%zu",engine_->anchors);
+      [this](Image::ConstSharedPtr image){enqueue(std::move(image));});
+    stats_timer_=create_wall_timer(std::chrono::seconds(1),[this]{publishStats();});
+    worker_=std::thread([this]{workerLoop();});
+    RCLCPP_INFO(get_logger(),"TensorRT 10 Pose engine loaded, raw output = 31x%zu; per-camera latest-only worker ready",
+      engine_->anchors);
+  }
+
+  ~TensorRTPoseNode() override {
+    stop_worker_.store(true);
+    queue_cv_.notify_all();
+    if(worker_.joinable())worker_.join();
   }
   bool checkOnly()const{return check_only_;}
+
 private:
+  struct RateBaseline {
+    uint64_t received=0,selected=0;
+    int64_t sample_steady_ns=0;
+    double input_fps=0,inference_fps=0;
+  };
+  static int64_t steadyNs(){
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  void enqueue(Image::ConstSharedPtr image){
+    if(!image)return;
+    const auto camera_id=image->header.frame_id;
+    const auto stamp_ns=int64_t(image->header.stamp.sec)*1000000000LL+image->header.stamp.nanosec;
+    bool accepted=false;
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      accepted=frame_queue_.push(camera_id,stamp_ns,std::move(image));
+    }
+    if(accepted)queue_cv_.notify_one();
+    else RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),3000,
+      "Rejected empty, stale or over-capacity camera frame");
+  }
+  void workerLoop(){
+    while(!stop_worker_.load()){
+      std::optional<nvwa::LatestCameraFrameQueue<Image::ConstSharedPtr>::Selection> selected;
+      {
+        std::unique_lock<std::mutex> lock(queue_mutex_);
+        queue_cv_.wait(lock,[this]{return stop_worker_.load()||!frame_queue_.empty();});
+        if(stop_worker_.load())break;
+        selected=frame_queue_.take();
+      }
+      if(selected)processImage(selected->payload);
+    }
+  }
+  void processImage(const Image::ConstSharedPtr& image){
+    if(!image)return;
+    const auto sequence=++frame_sequences_[image->header.frame_id];
+    auto publishFrameStatus=[&](uint8_t level,const std::string& message,uint32_t count){
+      diagnostic_msgs::msg::DiagnosticArray out;out.header=image->header;
+      diagnostic_msgs::msg::DiagnosticStatus s;
+      s.name="br_tensorrt_pose/frame";s.hardware_id=image->header.frame_id;
+      s.level=level;s.message=message;
+      auto add=[&](const std::string& key,const std::string& value){
+        diagnostic_msgs::msg::KeyValue v;v.key=key;v.value=value;s.values.push_back(std::move(v));
+      };
+      add("frame_sequence",std::to_string(sequence));
+      add("detection_count",std::to_string(count));
+      add("inference_completed_ns",std::to_string(now().nanoseconds()));
+      add("image_width",std::to_string(image->width));
+      add("image_height",std::to_string(image->height));
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        const auto it=frame_queue_.stats().find(image->header.frame_id);
+        if(it!=frame_queue_.stats().end()){
+          add("input_frames_total",std::to_string(it->second.received));
+          add("superseded_frames_total",std::to_string(it->second.superseded));
+          add("inference_frames_total",std::to_string(it->second.selected));
+        }
+      }
+      out.status.push_back(std::move(s));frame_status_publisher_->publish(out);
+    };
+    try{
+      auto input=preprocess(*image,engine_->width,engine_->height);
+      auto raw=engine_->infer(input.chw);
+      const nvwa::PoseTensorView view{raw.data(),engine_->anchors,31,engine_->channels_first};
+      auto boxes=nvwa::decodeYolo11Pose(view,input.info,float(threshold_),float(iou_),100);
+      uint32_t detection_index=0;
+      for(const auto& b:boxes){
+        Keypoints out;out.header=image->header;
+        out.class_id=static_cast<uint8_t>(b.class_id);
+        out.detection_index=detection_index++;
+        out.frame_detection_count=static_cast<uint32_t>(boxes.size());
+        out.confidence=b.score;
+        out.bbox.x_offset=uint32_t(std::max(0.f,b.x1));
+        out.bbox.y_offset=uint32_t(std::max(0.f,b.y1));
+        out.bbox.width=uint32_t(std::max(0.f,b.x2-b.x1));
+        out.bbox.height=uint32_t(std::max(0.f,b.y2-b.y1));
+        for(int k=0;k<8;++k){
+          out.keypoints[k].x=b.keypoints[k].x;
+          out.keypoints[k].y=b.keypoints[k].y;
+          out.keypoint_confidence[k]=b.keypoints[k].confidence;
+        }
+        publisher_->publish(out);
+      }
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        detection_count_total_[image->header.frame_id]+=boxes.size();
+      }
+      publishFrameStatus(boxes.empty()?diagnostic_msgs::msg::DiagnosticStatus::WARN:
+        diagnostic_msgs::msg::DiagnosticStatus::OK,
+        boxes.empty()?"NO_DETECTIONS":"DETECTIONS_READY",static_cast<uint32_t>(boxes.size()));
+    }catch(const std::exception& e){
+      publishFrameStatus(diagnostic_msgs::msg::DiagnosticStatus::ERROR,"INFERENCE_ERROR",0);
+      RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,"Inference rejected: %s",e.what());
+    }
+  }
+  void publishStats(){
+    std::map<std::string,nvwa::LatestCameraFrameQueue<Image::ConstSharedPtr>::Stats> snapshot;
+    std::map<std::string,uint64_t> detections;
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      snapshot=frame_queue_.stats();
+      detections=detection_count_total_;
+    }
+    const auto steady=steadyNs();
+    diagnostic_msgs::msg::DiagnosticArray out;out.header.stamp=now();
+    for(const auto& item:snapshot){
+      auto& rate=rate_baselines_[item.first];
+      if(!rate.sample_steady_ns){
+        rate.sample_steady_ns=steady;rate.received=item.second.received;rate.selected=item.second.selected;
+      }else if(steady-rate.sample_steady_ns>=1000000000LL){
+        const double elapsed=double(steady-rate.sample_steady_ns)*1e-9;
+        rate.input_fps=double(item.second.received-rate.received)/elapsed;
+        rate.inference_fps=double(item.second.selected-rate.selected)/elapsed;
+        rate.sample_steady_ns=steady;rate.received=item.second.received;rate.selected=item.second.selected;
+      }
+      diagnostic_msgs::msg::DiagnosticStatus s;
+      s.name="br_tensorrt_pose/camera_stats";s.hardware_id=item.first;
+      s.level=s.OK;s.message="RUNNING";
+      auto add=[&](const std::string& key,const std::string& value){
+        diagnostic_msgs::msg::KeyValue v;v.key=key;v.value=value;s.values.push_back(std::move(v));
+      };
+      add("input_frames_total",std::to_string(item.second.received));
+      add("superseded_frames_total",std::to_string(item.second.superseded));
+      add("stale_frames_rejected_total",std::to_string(item.second.stale_rejected));
+      add("inference_frames_total",std::to_string(item.second.selected));
+      add("keypoint_detections_total",std::to_string(detections[item.first]));
+      add("input_fps",std::to_string(rate.input_fps));
+      add("inference_fps",std::to_string(rate.inference_fps));
+      out.status.push_back(std::move(s));
+    }
+    stats_publisher_->publish(out);
+  }
+
   bool check_only_=false;
   double threshold_,iou_;
   std::unique_ptr<Engine> engine_;
   std::map<std::string,uint64_t> frame_sequences_;
-  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr subscriber_;
-  rclcpp::Publisher<nvwa_interfaces::msg::CuboidKeypoints>::SharedPtr publisher_;
+  nvwa::LatestCameraFrameQueue<Image::ConstSharedPtr> frame_queue_{16};
+  std::mutex queue_mutex_;
+  std::condition_variable queue_cv_;
+  std::atomic<bool> stop_worker_{false};
+  std::thread worker_;
+  std::map<std::string,uint64_t> detection_count_total_;
+  std::map<std::string,RateBaseline> rate_baselines_;
+  rclcpp::Subscription<Image>::SharedPtr subscriber_;
+  rclcpp::Publisher<Keypoints>::SharedPtr publisher_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr frame_status_publisher_;
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr stats_publisher_;
+  rclcpp::TimerBase::SharedPtr stats_timer_;
 };
 int main(int argc,char** argv){
   rclcpp::init(argc,argv);

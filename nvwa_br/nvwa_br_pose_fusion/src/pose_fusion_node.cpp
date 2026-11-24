@@ -76,6 +76,9 @@ class BRPoseFusion final : public rclcpp::Node {
     frame_status_sub_=create_subscription<diagnostic_msgs::msg::DiagnosticArray>(frame_status_topic,10,
       [this](diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr m){onFrameStatus(*m);});
     frame_timer_=create_wall_timer(std::chrono::milliseconds(50),[this]{watchdog();});
+    pose_stats_pub_=create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
+      "/br/diagnostics/cuboid_pose_stats",10);
+    pose_stats_timer_=create_wall_timer(std::chrono::seconds(1),[this]{publishPoseStats();});
     RCLCPP_INFO(get_logger(),"BR C++ RGB-D cuboid pose estimation ready (frame invalidation enabled)");
   }
  private:
@@ -84,10 +87,44 @@ class BRPoseFusion final : public rclcpp::Node {
   }
   using FrameKey=nvwa::VisionFrameKey;
   struct PendingFrame {std_msgs::msg::Header header;uint64_t sequence=0;int64_t deadline_steady_ns=0;};
-  struct CameraWatch {std_msgs::msg::Header header;uint64_t sequence=0;int64_t last_steady_ns=0;bool invalidated=false;};
+  struct CameraWatch {
+    std_msgs::msg::Header header;
+    uint64_t sequence=0,valid_pose_frames_total=0,rate_window_valid=0;
+    int64_t last_steady_ns=0,rate_window_start_steady_ns=0;
+    double effective_observation_fps=0;
+    bool invalidated=false;
+  };
   static int64_t steadyNs(){
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  static void updateEffectiveRate(CameraWatch& watch,int64_t steady){
+    if(!watch.rate_window_start_steady_ns){watch.rate_window_start_steady_ns=steady;return;}
+    const auto elapsed=steady-watch.rate_window_start_steady_ns;
+    if(elapsed>=1000000000LL){
+      watch.effective_observation_fps=double(watch.rate_window_valid)*1e9/double(elapsed);
+      watch.rate_window_valid=0;watch.rate_window_start_steady_ns=steady;
+    }
+  }
+  void publishPoseStats(){
+    const auto steady=steadyNs();
+    diagnostic_msgs::msg::DiagnosticArray out;out.header.stamp=now();
+    for(auto& entry:camera_watch_){
+      auto& watch=entry.second;updateEffectiveRate(watch,steady);
+      diagnostic_msgs::msg::DiagnosticStatus s;s.name="br_pose_fusion/camera_stats";
+      s.hardware_id=entry.first;s.level=watch.invalidated?s.WARN:s.OK;
+      s.message=watch.invalidated?"INVALIDATED":"RUNNING";
+      auto add=[&](const std::string& key,const std::string& value){
+        diagnostic_msgs::msg::KeyValue v;v.key=key;v.value=value;s.values.push_back(std::move(v));
+      };
+      add("valid_pose_frames_total",std::to_string(watch.valid_pose_frames_total));
+      add("effective_observation_fps",std::to_string(watch.effective_observation_fps));
+      add("last_acquisition_stamp_ns",std::to_string(stampNs(watch.header.stamp)));
+      add("camera_age_ms",std::to_string(double(steady-watch.last_steady_ns)*1e-6));
+      add("invalidated",watch.invalidated?"true":"false");
+      out.status.push_back(std::move(s));
+    }
+    pose_stats_pub_->publish(out);
   }
   static std::string field(const diagnostic_msgs::msg::DiagnosticStatus& s,const std::string& key){
     for(const auto& v:s.values)if(v.key==key)return v.value;
@@ -108,6 +145,11 @@ class BRPoseFusion final : public rclcpp::Node {
     add("valid_pose_count",std::to_string(valid));
     add("rejected_detection_count",std::to_string(rejected));
     add("event_time_ns",std::to_string(now().nanoseconds()));
+    auto watch=camera_watch_.find(h.frame_id);
+    if(watch!=camera_watch_.end()){
+      add("valid_pose_frames_total",std::to_string(watch->second.valid_pose_frames_total));
+      add("effective_observation_fps",std::to_string(watch->second.effective_observation_fps));
+    }
     out.status.push_back(std::move(s));pose_frame_pub_->publish(out);
   }
   void publishInvalid(const Keypoints& m,const std::string& reason){
@@ -310,6 +352,12 @@ class BRPoseFusion final : public rclcpp::Node {
       publishFrameInvalid(header,"ALL_DETECTIONS_REJECTED",sequence,progress->expected,
         progress->processed,progress->valid,progress->rejected);
     }else{
+      auto watch=camera_watch_.find(key.first);
+      if(watch!=camera_watch_.end()){
+        ++watch->second.valid_pose_frames_total;
+        ++watch->second.rate_window_valid;
+        updateEffectiveRate(watch->second,steadyNs());
+      }
       publishFrameEvent(header,progress->rejected?"POSE_FRAME_COMPLETE_WITH_REJECTIONS":"POSE_FRAME_COMPLETE",
         sequence,progress->expected,progress->processed,progress->valid,progress->rejected);
     }
@@ -329,6 +377,7 @@ class BRPoseFusion final : public rclcpp::Node {
     const auto timeout=int64_t(std::llround(camera_timeout_s_*1e9));
     for(auto& entry:camera_watch_){
       auto& watch=entry.second;
+      updateEffectiveRate(watch,steady);
       if(!watch.invalidated&&steady-watch.last_steady_ns>timeout){
         cancelPendingForCamera(entry.first,std::numeric_limits<int64_t>::max());
         watch.invalidated=true;
@@ -631,6 +680,8 @@ class BRPoseFusion final : public rclcpp::Node {
   rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr frame_status_sub_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr pose_frame_pub_;
   rclcpp::TimerBase::SharedPtr frame_timer_;
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr pose_stats_pub_;
+  rclcpp::TimerBase::SharedPtr pose_stats_timer_;
   rclcpp::Publisher<nvwa_interfaces::msg::CuboidPose>::SharedPtr rich_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr pose_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
