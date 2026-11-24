@@ -9,6 +9,8 @@
 |---|---|---|---|
 | A01 | pb2025 依赖引入 + Humble 编译 | **完成** | 19 个上游包已入库并编译通过（point_lio / small_gicp / terrain_analysis / pb_nav2_plugins 等），52 包全绿 |
 | A02 | MID360 + Point-LIO 接入 | **完成（合成数据）** | `scripts/g1_odometry_check.sh` T1–T5 通过：`/aft_mapped_to_init` 10.005 Hz、`/lidar_odometry` 10.000 Hz、`/odometry` 10.009 Hz、静止漂移 3.2–4.5 mm/25–60 s。**实机未验证** |
+| A02b | 开机归零（odometry zero） | **核心完成，节点未接** | `point_lio_adapter`：11 用例（未冻结即 UNKNOWN、静止才允许冻结、断流/时间倒流/非法位姿清零、过期拒用） |
+| A03 | 两种定位运行模式 | **核心完成，节点未接** | `makeLocalizationOutput` 规则表 + 12 用例（纯里程计永不给速度、重定位失效禁止降级、故障优先、切换不携带遗留速度） |
 | A03 | 三维 TF 统一 | **部分** | URDF 生成 + `robot_state_publisher` 通路打通；`base_footprint→front_mid360` 实测 `[0.050, 0.094, 0.512]`；`gimbal_yaw_fake` 自变换已修。**多相机外参未标定** |
 | A04 | 手工先验 PCD 生成 | **未开始** | 阻塞于 C02：`field/field_geometry.yaml` 目前全空（状态 UNKNOWN），无尺寸可生成 |
 | A05 | 天花板/无效点云过滤 | **完成（端到端）** | 库 22 用例 + ROS 2 节点；真实 ROS 图实测：输入 3 点 → 输出 1 点，`removed_self=1`、`removed_height=1`、`ceiling_filter_active=1` |
@@ -117,9 +119,38 @@
 - 修掉 `+Inf` 漏网：原判断只挡 NaN 和负值，Inf 会毁掉 `max` 和 P99
 - `nvwa_gicp_benchmark`：分层计时基准，可复现（见上表）
 
+## A02 / A03：开机归零与两种模式（核心逻辑完成）
+
+包：`nvwa_br/nvwa_br_localization/point_lio_adapter/`（纯 C++ + Eigen，**不依赖 rclcpp**，
+离线回放 rosbag 时用的是同一份代码，不会出现"回放能过、上车不行"）。
+
+### 为什么不"等 20 帧就归零"
+
+开机时机器人可能还在被人推、在自转，或者 Point-LIO 正在收敛（前几秒位姿会跳）。
+拿这种时刻的位姿当 $t_0$，等于把误差烧进整个比赛过程，而且事后无法区分"漂移"和"一开始就错了"。
+所以必须先确认**静止**（线速度与角速度同时低于阈值），且位姿连续、时间戳连续。
+
+实现的是 $T_{\mathrm{zero,base}}(t) = T_{\mathrm{odom,base}}(t_0)^{-1} \cdot T_{\mathrm{odom,base}}(t)$，
+但加了四道闸门：未冻结 → UNKNOWN（不拿单位矩阵顶）、断流清零、时间倒流作废本帧、过期位姿拒用。
+
+### 两种模式的规则表（已用用例钉死）
+
+| 条件 | `pose_valid` | `velocity_cmd_valid` |
+|---|---|---|
+| `odom_only` | `odom_valid` | **永远 false** |
+| `prior_gicp` + 全局失效 | false | false |
+| `prior_gicp` + 全局有效 + 导航未激活 | true | false |
+| `prior_gicp` + 全局有效 + 导航激活 + 新鲜 | true | true |
+| 任意 + `fault` | false | false |
+
+最关键一条：**`prior_gicp` 失效时禁止自动降级成 `odom_only` 的运动控制。**
+降级会让下位机以为坐标系没变，而 map 已经不可信 —— 车会朝错误方向走。
+正确行为是速度置无效、由上位机安全取消导航，并且**把上一帧速度清零**（不是保留）。
+
 ## 下一步
 
-1. A06 性能：目标点云缓存 + 局部裁剪 + 最新帧优先（P95 ≤ 250 ms 为开发目标，非已达到）；
-2. A02/A03：Point-LIO 开机归零 + 两种定位模式（`odom_only` / `prior_gicp`）；
-3. A07 定位健康状态（依赖 A05 节点已落地）；
-4. A04/A10 等 C02 场地数据（尺寸只能来自官方图纸或实测）。
+1. **A02/A03 接 ROS 节点**：订阅 `/Odometry`，发布 `/br/localization/odometry`、
+   `/br/localization/odometry_zero`、`/br/localization/health`（核心逻辑已就绪）；
+2. **A06 四段计时搬进真实节点**（`TimingStats` 已就绪），在真实系统里归因 663.9 ms；
+3. **A07** 定位健康状态（依赖 1、2 落地）；
+4. **A04/A10** 等 C02 场地数据（尺寸只能来自官方图纸或实测）。

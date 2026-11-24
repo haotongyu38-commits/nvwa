@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>point_lio_adapter</name>
+  <version>0.1.0</version>
+  <description>
+    Point-LIO 适配层：开机归零（A02）与两种定位模式（A03）。
+    纯里程计只发位置、绝不给底盘速度；重定位失效时禁止降级成运动控制。
+  </description>
+  <maintainer email="agent@nvwa.invalid">NVWA</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>eigen</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
