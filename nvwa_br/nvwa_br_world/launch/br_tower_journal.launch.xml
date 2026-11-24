@@ -1,0 +1,6 @@
+<launch>
+  <arg name="journal_path" default="/tmp/nvwa_tower_journal.txt"/>
+  <node pkg="nvwa_br_world" exec="br_tower_journal" name="br_tower_journal" output="screen">
+    <param name="journal_path" value="$(var journal_path)"/>
+  </node>
+</launch>
