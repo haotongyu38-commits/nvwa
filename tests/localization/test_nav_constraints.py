@@ -114,3 +114,33 @@ def test_json_output_is_valid() -> None:
     round_trip = json.loads(json.dumps(payload))
     assert round_trip["stopping_distance_m"] > 0
     assert math.isfinite(round_trip["stopping_distance_m"])
+
+
+def test_rotational_limit_mismatch_is_reported() -> None:
+    """恢复行为的旋转上限必须与控制器上限一致，否则脱困时转速差好几倍。"""
+    c = mod.analyse()
+    assert c.behavior_max_rotational_vel > 0
+    if c.rotational_limit_mismatch:
+        texts = " ".join(text for _level, text in mod.findings(c))
+        assert "不一致" in texts
+        assert "脱困时转得比导航慢" in texts
+
+
+def test_rotational_dead_zone_is_reported() -> None:
+    """min_rotational_vel > 0 会形成死区：小转角指令被垫高，精确对齐时过冲。"""
+    c = mod.analyse()
+    if c.rotational_dead_zone:
+        texts = " ".join(text for _level, text in mod.findings(c))
+        assert "垫高" in texts
+
+
+def test_mismatch_property_pure_logic() -> None:
+    c = mod.Constraints(
+        max_vx=1.0, max_vy=1.0, max_wz=2.0,
+        max_accel_x=1.0, max_decel_x=-1.0, max_accel_w=1.0,
+        yaw_goal_tolerance=0.1, xy_goal_tolerance=0.1,
+        enable_rotation=True, use_rotate_to_heading=True,
+        behavior_max_rotational_vel=2.0, behavior_min_rotational_vel=0.0,
+    )
+    assert c.rotational_limit_mismatch is False
+    assert c.rotational_dead_zone is False

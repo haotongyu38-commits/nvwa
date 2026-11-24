@@ -49,6 +49,14 @@ struct WatchdogParams
   /// 单次突跳只判 DEGRADED（可能是正常的重定位收敛）；但**连续**突跳说明配准
   /// 一直在失败或一直在锁错，这时候继续跑就是拿错误位姿导航。
   int max_consecutive_bad_corrections = 3;
+  /// 配准周期超过它判为"配准太慢"（秒）。
+  ///
+  /// 任务书要求 GICP 不阻塞 Point-LIO。配准本身在配准器内部（上游代码，不改写），
+  /// 但它变慢会**外部可见**：map->odom 的更新周期被拉长。所以在外围盯住这个症状。
+  /// 注意这只说明"配准跟不上了"，不能反推配准是否成功——那是 A-05 的另一半。
+  double registration_period_degraded_s = 0.5;
+  /// 至少要攒够这么多次更新才判"太慢"，避免启动阶段误报。
+  int min_period_samples = 10;
 };
 
 /// 监视器输出。`state` 直接映射到 nvwa_interfaces/LocalizationHealth.state。

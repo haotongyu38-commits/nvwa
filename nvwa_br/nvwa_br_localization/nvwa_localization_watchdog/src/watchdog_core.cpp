@@ -199,6 +199,15 @@ void WatchdogCore::refresh(double now_s)
     report_.reason = "CORRECTION_JUMP";
     return;
   }
+  // 配准太慢：GICP 跟不上，但 map->odom 还在更新（真断了会是 MAP_ODOM_STALE）。
+  // 这时候定位"还在"，只是越来越旧——必须降级，不能报 TRACKING。
+  if (report_.mean_period_s > params_.registration_period_degraded_s &&
+    period_count_ >= static_cast<std::uint64_t>(std::max(1, params_.min_period_samples)))
+  {
+    report_.state = 3;  // DEGRADED
+    report_.reason = "REGISTRATION_SLOW";
+    return;
+  }
   report_.state = 2;  // GLOBAL_TRACKING
   report_.reason = "OK";
 }

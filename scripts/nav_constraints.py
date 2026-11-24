@@ -54,6 +54,10 @@ class Constraints:
     xy_goal_tolerance: float
     enable_rotation: bool
     use_rotate_to_heading: bool
+    # 恢复行为（behavior_server）的旋转上下限。与控制器上限不一致会让
+    # "脱困转得比导航慢 3 倍"，也让小角速度指令被垫高成 0.4 产生抖动。
+    behavior_max_rotational_vel: float = 1.0
+    behavior_min_rotational_vel: float = 0.4
 
     # 派生量
     @property
@@ -75,6 +79,16 @@ class Constraints:
         return self.max_linear_speed * REACTION_TIME_S + self.stopping_distance_m
 
     @property
+    def rotational_limit_mismatch(self) -> bool:
+        """恢复行为的旋转上限是否与控制器上限不一致。"""
+        return abs(self.behavior_max_rotational_vel - self.max_wz) > 1e-9
+
+    @property
+    def rotational_dead_zone(self) -> bool:
+        """是否存在"小于该值就被垫高"的死区。"""
+        return self.behavior_min_rotational_vel > 0.0
+
+    @property
     def yaw_unconstrained(self) -> bool:
         """朝向是否实际不受约束。"""
         return self.yaw_goal_tolerance >= UNCONSTRAINED_YAW_RAD
@@ -87,6 +101,7 @@ def analyse(path: Path = DEFAULT_CONFIG) -> Constraints:
     smoother = params["velocity_smoother"]["ros__parameters"]
     controller = params["controller_server"]["ros__parameters"]
     goal_checker = controller["general_goal_checker"]
+    behavior = params.get("behavior_server", {}).get("ros__parameters", {})
 
     max_velocity = smoother["max_velocity"]
     max_accel = smoother["max_accel"]
@@ -103,6 +118,8 @@ def analyse(path: Path = DEFAULT_CONFIG) -> Constraints:
         xy_goal_tolerance=float(goal_checker["xy_goal_tolerance"]),
         enable_rotation=bool(controller.get("enable_rotation", False)),
         use_rotate_to_heading=bool(controller.get("use_rotate_to_heading", False)),
+        behavior_max_rotational_vel=float(behavior.get("max_rotational_vel", 1.0)),
+        behavior_min_rotational_vel=float(behavior.get("min_rotational_vel", 0.0)),
     )
 
 
@@ -148,6 +165,20 @@ def findings(c: Constraints) -> list[tuple[str, str]]:
             "UNKNOWN",
             "因此**不能**假设导航结束时的朝向满足视觉对齐所需的观测角度；"
             "若视觉需要特定朝向，必须由任务层显式下发转向，不能靠导航收敛",
+        ))
+
+    if c.rotational_limit_mismatch:
+        items.append((
+            "WARN",
+            f"恢复行为旋转上限 {c.behavior_max_rotational_vel:.2f} rad/s "
+            f"与控制器上限 {c.max_wz:.2f} rad/s 不一致："
+            f"脱困时转得比导航慢 {c.max_wz / max(c.behavior_max_rotational_vel, 1e-9):.1f} 倍",
+        ))
+    if c.rotational_dead_zone:
+        items.append((
+            "WARN",
+            f"min_rotational_vel={c.behavior_min_rotational_vel:.2f} rad/s："
+            "小于该值的转角指令会被垫高，精确对齐时容易过冲/抖动",
         ))
 
     items.append((

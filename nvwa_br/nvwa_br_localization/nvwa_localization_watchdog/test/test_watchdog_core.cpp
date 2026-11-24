@@ -274,3 +274,41 @@ TEST(Watchdog, PeriodStatisticsAreReported)
   EXPECT_NEAR(core.report().mean_period_s, 0.15, 1e-9);
   EXPECT_NEAR(core.report().period_jitter_s, 0.1, 1e-9);
 }
+
+// ---- A06：配准变慢的外部可观测 ----
+//
+// 配准本身在配准器内部（上游代码，不改写），但它变慢会外部可见：
+// map->odom 的更新周期被拉长。这里守住"太慢必须降级"，注意它
+// **只说明配准跟不上**，不能反推配准是否成功。
+
+TEST(Watchdog, SlowRegistrationIsDegraded)
+{
+  WatchdogCore core;
+  // 20 次修正，每 0.8 s 一次（1.25 Hz）——远慢于阈值 0.5 s。
+  for (int i = 0; i < 20; ++i) {
+    core.onCorrection(at(0.01 * i, 0), 1.0 + 0.8 * i);
+  }
+  EXPECT_EQ(core.report().state, 3);
+  EXPECT_STREQ(core.report().reason, "REGISTRATION_SLOW");
+}
+
+TEST(Watchdog, FastRegistrationStaysTracking)
+{
+  WatchdogCore core;
+  // 20 次修正，每 0.1 s 一次（10 Hz）。
+  for (int i = 0; i < 20; ++i) {
+    core.onCorrection(at(0.01 * i, 0), 1.0 + 0.1 * i);
+  }
+  EXPECT_EQ(core.report().state, 2);
+  EXPECT_STREQ(core.report().reason, "OK");
+}
+
+TEST(Watchdog, SlowRegistrationNeedsEnoughSamples)
+{
+  // 启动阶段只有一两次更新，周期统计不可信，不能因此误报。
+  WatchdogCore core;
+  core.onCorrection(at(0, 0), 1.0);
+  core.onCorrection(at(0, 0), 5.0);  // 一个巨大的周期，但样本数不够
+  EXPECT_NE(std::string(core.report().reason), std::string("REGISTRATION_SLOW"))
+    << "样本不足时不能判配准太慢";
+}

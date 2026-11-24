@@ -417,7 +417,17 @@ Watchdog 的全局漂移判定发到 `/br/localization/wd_health`，而 12 个�
 H 矩阵退化程度。这三项要由 C 线推动上游 `small_gicp_relocalization` 发布，
 或在外部重写配准——后者违反"上游当教科书"的规则。
 
-### A-06：GICP 性能优化未达任务书（P1，未完成）
+契约已经写好：`docs/lidar/registration_evidence_contract.md`。
+里面定死了需要上游发布的字段（`converged` / `inliers` / `inlier_ratio` /
+`pose_covariance` / `fitness_score` / `prior_map_id`）、本侧的验收阈值、
+以及**为什么每个字段都不能省**（例如没有 `prior_map_id` 就无法发现"用错先验图"，
+那会得到自洽但完全错误的位姿）。
+
+> 如果 C 线决定不改上游，结论就是：
+> **"配准是否成功"在系统层面不可判定，健康状态最多只能到"没有发现异常"，
+> 绝不能声明 GLOBAL_TRACKING 意味着定位可信。**
+
+### A-06：GICP 性能优化未达任务书（P1，部分）
 
 现有优化是减少点云数量（体素 0.25→0.40、上限 40 万→10 万），
 P95 从 317.1 ms 降到 227.3 ms（−28.3%）。这是**用信息量换速度**，精度代价未测。
@@ -425,6 +435,12 @@ P95 从 317.1 ms 降到 227.3 ms（−28.3%）。这是**用信息量换速度**
 任务书要求的独立线程、最新帧调度、配准超时、局部先验裁剪、GICP 不阻塞
 Point-LIO——这些都在上游 `small_gicp_relocalization` 内部，按规则不能改。
 **不能因为 227.3 ms 就认定 A06 完成。**
+
+已做能做的部分：配准变慢**在外部可见**（`map->odom` 的更新周期被拉长）。
+`WatchdogCore` 现在盯 `mean_period_s`：超过 `registration_period_degraded_s`
+（0.5 s）且样本足够（≥10 次）就报 `REGISTRATION_SLOW`（DEGRADED）。
+
+这条只说明"配准跟不上"，**不**说明配准是否算对——后者是 A-05 的另一半。
 
 ### A-07：四舵轮约束（P1，部分）
 
