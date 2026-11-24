@@ -9,3 +9,6 @@ bool confirmed
 bool actuator_stopped
 bool possession_known
 bool holding
+
+# Required to match the frozen allocation in automatic diagnostic mode.
+string source_item_id

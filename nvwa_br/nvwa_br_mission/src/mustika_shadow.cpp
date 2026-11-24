@@ -62,6 +62,7 @@ public:
     });
     feedback_=create_subscription<Feedback>("/br/diagnostics/mustika_stage_feedback",10,[this](Feedback::ConstSharedPtr m){
       if(!enabled_||fault_latched_||!fresh(m->header)||(bind_main_&&!healthy()))return;
+      if(auto_plan_&&(source_id_.empty()||m->source_item_id!=source_id_))return;
       const auto phase=sequence_.phase();
       sequence_.feedback({m->mission_sequence,m->operation_id,m->stage_sequence,m->stage,stamp(m->header),
         m->healthy,m->completed,m->confirmed,m->actuator_stopped,m->possession_known,m->holding},
@@ -70,6 +71,7 @@ public:
     });
     evidence_=create_subscription<Evidence>("/br/diagnostics/mustika_placement_evidence",10,[this](Evidence::ConstSharedPtr m){
       if(!enabled_||fault_latched_||(bind_main_&&!healthy())||!fresh(m->header)||m->header.frame_id!="map"||m->first_evidence_header.frame_id!="map")return;
+      if(auto_plan_&&(source_id_.empty()||m->source_item_id!=source_id_))return;
       const auto phase=sequence_.phase();
       sequence_.observe({m->mission_sequence,m->operation_id,m->destination_id,stamp(m->header),
         stamp(m->first_evidence_header),m->confidence,m->radius_m,{m->center_map.x,m->center_map.y,m->center_map.z},m->independently_verified},

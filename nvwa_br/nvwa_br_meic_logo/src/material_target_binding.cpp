@@ -39,7 +39,8 @@ public:
          ns(m->header)<=last_stage_)return;
       last_stage_=ns(m->header);invalidate("STAGE_CHANGED");groups_.clear();region_.reset();
       const bool same=stage_value_&&stage_value_->mission_sequence==m->mission_sequence&&
-        stage_value_->operation_id==m->operation_id&&stage_value_->object_index==m->object_index;
+        stage_value_->operation_id==m->operation_id&&stage_value_->object_index==m->object_index&&
+        stage_value_->source_item_id==m->source_item_id;
       if(!same||m->stage!="ALIGN")locked_.reset();
       stage_value_=m;stage_receipt_=std::chrono::steady_clock::now();
     });
@@ -47,7 +48,7 @@ public:
       if(!active()||region_||!m->measured_region||m->header.frame_id!="map"||!fresh(m->header,.5)||
          ns(m->header)<last_stage_||m->mission_sequence!=stage_value_->mission_sequence||
          m->operation_id!=stage_value_->operation_id||m->stage_sequence!=stage_value_->stage_sequence||
-         m->object!=stage_value_->object||m->target_id!=stage_value_->target_id)return;
+         m->object!=stage_value_->object||m->source_item_id!=stage_value_->source_item_id||m->target_id!=stage_value_->target_id)return;
       Eigen::Vector3d c(m->center_map.x,m->center_map.y,m->center_map.z);
       if(!c.allFinite()||!std::isfinite(m->radius_m)||m->radius_m<=0||m->radius_m>.25)return;
       if(locked_&&(c-*locked_).norm()>m->radius_m)return;
@@ -109,7 +110,7 @@ private:
   Output message(const std_msgs::msg::Header& h,const std::string& why){
     Output m;m.header=h;m.reason=why;m.diagnostic_only=true;
     if(stage_value_){m.mission_sequence=stage_value_->mission_sequence;m.operation_id=stage_value_->operation_id;
-      m.stage_sequence=stage_value_->stage_sequence;m.target_id=stage_value_->target_id;m.object=stage_value_->object;}
+      m.stage_sequence=stage_value_->stage_sequence;m.target_id=stage_value_->target_id;m.object=stage_value_->object;m.source_item_id=stage_value_->source_item_id;}
     return m;
   }
   void invalidate(const std::string& why){

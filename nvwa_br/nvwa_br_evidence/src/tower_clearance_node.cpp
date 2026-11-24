@@ -142,7 +142,7 @@ private:
     if(!ok)placement_anchor_.clear();
     Placement out;out.header=in.header;out.first_evidence_header=in.header;
     out.mission_sequence=s.mission_sequence;out.operation_id=s.operation_id;out.stage_sequence=s.stage_sequence;
-    out.target_id=s.target_id;out.object=s.object;out.independently_verified=ok;out.destination_verified=ok;
+    out.target_id=s.target_id;out.object=s.object;out.source_item_id=s.source_item_id;out.independently_verified=ok;out.destination_verified=ok;
     placement_pub_->publish(out);
   }
   void check(const Input& in){

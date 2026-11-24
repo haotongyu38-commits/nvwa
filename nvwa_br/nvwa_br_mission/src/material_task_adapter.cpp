@@ -60,6 +60,7 @@ public:
     });
     feedback_=create_subscription<Feedback>("/br/diagnostics/material_stage_feedback",10,[this](Feedback::ConstSharedPtr m){
       if(!enabled_||latched_||!healthy()||!fresh(m->header))return;
+      if(auto_plan_&&!sourceMatches(m->source_item_id))return;
       auto old=sequence_.phase();
       bool bound=m->target_bound;
       if(require_binding_&&(old==nvwa::MaterialStage::Acquire||old==nvwa::MaterialStage::Align)){
@@ -67,7 +68,8 @@ public:
         bound=bound&&b&&b->valid&&b->diagnostic_only&&!b->execution_authorized&&fresh(b->header)&&
           b->header.frame_id==m->evidence_header.frame_id&&b->header.stamp==m->evidence_header.stamp&&
           b->mission_sequence==m->mission_sequence&&b->operation_id==m->operation_id&&b->object==m->object&&
-          b->stage_sequence==m->stage_sequence&&b->target_id==sequence_.plan().target_id;
+          b->stage_sequence==m->stage_sequence&&b->target_id==sequence_.plan().target_id&&
+          (!auto_plan_||sourceMatches(b->source_item_id));
       }
       sequence_.feedback({m->mission_sequence,m->operation_id,m->stage,m->object,m->stage_sequence,stamp(m->header),
         stamp(m->evidence_header),m->healthy,m->completed,m->confirmed,m->actuator_stopped,m->possession_known,m->holding,bound},
@@ -76,6 +78,7 @@ public:
     });
     evidence_=create_subscription<Evidence>("/br/diagnostics/material_placement_evidence",10,[this](Evidence::ConstSharedPtr m){
       if(!enabled_||latched_||!healthy()||!fresh(m->header)||m->header.frame_id!="map"||m->first_evidence_header.frame_id!="map")return;
+      if(auto_plan_&&!sourceMatches(m->source_item_id))return;
       if(sequence_.observe({m->mission_sequence,m->operation_id,m->object,m->stage_sequence,m->target_id,
         stamp(m->header),stamp(m->first_evidence_header),m->independently_verified,m->destination_verified},now().seconds(),steady()))changed();
     });
@@ -97,6 +100,9 @@ public:
     });
   }
 private:
+  bool sourceMatches(const std::string& id)const{
+    return !id.empty()&&sequence_.index()<source_ids_.size()&&id==source_ids_[sequence_.index()];
+  }
   static double steady(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
   static double stamp(const std_msgs::msg::Header& h){
     if(h.stamp.sec<0||h.stamp.nanosec>=1000000000u)return -1;
