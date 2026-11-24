@@ -13,6 +13,8 @@ public:
     if(path.empty()||!std::isfinite(confidence_)||confidence_<=0||confidence_>1||
        !std::isfinite(iou_)||iou_<=0||iou_>=1)throw std::invalid_argument("Invalid logo engine configuration");
     engine_=std::make_unique<nvwa_trt::Engine>(path,5);
+    check_only_=declare_parameter<bool>("check_model_only",false);
+    if(check_only_){nvwa_trt::selfCheck(*engine_,declare_parameter<int>("model_check_runs",20));return;}
     pub_=create_publisher<Detection>("/br/vision/meic_logo_detection",1);
     sub_=create_subscription<Image>(topic,rclcpp::SensorDataQoS().keep_last(1),[this](Image::ConstSharedPtr m){
       Detection out;out.header=m->header;out.image_width=m->width;out.image_height=m->height;
@@ -30,10 +32,13 @@ public:
       pub_->publish(out);
     });
   }
+public:
+  bool checkOnly()const{return check_only_;}
 private:
+  bool check_only_=false;
   double confidence_,iou_;
   std::unique_ptr<nvwa_trt::Engine> engine_;
   rclcpp::Publisher<Detection>::SharedPtr pub_;
   rclcpp::Subscription<Image>::SharedPtr sub_;
 };
-int main(int argc,char** argv){rclcpp::init(argc,argv);try{rclcpp::spin(std::make_shared<LogoNode>());}catch(const std::exception& e){RCLCPP_FATAL(rclcpp::get_logger("br_tensorrt_logo"),"%s",e.what());rclcpp::shutdown();return 1;}rclcpp::shutdown();return 0;}
+int main(int argc,char** argv){rclcpp::init(argc,argv);try{auto n=std::make_shared<LogoNode>();if(!n->checkOnly())rclcpp::spin(n);}catch(const std::exception& e){RCLCPP_FATAL(rclcpp::get_logger("br_tensorrt_logo"),"%s",e.what());rclcpp::shutdown();return 1;}rclcpp::shutdown();return 0;}

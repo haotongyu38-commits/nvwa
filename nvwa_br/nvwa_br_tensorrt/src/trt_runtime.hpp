@@ -7,6 +7,7 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/core.hpp>
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -51,7 +52,7 @@ struct Engine {
     std::ifstream file(path,std::ios::binary|std::ios::ate);
     if(!file)throw std::runtime_error("Cannot open TensorRT engine: "+path);
     auto length=file.tellg();
-    if(length<=0)throw std::runtime_error("Empty engine");
+    if(length<=0||length>std::streamoff(1ULL<<30))throw std::runtime_error("Empty or oversized engine");
     std::vector<char> serialized(static_cast<size_t>(length));
     file.seekg(0);file.read(serialized.data(),serialized.size());
     if(!file)throw std::runtime_error("Engine read error");
@@ -72,6 +73,8 @@ struct Engine {
       const std::string name=engine->getIOTensorName(i);
       const auto mode=engine->getTensorIOMode(name.c_str());
       const auto dtype=engine->getTensorDataType(name.c_str());
+      if(engine->getTensorLocation(name.c_str())!=nvinfer1::TensorLocation::kDEVICE||engine->getTensorFormat(name.c_str())!=nvinfer1::TensorFormat::kLINEAR)
+        throw std::runtime_error("Expected linear device I/O");
       if(dtype!=nvinfer1::DataType::kFLOAT)
         throw std::runtime_error("I/O must be float32 bindings; rebuild engine or add dtype adapter");
       if(mode==nvinfer1::TensorIOMode::kINPUT)input_name=name;
@@ -89,6 +92,7 @@ struct Engine {
     auto output_dims=context->getTensorShape(output_name.c_str());
     if(output_dims.nbDims!=3 || output_dims.d[0]!=1)
       throw std::runtime_error("Require rank-3 raw output tensor");
+    if(output_dims.d[1]==static_cast<int64_t>(channels)&&output_dims.d[2]==static_cast<int64_t>(channels))throw std::runtime_error("Ambiguous output axes");
     if(output_dims.d[1]==static_cast<int64_t>(channels) && output_dims.d[2]>0){
       channels_first=true;anchors=size_t(output_dims.d[2]);
     }else if(output_dims.d[2]==static_cast<int64_t>(channels) && output_dims.d[1]>0){
@@ -97,10 +101,10 @@ struct Engine {
     if(anchors>100000)throw std::runtime_error("Output anchor count exceeds runtime budget");
     input=std::make_unique<GpuBuffer>(size_t(3)*height*width*sizeof(float));
     output=std::make_unique<GpuBuffer>(channels*anchors*sizeof(float));
-    checkCuda(cudaStreamCreate(&stream),"cudaStreamCreate");
     if(!context->setTensorAddress(input_name.c_str(),input->pointer) ||
        !context->setTensorAddress(output_name.c_str(),output->pointer))
       throw std::runtime_error("setTensorAddress failed");
+    checkCuda(cudaStreamCreate(&stream),"cudaStreamCreate");
   }
   std::vector<float> infer(const std::vector<float>& chw) {
     if(chw.size()!=size_t(3)*height*width)throw std::runtime_error("input size mismatch");
@@ -114,12 +118,28 @@ struct Engine {
     return values;
   }
 };
+inline void selfCheck(Engine& e,int runs){
+  if(runs<1||runs>200)throw std::invalid_argument("model_check_runs must be 1..200");
+  std::vector<float> input(size_t(3)*e.width*e.height,114.f/255.f);
+  auto run=[&]{auto y=e.infer(input);if(y.size()!=e.channels*e.anchors||
+      !std::all_of(y.begin(),y.end(),[](float v){return std::isfinite(v);}))throw std::runtime_error("Nonfinite model output");};
+  for(int i=0;i<3;++i)run();
+  std::vector<double> ms;
+  for(int i=0;i<runs;++i){
+    auto start=std::chrono::steady_clock::now();run();
+    ms.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+  }
+  std::sort(ms.begin(),ms.end());
+  std::cout<<"MODEL_CHECK_PASS TensorRT input="<<e.width<<"x"<<e.height<<" channels="<<e.channels
+           <<" anchors="<<e.anchors<<" runs="<<runs<<" p50_ms="<<ms[(ms.size()-1)/2]
+           <<" p95_ms="<<ms[size_t(std::ceil(.95*ms.size()))-1]<<" max_ms="<<ms.back()<<"\n";
+}
 struct Letterboxed {
   std::vector<float> chw;
   nvwa::LetterboxTransform info;
 };
 inline Letterboxed preprocess(const sensor_msgs::msg::Image& m,int netW,int netH) {
-  if(m.is_bigendian||m.width==0||m.height==0 ||
+  if(m.is_bigendian||m.width==0||m.height==0||m.width>4096||m.height>4096 ||
     (m.encoding!="bgr8"&&m.encoding!="rgb8") ||
     m.step<m.width*3u || m.data.size()<size_t(m.step)*m.height)
     throw std::runtime_error("Only valid RGB8/BGR8 images supported");

@@ -9,8 +9,11 @@ public:
     const auto topic=declare_parameter<std::string>("image_topic","/br/camera/color/image_raw");
     threshold_=declare_parameter<double>("confidence",.55);
     iou_=declare_parameter<double>("nms_iou",.5);
+    if(!std::isfinite(threshold_)||threshold_<=0||threshold_>1||!std::isfinite(iou_)||iou_<=0||iou_>=1)throw std::invalid_argument("Invalid pose thresholds");
     if(path.empty())throw std::runtime_error("engine_path must be an existing TensorRT 10 engine");
     engine_=std::make_unique<Engine>(path);
+    check_only_=declare_parameter<bool>("check_model_only",false);
+    if(check_only_){nvwa_trt::selfCheck(*engine_,declare_parameter<int>("model_check_runs",20));return;}
     publisher_=create_publisher<nvwa_interfaces::msg::CuboidKeypoints>(
       "/br/vision/cuboid_keypoints",10);
     subscriber_=create_subscription<sensor_msgs::msg::Image>(
@@ -47,7 +50,10 @@ public:
       });
     RCLCPP_INFO(get_logger(),"TensorRT 10 Pose engine loaded, raw output = 31x%zu",engine_->anchors);
   }
+public:
+  bool checkOnly()const{return check_only_;}
 private:
+  bool check_only_=false;
   double threshold_,iou_;
   std::unique_ptr<Engine> engine_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr subscriber_;
@@ -55,7 +61,7 @@ private:
 };
 int main(int argc,char** argv){
   rclcpp::init(argc,argv);
-  try{rclcpp::spin(std::make_shared<TensorRTPoseNode>());}
+  try{auto n=std::make_shared<TensorRTPoseNode>();if(!n->checkOnly())rclcpp::spin(n);}
   catch(const std::exception& e){std::cerr<<e.what()<<"\n";rclcpp::shutdown();return 1;}
   rclcpp::shutdown();return 0;
 }

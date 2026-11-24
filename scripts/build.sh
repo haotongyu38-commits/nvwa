@@ -13,7 +13,7 @@ case "$ROLE" in
     ;;
   tr)
     echo "Building TR with OpenVINO on Intel machine (OpenVINO Runtime required)"
-    colcon build --symlink-install --packages-up-to nvwa_tr_openvino
+    colcon build --symlink-install --packages-up-to nvwa_tr_openvino nvwa_usb_camera
     [[ -x install/nvwa_tr_openvino/lib/nvwa_tr_openvino/tr_openvino_detect ]] ||
       { echo "TR OpenVINO executable missing; check OpenVINO CMake installation" >&2;exit 1; }
     ;;
