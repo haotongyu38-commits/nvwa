@@ -1,0 +1,29 @@
+{
+  "units": "m",
+  "transform_convention": "T_destination_source",
+  "acceptance": {
+    "max_translation_error_m": null,
+    "max_rotation_error_deg": null,
+    "max_skew_ns": null
+  },
+  "cameras": [
+    {
+      "serial": "",
+      "measurement_source": "",
+      "mount": "fixed",
+      "parent_frame": "base_link",
+      "camera_frame": "azure_color_optical_frame",
+      "fit_samples": [],
+      "validation_samples": []
+    },
+    {
+      "serial": "",
+      "measurement_source": "",
+      "mount": "moving_wrist",
+      "parent_frame": "wrist_link",
+      "camera_frame": "d455_color_optical_frame",
+      "fit_samples": [],
+      "validation_samples": []
+    }
+  ]
+}

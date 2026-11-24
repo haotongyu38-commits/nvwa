@@ -58,6 +58,8 @@ def run():
         raise RuntimeError(error)
     def send(publisher, message):
         message.header.stamp = node.get_clock().now().to_msg()
+        if isinstance(message, TowerState):
+            message.first_evidence_header = message.header
         publisher.publish(message)
     def wait_phase(phase, seq=1):
         result = None
@@ -136,7 +138,7 @@ def run():
         proc = subprocess.Popen(cmd)
         until(lambda: all(p.get_subscription_count() > 0 for p in
                           (refs, directives, plans, feedback, observations)) and
-              subscription.get_publisher_count() > 0, 15, "DDS discovery timeout")
+              node.count_publishers(mapped["/br/diagnostics/flip_stage"]) > 0, 15, "DDS discovery timeout")
         send(refs, state())
         spin(.15)
         start(1, 1.5707963267948966)

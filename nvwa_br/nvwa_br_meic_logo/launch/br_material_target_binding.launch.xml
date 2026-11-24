@@ -1,0 +1,8 @@
+<launch>
+  <arg name="camera_frame"/>
+  <arg name="aligned_depth_topic" default="/br/camera/aligned_depth"/>
+  <node pkg="nvwa_br_meic_logo" exec="br_material_target_binding" output="screen">
+    <param name="camera_frame" value="$(var camera_frame)"/>
+    <param name="aligned_depth_topic" value="$(var aligned_depth_topic)"/>
+  </node>
+</launch>

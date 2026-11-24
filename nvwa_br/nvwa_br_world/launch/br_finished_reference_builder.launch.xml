@@ -1,0 +1,10 @@
+<launch>
+  <arg name="rules_yaml"/>
+  <arg name="enable_reference_publication" default="false"/>
+  <arg name="reference_store_path" default=""/>
+  <node pkg="nvwa_br_world" exec="br_finished_reference_builder" output="screen">
+    <param name="rules_yaml" value="$(var rules_yaml)"/>
+    <param name="enable_reference_publication" value="$(var enable_reference_publication)"/>
+    <param name="reference_store_path" value="$(var reference_store_path)"/>
+  </node>
+</launch>

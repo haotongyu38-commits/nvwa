@@ -4,6 +4,7 @@
 #include <nvwa_interfaces/msg/tower_layer_evidence_array.hpp>
 #include <nvwa_common/tower_layer_assembler.hpp>
 #include <nvwa_common/tower_view_coverage.hpp>
+#include <nvwa_common/top_color_evidence.hpp>
 #include <nvwa_interfaces/msg/tower_view_coverage.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <tf2_ros/buffer.h>
@@ -28,6 +29,7 @@ class LayerAssembler final:public rclcpp::Node {
     uint32_t expected_count=0;
     std::set<uint32_t> received;
     std::map<uint32_t,Face> faces;
+    std::map<uint32_t,geometry_msgs::msg::Pose> camera_poses;
     std::set<uint32_t> ambiguous_faces;
   };
 public:
@@ -52,6 +54,7 @@ public:
     buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
     listener_=std::make_shared<tf2_ros::TransformListener>(*buffer_);
     pub_=create_publisher<Output>("/br/vision/tower_layer_candidates",10);
+    partial_pub_=create_publisher<Output>("/br/vision/partial_tower_candidates",10);
     coverage_pub_=create_publisher<nvwa_interfaces::msg::TowerViewCoverage>("/br/vision/tower_view_coverage",10);
     sub_=create_subscription<Pose>("/br/vision/cuboid_poses",50,
       [this](Pose::ConstSharedPtr m){receive(*m);});
@@ -61,14 +64,10 @@ public:
   }
 private:
   void receiveFace(const Face& m){
-    if(!m.valid||!m.pure_face_measured||m.class_id!=2||m.header.frame_id.empty()||
+    if(m.class_id!=2||m.header.frame_id.empty()||
        m.header.stamp.sec<0||m.header.stamp.nanosec>=1000000000u||
        (m.header.stamp.sec==0&&m.header.stamp.nanosec==0)||m.detection_index>=100||
-       !std::isfinite(m.confidence)||m.confidence<.85||m.confidence>1||
-       !std::isfinite(m.red_fraction)||!std::isfinite(m.blue_fraction)||
-       m.red_fraction<0||m.red_fraction>1||m.blue_fraction<0||m.blue_fraction>1||
-       !((m.orientation=="RED_UP"&&m.red_fraction>=.85&&m.blue_fraction<=.05)||
-         (m.orientation=="BLUE_UP"&&m.blue_fraction>=.85&&m.red_fraction<=.05)))return;
+       m.red_face_hypotheses.size()!=1)return;
     const auto age=(now()-rclcpp::Time(m.header.stamp,get_clock()->get_clock_type())).seconds();
     if(age<-.05||age>.5)return;
     Key key{m.header.frame_id,m.header.stamp.sec,m.header.stamp.nanosec};
@@ -78,7 +77,7 @@ private:
     if(inserted){f.header=m.header;f.arrival=std::chrono::steady_clock::now();}
     if(f.ambiguous_faces.count(m.detection_index))return;
     auto old=f.faces.find(m.detection_index);
-    if(old!=f.faces.end()&&old->second.orientation!=m.orientation){
+    if(old!=f.faces.end()){
       f.faces.erase(old);f.ambiguous_faces.insert(m.detection_index);return;
     }
     f.faces.emplace(m.detection_index,m);
@@ -116,8 +115,6 @@ private:
     if(!xyz.allFinite()||!rot.coeffs().allFinite()||std::abs(rot.norm()-1)>.05){
       f.invalid=true;return;
     }
-    const auto site=tracker_->siteFor(xyz);
-    if(!site){f.invalid=true;return;}
     nvwa::FrameLayer layer;
     layer.detection_index=m.detection_index;layer.class_id=m.class_id;
     layer.map_object.translation()=xyz;layer.map_object.linear()=rot.normalized().toRotationMatrix();
@@ -140,9 +137,14 @@ private:
       layer.face_coverage[i]>=.8&&layer.face_coverage[i]<=1&&
       std::isfinite(layer.face_occlusion[i])&&layer.face_occlusion[i]>=0&&layer.face_occlusion[i]<=.05)
       layer.face_supported_mask|=uint8_t(1u<<i);
+    const auto upright=nvwa::uprightLayer(layer);
+    if(!upright){f.invalid=true;return;}
+    const auto site=tracker_->siteFor(upright->map_object.translation());
+    if(!site){f.invalid=true;return;}
     auto& group=f.sites[*site];
     if(group.size()>=3){f.invalid=true;return;}
     group.push_back(layer);
+    if(m.class_id==2)f.camera_poses.emplace(m.detection_index,m.pose.pose);
   }
   void flush(){
     auto t=std::chrono::steady_clock::now();
@@ -159,9 +161,10 @@ private:
       const auto age=(now()-rclcpp::Time(f.header.stamp,get_clock()->get_clock_type())).seconds();
       if(!f.invalid&&complete&&age>=-.05&&age<=.5)for(const auto& site:tracker_->sites()){
         auto group=f.sites.find(site.id);if(group==f.sites.end())continue;
-        auto result=nvwa::assembleTowerFrame(site,group->second);
+        auto result=nvwa::assembleTowerFrame(site,group->second,.045,.06,.0872664626,false);
         if(!result.geometry_consistent)continue;
         Output out;out.header=f.header;out.header.frame_id="map";
+        out.source_camera_frame=f.header.frame_id;
         out.tower_id=site.id;out.site_id=site.id;out.known_site=true;
         out.camera_to_map_tf_verified=true;
         out.evidence_origin="pose_assembly_candidate";
@@ -171,11 +174,31 @@ private:
         out.upward_top_color_measured=false;out.upward_top_color="UNKNOWN";
         const auto& top=result.layers.back();
         auto face=f.faces.find(top.observation.detection_index);
-        if(top.observation.class_id==2&&top.geometry.tilt_rad<=.0872664626&&
-           top.observation.depth_supported&&(top.observation.face_supported_mask&(1u<<4))&&face!=f.faces.end()){
-          out.top_surface_horizontal_verified=true;
-          out.upward_top_color_measured=true;
-          out.upward_top_color=face->second.orientation;
+        out.semantic_up_color="UNKNOWN";out.semantic_color_source="UNKNOWN";
+        nvwa::TopColorEvidence semantic;
+        auto original=f.camera_poses.find(top.observation.detection_index);
+        const auto raw=std::find_if(group->second.begin(),group->second.end(),[&](const auto& l){return l.detection_index==top.observation.detection_index;});
+        if(top.observation.class_id==2&&top.observation.depth_supported&&face!=f.faces.end()&&original!=f.camera_poses.end()&&raw!=group->second.end()){
+          const auto& a=original->second;const auto& b=face->second.camera_pose.pose;
+          const Eigen::Vector3d pa(a.position.x,a.position.y,a.position.z),pb(b.position.x,b.position.y,b.position.z);
+          const Eigen::Quaterniond qa(a.orientation.w,a.orientation.x,a.orientation.y,a.orientation.z);
+          const Eigen::Quaterniond qb(b.orientation.w,b.orientation.x,b.orientation.y,b.orientation.z);
+          // Reject a same-ID message carrying a different camera pose.
+          if(pa.allFinite()&&pb.allFinite()&&qa.coeffs().allFinite()&&qb.coeffs().allFinite()&&
+             std::abs(qa.norm()-1)<.05&&std::abs(qb.norm()-1)<.05&&
+             (pa-pb).norm()<.001&&std::abs(qa.normalized().dot(qb.normalized()))>.99999){
+            // Color and mixed-face direction indices still refer to the raw detector pose.
+            semantic=nvwa::inferTopColorEvidence(raw->map_object.linear(),
+              raw->face_supported_mask,face->second.face_colors,face->second.face_confidences,
+              face->second.mixed_red_direction_faces,face->second.red_face_hypotheses);
+          }
+        }
+        if(semantic.valid){
+          out.semantic_up_color=semantic.color;out.semantic_color_source=semantic.source;
+          out.red_axis_map.x=semantic.red_axis_map.x();out.red_axis_map.y=semantic.red_axis_map.y();out.red_axis_map.z=semantic.red_axis_map.z();
+          out.upward_top_color=semantic.color;
+          out.top_surface_horizontal_verified=semantic.source=="DIRECT_TOP_FACE";
+          out.upward_top_color_measured=out.top_surface_horizontal_verified&&semantic.color!="MIXED";
         }
         for(const auto& l:result.layers){
           nvwa_interfaces::msg::TowerLayerMeasurement m;
@@ -223,6 +246,10 @@ private:
         p.position.x=base.translation().x();p.position.y=base.translation().y();p.position.z=base.translation().z();
         p.orientation.x=q.x();p.orientation.y=q.y();p.orientation.z=q.z();p.orientation.w=q.w();
         for(int i=0;i<6;++i)out.tower_pose_map.covariance[7*i]=1.;
+        if(top.observation.class_id!=2){
+          out.evidence_origin="partial_assembly_candidate";partial_pub_->publish(out);
+          view_accumulators_[site.id].reset();view_anchors_.erase(site.id);continue;
+        }
         pub_->publish(out);
         // Obtain the camera origin in map at this same acquisition, not latest TF.
         geometry_msgs::msg::PoseStamped camera, camera_map;
@@ -235,6 +262,7 @@ private:
         for(const auto& l:result.layers)view.layers.push_back({l.observation.class_id,l.geometry.center,
           l.observation.map_object.linear(),l.observation.face_supported_mask});
         if(out.upward_top_color_measured)view.directly_measured_up=out.upward_top_color;
+        if(semantic.valid){view.semantic_up=semantic.color;view.semantic_source=semantic.source;view.red_axis_map=semantic.red_axis_map;}
         auto coverage=view_accumulators_[site.id].add(view);
         if(!coverage.valid)continue;
         if(coverage.frames==1){
@@ -249,6 +277,8 @@ private:
         report.accumulated_face_masks=coverage.masks;report.anchor_object_poses_map=view_anchors_[site.id];
         for(const auto& l:out.measured_layers_bottom_to_top)report.layer_classes.push_back(l.class_name);
         report.directly_measured_up_color=coverage.directly_measured_up;
+        report.semantic_up_color=coverage.semantic_up;report.semantic_color_source=coverage.semantic_source;
+        if(coverage.red_axis_map){report.red_axis_map.x=coverage.red_axis_map->x();report.red_axis_map.y=coverage.red_axis_map->y();report.red_axis_map.z=coverage.red_axis_map->z();}
         report.candidate_valid=true;report.reason=coverage.reason;coverage_pub_->publish(report);
       }
       closed_[it->first]=t;it=frames_.erase(it);
@@ -262,7 +292,7 @@ private:
   std::unique_ptr<nvwa::SiteTowerTracker> tracker_;
   std::shared_ptr<tf2_ros::Buffer> buffer_;
   std::shared_ptr<tf2_ros::TransformListener> listener_;
-  rclcpp::Publisher<Output>::SharedPtr pub_;
+  rclcpp::Publisher<Output>::SharedPtr pub_,partial_pub_;
   rclcpp::Subscription<Pose>::SharedPtr sub_;
   rclcpp::Subscription<Face>::SharedPtr face_sub_;
   rclcpp::TimerBase::SharedPtr timer_;

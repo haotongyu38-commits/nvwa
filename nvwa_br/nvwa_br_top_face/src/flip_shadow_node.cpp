@@ -61,12 +61,13 @@ public:
       if(!active_||sequence_.phase()!=Phase::Verify||s->tower_id!=id_.tower_id||
          s->site_id!=id_.tower_id||s->header.frame_id!="map"||!fresh(s->header))return;
       const double stamp=rclcpp::Time(s->header.stamp,get_clock()->get_clock_type()).seconds();
-      if(stamp<=stage_ros_stamp_||stamp<=last_observation_ros_)return;
+      const double first=rclcpp::Time(s->first_evidence_header.stamp,get_clock()->get_clock_type()).seconds();
+      if(s->first_evidence_header.frame_id!="map"||first<=stage_ros_stamp_||first>stamp||stamp<=last_observation_ros_)return;
       const double age=now().seconds()-stamp;
       if(age<0||age>.5)return;
       last_observation_ros_=stamp;
       const double t=steady();
-      const bool good=s->verified&&std::isfinite(s->confidence)&&s->confidence>=.8&&s->confidence<=1&&s->state_version>0;
+      const bool good=s->verified&&std::isfinite(s->confidence)&&s->confidence>=.8&&s->confidence<=1;
       const bool match=s->layers_bottom_to_top==baseline_.layers_bottom_to_top&&s->top_orientation==id_.target_color;
       auto previous=sequence_.phase();
       sequence_.observe(id_,t-age,t,good,match);

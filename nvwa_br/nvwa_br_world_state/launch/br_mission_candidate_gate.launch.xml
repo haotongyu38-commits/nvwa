@@ -1,0 +1,6 @@
+<launch>
+  <arg name="enable_shadow" default="false"/>
+  <node pkg="nvwa_br_world_state" exec="br_mission_candidate_gate" output="screen">
+    <param name="enable_shadow" value="$(var enable_shadow)"/>
+  </node>
+</launch>

@@ -34,6 +34,8 @@ struct Shared {
   std::map<int,State> baseline;
   std::optional<Feedback> feedback;
   std::optional<State> observation;
+  std::optional<State> frozen_baseline;
+  double command_stamp=0;
   std::string failure;
   Clock::time_point started{}, visual_started{};
   double post_action_ros_stamp=0;
@@ -57,6 +59,7 @@ public:
       s_->failure="NO_TRUSTED_FINISHED_REFERENCE";
       return BT::NodeStatus::FAILURE;
     }
+    s_->frozen_baseline=it->second;
     return BT::NodeStatus::SUCCESS;
   }
 private:
@@ -72,7 +75,7 @@ public:
     s_->feedback.reset();
     s_->started=Clock::now();
     Command c;
-    c.header.stamp=s_->node->now();
+    c.header.stamp=s_->node->now();s_->command_stamp=stamp(c.header.stamp);
     c.sequence=s_->active->sequence;
     c.operation="REPAIR_TOWER";
     c.tower_id=s_->active->tower_id;
@@ -90,11 +93,13 @@ public:
     if(!s_->active||f.sequence!=s_->active->sequence||
        f.operation!="REPAIR_TOWER"||f.tower_id!=s_->active->tower_id)
        return BT::NodeStatus::RUNNING;
+    const double age=s_->node->now().seconds()-stamp(f.header.stamp);
+    if(age<0||age>.5||stamp(f.header.stamp)<=s_->command_stamp)return BT::NodeStatus::RUNNING;
     if(!f.fault.empty()||!f.controller_healthy){
       s_->failure="CONTROLLER_REPAIR_FAULT:"+f.fault;
       return BT::NodeStatus::FAILURE;
     }
-    if(!f.command_received || !f.operation_completed || !f.physical_result_verified)
+    if(!f.command_received || !f.operation_completed || !f.physical_result_verified||!f.actuator_stopped)
       return BT::NodeStatus::RUNNING;
     s_->post_action_ros_stamp=s_->node->now().seconds();
     s_->feedback.reset();
@@ -128,11 +133,15 @@ public:
        obs.header.frame_id!="map"||stamp(obs.header.stamp)<=s_->last_visual_stamp)
       return BT::NodeStatus::RUNNING;
     const auto it=s_->baseline.find(obs.tower_id);
-    if(it==s_->baseline.end())return BT::NodeStatus::RUNNING;
-    const auto& base=it->second;
+    if(!s_->frozen_baseline||it==s_->baseline.end()||it->second.state_version!=s_->frozen_baseline->state_version){s_->failure="REFERENCE_CHANGED";return BT::NodeStatus::FAILURE;}
+    const auto& base=*s_->frozen_baseline;
+    const double ts=stamp(obs.header.stamp),age=s_->node->now().seconds()-ts;
+    const double first=stamp(obs.first_evidence_header.stamp);
+    if(obs.site_id!=obs.tower_id||obs.first_evidence_header.frame_id!="map"||first<=s_->post_action_ros_stamp||first>ts||age<0||age>.5)return BT::NodeStatus::RUNNING;
+    if(ts-s_->last_visual_stamp>.5)s_->visual_hits=0;
     const bool matched=(obs.layers_bottom_to_top==base.layers_bottom_to_top &&
                         obs.top_orientation==base.top_orientation &&
-                        obs.top_orientation!="UNKNOWN"&&obs.confidence>=.8f);
+                        obs.top_orientation!="UNKNOWN"&&std::isfinite(obs.confidence)&&obs.confidence>=.8f&&obs.confidence<=1.f);
     s_->last_visual_stamp=stamp(obs.header.stamp);
     if(!matched){
       s_->visual_hits=0;return BT::NodeStatus::RUNNING;
@@ -208,7 +217,9 @@ private:
     if(d.operation!="REPAIR_TOWER")return;
     if(!enabled_) {sendAck(d,false,"REPAIR_EXECUTOR_DISABLED");return;}
     if(shared_->active){sendAck(d,false,"REPAIR_ALREADY_ACTIVE");return;}
-    if(d.tower_id<1||d.tower_id>8||d.sequence==0||d.sequence>UINT32_MAX){sendAck(d,false,"INVALID_TOWER_OR_SEQUENCE");return;}
+    const double age=now().seconds()-stamp(d.header.stamp);
+    if(d.tower_id<1||d.tower_id>8||d.sequence<=last_sequence_||d.sequence>UINT32_MAX||d.source_event_id.empty()||age<0||age>.5){sendAck(d,false,"INVALID_TOWER_OR_SEQUENCE");return;}
+    last_sequence_=d.sequence;shared_->frozen_baseline.reset();
     shared_->active=d;
     shared_->failure.clear();
     shared_->observation.reset();
@@ -217,6 +228,7 @@ private:
   void tick(){
     if(!shared_->active)return;
     try {
+      if(shared_->frozen_baseline){auto ref=shared_->baseline.find(shared_->active->tower_id);if(ref==shared_->baseline.end()||ref->second.state_version!=shared_->frozen_baseline->state_version)throw std::runtime_error("REFERENCE_CHANGED_STOP_UNCONFIRMED");}
       const auto result=tree_->tickRoot();
       if(result==BT::NodeStatus::RUNNING)return;
       const auto d=*shared_->active;
@@ -231,6 +243,7 @@ private:
       shared_->active.reset();
     }
   }
+  uint64_t last_sequence_=0;
   bool enabled_=false;
   std::shared_ptr<Shared> shared_;
   BT::BehaviorTreeFactory factory_;

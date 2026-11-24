@@ -1,0 +1,10 @@
+<launch>
+  <arg name="regions_yaml"/>
+  <arg name="enable_placement_evidence" default="false"/>
+  <arg name="enable_task_certification" default="false"/>
+  <node pkg="nvwa_br_evidence" exec="br_tower_clearance" output="screen">
+    <param name="enable_placement_evidence" value="$(var enable_placement_evidence)"/>
+    <param name="enable_task_certification" value="$(var enable_task_certification)"/>
+    <param name="regions_yaml" value="$(var regions_yaml)"/>
+  </node>
+</launch>

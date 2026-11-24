@@ -6,6 +6,8 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/dnn/dnn.hpp>
 #include <algorithm>
+#include <chrono>
+#include <iostream>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -26,9 +28,10 @@ public:
     num_classes_=declare_parameter<int>("class_count",1);
     confidence_=declare_parameter<double>("confidence",0.60);
     iou_=declare_parameter<double>("nms_iou",0.50);
+    if(device!="CPU")throw std::invalid_argument("TR requires Intel CPU inference");
     if(path.empty())throw std::invalid_argument("TR OpenVINO model_xml required");
-    if(num_classes_<1||num_classes_>128||confidence_<0||confidence_>1||
-       iou_<0||iou_>1)throw std::invalid_argument("invalid detector configuration");
+    if(num_classes_<1||num_classes_>128||!std::isfinite(confidence_)||confidence_<=0||confidence_>1||
+       !std::isfinite(iou_)||iou_<=0||iou_>=1)throw std::invalid_argument("invalid detector configuration");
     // No BR topics. TR never publishes motor/servo commands.
     ov::Core core;
     auto model=core.read_model(path);
@@ -40,19 +43,53 @@ public:
       throw std::runtime_error("TR OpenVINO input must be float32; re-export without preprocessing");
     const auto shape=in.get_shape();
     if(shape.size()!=4||shape[0]!=1||shape[1]!=3||
-       shape[2]<32||shape[3]<32)throw std::runtime_error("expected static NCHW [1,3,H,W]");
+       shape[2]<32||shape[3]<32||shape[2]>2048||shape[3]>2048)throw std::runtime_error("expected static NCHW [1,3,H,W]");
     h_=static_cast<int>(shape[2]);w_=static_cast<int>(shape[3]);
     request_=compiled_.create_infer_request();
+    validateOutput(compiled_.output().get_element_type(),compiled_.output().get_shape());
+    check_only_=declare_parameter<bool>("check_model_only",false);
+    if(check_only_){selfCheck(declare_parameter<int>("model_check_runs",20));return;}
     out_pub_=create_publisher<Detections>("/tr/vision/detections",10);
-    sub_=create_subscription<Image>(topic,rclcpp::SensorDataQoS(),
+    sub_=create_subscription<Image>(topic,rclcpp::SensorDataQoS().keep_last(1),
       [this](Image::ConstSharedPtr frame){process(*frame);});
     RCLCPP_INFO(get_logger(),"TR OpenVINO ready: %s device=%s input=%dx%d",
                 path.c_str(),device.c_str(),w_,h_);
   }
+public:
+  bool checkOnly()const{return check_only_;}
 private:
+  size_t validateOutput(const ov::element::Type& type,const ov::Shape& shape)const{
+    const size_t channels=4+num_classes_;
+    if(type!=ov::element::f32||shape.size()!=3||shape[0]!=1)throw std::runtime_error("Expected raw float32 rank 3 output");
+    const bool cf=shape[1]==channels,cl=shape[2]==channels;
+    if(cf==cl)throw std::runtime_error("Missing or ambiguous raw Detect channel axis");
+    const size_t n=cf?shape[2]:shape[1];
+    if(!n||n>250000)throw std::runtime_error("Invalid anchor count");
+    return n;
+  }
+  void selfCheck(int runs){
+    if(runs<1||runs>200)throw std::invalid_argument("model_check_runs must be 1..200");
+    std::vector<float> input(size_t(3)*w_*h_,114.f/255.f);
+    ov::Tensor tensor(ov::element::f32,{1,3,size_t(h_),size_t(w_)},input.data());
+    request_.set_input_tensor(tensor);
+    auto run=[&]{
+      request_.infer();const auto output=request_.get_output_tensor();
+      validateOutput(output.get_element_type(),output.get_shape());
+      const float* p=output.data<const float>();
+      if(!std::all_of(p,p+output.get_size(),[](float v){return std::isfinite(v);}))throw std::runtime_error("Nonfinite model output");
+    };
+    for(int i=0;i<3;++i)run();
+    std::vector<double> ms;
+    for(int i=0;i<runs;++i){auto start=std::chrono::steady_clock::now();run();
+      ms.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());}
+    std::sort(ms.begin(),ms.end());
+    std::cout<<"MODEL_CHECK_PASS OpenVINO CPU input="<<w_<<"x"<<h_<<" channels="<<4+num_classes_
+      <<" runs="<<runs<<" p50_ms="<<ms[(ms.size()-1)/2]<<" p95_ms="<<ms[size_t(std::ceil(.95*ms.size()))-1]<<" max_ms="<<ms.back()<<"\n";
+  }
+  bool check_only_=false;
   void process(const Image& image) {
     if((image.encoding!="rgb8"&&image.encoding!="bgr8")||image.width==0||
-       image.height==0||image.step<3*image.width||
+       image.height==0||image.width>4096||image.height>4096||image.is_bigendian||image.step<3*image.width||
        image.data.size()<size_t(image.height)*image.step)return;
     try {
       cv::Mat raw(int(image.height),int(image.width),CV_8UC3,
@@ -82,6 +119,7 @@ private:
       request_.set_input_tensor(tensor);
       request_.infer();
       const auto output=request_.get_output_tensor();
+      validateOutput(output.get_element_type(),output.get_shape());
       if(output.get_element_type()!=ov::element::f32)
         throw std::runtime_error("raw YOLO output must be float32");
       const auto shape=output.get_shape();
@@ -104,16 +142,17 @@ private:
           const float value=element(size_t(4+c),j);
           if(value>prob){prob=value;best=c;}
         }
-        if(!std::isfinite(prob)||prob<confidence_)continue;
+        if(!std::isfinite(prob)||prob<confidence_||prob>1)continue;
         const float cx=element(0,j),cy=element(1,j),bw=element(2,j),bh=element(3,j);
         if(!std::isfinite(cx)||!std::isfinite(cy)||!std::isfinite(bw)||
            !std::isfinite(bh)||bw<=0||bh<=0)continue;
         const float left=(cx-bw/2-dx)/gain,top=(cy-bh/2-dy)/gain;
         const float right=(cx+bw/2-dx)/gain,bottom=(cy+bh/2-dy)/gain;
-        const int x1=std::clamp(int(std::floor(left)),0,int(image.width));
-        const int y1=std::clamp(int(std::floor(top)),0,int(image.height));
-        const int x2=std::clamp(int(std::ceil(right)),0,int(image.width));
-        const int y2=std::clamp(int(std::ceil(bottom)),0,int(image.height));
+        if(!std::isfinite(left)||!std::isfinite(top)||!std::isfinite(right)||!std::isfinite(bottom))continue;
+        const int x1=int(std::floor(std::clamp(left,0.f,float(image.width))));
+        const int y1=int(std::floor(std::clamp(top,0.f,float(image.height))));
+        const int x2=int(std::ceil(std::clamp(right,0.f,float(image.width))));
+        const int y2=int(std::ceil(std::clamp(bottom,0.f,float(image.height))));
         if(x2<=x1||y2<=y1)continue;
         boxes.emplace_back(x1,y1,x2-x1,y2-y1);scores.push_back(prob);classes.push_back(best);
       }
@@ -154,7 +193,7 @@ private:
 };
 int main(int argc,char**argv){
   rclcpp::init(argc,argv);
-  try{rclcpp::spin(std::make_shared<TrOpenVino>());}
+  try{auto n=std::make_shared<TrOpenVino>();if(!n->checkOnly())rclcpp::spin(n);}
   catch(const std::exception& e){
     RCLCPP_FATAL(rclcpp::get_logger("tr_openvino"),"%s",e.what());
     rclcpp::shutdown();return 1;

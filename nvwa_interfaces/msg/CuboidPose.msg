@@ -26,3 +26,23 @@ uint8 depth_face_supported_mask
 uint32[6] depth_face_expected_samples
 float32[6] depth_face_coverage
 float32[6] depth_face_occlusion_ratio
+
+# Independent fitted planes and geometrically supported three-plane corners.
+uint8 fitted_plane_mask
+uint8 measured_corner_mask
+float32[6] fitted_plane_rmse_m
+float32 measured_corner_rmse_m
+
+# Signed aligned-depth acquisition time minus RGB keypoint acquisition time.
+float32 depth_time_offset_ms
+bool depth_frame_matched
+
+# Raw rectified pixel observations and real three-plane intersection points.
+# Indices refer to this detection's raw CAD frame, not canonical map orientation.
+bool rectified_evidence
+float64[4] rectified_intrinsics
+uint8 evidence_keypoint_mask
+geometry_msgs/Point32[8] evidence_pixels
+float32[8] evidence_confidence
+std_msgs/Header depth_acquisition_header
+geometry_msgs/Point[8] measured_corners_camera

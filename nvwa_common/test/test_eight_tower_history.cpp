@@ -3,6 +3,7 @@
 #include <iostream>
 int main(){
   nvwa::EightTowerHistory model;
+  assert(model.revision()==1&&!model.referenceExists(1)&&!model.observedFresh(1,10));
   nvwa::TowerFact f{3,3,1,10.0,.99,"RED_UP",
     {"block350_blue","block350_red","top200"},true};
   assert(model.setReference(f));

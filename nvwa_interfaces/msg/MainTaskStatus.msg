@@ -1,0 +1,19 @@
+std_msgs/Header header
+uint64 sequence
+uint64 world_revision
+string identity
+string task
+int32 target_id
+float64 utility
+string phase
+bool execution_authorized
+bool diagnostic_only
+string reason
+
+# Frozen automatic material recipe (diagnostic only).
+bool automatic_plan
+string goal_id
+string rule_id
+string target_up_color
+string[] objects
+string[] source_item_ids

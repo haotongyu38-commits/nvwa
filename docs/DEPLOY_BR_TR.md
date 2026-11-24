@@ -40,3 +40,11 @@ Never enable both services on the same PC. No sudo in scripts; for headless boot
 - No automatically invented field geometry, RGB-D drivers, USB calibration, or genuine actuators.
 - Do not install random packages or alter CUDA/TensorRT on an existing machine.
 - 200 Hz MEIC serial remains independent, disabled unless explicitly launched.
+
+## Model preflight (no camera, no actuator)
+
+After building on each target host, use `bash scripts/preflight.sh br` or `bash scripts/preflight.sh tr`. It reads the corresponding local env, verifies files/executables and optional export checksums, then invokes the exact compiled inference backend in check_model_only mode. Three warmup runs plus 20 constant-image forward passes by default, reporting p50/p95/max wall time. No image or controller topics are created in this mode. These times exclude camera acquisition, preprocessing, postprocessing, pose fusion and ROS transport. They do not establish model accuracy. Model semantics/class order, 8 keypoints and measured camera calibration remain separate tests.
+
+Copy role-specific env examples (BR domain 21, TR domain 22) and use that same domain for all camera/navigation nodes of that robot. Existing deployment environments are not rewritten. Domain separation is not a security boundary; network isolation remains an operational requirement. The scripts require an explicitly configured domain and CPU on TR. Never start both robots using the same domain.
+
+BR optional Logo and Mustika are controlled with NVWA_BR_ENABLE_LOGO/NVWA_BR_ENABLE_MUSTIKA; the latter requires its own engine and measured radius in metres. External-camera disabled profile requires explicit launch for optional detectors. The launch scripts remain perception-only. The preflight does not install packages, change CUDA, open a serial device, or verify physical safety.

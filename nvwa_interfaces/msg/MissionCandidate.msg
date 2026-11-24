@@ -1,0 +1,18 @@
+string task
+string identity
+int32 target_id
+float64 expected_score
+float64 success_probability
+float64 travel_s
+float64 operation_s
+bool legal
+bool evidence_fresh
+bool reachable
+bool hardware_ready
+
+# Optional generator provenance; allocation is not a physical reservation.
+string goal_id
+string rule_id
+string target_up_color
+string[] objects
+string[] source_item_ids

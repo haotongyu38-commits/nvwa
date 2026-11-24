@@ -10,6 +10,7 @@
 #include <nvwa_interfaces/msg/controller_feedback.hpp>
 #include <nvwa_interfaces/msg/mission_directive.hpp>
 #include <nvwa_common/serial_protocol.hpp>
+#include <nvwa_common/controller_command_window.hpp>
 #include <termios.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -145,7 +146,7 @@ public:
       });
     cmd_sub_=create_subscription<geometry_msgs::msg::Twist>(
       "/cmd_vel",10,[this](geometry_msgs::msg::Twist::ConstSharedPtr msg){
-        if(!allow_velocity_)return;
+        if(!allow_velocity_||command_window_.velocityInhibited())return;
         telemetry_.vx=finiteFloat(msg->linear.x);
         telemetry_.vy=finiteFloat(msg->linear.y);
         telemetry_.wz=finiteFloat(msg->angular.z);
@@ -218,12 +219,18 @@ public:
     controller_sub_=create_subscription<ControllerCommand>(
       "/br/controller/command",10,
       [this](ControllerCommand::ConstSharedPtr msg){
-        auto operation=operationCode(msg->operation);
-        if(operation==0 || msg->sequence>UINT32_MAX || msg->tower_id<0 ||
-           msg->tower_id>8)return;
+        if(!enabled_||msg->header.stamp.sec<0||msg->header.stamp.nanosec>=1000000000u||
+           msg->operation_id.empty()||!msg->sequence||msg->sequence>UINT32_MAX)return;
+        if(msg->sequence<=command_window_.lastSequence())return; // duplicate/replay
+        const double acquired=double(msg->header.stamp.sec)+msg->header.stamp.nanosec*1e-9;
+        if(!command_window_.begin(msg->sequence,msg->operation,msg->tower_id,acquired,now().seconds(),steadySeconds(),port_->connected())){
+          rejectCommand(*msg,"COMMAND_NOT_ADMITTED");return;
+        }
         pending_command_=*msg;
+        telemetry_.valid&=~uint32_t(nvwa::serial::CMD_VEL);
+        telemetry_.vx=telemetry_.vy=telemetry_.wz=0;
         telemetry_.controller_command_sequence=static_cast<uint32_t>(msg->sequence);
-        telemetry_.controller_operation=operation;
+        telemetry_.controller_operation=operationCode(msg->operation);
         telemetry_.controller_tower_id=static_cast<uint8_t>(msg->tower_id);
         telemetry_.valid|=nvwa::serial::CONTROLLER_COMMAND;
       });
@@ -234,12 +241,23 @@ public:
 private:
   using Clock=std::chrono::steady_clock;
   static Clock::time_point steadyNow(){return Clock::now();}
+  static double steadySeconds(){return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();}
+  void rejectCommand(const ControllerCommand& c,const std::string& why){
+    ControllerFeedback f;f.header.stamp=now();f.sequence=c.sequence;f.operation=c.operation;f.tower_id=c.tower_id;f.controller_healthy=false;f.fault=why;feedback_pub_->publish(f);
+  }
+  void clearPending(){telemetry_.valid&=~uint32_t(nvwa::serial::CONTROLLER_COMMAND);telemetry_.controller_operation=0;pending_command_.reset();}
+  void failLink(const std::string& why){
+    if(pending_command_)rejectCommand(*pending_command_,why);
+    command_window_.fail();clearPending();telemetry_.valid&=~uint32_t(nvwa::serial::CMD_VEL);
+    telemetry_.vx=telemetry_.vy=telemetry_.wz=0;outbound_.clear();offset_=0;parser_=nvwa::serial::FeedbackDeframer{};
+    port_->closePort();
+  }
   static bool stale(Clock::time_point t,std::chrono::milliseconds limit){
     return t==Clock::time_point{} || Clock::now()-t>limit;
   }
   void refreshValid() {
     if(stale(last_odom_,500ms))telemetry_.valid&=~uint32_t(nvwa::serial::ODOM);
-    if(stale(last_cmd_,150ms)){
+    if(command_window_.velocityInhibited()||stale(last_cmd_,150ms)){
       telemetry_.valid&=~uint32_t(nvwa::serial::CMD_VEL);
       telemetry_.vx=telemetry_.vy=telemetry_.wz=0;
     }
@@ -258,6 +276,7 @@ private:
   }
   void onTick() {
     if(!enabled_ || device_.empty())return; // no hardware access by default
+    if(pending_command_&&!command_window_.tick(steadySeconds(),port_->connected())){failLink("CONTROLLER_TIMEOUT_OR_LINK_LOSS");return;}
     if(!port_->connected()) {
       if(Clock::now()-last_reconnect_<1s)return;
       last_reconnect_=Clock::now();
@@ -266,10 +285,10 @@ private:
           "Cannot open MEIC serial device %s",device_.c_str());
         return;
       }
-      outbound_.clear();offset_=0;
+      outbound_.clear();offset_=0;parser_=nvwa::serial::FeedbackDeframer{};
     }
     pollRx();
-    if(!port_->connected())return;
+    if(!port_->connected()){failLink("UART_READ_DISCONNECTED");return;}
     if(offset_==outbound_.size()) {
       refreshValid();
       telemetry_.sequence++;
@@ -283,10 +302,7 @@ private:
     const ssize_t written=port_->writeSome(outbound_.data()+offset_,
                                            outbound_.size()-offset_);
     if(written>0)offset_+=size_t(written);
-    if(!port_->connected()){
-      outbound_.clear();offset_=0;
-      telemetry_.valid&=~uint32_t(nvwa::serial::CMD_VEL);
-    }
+    if(!port_->connected())failLink("UART_WRITE_DISCONNECTED");
   }
   void pollRx(){
     std::array<uint8_t,512> bytes{};
@@ -310,14 +326,12 @@ private:
       msg.physical_result_verified=f.physical_result_verified!=0;
       if(f.fault_code!=0)msg.fault="STM32_FAULT_"+std::to_string(f.fault_code);
       feedback_pub_->publish(msg);
-      if((!msg.controller_healthy || !msg.fault.empty()) ||
-          (msg.command_received &&
-           ((msg.operation=="STOP_HOLD" && msg.actuator_stopped) ||
-            (msg.operation=="REPAIR_TOWER" && msg.operation_completed &&
-             msg.physical_result_verified)))){
-        telemetry_.valid&=~uint32_t(nvwa::serial::CONTROLLER_COMMAND);
-        telemetry_.controller_operation=0;
-        pending_command_.reset();
+      if(command_window_.terminal(msg.controller_healthy&&msg.fault.empty(),msg.command_received,
+         msg.actuator_stopped,msg.operation_completed,msg.physical_result_verified)){
+        clearPending();
+        // Drop any partially queued old command frame on fault; reconnect only
+        // for telemetry. Firmware session/reset/hold release is not defined in V1.
+        if(command_window_.latched()){failLink("CONTROLLER_FAULT");return;}
       }
     }
   }
@@ -330,6 +344,7 @@ private:
   std::vector<uint8_t> outbound_;
   size_t offset_=0;
   std::optional<ControllerCommand> pending_command_;
+  nvwa::ControllerCommandWindow command_window_;
   Clock::time_point last_reconnect_{};
   Clock::time_point last_odom_{},last_cmd_{},last_cuboid_{},last_logo_{};
   Clock::time_point last_localization_{},last_target_{};

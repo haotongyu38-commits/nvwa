@@ -31,6 +31,7 @@ class InterruptManager {
       throw std::logic_error("missing safe cancellation");
     if(!saved_)saved_=active_;
     InterruptEvent e=queue_.front();queue_.pop_front();
+    active_event_=e;
     active_=Checkpoint{"repair_tower",e.tower_id,0};
     phase_=MissionPhase::REPAIR;
   }
@@ -38,9 +39,11 @@ class InterruptManager {
     if(phase_!=MissionPhase::REPAIR)throw std::logic_error("not repairing");
     if(!queue_.empty()){
       auto e=queue_.front();queue_.pop_front();
+      active_event_=e;
       active_=Checkpoint{"repair_tower",e.tower_id,new_version};
       return;
     }
+    active_event_.reset();
     active_=saved_;
     if(active_)active_->world_version=new_version;
     saved_.reset();
@@ -49,13 +52,15 @@ class InterruptManager {
   }
   void repairFailed() {
     if(phase_!=MissionPhase::REPAIR)throw std::logic_error("not repairing");
-    active_.reset();phase_=MissionPhase::FAULT;
+    active_event_.reset();active_.reset();phase_=MissionPhase::FAULT;
   }
+  const std::optional<InterruptEvent>& activeEvent()const{return active_event_;}
   MissionPhase phase() const {return phase_;}
   const std::optional<Checkpoint>& active() const {return active_;}
  private:
   MissionPhase phase_=MissionPhase::IDLE;
   std::optional<Checkpoint> active_,saved_;
+  std::optional<InterruptEvent> active_event_;
   std::deque<InterruptEvent> queue_;
   std::set<std::string> seen_;
 };

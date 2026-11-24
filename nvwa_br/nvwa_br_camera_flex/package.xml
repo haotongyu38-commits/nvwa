@@ -5,6 +5,7 @@
 <maintainer email="nvwa@example.invalid">MEIC</maintainer><license>Apache-2.0</license>
 <buildtool_depend>ament_cmake</buildtool_depend>
 <depend>rclcpp</depend><depend>sensor_msgs</depend><depend>std_msgs</depend>
-<depend>yaml-cpp</depend>
+<depend>yaml-cpp</depend><depend>nvwa_common</depend>
+<exec_depend>nvwa_br_pose_fusion</exec_depend><exec_depend>nvwa_br_tensorrt</exec_depend><exec_depend>nvwa_br_meic_logo</exec_depend><exec_depend>nvwa_br_world</exec_depend><exec_depend>nvwa_br_evidence</exec_depend><exec_depend>nvwa_br_verifier</exec_depend><exec_depend>nvwa_br_world_state</exec_depend><exec_depend>nvwa_br_monitor</exec_depend><exec_depend>nvwa_br_top_face</exec_depend>
 <export><build_type>ament_cmake</build_type></export>
 </package>

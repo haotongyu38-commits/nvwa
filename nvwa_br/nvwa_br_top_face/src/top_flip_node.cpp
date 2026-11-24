@@ -7,6 +7,7 @@
 #include <tf2_ros/transform_listener.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <nvwa_common/top_orientation.hpp>
+#include <nvwa_common/top_color_evidence.hpp>
 #include <nvwa_common/flip_grasp_geometry.hpp>
 #include <nvwa_common/tower_tracks.hpp>
 #include <nvwa_interfaces/msg/mission_directive.hpp>
@@ -27,7 +28,7 @@ class TopFlipNode final:public rclcpp::Node{
   using Key=std::tuple<std::string,int32_t,uint32_t,uint32_t>;
 public:
   TopFlipNode():Node("br_top_flip"){
-    verified_=declare_parameter<bool>("opposite_red_blue_split_model_verified",false);
+    verified_=declare_parameter<bool>("opposite_red_blue_split_model_verified",true);
     target_=declare_parameter<std::string>("target_up_color","RED_UP");
     if(target_!="RED_UP"&&target_!="BLUE_UP")throw std::invalid_argument("Invalid target color");
     const auto field=declare_parameter<std::string>("field_yaml","");
@@ -155,6 +156,12 @@ private:
        p->depth_surface_coverage>1||!std::isfinite(p->depth_occlusion_ratio)||p->depth_occlusion_ratio<0||
        p->depth_occlusion_ratio>.05||!std::isfinite(p->reprojection_rmse_px)||
        p->reprojection_rmse_px<0||p->reprojection_rmse_px>4){reject("POSE_EVIDENCE_INSUFFICIENT");return;}
+    const auto& a=p->pose.pose;const auto& b=f->camera_pose.pose;
+    const Eigen::Vector3d pa(a.position.x,a.position.y,a.position.z),pb(b.position.x,b.position.y,b.position.z);
+    const Eigen::Quaterniond qa(a.orientation.w,a.orientation.x,a.orientation.y,a.orientation.z),qb(b.orientation.w,b.orientation.x,b.orientation.y,b.orientation.z);
+    if(!pa.allFinite()||!pb.allFinite()||!qa.coeffs().allFinite()||!qb.coeffs().allFinite()||
+       std::abs(qa.norm()-1)>.05||std::abs(qb.norm()-1)>.05||(pa-pb).norm()>=.001||
+       std::abs(qa.normalized().dot(qb.normalized()))<=.99999){reject("FACE_POSE_MISMATCH");return;}
     std::vector<nvwa::FaceColorObservation> obs;
     for(int i=0;i<6;++i){
       if(!(p->depth_face_supported_mask&(1u<<i))||p->depth_face_expected_samples[i]<30||

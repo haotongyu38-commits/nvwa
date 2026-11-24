@@ -17,7 +17,7 @@ find_package(sensor_msgs REQUIRED)
 #   1) 世界模型与结构化事实（塔状态/事件/定位健康/Logo 角点/多视角覆盖）—— BR 世界模型；
 #   2) R7 视觉事实与伺服（blocks / towers / world_state / events / RequestScan）—— R7 迁移。
 # 两套消息名不冲突，但必须放在同一个包：colcon 不允许两个同名接口包。
-# 共 59 个接口文件；本列表由目录内容生成，新增 .msg 后需同步（scripts/check.sh 会查）。
+# 共 84 个接口文件；本列表由目录内容生成（合并冲突后已从文件系统重新生成），新增 .msg 后需同步（scripts/check.sh 会查）。
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Block.msg"
   "msg/BlockArray.msg"
@@ -29,6 +29,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CuboidKeypoints.msg"
   "msg/CuboidObservation.msg"
   "msg/CuboidPose.msg"
+  "msg/DualCameraPose.msg"
   "msg/EdgePairError.msg"
   "msg/EightTowerWorld.msg"
   "msg/FeatureObservation.msg"
@@ -37,12 +38,33 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/FlipStageStatus.msg"
   "msg/LayerAlignment.msg"
   "msg/LocalizationHealth.msg"
+  "msg/LogoAlignment.msg"
   "msg/LogoCorners.msg"
+  "msg/LogoDetection.msg"
   "msg/LogoOffset.msg"
   "msg/LogoPoseStatus.msg"
+  "msg/MainTaskFeedback.msg"
+  "msg/MainTaskStatus.msg"
+  "msg/MaterialPlacementEvidence.msg"
+  "msg/MaterialPlan.msg"
+  "msg/MaterialStageFeedback.msg"
+  "msg/MaterialStageStatus.msg"
+  "msg/MaterialTargetAlignment.msg"
+  "msg/MaterialTargetRegion.msg"
   "msg/MissionAck.msg"
+  "msg/MissionCandidate.msg"
+  "msg/MissionCandidateBatch.msg"
   "msg/MissionCheckpoint.msg"
   "msg/MissionDirective.msg"
+  "msg/MissionGoal.msg"
+  "msg/MissionInventoryItem.msg"
+  "msg/MissionPlanningSnapshot.msg"
+  "msg/MustikaDetection.msg"
+  "msg/MustikaPlacementEvidence.msg"
+  "msg/MustikaPose.msg"
+  "msg/MustikaStageFeedback.msg"
+  "msg/MustikaStageStatus.msg"
+  "msg/MustikaTask.msg"
   "msg/NavigationOutcome.msg"
   "msg/NavigationTarget.msg"
   "msg/RelativeTargetPose.msg"
@@ -60,6 +82,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Tower.msg"
   "msg/TowerAffiliation.msg"
   "msg/TowerArray.msg"
+  "msg/TowerBuildCompletion.msg"
+  "msg/TowerBuildTarget.msg"
+  "msg/TowerClearanceEvidence.msg"
   "msg/TowerEvent.msg"
   "msg/TowerLayerEvidenceArray.msg"
   "msg/TowerLayerMeasurement.msg"
@@ -80,6 +105,5 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/VisualAlign.action"
   DEPENDENCIES builtin_interfaces std_msgs geometry_msgs sensor_msgs action_msgs
 )
-
 ament_export_dependencies(rosidl_default_runtime)
 ament_package()
