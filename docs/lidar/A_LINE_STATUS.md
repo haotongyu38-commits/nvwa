@@ -15,7 +15,7 @@
 | A04 | 手工先验 PCD 生成 | **未开始** | 阻塞于 C02：`field/field_geometry.yaml` 目前全空（状态 UNKNOWN），无尺寸可生成 |
 | A05 | 天花板/无效点云过滤 | **完成（端到端）** | 库 22 用例 + ROS 2 节点；真实 ROS 图实测：输入 3 点 → 输出 1 点，`removed_self=1`、`removed_height=1`、`ceiling_filter_active=1` |
 | A06 | small_gicp 全局重定位 | **已在真实节点归因并调参达标** | 真实节点四段计时：P95 基线 317.1 ms → 调参后 **227.3 ms**（< 250 ms 预算，诊断从 WARN 转 OK）。主要收益在协方差估计（120.3→59.6）与 KdTree（23.6→11.4） |
-| A07 | 定位健康状态 | **未开始** | 依赖 A05 节点与 `LocalizationHealth` 填充 |
+| A07 | 定位健康状态 | **完成（端到端）** | `LocalizationHealthMonitor` 五态 + 滞回 + 单帧跳变拒绝，13 用例；节点已接入并实测：3 帧好帧进 TRACKING，5 m 跳变被拒（`POSITION_JUMP_REJECTED`）且基准未被污染，随后仍 `state=2 GLOBAL_TRACKING` |
 | A08 | Nav2 + 四舵轮适配 | **链路通** | `/planner_server`、`/controller_server`、`/map_server` 均 `active [3]`；目标 `(1.5, 0.0)` 触发 `/cmd_vel`。**无实车，不能证明导航质量** |
 | A09 | 地形/台阶/坡道 | **未开始** | 上游 `terrain_analysis` 已入库可编译；NVWA 侧阈值（最大越阶高度、坡度）需机械组给数据 |
 | A10 | 多层平台拓扑规划 | **未开始** | 阻塞于 C02 |
@@ -155,6 +155,43 @@
 
 最后一行是要点：重定位拿不到全局位姿时，节点**没有**退回纯里程计运动控制，
 而是把速度全部置 0 并报 DEGRADED。
+
+## A07：健康状态机与漂移拒绝
+
+补在 `point_lio_adapter/localization_health.hpp`，13 个用例。
+
+### 为什么"GICP 收敛"不等于"位姿对"
+
+场地有大片对称结构（平台边缘、柱子阵列），**错误配准同样能收敛、残差同样很低**。
+表现是"定位慢慢漂"或"某一帧突然跳到对面平台"。这类数据发给下位机，车就朝错误方向走。
+
+所以判定必须放在配准之外，用**时序一致性**兜底：与上一次**可信**位姿比，
+超阈值就丢弃这一帧。
+
+关键细节：**被拒的帧绝不能更新可信基准**，否则错误位姿会把基准带偏，
+后面每一帧都跟着错。用例 `RejectedJumpDoesNotPolluteBaseline` 专门守这一条。
+
+### 状态机带滞回，不抖
+
+| 条件 | 状态 |
+|---|---|
+| 还没收到里程计 | `UNINITIALIZED` |
+| 里程计无效 | `LOST` |
+| 有里程计、无全局位姿 | `ODOM_ONLY` |
+| 连续 `bad ≥ 2` | `DEGRADED` |
+| 连续 `bad ≥ 10` | `LOST` |
+| 连续 `good ≥ 3` 且有可信位姿 | `GLOBAL_TRACKING` |
+
+故障（急停/串口异常）必须显式 `clearFault`，且清除后**只回到 DEGRADED**，
+要重新累积好帧才回 TRACKING——不允许"故障一清就算好了"。
+
+### 节点实测（真实 ROS 图）
+
+```
+WARN 全局位姿被拒（POSITION_JUMP_REJECTED，跳变 5.00 m / 0.0°），保留上一次可信位姿
+```
+跳变后健康状态仍是 `state: 2`（GLOBAL_TRACKING）、`global_pose_valid: true`，
+随后回到正确位置的帧被正常接受——证明基准没被污染。
 
 ## 下一步
 

@@ -16,7 +16,10 @@ find_package(geometry_msgs REQUIRED)
 find_package(nvwa_interfaces REQUIRED)
 
 # 纯逻辑库：不依赖 rclcpp，离线回放 rosbag 时可以直接用同一份代码
-add_library(${PROJECT_NAME} src/odometry_zero.cpp src/localization_mode.cpp)
+add_library(${PROJECT_NAME}
+  src/odometry_zero.cpp
+  src/localization_mode.cpp
+  src/localization_health.cpp)
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -45,6 +48,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_localization_mode test/test_localization_mode.cpp)
   target_link_libraries(test_localization_mode ${PROJECT_NAME})
+
+  ament_add_gtest(test_localization_health test/test_localization_health.cpp)
+  target_link_libraries(test_localization_health ${PROJECT_NAME})
 endif()
 
 ament_export_include_directories(include)

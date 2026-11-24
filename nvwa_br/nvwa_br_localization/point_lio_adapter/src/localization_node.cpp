@@ -20,6 +20,7 @@
 
 #include <nvwa_interfaces/msg/localization_health.hpp>
 
+#include "point_lio_adapter/localization_health.hpp"
 #include "point_lio_adapter/localization_mode.hpp"
 #include "point_lio_adapter/odometry_zero.hpp"
 
@@ -68,6 +69,17 @@ public:
     zero_.reset(zero_options_);
 
     health_.max_global_pose_age_s = declare_parameter<double>("max_global_pose_age_s", 0.5);
+
+    HealthPolicy health_policy;
+    health_policy.max_position_jump_m = declare_parameter<double>("max_position_jump_m", 0.6);
+    health_policy.max_yaw_jump_deg = declare_parameter<double>("max_yaw_jump_deg", 30.0);
+    health_policy.good_frames_to_track =
+      static_cast<int>(declare_parameter<int>("good_frames_to_track", 3));
+    health_policy.bad_frames_to_degrade =
+      static_cast<int>(declare_parameter<int>("bad_frames_to_degrade", 2));
+    health_policy.bad_frames_to_lost =
+      static_cast<int>(declare_parameter<int>("bad_frames_to_lost", 10));
+    health_monitor_.reset(health_policy);
     cmd_fresh_timeout_s_ = declare_parameter<double>("cmd_fresh_timeout_s", 0.2);
 
     pub_odom_ = create_publisher<nav_msgs::msg::Odometry>(
@@ -154,6 +166,7 @@ private:
 
     last_odom_stamp_s_ = stamp_s;
     health_.odom_valid = T_odom_base.matrix().allFinite();
+    health_monitor_.observeOdom(health_.odom_valid, stamp_s);
     ++sequence_;
 
     // 1) 原始里程计（原样转发，不改动上游语义）
@@ -174,10 +187,23 @@ private:
 
   void onGlobalPose(const nav_msgs::msg::Odometry & msg)
   {
+    const double stamp_s = static_cast<double>(msg.header.stamp.sec) +
+      static_cast<double>(msg.header.stamp.nanosec) * 1e-9;
+
+    // GICP 给出的"收敛"只是收敛，不代表对。跳变帧在这里被拦下，
+    // **不进入** global_pose_，也不会污染下一次比较的基准。
+    if (!health_monitor_.observeGlobalPose(toIso(msg.pose.pose), true, stamp_s)) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "全局位姿被拒（%s，跳变 %.2f m / %.1f°），保留上一次可信位姿",
+        health_monitor_.diagnostic().reason,
+        health_monitor_.diagnostic().last_jump_m,
+        health_monitor_.diagnostic().last_yaw_jump_deg);
+      return;
+    }
     global_pose_ = msg;
     health_.global_pose_valid = true;
-    last_global_stamp_s_ = static_cast<double>(msg.header.stamp.sec) +
-      static_cast<double>(msg.header.stamp.nanosec) * 1e-9;
+    last_global_stamp_s_ = stamp_s;
   }
 
   void onVelocityCommand(const geometry_msgs::msg::TwistStamped & msg)
@@ -239,24 +265,13 @@ private:
     nvwa_interfaces::msg::LocalizationHealth msg;
     msg.header.stamp = now();
     msg.header.frame_id = (mode_ == LocalizationMode::ODOM_ONLY) ? "zero" : "map";
-    msg.odom_valid = health_.odom_valid;
 
-    if (!health_.odom_valid) {
-      msg.state = kStateLost;
-      msg.reason = "ODOM_INVALID";
-    } else if (!zero_.frozen() && mode_ == LocalizationMode::ODOM_ONLY) {
-      msg.state = kStateUninitialized;
-      msg.reason = "ODOMETRY_ZERO_PENDING";
-    } else if (mode_ == LocalizationMode::ODOM_ONLY) {
-      msg.state = kStateOdomOnly;
-      msg.reason = "";
-    } else {
-      // 重定位模式：全局位姿有效才算 GLOBAL_TRACKING
-      msg.global_pose_valid = health_.global_pose_valid &&
-        health_.global_pose_age_s <= health_.max_global_pose_age_s;
-      msg.state = msg.global_pose_valid ? kStateGlobalTracking : kStateDegraded;
-      msg.reason = msg.global_pose_valid ? "" : "GLOBAL_POSE_UNAVAILABLE";
-    }
+    // 状态与原因全部来自状态机（有 13 个用例守着），节点不再自己判
+    const auto & diag = health_monitor_.diagnostic();
+    msg.odom_valid = diag.odom_valid;
+    msg.global_pose_valid = (diag.state == HealthState::GLOBAL_TRACKING);
+    msg.state = static_cast<std::uint8_t>(diag.state);
+    msg.reason = diag.reason != nullptr ? diag.reason : "UNKNOWN";
 
     // 没有可信协方差就填 0 表示未知，不编造精度数字
     msg.position_std_m = 0.0f;
@@ -269,6 +284,7 @@ private:
   OdometryZero::Options zero_options_{};
   OdometryZero zero_{};
   HealthInput health_{};
+  LocalizationHealthMonitor health_monitor_{};
 
   double last_odom_stamp_s_ = 0.0;
   double last_global_stamp_s_ = 0.0;
