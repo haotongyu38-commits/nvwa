@@ -5,3 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+# 场地先验：结构/数值非法直接失败；只是"没填全"则放行（状态会是 UNKNOWN）。
+# 发车前请改用 --strict。
+echo "== 场地先验校验 =="
+python3 field/generators/validate_field.py
