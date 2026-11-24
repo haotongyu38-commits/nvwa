@@ -32,7 +32,7 @@ public:
     terminal_=create_publisher<Terminal>("/br/diagnostics/main_task_feedback",10);
     health_=create_subscription<Health>("/br/localization/health",10,[this](Health::ConstSharedPtr m){health_snapshot_=m;});
     selected_=create_subscription<Selection>("/br/diagnostics/main_task_status",10,[this](Selection::ConstSharedPtr m){
-      if(!enabled_||!bind_main_||fault_latched_||!fresh(m->header)||!m->diagnostic_only||m->execution_authorized)return;
+      if(!enabled_||!bind_main_||fault_latched_||m->header.frame_id!="map"||!fresh(m->header)||!m->diagnostic_only||m->execution_authorized)return;
       if(m->phase=="INTERRUPTED"||m->phase=="INTERRUPTED_STOP_UNCONFIRMED"||m->phase=="FAULT_OR_INTERRUPTED"){stop();return;}
       if(m->phase=="SELECTED"&&m->task=="COLLECT_MUSTIKA"&&!sequence_.active()&&m->sequence&&m->world_revision&&!m->identity.empty()){
         selection_=*m;

@@ -31,9 +31,9 @@ public:
     status_=create_publisher<Status>("/br/diagnostics/material_stage",10);
     terminal_=create_publisher<Terminal>("/br/diagnostics/main_task_feedback",10);
     selected_=create_subscription<Selection>("/br/diagnostics/main_task_status",10,[this](Selection::ConstSharedPtr m){
-      if(!enabled_||!fresh(m->header)||!m->diagnostic_only||m->execution_authorized)return;
+      if(!enabled_||latched_||m->header.frame_id!="map"||!fresh(m->header)||!m->diagnostic_only||m->execution_authorized)return;
       if(m->phase=="INTERRUPTED_STOP_UNCONFIRMED"||m->phase=="FAULT_OR_INTERRUPTED"||m->phase=="INTERRUPTED"){stop();return;}
-      if(m->phase=="SELECTED"&&(m->task=="BUILD_TOWER"||m->task=="TRANSFER")&&!sequence_.active()&&!waiting_ref_)selection_=*m;
+      if(m->phase=="SELECTED"&&m->sequence&&m->world_revision&&!m->identity.empty()&&(m->task=="BUILD_TOWER"||m->task=="TRANSFER")&&!sequence_.active()&&!waiting_ref_)selection_=*m;
     });
     health_=create_subscription<Health>("/br/localization/health",10,[this](Health::ConstSharedPtr m){health_snapshot_=m;});
     plans_=create_subscription<Plan>("/br/diagnostics/material_plan",10,[this](Plan::ConstSharedPtr m){
