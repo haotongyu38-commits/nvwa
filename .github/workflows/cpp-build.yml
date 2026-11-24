@@ -24,7 +24,9 @@ jobs:
           test -f deployment/systemd/nvwa-br.service.in
           test -f deployment/systemd/nvwa-tr.service.in
       - name: Test offline calibration solver
-        run: python3 scripts/test_camera_mounts.py
+        run: |
+          python3 scripts/test_camera_mounts.py
+          python3 scripts/test_vision_metrics.py
       - name: Build C++ ROS2 packages
         shell: bash
         run: |
