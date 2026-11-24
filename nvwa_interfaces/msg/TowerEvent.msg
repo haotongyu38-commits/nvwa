@@ -6,3 +6,6 @@ uint64 prior_version
 uint64 current_version
 float32 confidence
 string reason
+
+# Persistent completed-reference version; event revisions are separate.
+uint64 reference_version

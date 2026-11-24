@@ -69,7 +69,10 @@ private:
   }
   void onEvent(const TowerEvent& m) {
     if(fault_latched_)return;
-    if(m.event_id.empty() || m.tower_id<1||m.tower_id>8)return;
+    if(m.event_id.empty()||m.tower_id<1||m.tower_id>8||!m.reference_version||
+       (m.event_type!="TOP_FLIPPED"&&m.event_type!="STRUCTURE_CHANGED"&&m.event_type!="TOWER_MOVED"))return;
+    const double age=(now()-rclcpp::Time(m.header.stamp,get_clock()->get_clock_type())).seconds();
+    if(m.header.frame_id!="map"||age<0||age>.5||!std::isfinite(m.confidence)||m.confidence<.8||m.confidence>1)return;
     if(!mission_.pushEvent({m.event_id,m.tower_id}))return;
     if(mission_.phase()==nvwa::MissionPhase::CANCEL_PENDING &&
        waiting_.empty()) {
@@ -97,11 +100,13 @@ private:
       waiting_.clear();
       // Both Nav2 cancellation AND chassis hold separately acknowledged.
       mission_.cancellationAndStopAcknowledged();
+      active_event_id_=mission_.activeEvent()->id;active_repair_tower_=mission_.activeEvent()->tower_id;
       send("REPAIR_TOWER",mission_.active()->target_id,"repair_tower",0);
     } else if(waiting_=="REPAIR_TOWER") {
       waiting_.clear();
       mission_.repairVerified(m.world_version);
       if(mission_.phase()==nvwa::MissionPhase::REPAIR) {
+        active_event_id_=mission_.activeEvent()->id;active_repair_tower_=mission_.activeEvent()->tower_id;
         send("REPAIR_TOWER",mission_.active()->target_id,"repair_tower",m.world_version);
       }else if(mission_.phase()==nvwa::MissionPhase::RUNNING && mission_.active()) {
         // Replan from CURRENT robot pose, never restore stale Nav2 path or cmd_vel.

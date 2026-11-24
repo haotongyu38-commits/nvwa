@@ -44,7 +44,7 @@ class TowerMonitor : public rclcpp::Node {
 public:
   TowerMonitor(): Node("tower_monitor"),
     registry_(declare_parameter<int>("confirmations",3),
-              declare_parameter<double>("min_confidence",0.8)) {
+              declare_parameter<double>("min_confidence",0.8),.05,.5) {
     dynamic_tf_=std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     static_tf_=std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
     event_pub_=create_publisher<nvwa_interfaces::msg::TowerEvent>("/br/tower/events",10);
@@ -56,11 +56,14 @@ public:
 private:
   bool valid(const TowerState& state) const {
     return state.verified && state.header.frame_id=="map" &&
-      state.tower_id>=1 && state.tower_id<=8 &&
+      state.tower_id>=1 && state.tower_id<=8 && state.site_id==state.tower_id &&
+      std::isfinite(state.confidence)&&state.confidence>=min_confidence()&&state.confidence<=1&&
+      !state.layers_bottom_to_top.empty()&&state.layers_bottom_to_top.size()<=3&&state.layers_bottom_to_top.back()=="top200"&&
+      (state.top_orientation=="RED_UP"||state.top_orientation=="BLUE_UP"||state.top_orientation=="MIXED")&&
       stampSeconds(state.header.stamp)>0.0 && validPose(state);
   }
   void onFinished(const TowerState& s) {
-    if(!valid(s)) {
+    if(!valid(s)||!s.state_version||s.top_orientation=="MIXED") {
       RCLCPP_WARN(get_logger(),"Reject unverified or non-map finished reference");
       return;
     }
@@ -77,6 +80,8 @@ private:
   }
   void onObserved(const TowerState& s) {
     if(!valid(s))return;
+    const double age=now().seconds()-stampSeconds(s.header.stamp);
+    if(age<0||age>.5)return;
     auto observed=asObservation(s);
     const auto result=registry_.observe(observed);
     if(s.confidence>=min_confidence()){
@@ -90,7 +95,8 @@ private:
     event.event_type=result->kind;
     event.prior_version=result->version-1;
     event.current_version=result->version;
-    event.event_id=std::to_string(event.tower_id)+":"+std::to_string(event.current_version)
+    event.reference_version=completed_versions_.at(event.tower_id);
+    event.event_id=std::to_string(event.tower_id)+":"+std::to_string(event.reference_version)+":"+std::to_string(event.current_version)
       +":"+event.event_type;
     event.confidence=s.confidence;
     event.reason="confirmed semantic change, not a command to move";

@@ -5,3 +5,6 @@ bool[8] observed_fresh
 bool[8] reference_exists
 bool[8] unresolved_change
 uint64 world_revision
+
+# Advisory only; requires current task/geometry/MCU authorization separately.
+string[8] repair_suggestion
