@@ -3,6 +3,8 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <yaml-cpp/yaml.h>
+#include <nvwa_common/acquisition_cache.hpp>
+#include <nvwa_common/depth_wait_budget.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -55,7 +57,10 @@ std::vector<Spec> load(const std::string& path){
   return v;
 }
 struct Stream {
-  Image::ConstSharedPtr image,depth;
+  Image::ConstSharedPtr image;
+  nvwa::AcquisitionCache<Image::ConstSharedPtr> depths{8};
+  nvwa::DepthWaitBudget wait;
+  int64_t last_published=0;
   Info::ConstSharedPtr info;
   rclcpp::Subscription<Image>::SharedPtr image_sub,depth_sub;
   rclcpp::Subscription<Info>::SharedPtr info_sub;
@@ -74,12 +79,23 @@ public:
     for(const auto& c:cameras_){
       auto& a=streams_[c.id];
       a.image_sub=create_subscription<Image>(c.image,rclcpp::SensorDataQoS(),
-        [this,id=c.id](Image::ConstSharedPtr m){streams_.at(id).image=std::move(m);});
+        [this,id=c.id,frame=c.frame](Image::ConstSharedPtr m){
+          auto& s=streams_.at(id);
+          if(m->header.frame_id!=frame||m->header.stamp.sec<0||m->header.stamp.nanosec>=1000000000u||ns(m->header.stamp)<=0)return;
+          if(!s.image||ns(m->header.stamp)>ns(s.image->header.stamp))s.image=std::move(m);
+        });
       a.info_sub=create_subscription<Info>(c.info,rclcpp::SensorDataQoS(),
-        [this,id=c.id](Info::ConstSharedPtr m){streams_.at(id).info=std::move(m);});
+        [this,id=c.id,frame=c.frame](Info::ConstSharedPtr m){
+          auto& s=streams_.at(id);
+          if(m->header.frame_id!=frame||m->header.stamp.sec<0||m->header.stamp.nanosec>=1000000000u||ns(m->header.stamp)<=0)return;
+          if(!s.info||ns(m->header.stamp)>=ns(s.info->header.stamp))s.info=std::move(m);
+        });
       if(!c.depth.empty())
         a.depth_sub=create_subscription<Image>(c.depth,rclcpp::SensorDataQoS(),
-          [this,id=c.id](Image::ConstSharedPtr m){streams_.at(id).depth=std::move(m);});
+          [this,id=c.id,frame=c.frame](Image::ConstSharedPtr m){
+            if(m->header.frame_id!=frame||m->header.stamp.sec<0||m->header.stamp.nanosec>=1000000000u)return;
+            const auto stamp=ns(m->header.stamp);streams_.at(id).depths.insert(frame,stamp,std::move(m));
+          });
     }
     timer_=create_wall_timer(std::chrono::milliseconds(15),[this]{tick();});
   }
@@ -97,46 +113,39 @@ private:
        std::isfinite(s.info->k[0])&&std::isfinite(s.info->k[4])&&
        s.info->k[0]>0&&s.info->k[4]>0;
   }
-  bool matchingDepth(const Spec& c,const Stream& s)const {
-    if(c.depth.empty()||!s.depth||!s.image)return false;
-    return s.depth->header.frame_id==c.frame &&
-      s.depth->width==s.image->width && s.depth->height==s.image->height &&
-      ns(s.depth->header.stamp)>0 &&
-      std::llabs(ns(s.depth->header.stamp)-ns(s.image->header.stamp))<=20000000LL;
+  Image::ConstSharedPtr matchingDepth(const Spec& c,Stream& s)const {
+    if(c.depth.empty()||!s.image)return {};
+    auto* d=s.depths.nearest(c.frame,ns(s.image->header.stamp),20000000LL);
+    if(!d||d->value->width!=s.image->width||d->value->height!=s.image->height)return {};
+    return d->value;
   }
   void tick() {
     const int64_t current=now().nanoseconds();
-    const Spec* picked=nullptr;
-    for(const auto& c:cameras_){
-      const auto& s=streams_.at(c.id);
-      if(valid(c,s,current)){picked=&c;break;}
-    }
+    const int64_t steady=std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
     std_msgs::msg::String message;
-    if(!picked){
-      message.data="NO_CALIBRATED_FRESH_CAMERA";
-      status_->publish(message);return;
+    for(const auto& c:cameras_){
+      auto& s=streams_.at(c.id);
+      if(!valid(c,s,current)){s.wait.reset();continue;}
+      const auto stamp=ns(s.image->header.stamp);
+      if(stamp<=s.last_published)continue;
+      const auto depth=matchingDepth(c,s);
+      if(!s.wait.ready(!c.depth.empty(),bool(depth),steady)){
+        message.data=c.id+":WAITING_FOR_DEPTH";status_->publish(message);
+        // A lower-priority camera may have a complete fresh acquisition.
+        continue;
+      }
+      s.last_published=stamp;s.wait.reset();
+      info_out_->publish(*s.info);
+      if(depth)depth_out_->publish(*depth);
+      img_out_->publish(*s.image);
+      message.data=c.id+(depth?":RGBD":":RGB_ONLY");status_->publish(message);return;
     }
-    const auto& s=streams_.at(picked->id);
-    const bool depth_ok=matchingDepth(*picked,s);
-    const auto stamp=ns(s.image->header.stamp);
-    if(!picked->depth.empty()&&!depth_ok&&current-stamp<40000000LL){
-      message.data=picked->id+":WAITING_FOR_DEPTH";status_->publish(message);return;
-    }
-    message.data=picked->id+(depth_ok?":RGBD":":RGB_ONLY");
-    status_->publish(message);
-    if(last_id_==picked->id && last_stamp_==stamp)return;
-    last_id_=picked->id;last_stamp_=stamp;
-    // Never change frame IDs. Never use depth from another camera.
-    info_out_->publish(*s.info);
-    if(depth_ok)depth_out_->publish(*s.depth);
-    img_out_->publish(*s.image);
-    // With no matching depth the downstream timestamp/frame gate must reject
-    // any previously published stale depth, and fall back to monocular PnP.
+    if(message.data.empty()){message.data="NO_NEW_CALIBRATED_FRESH_CAMERA";status_->publish(message);}
   }
   std::vector<Spec> cameras_;
   std::map<std::string,Stream> streams_;
-  std::string last_id_,preferred_id_;
-  int64_t last_stamp_=0;
+  std::string preferred_id_;
   rclcpp::Publisher<Image>::SharedPtr img_out_,depth_out_;
   rclcpp::Publisher<Info>::SharedPtr info_out_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_;
