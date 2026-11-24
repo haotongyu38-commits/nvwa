@@ -10,6 +10,7 @@
   <arg name="start_mustika_shadow" default="false"/>
   <arg name="bind_mustika_main_task" default="false"/>
   <node if="$(var start_mustika_shadow)" pkg="nvwa_br_mission" exec="br_mustika_shadow" output="screen">
+    <param name="automatic_material_plan" value="$(var automatic_material_plan)"/>
     <param name="enable_shadow" value="true"/>
     <param name="bind_main_task" value="$(var bind_mustika_main_task)"/>
   </node>

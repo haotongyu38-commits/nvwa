@@ -22,7 +22,7 @@ bool fresh(const std_msgs::msg::Header& h,double now){
 }
 double steady(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 nvwa::MaterialRecipe recipe(const nvwa_interfaces::msg::MissionCandidate& m){
-  return {m.task,m.identity,m.goal_id,m.rule_id,m.target_up_color,m.target_id,m.objects,m.source_item_ids};
+  return {m.task,m.identity,m.goal_id,m.rule_id,m.target_up_color,m.target_id,m.objects,m.source_item_ids,m.destination_id,{m.destination_min.x,m.destination_min.y,m.destination_min.z},{m.destination_max.x,m.destination_max.y,m.destination_max.z},m.radius_m,m.measured_destination};
 }
 struct Shared {
   rclcpp::Node* node=nullptr;nvwa::MainTaskWindow window;
@@ -44,6 +44,8 @@ struct Shared {
     if(auto_plan&&selected_recipe){
       const auto& r=*selected_recipe;m.automatic_plan=true;m.goal_id=r.goal_id;m.rule_id=r.rule_id;
       m.target_up_color=r.target_up_color;m.objects=r.objects;m.source_item_ids=r.source_item_ids;
+      m.destination_id=r.destination_id;m.destination_min=r.destination_min;m.destination_max=r.destination_max;
+      m.radius_m=r.radius_m;m.measured_destination=r.measured_destination;
     }
     pub->publish(m);
   }

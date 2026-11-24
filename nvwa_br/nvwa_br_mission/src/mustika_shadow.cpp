@@ -1,5 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nvwa_common/mustika_sequence.hpp>
+#include <nvwa_common/material_recipe.hpp>
 #include <nvwa_interfaces/msg/mustika_task.hpp>
 #include <nvwa_interfaces/msg/mustika_stage_feedback.hpp>
 #include <nvwa_interfaces/msg/mustika_placement_evidence.hpp>
@@ -24,6 +25,8 @@ public:
   MustikaShadow():Node("br_mustika_shadow"){
     enabled_=declare_parameter<bool>("enable_shadow",false);
     bind_main_=declare_parameter<bool>("bind_main_task",false);
+    auto_plan_=declare_parameter<bool>("automatic_material_plan",false);
+    if(auto_plan_&&!bind_main_)throw std::invalid_argument("automatic plan requires bind_main_task");
     stage_timeout_=declare_parameter<double>("stage_timeout_s",5.);
     overall_timeout_=declare_parameter<double>("overall_timeout_s",45.);
     if(!std::isfinite(stage_timeout_)||stage_timeout_<=0||!std::isfinite(overall_timeout_)||
@@ -35,11 +38,20 @@ public:
       if(!enabled_||!bind_main_||fault_latched_||m->header.frame_id!="map"||!fresh(m->header)||!m->diagnostic_only||m->execution_authorized)return;
       if(m->phase=="INTERRUPTED"||m->phase=="INTERRUPTED_STOP_UNCONFIRMED"||m->phase=="FAULT_OR_INTERRUPTED"){stop();return;}
       if(m->phase=="SELECTED"&&m->task=="COLLECT_MUSTIKA"&&!sequence_.active()&&m->sequence&&m->world_revision&&!m->identity.empty()){
-        selection_=*m;
+        if(auto_plan_){
+          nvwa::MaterialRecipe r{m->task,m->identity,m->goal_id,m->rule_id,m->target_up_color,m->target_id,m->objects,m->source_item_ids,
+            m->destination_id,{m->destination_min.x,m->destination_min.y,m->destination_min.z},
+            {m->destination_max.x,m->destination_max.y,m->destination_max.z},m->radius_m,m->measured_destination};
+          if(!m->automatic_plan||!healthy()||!nvwa::validMaterialRecipe(r))return;
+          nvwa::MustikaTask t{m->sequence,m->identity,r.destination,r.min,r.max,r.radius};
+          if(sequence_.start(t,now().seconds(),steady(),stage_timeout_,overall_timeout_)){
+            selection_=*m;source_id_=r.source_ids.front();publish();
+          }
+        }else if(!m->automatic_plan)selection_=*m;
       }
     });
     task_=create_subscription<Task>("/br/diagnostics/mustika_task",10,[this](Task::ConstSharedPtr m){
-      if(!enabled_||fault_latched_||m->header.frame_id!="map"||!fresh(m->header)||!m->measured_destination)return;
+      if(auto_plan_||!enabled_||fault_latched_||m->header.frame_id!="map"||!fresh(m->header)||!m->measured_destination)return;
       if(bind_main_&&(!selection_||!healthy()||m->mission_sequence!=selection_->sequence||
          m->world_revision!=selection_->world_revision||m->target_id!=selection_->target_id||
          m->operation_id!=selection_->identity||stamp(m->header)<stamp(selection_->header)))return;
@@ -104,12 +116,13 @@ private:
   void publish(){
     Status m;m.header.stamp=now();m.header.frame_id="map";m.mission_sequence=sequence_.task().sequence;
     m.operation_id=sequence_.task().operation_id;m.destination_id=sequence_.task().destination_id;
-    m.stage_sequence=sequence_.stageSequence();m.stage=nvwa::mustikaStageName(sequence_.phase());
+    m.source_item_id=source_id_;m.stage_sequence=sequence_.stageSequence();m.stage=nvwa::mustikaStageName(sequence_.phase());
     m.diagnostic_only=true;m.execution_authorized=false;m.possession_known=sequence_.possessionKnown();
     m.holding=sequence_.holding();m.reason=sequence_.reason();status_->publish(m);
     if(sequence_.phase()==nvwa::MustikaStage::Done){terminal(true);sequence_.consume();}
     else if(sequence_.phase()==nvwa::MustikaStage::Fault){fault_latched_=true;terminal(false);}
   }
+  bool auto_plan_=false;std::string source_id_;
   bool enabled_=false,fault_latched_=false,bind_main_=false;double stage_timeout_,overall_timeout_;
   nvwa::MustikaSequence sequence_;
   std::optional<Selection> selection_;Health::ConstSharedPtr health_snapshot_;

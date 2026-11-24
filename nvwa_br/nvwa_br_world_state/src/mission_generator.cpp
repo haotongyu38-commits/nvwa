@@ -1,5 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nvwa_common/mission_generation.hpp>
+#include <nvwa_common/material_recipe.hpp>
 #include <nvwa_interfaces/msg/mission_planning_snapshot.hpp>
 #include <nvwa_interfaces/msg/mission_candidate_batch.hpp>
 #include <nvwa_interfaces/msg/eight_tower_world.hpp>
@@ -83,6 +84,14 @@ private:
       m.legal=c.legal;m.evidence_fresh=c.evidence_fresh;m.reachable=c.reachable;m.hardware_ready=c.hardware_ready;
       m.goal_id=generated.goal_id;m.rule_id=generated.rule_id;m.target_up_color=generated.top;
       m.objects=generated.objects;m.source_item_ids=generated.source_ids;
+      if(m.task=="COLLECT_MUSTIKA"){
+        const auto g=std::find_if(in.goals.begin(),in.goals.end(),[&](const auto& x){return x.goal_id==m.goal_id;});
+        if(g==in.goals.end())continue;
+        m.destination_id=g->destination_id;m.destination_min=g->destination_min;m.destination_max=g->destination_max;
+        m.radius_m=g->radius_m;m.measured_destination=g->measured_destination;
+        nvwa::MaterialRecipe r{m.task,m.identity,m.goal_id,m.rule_id,m.target_up_color,m.target_id,m.objects,m.source_item_ids,m.destination_id,{m.destination_min.x,m.destination_min.y,m.destination_min.z},{m.destination_max.x,m.destination_max.y,m.destination_max.z},m.radius_m,m.measured_destination};
+        if(!nvwa::validMaterialRecipe(r))continue;
+      }
       out.candidates.push_back(std::move(m));
     }
     pub_->publish(out);
