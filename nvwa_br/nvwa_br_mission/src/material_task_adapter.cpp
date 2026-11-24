@@ -86,7 +86,13 @@ private:
     Status m;m.header.stamp=now();m.header.frame_id="map";const auto& p=sequence_.plan();
     m.mission_sequence=p.sequence;m.operation_id=p.operation_id;m.target_id=p.target_id;
     m.stage_sequence=sequence_.stageSequence();m.object_index=sequence_.index();
-    if(p.sequence)m.object=sequence_.object();
+    if(p.sequence){
+      m.object=sequence_.object();m.task=p.task;
+      if(p.task=="BUILD_TOWER"){
+        m.expected_layers_bottom_to_top.assign(p.objects.begin(),p.objects.begin()+sequence_.index()+1);
+        if(m.object=="top200")m.target_up_color=p.top;
+      }
+    }
     m.stage=override_stage.empty()?nvwa::materialStageName(sequence_.phase()):override_stage;
     m.diagnostic_only=true;m.execution_authorized=false;m.reason=sequence_.reason();status_->publish(m);
   }

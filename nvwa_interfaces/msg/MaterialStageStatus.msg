@@ -9,3 +9,8 @@ string stage
 bool diagnostic_only
 bool execution_authorized
 string reason
+
+# Frozen task prefix for the independent post-release vision producer.
+string task
+string[] expected_layers_bottom_to_top
+string target_up_color

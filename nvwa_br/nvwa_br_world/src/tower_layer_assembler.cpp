@@ -54,6 +54,7 @@ public:
     buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
     listener_=std::make_shared<tf2_ros::TransformListener>(*buffer_);
     pub_=create_publisher<Output>("/br/vision/tower_layer_candidates",10);
+    partial_pub_=create_publisher<Output>("/br/vision/partial_tower_candidates",10);
     coverage_pub_=create_publisher<nvwa_interfaces::msg::TowerViewCoverage>("/br/vision/tower_view_coverage",10);
     sub_=create_subscription<Pose>("/br/vision/cuboid_poses",50,
       [this](Pose::ConstSharedPtr m){receive(*m);});
@@ -160,7 +161,7 @@ private:
       const auto age=(now()-rclcpp::Time(f.header.stamp,get_clock()->get_clock_type())).seconds();
       if(!f.invalid&&complete&&age>=-.05&&age<=.5)for(const auto& site:tracker_->sites()){
         auto group=f.sites.find(site.id);if(group==f.sites.end())continue;
-        auto result=nvwa::assembleTowerFrame(site,group->second);
+        auto result=nvwa::assembleTowerFrame(site,group->second,.045,.06,.0872664626,false);
         if(!result.geometry_consistent)continue;
         Output out;out.header=f.header;out.header.frame_id="map";
         out.source_camera_frame=f.header.frame_id;
@@ -245,6 +246,10 @@ private:
         p.position.x=base.translation().x();p.position.y=base.translation().y();p.position.z=base.translation().z();
         p.orientation.x=q.x();p.orientation.y=q.y();p.orientation.z=q.z();p.orientation.w=q.w();
         for(int i=0;i<6;++i)out.tower_pose_map.covariance[7*i]=1.;
+        if(top.observation.class_id!=2){
+          out.evidence_origin="partial_assembly_candidate";partial_pub_->publish(out);
+          view_accumulators_[site.id].reset();view_anchors_.erase(site.id);continue;
+        }
         pub_->publish(out);
         // Obtain the camera origin in map at this same acquisition, not latest TF.
         geometry_msgs::msg::PoseStamped camera, camera_map;
@@ -287,7 +292,7 @@ private:
   std::unique_ptr<nvwa::SiteTowerTracker> tracker_;
   std::shared_ptr<tf2_ros::Buffer> buffer_;
   std::shared_ptr<tf2_ros::TransformListener> listener_;
-  rclcpp::Publisher<Output>::SharedPtr pub_;
+  rclcpp::Publisher<Output>::SharedPtr pub_,partial_pub_;
   rclcpp::Subscription<Pose>::SharedPtr sub_;
   rclcpp::Subscription<Face>::SharedPtr face_sub_;
   rclcpp::TimerBase::SharedPtr timer_;

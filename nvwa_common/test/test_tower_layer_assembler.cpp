@@ -17,6 +17,8 @@ int main(){
   assert(!assembleTowerFrame(site,{b,c}).geometry_consistent);
   assert(!assembleTowerFrame(site,{a,c}).geometry_consistent);
   assert(!assembleTowerFrame(site,{a,b}).geometry_consistent);
+  assert(assembleTowerFrame(site,{a,b},.045,.06,.0872664626,false).geometry_consistent);
+  assert(!assembleTowerFrame(site,{b},.045,.06,.0872664626,false).geometry_consistent);
   assert(!assembleTowerFrame(site,{a,a,c}).geometry_consistent);
   auto duplicate=a;duplicate.detection_index=9;
   assert(!assembleTowerFrame(site,{a,duplicate,c}).geometry_consistent);

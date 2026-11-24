@@ -81,7 +81,7 @@ inline std::optional<FrameLayer> uprightLayer(const FrameLayer& raw,double max_t
 // This never certifies absence of hidden layers or establishes a finished reference.
 inline TowerAssembly assembleTowerFrame(const TowerSite& site,
     const std::vector<FrameLayer>& observations,double base_tol=.045,
-    double duplicate_tol=.06,double max_tilt=.0872664626){
+    double duplicate_tol=.06,double max_tilt=.0872664626,bool require_top=true){
   TowerAssembly out;out.site_id=site.id;
   if(site.id<1||site.id>8||!site.xyz.allFinite()||
      !std::isfinite(site.association_radius_m)||site.association_radius_m<=0||
@@ -130,7 +130,7 @@ inline TowerAssembly assembleTowerFrame(const TowerSite& site,
       if(!l.support||!l.support->within_limits){out.reason="INVALID_CONTACT";return out;}
     }
   }
-  if(out.layers.back().observation.class_id!=2){out.reason="TOP_NOT_OBSERVED";return out;}
+  if(require_top&&out.layers.back().observation.class_id!=2){out.reason="TOP_NOT_OBSERVED";return out;}
   out.geometry_consistent=true;out.reason="CANDIDATE_GEOMETRY_OK";return out;
 }
 }

@@ -5,5 +5,6 @@ measured_config: false
 task_scope_reviewed: false
 # Eight entries: id, min_xyz_m, max_xyz_m.
 # When certification is enabled: site_origin_xyz_m, association_radius_m.
+# When placement evidence is enabled: placement_xy_tolerance_m (reviewed, <= 0.05).
 # Cross-check against field_geometry.yaml. Region covers stack and possible extra blocks.
 sites: []
