@@ -12,12 +12,15 @@
 #include <nvwa_common/face_corner_fit.hpp>
 #include <nvwa_common/corner_matcher.hpp>
 #include <nvwa_common/pose_fusion.hpp>
+#include <nvwa_common/pose_hypothesis.hpp>
+#include <map>
 #include <opencv2/calib3d.hpp>
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -52,7 +55,7 @@ class BRPoseFusion final : public rclcpp::Node {
         depth_cache_.insert(m->header.frame_id,stampNs(m->header.stamp),CachedDepth{m,{},false});
       });
     key_sub_=create_subscription<Keypoints>(key_topic,10,
-      [this](Keypoints::ConstSharedPtr m){onKeypoints(*m);});
+      [this](Keypoints::ConstSharedPtr m){try{onKeypoints(*m);}catch(const std::exception& e){status("POSE_PROCESSING_ERROR");RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,"%s",e.what());}});
     RCLCPP_INFO(get_logger(),"BR C++ RGB-D cuboid pose estimation ready (inputs required)");
   }
  private:
@@ -61,20 +64,39 @@ class BRPoseFusion final : public rclcpp::Node {
   }
   static int64_t stampNs(const builtin_interfaces::msg::Time& s){return int64_t(s.sec)*1000000000LL+s.nanosec;}
   struct CachedDepth {Image::ConstSharedPtr image;std::optional<nvwa::DepthFrame> decoded;bool attempted=false;};
+  struct Calibration {
+    nvwa::CameraIntrinsics K;
+    uint32_t width=0,height=0;
+    int64_t stamp=0;
+    std::string model;
+    std::vector<double> d;
+    cv::Mat intrinsics,distortion;
+  };
   void onCameraInfo(const CameraInfo& c) {
-    if(c.header.frame_id.empty()||!c.width||!c.height||!std::isfinite(c.k[0])||!std::isfinite(c.k[4])||c.k[0]<=0||c.k[4]<=0||!std::isfinite(c.k[2])||!std::isfinite(c.k[5]))return;
-    if(c.distortion_model!="plumb_bob" && c.distortion_model!="rational_polynomial"){
-      status("INVALID_CAMERA_MODEL");return;
+    if(c.header.frame_id.empty())return;
+    if(c.header.stamp.sec<0||c.header.stamp.nanosec>=1000000000u||stampNs(c.header.stamp)<=0)return;
+    auto old=calibrations_.find(c.header.frame_id);
+    const auto stamp=stampNs(c.header.stamp);
+    if(old!=calibrations_.end()&&stamp<old->second.stamp)return;
+    auto invalid=[&]{calibrations_.erase(c.header.frame_id);depth_cache_.eraseFrame(c.header.frame_id);status("INVALID_CAMERA_MODEL");};
+    const nvwa::CameraIntrinsics K{c.k[0],c.k[4],c.k[2],c.k[5]};
+    if(!c.width||!c.height||c.width>4096||c.height>4096||!K.valid()||
+       (c.distortion_model!="plumb_bob"&&c.distortion_model!="rational_polynomial")||
+       (!c.d.empty()&&c.d.size()!=4&&c.d.size()!=5&&c.d.size()!=8&&c.d.size()!=12&&c.d.size()!=14)||
+       !std::all_of(c.d.begin(),c.d.end(),[](double d){return std::isfinite(d);})) {invalid();return;}
+    if(old==calibrations_.end()&&calibrations_.size()>=8)return;
+    if(old!=calibrations_.end()){
+      const auto& p=old->second;
+      if(p.width!=c.width||p.height!=c.height||p.K.fx!=K.fx||p.K.fy!=K.fy||p.K.cx!=K.cx||p.K.cy!=K.cy||
+         p.d!=c.d||p.model!=c.distortion_model)depth_cache_.eraseFrame(c.header.frame_id);
     }
-    if(!frame_.empty()&&(frame_!=c.header.frame_id||calibrated_width_!=c.width||calibrated_height_!=c.height||K_.fx!=c.k[0]||K_.fy!=c.k[4]||K_.cx!=c.k[2]||K_.cy!=c.k[5]))depth_cache_.clear();
-    K_=nvwa::CameraIntrinsics{c.k[0],c.k[4],c.k[2],c.k[5]};
-    frame_=c.header.frame_id;
-    calibrated_width_=c.width;calibrated_height_=c.height;
-    intrinsics_cv_=(cv::Mat_<double>(3,3)<<c.k[0],0,c.k[2],0,c.k[4],c.k[5],0,0,1);
-    distortion_=c.d.empty()?cv::Mat():cv::Mat(c.d).clone().reshape(1,1);
+    Calibration v;v.K=K;v.width=c.width;v.height=c.height;v.stamp=stamp;v.model=c.distortion_model;v.d=c.d;
+    v.intrinsics=(cv::Mat_<double>(3,3)<<K.fx,0,K.cx,0,K.fy,K.cy,0,0,1);
+    v.distortion=c.d.empty()?cv::Mat():cv::Mat(c.d).clone().reshape(1,1);
+    calibrations_[c.header.frame_id]=std::move(v);
   }
   std::optional<nvwa::DepthFrame> decodeDepth(const Image& m) const {
-    if(m.width==0 || m.height==0 || m.is_bigendian)return std::nullopt;
+    if(m.width==0 || m.height==0 ||m.width>4096||m.height>4096||m.is_bigendian)return std::nullopt;
     size_t bytes=0;
     if(m.encoding=="32FC1")bytes=4;
     else if(m.encoding=="16UC1")bytes=2;
@@ -95,8 +117,15 @@ class BRPoseFusion final : public rclcpp::Node {
     return result;
   }
   void onKeypoints(const Keypoints& m) {
-    if(!K_.valid()||m.header.frame_id!=frame_||m.class_id>2||
+    if(m.header.stamp.sec<0||m.header.stamp.nanosec>=1000000000u)return;
+    const auto acquisition=stampNs(m.header.stamp),age=now().nanoseconds()-acquisition;
+    const auto calibration=calibrations_.find(m.header.frame_id);
+    if(acquisition<=0||age<0||age>350000000LL||calibration==calibrations_.end()||m.class_id>2||
        !std::isfinite(m.confidence)||m.confidence<0.5f||m.confidence>1.f){status("INVALID_KEYPOINT_INPUT");return;}
+    const auto& cal=calibration->second;
+    if(std::llabs(cal.stamp-acquisition)>500000000LL){status("STALE_CAMERA_INFO");return;}
+    const auto& K_=cal.K;const auto& intrinsics_cv_=cal.intrinsics;const auto& distortion_=cal.distortion;
+    const auto& frame_=m.header.frame_id;const auto calibrated_width_=cal.width,calibrated_height_=cal.height;
     const double edge=m.class_id==2?0.20:0.35;
     const auto cad=nvwa::cuboidCorners(edge);
     const bool rectified=(distortion_.empty() || cv::norm(distortion_,cv::NORM_INF)<1e-9);
@@ -117,31 +146,54 @@ class BRPoseFusion final : public rclcpp::Node {
       evidence.push_back(e);
     }
     if(model.size()<4){status("INSUFFICIENT_2D_KEYPOINTS");return;}
-    cv::Mat rvec,tvec;
-    // PnP uses R8 bottom-center object coordinates; distorted pixel points.
-    bool solved=cv::solvePnPRansac(model,pixels,intrinsics_cv_,distortion_,rvec,tvec,
-                                  false,100,6.0,0.995,cv::noArray(),cv::SOLVEPNP_EPNP);
-    if(!solved){status("PNP_FAILED");return;}
-    cv::solvePnPRefineLM(model,pixels,intrinsics_cv_,distortion_,rvec,tvec);
-    cv::Mat rotation;cv::Rodrigues(rvec,rotation);
-    Eigen::Isometry3d initial=Eigen::Isometry3d::Identity();
-    for(int i=0;i<3;++i) {
-      initial.translation()[i]=tvec.at<double>(i,0);
-      for(int j=0;j<3;++j)initial.linear()(i,j)=rotation.at<double>(i,j);
-    }
     int accepted_depth_corners=0;
     nvwa::FaceCornerFit fitted;
     const nvwa::DepthFrame* depth=nullptr;
     double depth_offset_ms=0;
-    if(rectified&&m.header.stamp.sec>=0&&m.header.stamp.nanosec<1000000000u){
-      const auto ns=stampNs(m.header.stamp);
-      auto entry=depth_cache_.nearest(frame_,ns,int64_t(std::llround(max_age_*1e9)));
+    if(rectified){
+      auto entry=depth_cache_.nearest(frame_,acquisition,int64_t(std::llround(max_age_*1e9)));
       if(entry&&entry->value.image->width==calibrated_width_&&entry->value.image->height==calibrated_height_){
         auto& cached=entry->value;
         if(!cached.attempted){cached.decoded=decodeDepth(*cached.image);cached.attempted=true;}
-        if(cached.decoded){depth=&*cached.decoded;depth_offset_ms=(entry->stamp_ns-ns)*1e-6;}
+        if(cached.decoded){depth=&*cached.decoded;depth_offset_ms=(entry->stamp_ns-acquisition)*1e-6;}
       }
     }
+    std::vector<cv::Mat> rotations,translations;
+    cv::Mat rv,tv;
+    if(cv::solvePnPRansac(model,pixels,intrinsics_cv_,distortion_,rv,tv,
+                         false,100,6.0,0.995,cv::noArray(),cv::SOLVEPNP_EPNP)){
+      rotations.push_back(rv);translations.push_back(tv);
+    }
+    // Enumerate SQPnP candidates in addition to the robust seed. A planar
+    // visible subset may have a second physical pose with similar image error.
+    std::vector<cv::Mat> alternative_r,alternative_t;
+    cv::solvePnPGeneric(model,pixels,intrinsics_cv_,distortion_,alternative_r,alternative_t,false,cv::SOLVEPNP_SQPNP);
+    rotations.insert(rotations.end(),alternative_r.begin(),alternative_r.end());
+    translations.insert(translations.end(),alternative_t.begin(),alternative_t.end());
+    std::vector<nvwa::PoseHypothesis> hypotheses;
+    if(rotations.size()!=translations.size()||rotations.size()>16){status("PNP_HYPOTHESIS_LIMIT");return;}
+    for(size_t j=0;j<rotations.size();++j){
+      cv::Mat r,t;
+      rotations[j].convertTo(r,CV_64F);translations[j].convertTo(t,CV_64F);
+      cv::solvePnPRefineLM(model,pixels,intrinsics_cv_,distortion_,r,t);
+      cv::Mat R;cv::Rodrigues(r,R);
+      nvwa::PoseHypothesis h;
+      for(int i=0;i<3;++i){
+        h.pose.translation()[i]=t.at<double>(i);
+        for(int k=0;k<3;++k)h.pose.linear()(i,k)=R.at<double>(i,k);
+      }
+      std::vector<cv::Point2d> projected;
+      cv::projectPoints(model,r,t,intrinsics_cv_,distortion_,projected);
+      double sq=0;
+      for(size_t i=0;i<pixels.size();++i){const auto e=projected[i]-pixels[i];sq+=e.dot(e);}
+      h.reprojection_px=std::sqrt(sq/pixels.size());
+      if(depth&&std::isfinite(h.reprojection_px)&&h.reprojection_px<=max_reproj_)
+        h.surface=nvwa::checkDepthSurface(*depth,K_,h.pose,edge);
+      hypotheses.push_back(std::move(h));
+    }
+    const auto choice=nvwa::choosePoseHypothesis(hypotheses,edge,max_reproj_);
+    if(!choice.index){status(choice.reason);return;}
+    const auto initial=hypotheses[*choice.index].pose;
     if(depth){
       fitted=nvwa::fitVisibleCuboidCorners(*depth,K_,initial,edge);
       for(size_t i=0;i<8;++i)if(fitted.corners[i]&&std::isfinite(conf[i])&&conf[i]>=.3&&conf[i]<=1&&uv[i].allFinite()){
@@ -156,7 +208,8 @@ class BRPoseFusion final : public rclcpp::Node {
     // With nonzero lens distortion do NOT feed raw keypoints to that solver.
     nvwa::PoseFusionResult refined;
     if(rectified) refined=nvwa::refinePose(evidence,K_,initial);
-    const bool fusion_ok=accepted_depth_corners>0&&refined.valid&&refined.used_3d==accepted_depth_corners&&refined.corner_rmse_m<=.015&&refined.reprojection_rmse_px<=max_reproj_;
+    bool fusion_ok=accepted_depth_corners>0&&refined.valid&&refined.used_3d==accepted_depth_corners&&refined.corner_rmse_m<=.015&&refined.reprojection_rmse_px<=max_reproj_;
+    if(fusion_ok&&depth&&!nvwa::checkDepthSurface(*depth,K_,refined.camera_object,edge).supported)fusion_ok=false;
     const auto pose=fusion_ok?refined.camera_object:initial;
     for(const auto& p:cad)if(!(pose*p).allFinite()||(pose*p).z()<=.05){status("INVALID_POSE_CHEIRALITY");return;}
     cv::Mat optimized_R(3,3,CV_64F);
@@ -188,7 +241,7 @@ class BRPoseFusion final : public rclcpp::Node {
     out.pose.pose.orientation.z=q.z();
     out.pose.pose.orientation.w=q.w();
     // Conservative diagnostic covariance (NOT calibrated statistical precision).
-    for(size_t i=0;i<6;++i)out.pose.covariance[7*i]=1.0;
+    out.pose.covariance.fill(std::numeric_limits<double>::quiet_NaN());
     pose_pub_->publish(out); // old single-object compatibility topic
     nvwa_interfaces::msg::CuboidPose detail;
     detail.header=m.header;
@@ -199,14 +252,14 @@ class BRPoseFusion final : public rclcpp::Node {
     detail.bbox=m.bbox;
     detail.pose=out.pose;
     detail.reprojection_rmse_px=static_cast<float>(rmse);
-    detail.measured_3d_corner_count=static_cast<uint8_t>(accepted_depth_corners);
+    detail.measured_3d_corner_count=static_cast<uint8_t>(fusion_ok?accepted_depth_corners:0);
     detail.quality=fusion_ok?"GEOMETRIC_FUSION":accepted_depth_corners>0?"PNP_ONLY_DEPTH_REJECTED":"PNP_ONLY";
     detail.measured_corner_rmse_m=fusion_ok?refined.corner_rmse_m:std::numeric_limits<float>::quiet_NaN();
     for(int i=0;i<6;++i)if(fitted.planes[i]){
       detail.fitted_plane_mask|=uint8_t(1u<<i);
       detail.fitted_plane_rmse_m[i]=fitted.planes[i]->rmse;
     }
-    for(int i=0;i<8;++i)if(evidence[i].depth_corner_camera)detail.measured_corner_mask|=uint8_t(1u<<i);
+    for(int i=0;i<8;++i)if(fusion_ok&&evidence[i].depth_corner_camera)detail.measured_corner_mask|=uint8_t(1u<<i);
     detail.pose_valid=true;
     detail.depth_frame_matched=depth!=nullptr;
     detail.depth_time_offset_ms=depth?depth_offset_ms:std::numeric_limits<float>::quiet_NaN();
@@ -229,10 +282,7 @@ class BRPoseFusion final : public rclcpp::Node {
     rich_pub_->publish(detail);
     status(detail.quality);
   }
-  nvwa::CameraIntrinsics K_;
-  std::string frame_;
-  uint32_t calibrated_width_=0,calibrated_height_=0;
-  cv::Mat intrinsics_cv_,distortion_;
+  std::map<std::string,Calibration> calibrations_;
   double max_age_=0.020,depth_scale_=0.001,max_reproj_=3.0;
   nvwa::AcquisitionCache<CachedDepth> depth_cache_{16};
   rclcpp::Subscription<CameraInfo>::SharedPtr info_sub_;

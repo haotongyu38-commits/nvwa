@@ -10,7 +10,7 @@
 namespace nvwa {
 struct CameraIntrinsics {
   double fx=0,fy=0,cx=0,cy=0;
-  bool valid() const {return fx>0&&fy>0&&std::isfinite(cx)&&std::isfinite(cy);}
+  bool valid() const {return std::isfinite(fx)&&std::isfinite(fy)&&fx>0&&fy>0&&std::isfinite(cx)&&std::isfinite(cy);}
 };
 struct CornerMeasurement {
   Eigen::Vector3d point_object=Eigen::Vector3d::Zero(); // CAD vertex local

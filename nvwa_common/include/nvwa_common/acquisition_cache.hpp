@@ -32,6 +32,7 @@ public:
     }
     return best;
   }
+  void eraseFrame(const std::string& frame){entries_.erase(std::remove_if(entries_.begin(),entries_.end(),[&](const Entry& e){return e.frame==frame;}),entries_.end());}
   void clear(){entries_.clear();}
   size_t size()const{return entries_.size();}
 private:

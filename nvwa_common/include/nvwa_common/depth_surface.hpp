@@ -73,6 +73,8 @@ inline SurfaceEvidence checkDepthSurface(const DepthFrame& depth,const CameraInt
   }
   // Clipped silhouettes cannot be classified as adequately observed.
   if(x0<0||y0<0||x1>=double(depth.width)||y1>=double(depth.height))return r;
+  const double area=(x1-x0+1)*(y1-y0+1);
+  stride=std::max(stride,int(std::ceil(std::sqrt(area/10000.))));
   const Eigen::Vector3d origin=-R.transpose()*camera_object.translation();
   double sq=0;std::array<double,6> face_sq{};
   for(size_t y=size_t(std::ceil(y0));y<=size_t(std::floor(y1));y+=size_t(stride))

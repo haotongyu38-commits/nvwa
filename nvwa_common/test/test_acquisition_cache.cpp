@@ -14,5 +14,6 @@ int main(){
   assert(!c.nearest("front",0,100));
   assert(c.insert("front",140,4));
   assert(c.size()==3&&!c.nearest("front",100,0));
+  c.eraseFrame("front");assert(c.size()==1&&c.nearest("wrist",110,0));
   c.clear();assert(!c.nearest("front",140,100));
 }
