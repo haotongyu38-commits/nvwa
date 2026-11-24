@@ -1,7 +1,9 @@
 <launch>
+  <arg name="require_target_binding" default="false"/>
   <arg name="start_material_shadow" default="false"/>
   <node if="$(var start_material_shadow)" pkg="nvwa_br_mission" exec="br_material_task_adapter" output="screen">
     <param name="enable_shadow" value="true"/>
+    <param name="require_target_binding" value="$(var require_target_binding)"/>
   </node>
   <arg name="start_mustika_shadow" default="false"/>
   <arg name="bind_mustika_main_task" default="false"/>

@@ -34,6 +34,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/MissionCandidate.msg"
  "msg/MissionCandidateBatch.msg"
  "msg/MaterialPlan.msg"
+ "msg/MaterialTargetRegion.msg"
+ "msg/MaterialTargetAlignment.msg"
  "msg/MaterialStageFeedback.msg"
  "msg/MaterialPlacementEvidence.msg"
  "msg/MaterialStageStatus.msg"

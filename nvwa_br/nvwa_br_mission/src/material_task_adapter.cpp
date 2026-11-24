@@ -4,6 +4,7 @@
 #include <nvwa_interfaces/msg/main_task_feedback.hpp>
 #include <nvwa_interfaces/msg/material_plan.hpp>
 #include <nvwa_interfaces/msg/material_stage_feedback.hpp>
+#include <nvwa_interfaces/msg/material_target_alignment.hpp>
 #include <nvwa_interfaces/msg/material_placement_evidence.hpp>
 #include <nvwa_interfaces/msg/material_stage_status.hpp>
 #include <nvwa_interfaces/msg/tower_state.hpp>
@@ -24,6 +25,8 @@ class MaterialAdapter final:public rclcpp::Node{
 public:
   MaterialAdapter():Node("br_material_task_adapter"){
     enabled_=declare_parameter<bool>("enable_shadow",false);
+    require_binding_=declare_parameter<bool>("require_target_binding",false);
+    binding_=create_subscription<nvwa_interfaces::msg::MaterialTargetAlignment>("/br/diagnostics/material_target_alignment",10,[this](nvwa_interfaces::msg::MaterialTargetAlignment::ConstSharedPtr m){binding_value_=m;});
     timeout_=declare_parameter<double>("stage_timeout_s",8.);
     total_=declare_parameter<double>("task_timeout_s",120.);
     if(!std::isfinite(timeout_)||timeout_<=0||!std::isfinite(total_)||total_<timeout_)
@@ -47,8 +50,16 @@ public:
     feedback_=create_subscription<Feedback>("/br/diagnostics/material_stage_feedback",10,[this](Feedback::ConstSharedPtr m){
       if(!enabled_||latched_||!healthy()||!fresh(m->header))return;
       auto old=sequence_.phase();
+      bool bound=m->target_bound;
+      if(require_binding_&&(old==nvwa::MaterialStage::Acquire||old==nvwa::MaterialStage::Align)){
+        const auto& b=binding_value_;
+        bound=bound&&b&&b->valid&&b->diagnostic_only&&!b->execution_authorized&&fresh(b->header)&&
+          b->header.frame_id==m->evidence_header.frame_id&&b->header.stamp==m->evidence_header.stamp&&
+          b->mission_sequence==m->mission_sequence&&b->operation_id==m->operation_id&&b->object==m->object&&
+          b->stage_sequence==m->stage_sequence&&b->target_id==sequence_.plan().target_id;
+      }
       sequence_.feedback({m->mission_sequence,m->operation_id,m->stage,m->object,m->stage_sequence,stamp(m->header),
-        stamp(m->evidence_header),m->healthy,m->completed,m->confirmed,m->actuator_stopped,m->possession_known,m->holding,m->target_bound},
+        stamp(m->evidence_header),m->healthy,m->completed,m->confirmed,m->actuator_stopped,m->possession_known,m->holding,bound},
         now().seconds(),steady());
       if(old!=sequence_.phase())changed();
     });
@@ -121,6 +132,9 @@ private:
     }
   }
   void stop(){if(!enabled_||latched_)return;latched_=true;selection_.reset();if(sequence_.active()||waiting_ref_){sequence_.cancel();finish(false);}}
+  bool require_binding_=false;
+  nvwa_interfaces::msg::MaterialTargetAlignment::ConstSharedPtr binding_value_;
+  rclcpp::Subscription<nvwa_interfaces::msg::MaterialTargetAlignment>::SharedPtr binding_;
   bool enabled_=false,latched_=false,waiting_ref_=false;double timeout_,total_,ref_deadline_=0;
   nvwa::MaterialSequence sequence_;std::optional<Selection> selection_;Health::ConstSharedPtr health_snapshot_;
   rclcpp::Publisher<Status>::SharedPtr status_;rclcpp::Publisher<Terminal>::SharedPtr terminal_;
