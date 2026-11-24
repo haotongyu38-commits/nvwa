@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -49,7 +50,7 @@ public:
        !std::isfinite(t.destination_max[i])||t.destination_max[i]-t.destination_min[i]<=2*t.radius_m)return false;
     task_=t;last_sequence_=t.sequence;last_ros_=ros;last_steady_=steady;
     overall_deadline_=steady+overall_timeout;timeout_=stage_timeout;
-    holding_=false;possession_known_=true;stage_seq_=0;reason_.clear();
+    holding_=false;possession_known_=false;stage_seq_=0;release_stamp_=first_evidence_=0;reason_.clear();
     advance(MustikaStage::Approach,ros,steady);return true;
   }
   bool feedback(const MustikaFeedback& f,double ros,double steady){
@@ -79,7 +80,7 @@ public:
       case MustikaStage::Place:advance(MustikaStage::Release,ros,steady);break;
       case MustikaStage::Release:
         if(f.holding){fault("RELEASE_NOT_CONFIRMED",true);return false;}
-        advance(MustikaStage::Verify,ros,steady);break;
+        release_stamp_=ros;advance(MustikaStage::Verify,ros,steady);break;
       default:return false;
     }
     return true;
@@ -96,7 +97,8 @@ public:
     for(int i=0;i<3;++i)ok=ok&&std::isfinite(o.center[i])&&
        o.center[i]-task_.radius_m>=task_.destination_min[i]&&
        o.center[i]+task_.radius_m<=task_.destination_max[i];
-    if(!ok){hits_=0;return false;}
+    if(!ok){hits_=0;first_evidence_=0;return false;}
+    if(!hits_)first_evidence_=o.first_stamp;else first_evidence_=std::min(first_evidence_,o.first_stamp);
     if(++hits_<3)return false;
     phase_=MustikaStage::Done;reason_="POST_RELEASE_PLACEMENT_CONFIRMED";return true;
   }
@@ -115,6 +117,8 @@ public:
   uint32_t stageSequence()const{return stage_seq_;}
   const MustikaTask& task()const{return task_;}
   const std::string& reason()const{return reason_;}
+  double releaseStamp()const{return release_stamp_;}
+  double firstEvidence()const{return first_evidence_;}
   bool holding()const{return holding_;}
   bool possessionKnown()const{return possession_known_;}
 private:
@@ -128,6 +132,7 @@ private:
   uint64_t last_sequence_=0;uint32_t stage_seq_=0;unsigned hits_=0;
   bool holding_=false,possession_known_=false;
   double stage_ros_=0,stage_deadline_=0,overall_deadline_=0,timeout_=0,last_ros_=0,last_steady_=0,last_feedback_=0,last_obs_=0;
+  double release_stamp_=0,first_evidence_=0;
   std::string reason_;
 };
 }

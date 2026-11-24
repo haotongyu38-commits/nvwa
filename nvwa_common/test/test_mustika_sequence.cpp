@@ -21,7 +21,8 @@ int main(){
   for(int i=0;i<3;++i){r+=.1;clock+=.1;o.stamp=r;assert(!s.observe(o,r,clock));}
   o.center[0]=.5;
   for(int i=0;i<3;++i){r+=.1;clock+=.1;o.stamp=r;assert(s.observe(o,r,clock)==(i==2));}
-  assert(s.phase()==MustikaStage::Done&&s.consume());assert(!s.start(t,r,clock,5,40));
+  assert(s.phase()==MustikaStage::Done&&s.firstEvidence()>s.releaseStamp()&&s.possessionKnown()&&!s.holding());
+  assert(s.consume());assert(!s.start(t,r,clock,5,40));
   t.sequence=2;assert(s.start(t,r,clock,5,40));s.cancel();assert(s.phase()==MustikaStage::Fault&&!s.possessionKnown());
   MustikaSequence loss;assert(loss.start(t,20,200,5,40));
   auto feed=[&](double time,bool holding){
