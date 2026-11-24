@@ -5,6 +5,9 @@
 #include <nvwa_interfaces/msg/controller_command.hpp>
 #include <nvwa_interfaces/msg/controller_feedback.hpp>
 #include <nvwa_common/repair_verification.hpp>
+#ifdef NVWA_HAS_BTCPP
+#include <behaviortree_cpp/bt_factory.h>
+#endif
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -47,6 +50,30 @@ public:
       [this](Tower::ConstSharedPtr m){observed(*m);});
     reference_sub_=create_subscription<Tower>("/br/tower/finished_reference",10,
       [this](Tower::ConstSharedPtr m){reference(*m);});
+#ifdef NVWA_HAS_BTCPP
+    // A real BehaviorTree.CPP subtree: the two asynchronous guards are
+    // nonblocking and poll the independently verified controller/vision state.
+    BT::BehaviorTreeFactory factory;
+    factory.registerSimpleAction("AwaitControllerFeedback",
+      [this](BT::TreeNode&) {
+        const auto phase=verification_.phase();
+        if(phase==nvwa::RepairPhase::FAILED)return BT::NodeStatus::FAILURE;
+        if(phase==nvwa::RepairPhase::WAIT_CONTROLLER)return BT::NodeStatus::RUNNING;
+        return BT::NodeStatus::SUCCESS;
+      });
+    factory.registerSimpleAction("VerifyRestoredTower",
+      [this](BT::TreeNode&) {
+        const auto phase=verification_.phase();
+        if(phase==nvwa::RepairPhase::FAILED)return BT::NodeStatus::FAILURE;
+        if(phase==nvwa::RepairPhase::COMPLETE)return BT::NodeStatus::SUCCESS;
+        return BT::NodeStatus::RUNNING;
+      });
+    bt_=std::make_unique<BT::Tree>(factory.createTreeFromText(
+      "<root BTCPP_format=\"4\" main_tree_to_execute=\"Repair\">"
+      "<BehaviorTree ID=\"Repair\"><Sequence>"
+      "<AwaitControllerFeedback/><VerifyRestoredTower/>"
+      "</Sequence></BehaviorTree></root>"));
+#endif
     timer_=create_wall_timer(std::chrono::milliseconds(100),[this]{checkTimeout();});
     RCLCPP_WARN(get_logger(),"BR repair manager enabled=%s; no success without actual STM32 feedback and visual recheck",
                 enabled_?"true":"false");
@@ -115,12 +142,31 @@ private:
   void observed(const Tower& s){
     if(!active_||verification_.phase()!=nvwa::RepairPhase::WAIT_VISUAL||
        s.tower_id!=active_->tower_id)return;
-    if(verification_.observe(snapshot(s)))
-      publishAck(true,"STM32_OPERATION_AND_THREE_FRESH_VERIFIED_VISUAL_FRAMES",
-                 verification_.verifiedVersion());
+    const bool complete=verification_.observe(snapshot(s));
+#ifndef NVWA_HAS_BTCPP
+    // BehaviorTree.CPP not installed: independent fail-closed state machine.
+    if(complete)publishAck(true,
+      "STM32_OPERATION_AND_THREE_FRESH_VERIFIED_VISUAL_FRAMES",
+      verification_.verifiedVersion());
+#else
+    (void)complete; // ACK emitted only after BT subtree returns SUCCESS
+#endif
   }
   void checkTimeout(){
     if(!active_)return;
+#ifdef NVWA_HAS_BTCPP
+    if(bt_){
+      const auto result=bt_->tickOnce();
+      if(result==BT::NodeStatus::SUCCESS){
+        publishAck(true,"BT_SUCCESS_CONTROLLER_AND_VISUAL_RECHECK",
+                   verification_.verifiedVersion());
+        return;
+      }
+      if(result==BT::NodeStatus::FAILURE){
+        publishAck(false,"BT_REPAIR_SUBTREE_FAILED");return;
+      }
+    }
+#endif
     const double elapsed=std::chrono::duration<double>(
         std::chrono::steady_clock::now()-phase_start_).count();
     if(verification_.phase()==nvwa::RepairPhase::WAIT_CONTROLLER&&
@@ -136,6 +182,9 @@ private:
   bool enabled_=false;
   double controller_timeout_=15.,visual_timeout_=8.;
   nvwa::RepairVerification verification_;
+#ifdef NVWA_HAS_BTCPP
+  std::unique_ptr<BT::Tree> bt_;
+#endif
   std::map<int,nvwa::RepairSnapshot> baselines_;
   std::optional<Directive> active_;
   std::chrono::steady_clock::time_point phase_start_{};
