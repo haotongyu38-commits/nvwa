@@ -3,6 +3,8 @@
 #include <nvwa_interfaces/msg/top_face_observation.hpp>
 #include <nvwa_interfaces/msg/tower_layer_evidence_array.hpp>
 #include <nvwa_common/tower_layer_assembler.hpp>
+#include <nvwa_common/tower_view_coverage.hpp>
+#include <nvwa_interfaces/msg/tower_view_coverage.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
@@ -50,6 +52,7 @@ public:
     buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
     listener_=std::make_shared<tf2_ros::TransformListener>(*buffer_);
     pub_=create_publisher<Output>("/br/vision/tower_layer_candidates",10);
+    coverage_pub_=create_publisher<nvwa_interfaces::msg::TowerViewCoverage>("/br/vision/tower_view_coverage",10);
     sub_=create_subscription<Pose>("/br/vision/cuboid_poses",50,
       [this](Pose::ConstSharedPtr m){receive(*m);});
     face_sub_=create_subscription<Face>("/br/vision/top_face_observations",50,
@@ -221,10 +224,39 @@ private:
         p.orientation.x=q.x();p.orientation.y=q.y();p.orientation.z=q.z();p.orientation.w=q.w();
         for(int i=0;i<6;++i)out.tower_pose_map.covariance[7*i]=1.;
         pub_->publish(out);
+        // Obtain the camera origin in map at this same acquisition, not latest TF.
+        geometry_msgs::msg::PoseStamped camera, camera_map;
+        camera.header=f.header;camera.pose.orientation.w=1.;
+        try{camera_map=buffer_->transform(camera,"map",tf2::durationFromSec(.02));}
+        catch(const tf2::TransformException&){view_accumulators_[site.id].reset();continue;}
+        nvwa::TowerView view;
+        view.stamp=rclcpp::Time(f.header.stamp,get_clock()->get_clock_type()).seconds();
+        const auto& cp=camera_map.pose.position;view.camera=Eigen::Vector3d(cp.x,cp.y,cp.z);
+        for(const auto& l:result.layers)view.layers.push_back({l.observation.class_id,l.geometry.center,
+          l.observation.map_object.linear(),l.observation.face_supported_mask});
+        if(out.upward_top_color_measured)view.directly_measured_up=out.upward_top_color;
+        auto coverage=view_accumulators_[site.id].add(view);
+        if(!coverage.valid)continue;
+        if(coverage.frames==1){
+          auto& anchors=view_anchors_[site.id];anchors.clear();
+          for(const auto& l:out.measured_layers_bottom_to_top)anchors.push_back(l.object_pose_map);
+        }
+        nvwa_interfaces::msg::TowerViewCoverage report;
+        report.header=out.header;report.site_id=site.id;
+        report.first_observation_header.frame_id="map";
+        report.first_observation_header.stamp=rclcpp::Time(static_cast<int64_t>(std::llround(coverage.first_stamp*1e9)),get_clock()->get_clock_type());
+        report.frame_count=coverage.frames;report.distinct_view_count=coverage.views;
+        report.accumulated_face_masks=coverage.masks;report.anchor_object_poses_map=view_anchors_[site.id];
+        for(const auto& l:out.measured_layers_bottom_to_top)report.layer_classes.push_back(l.class_name);
+        report.directly_measured_up_color=coverage.directly_measured_up;
+        report.candidate_valid=true;report.reason=coverage.reason;coverage_pub_->publish(report);
       }
       closed_[it->first]=t;it=frames_.erase(it);
     }
   }
+  std::map<int,nvwa::TowerViewAccumulator> view_accumulators_;
+  std::map<int,std::vector<geometry_msgs::msg::Pose>> view_anchors_;
+  rclcpp::Publisher<nvwa_interfaces::msg::TowerViewCoverage>::SharedPtr coverage_pub_;
   std::map<Key,Frame> frames_;
   std::map<Key,std::chrono::steady_clock::time_point> closed_;
   std::unique_ptr<nvwa::SiteTowerTracker> tracker_;
