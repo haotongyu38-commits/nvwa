@@ -84,6 +84,12 @@ private:
       m.legal=c.legal;m.evidence_fresh=c.evidence_fresh;m.reachable=c.reachable;m.hardware_ready=c.hardware_ready;
       m.goal_id=generated.goal_id;m.rule_id=generated.rule_id;m.target_up_color=generated.top;
       m.objects=generated.objects;m.source_item_ids=generated.source_ids;
+      if(m.task=="REPAIR_TOWER"){
+        const auto& s=sites.at(size_t(m.target_id-1));
+        m.reference_version=s.repair.reference.version;m.change_event_version=s.repair.event_version;
+        m.repair_action=nvwa::repairSuggestion(s.repair.reference,s.repair.observed,true,true);
+        m.target_up_color=s.repair.reference.top;
+      }
       if(m.task=="COLLECT_MUSTIKA"){
         const auto g=std::find_if(in.goals.begin(),in.goals.end(),[&](const auto& x){return x.goal_id==m.goal_id;});
         if(g==in.goals.end())continue;

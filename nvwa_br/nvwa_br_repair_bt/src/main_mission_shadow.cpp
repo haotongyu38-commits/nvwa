@@ -3,6 +3,8 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <nvwa_common/main_task_window.hpp>
 #include <nvwa_common/material_recipe.hpp>
+#include <nvwa_common/repair_event_gate.hpp>
+#include <nvwa_interfaces/msg/eight_tower_world.hpp>
 #include <nvwa_interfaces/msg/mission_candidate_batch.hpp>
 #include <nvwa_interfaces/msg/main_task_feedback.hpp>
 #include <nvwa_interfaces/msg/main_task_status.hpp>
@@ -15,6 +17,7 @@ using Batch=nvwa_interfaces::msg::MissionCandidateBatch;
 using Feedback=nvwa_interfaces::msg::MainTaskFeedback;
 using Status=nvwa_interfaces::msg::MainTaskStatus;
 using Health=nvwa_interfaces::msg::LocalizationHealth;
+using World=nvwa_interfaces::msg::EightTowerWorld;
 namespace {
 double stamp(const std_msgs::msg::Header& h){return double(h.stamp.sec)+h.stamp.nanosec*1e-9;}
 bool fresh(const std_msgs::msg::Header& h,double now){
@@ -26,12 +29,23 @@ nvwa::MaterialRecipe recipe(const nvwa_interfaces::msg::MissionCandidate& m){
 }
 struct Shared {
   rclcpp::Node* node=nullptr;nvwa::MainTaskWindow window;
-  std::optional<Batch> batch;std::optional<Health> health;
+  std::optional<Batch> batch;std::optional<Health> health;std::optional<World> world;
   bool auto_plan=false;nvwa::MaterialSourceLedger ledger;std::optional<nvwa_interfaces::msg::MissionCandidate> selected_recipe;
   bool enabled=false,latched=false;double last_batch_stamp=0;
   rclcpp::Publisher<Status>::SharedPtr pub;
   bool healthy()const{
     return health&&fresh(health->header,node->now().seconds())&&health->odom_valid&&health->global_pose_valid;
+  }
+  bool repairReady(const nvwa_interfaces::msg::MissionCandidate& c,uint64_t revision)const{
+    if(!nvwa::validRepairRecipe(c.target_id,c.reference_version,c.change_event_version,c.repair_action,c.identity,c.target_up_color)||
+       !c.objects.empty()||!c.source_item_ids.empty()||!world||world->world_revision!=revision||
+       world->header.frame_id!="map"||!fresh(world->header,node->now().seconds()))return false;
+    const size_t i=c.target_id-1;const auto& a=world->finished_reference[i];const auto& b=world->observed[i];
+    auto fact=[](const auto& t){return nvwa::TowerFact{t.tower_id,t.site_id,t.state_version,stamp(t.header),t.confidence,t.top_orientation,t.layers_bottom_to_top,t.verified};};
+    if(!world->reference_exists[i]||!world->observed_fresh[i]||a.header.frame_id!="map"||b.header.frame_id!="map"||
+       !world->unresolved_change[i]||a.state_version!=c.reference_version||world->change_event_version[i]!=c.change_event_version||
+       a.top_orientation!=c.target_up_color||!fresh(b.header,node->now().seconds()))return false;
+    return nvwa::repairSuggestion(fact(a),fact(b),true,true)==c.repair_action;
   }
   void publish(const std::string& phase){
     Status m;m.header.stamp=node->now();m.header.frame_id="map";
@@ -46,6 +60,7 @@ struct Shared {
       m.target_up_color=r.target_up_color;m.objects=r.objects;m.source_item_ids=r.source_item_ids;
       m.destination_id=r.destination_id;m.destination_min=r.destination_min;m.destination_max=r.destination_max;
       m.radius_m=r.radius_m;m.measured_destination=r.measured_destination;
+      m.reference_version=r.reference_version;m.change_event_version=r.change_event_version;m.repair_action=r.repair_action;
     }
     pub->publish(m);
   }
@@ -63,7 +78,7 @@ public:
     std::set<std::string> ids;
     for(const auto& c:b.candidates){
       if(c.identity.empty()||!ids.insert(c.identity).second)return BT::NodeStatus::FAILURE;
-      if(s_->auto_plan&&!s_->ledger.available(recipe(c)))continue;
+      if(s_->auto_plan&&(c.task=="REPAIR_TOWER"?!s_->repairReady(c,b.world_revision):!s_->ledger.available(recipe(c))))continue;
       items.push_back({c.task,c.identity,c.target_id,c.expected_score,c.success_probability,c.travel_s,c.operation_s,c.legal,c.evidence_fresh,c.reachable,c.hardware_ready});
     }
     if(!s_->window.select(items,b.world_revision,now,steady(),b.remaining_s-(now-stamp(b.header)),b.reserve_s,true,true))
@@ -71,7 +86,7 @@ public:
     s_->selected_recipe.reset();
     if(s_->auto_plan){
       const auto it=std::find_if(b.candidates.begin(),b.candidates.end(),[&](const auto& c){return c.identity==s_->window.active()->candidate.identity;});
-      if(it==b.candidates.end()||!s_->ledger.claim(recipe(*it))){s_->window.interrupt();s_->latched=true;s_->publish("FAULT_OR_INTERRUPTED");return BT::NodeStatus::FAILURE;}
+      if(it==b.candidates.end()||(it->task=="REPAIR_TOWER"?!s_->repairReady(*it,b.world_revision):!s_->ledger.claim(recipe(*it)))){s_->window.interrupt();s_->latched=true;s_->publish("FAULT_OR_INTERRUPTED");return BT::NodeStatus::FAILURE;}
       s_->selected_recipe=*it;
     }
     s_->publish("SELECTED");return BT::NodeStatus::SUCCESS;
@@ -108,6 +123,9 @@ public:
          !fresh(m->header,now().seconds())||stamp(m->header)<=s_->last_batch_stamp||m->candidates.size()>64)return;
       s_->last_batch_stamp=stamp(m->header);s_->batch=*m;
     });
+    world_=create_subscription<World>("/br/world/eight_towers",10,[this](World::ConstSharedPtr m){
+      if(m->header.frame_id=="map"&&fresh(m->header,now().seconds())&&(!s_->world||m->world_revision>=s_->world->world_revision))s_->world=*m;
+    });
     health_=create_subscription<Health>("/br/localization/health",10,[this](Health::ConstSharedPtr m){s_->health=*m;});
     feedback_=create_subscription<Feedback>("/br/diagnostics/main_task_feedback",10,[this](Feedback::ConstSharedPtr m){
       if(!s_->enabled||s_->latched||!s_->healthy()||!fresh(m->header,now().seconds())||
@@ -139,6 +157,7 @@ private:
     if(tree_)tree_->haltTree();s_->publish("INTERRUPTED_STOP_UNCONFIRMED");
   }
   std::shared_ptr<Shared> s_;BT::BehaviorTreeFactory factory_;std::unique_ptr<BT::Tree> tree_;
+  rclcpp::Subscription<World>::SharedPtr world_;
   rclcpp::Subscription<Batch>::SharedPtr batch_;rclcpp::Subscription<Health>::SharedPtr health_;
   rclcpp::Subscription<Feedback>::SharedPtr feedback_;
   rclcpp::Subscription<nvwa_interfaces::msg::MissionDirective>::SharedPtr interrupt_;

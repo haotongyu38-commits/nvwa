@@ -2,6 +2,13 @@
 #include <cassert>
 int main(){
   using namespace nvwa;
+  assert(validRepairRecipe(2,7,4,"FLIP_90_CANDIDATE","repair:2:7:4:FLIP_90_CANDIDATE","RED_UP"));
+  assert(!validRepairRecipe(2,7,5,"FLIP_90_CANDIDATE","repair:2:7:4:FLIP_90_CANDIDATE","RED_UP"));
+  assert(!validRepairRecipe(2,7,4,"FLIP_90_CANDIDATE","repair:2:7:4:FLIP_90_CANDIDATE","MIXED"));
+  assert(repairAngleMatches("FLIP_90_CANDIDATE",1.5707963267948966));
+  assert(!repairAngleMatches("FLIP_90_CANDIDATE",0));
+  assert(!repairAngleMatches("FLIP_90_CANDIDATE",3.141592653589793));
+  assert(repairAngleMatches("FLIP_180_CANDIDATE",3.141592653589793));
   RepairEventIdentity e{2,7,4,"2:7:4:TOP_FLIPPED"};
   TowerFact r{2,2,7,10,.99,"RED_UP",{"block350_red","top200"},true};
   auto o=r;o.stamp_s=11;o.top="MIXED";o.version=0;
