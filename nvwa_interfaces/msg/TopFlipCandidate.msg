@@ -1,0 +1,3 @@
+geometry_msgs/Vector3 axis_map
+float64 angle_rad
+geometry_msgs/Pose target_object_pose_map

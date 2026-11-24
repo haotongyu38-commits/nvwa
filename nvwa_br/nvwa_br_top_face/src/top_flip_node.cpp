@@ -1,0 +1,126 @@
+#include <rclcpp/rclcpp.hpp>
+#include <nvwa_interfaces/msg/top_face_observation.hpp>
+#include <nvwa_interfaces/msg/top_flip_plan.hpp>
+#include <nvwa_interfaces/msg/cuboid_pose.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#include <nvwa_common/top_orientation.hpp>
+#include <map>
+#include <tuple>
+#include <memory>
+using Face=nvwa_interfaces::msg::TopFaceObservation;
+using Pose=nvwa_interfaces::msg::CuboidPose;
+using Plan=nvwa_interfaces::msg::TopFlipPlan;
+using Color=nvwa::FaceColor;
+class TopFlipNode final:public rclcpp::Node{
+  using Key=std::tuple<std::string,int32_t,uint32_t,uint32_t>;
+public:
+  TopFlipNode():Node("br_top_flip"){
+    verified_=declare_parameter<bool>("opposite_red_blue_split_model_verified",false);
+    target_=declare_parameter<std::string>("target_up_color","RED_UP");
+    if(target_!="RED_UP"&&target_!="BLUE_UP")throw std::invalid_argument("Invalid target color");
+    buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
+    listener_=std::make_shared<tf2_ros::TransformListener>(*buffer_);
+    pub_=create_publisher<Plan>("/br/vision/top_flip_candidates",10);
+    poses_=create_subscription<Pose>("/br/vision/cuboid_poses",50,[this](Pose::ConstSharedPtr p){
+      if(!fresh(p->header)||p->class_id!=2)return;
+      auto k=key(p->header,p->detection_index);pose_cache_[k]=p;
+      while(pose_cache_.size()>128)pose_cache_.erase(pose_cache_.begin());
+      process(k);
+    });
+    faces_=create_subscription<Face>("/br/vision/top_face_observations",50,[this](Face::ConstSharedPtr f){
+      if(!fresh(f->header)||f->class_id!=2)return;
+      auto k=key(f->header,f->detection_index);face_cache_[k]=f;
+      while(face_cache_.size()>128)face_cache_.erase(face_cache_.begin());
+      process(k);
+    });
+  }
+private:
+  static Key key(const std_msgs::msg::Header& h,uint32_t i){return {h.frame_id,h.stamp.sec,h.stamp.nanosec,i};}
+  bool fresh(const std_msgs::msg::Header& h){
+    if(h.frame_id.empty()||h.stamp.sec<0||h.stamp.nanosec>=1000000000u||
+       (h.stamp.sec==0&&h.stamp.nanosec==0))return false;
+    const double age=(now()-rclcpp::Time(h.stamp,get_clock()->get_clock_type())).seconds();
+    return age>=-.05&&age<=.5;
+  }
+  static std::string name(Color c){
+    return c==Color::Red?"RED_UP":c==Color::Blue?"BLUE_UP":c==Color::Mixed?"MIXED":"UNKNOWN";
+  }
+  void process(const Key& k){
+    auto pi=pose_cache_.find(k);auto fi=face_cache_.find(k);
+    if(pi==pose_cache_.end()||fi==face_cache_.end())return;
+    auto p=pi->second;auto f=fi->second;pose_cache_.erase(pi);face_cache_.erase(fi);
+    if(!fresh(p->header))return;
+    Plan out;out.header=p->header;out.header.frame_id="map";
+    out.source_camera_frame=p->header.frame_id;out.detection_index=p->detection_index;
+    out.current_up_color="UNKNOWN";out.target_up_color=target_;out.execution_authorized=false;
+    auto reject=[&](const std::string& why){out.reason=why;pub_->publish(out);};
+    if(!verified_){reject("COLOR_MODEL_NOT_APPROVED");return;}
+    if(!p->pose_valid||!p->depth_surface_evaluated||!p->depth_surface_supported||
+       p->depth_expected_samples<30||!std::isfinite(p->depth_surface_coverage)||p->depth_surface_coverage<.8||
+       p->depth_surface_coverage>1||!std::isfinite(p->depth_occlusion_ratio)||p->depth_occlusion_ratio<0||
+       p->depth_occlusion_ratio>.05||!std::isfinite(p->reprojection_rmse_px)||
+       p->reprojection_rmse_px<0||p->reprojection_rmse_px>4){reject("POSE_EVIDENCE_INSUFFICIENT");return;}
+    std::vector<nvwa::FaceColorObservation> obs;
+    for(int i=0;i<6;++i){
+      if(!std::isfinite(f->face_confidences[i])||f->face_confidences[i]<.85||f->face_confidences[i]>1)continue;
+      const auto& s=f->face_colors[i];
+      Color c=s=="RED"?Color::Red:s=="BLUE"?Color::Blue:s=="MIXED"?Color::Mixed:Color::Unknown;
+      if(c!=Color::Unknown)obs.push_back({i,c,c==Color::Mixed?f->mixed_red_direction_faces[i]:-1});
+    }
+    if(obs.empty()){reject("NO_RELIABLE_FACE");return;}
+    const auto h=nvwa::redFaceHypotheses(obs);
+    if(h.size()!=1||f->red_face_hypotheses.size()!=1||h.front()!=f->red_face_hypotheses.front()){
+      reject("AMBIGUOUS_OR_CONFLICTING_PHYSICAL_FACE");return;
+    }
+    geometry_msgs::msg::PoseStamped in,mapped;in.header=p->header;in.pose=p->pose.pose;
+    const auto& iq=in.pose.orientation;
+    Eigen::Quaterniond input_q(iq.w,iq.x,iq.y,iq.z);
+    if(!input_q.coeffs().allFinite()||std::abs(input_q.norm()-1)>.05){reject("INVALID_POSE");return;}
+    try{mapped=buffer_->transform(in,"map",tf2::durationFromSec(.02));}
+    catch(const tf2::TransformException&){reject("MAP_TF_UNAVAILABLE");return;}
+    const auto& q=mapped.pose.orientation;const auto& t=mapped.pose.position;
+    Eigen::Quaterniond rot(q.w,q.x,q.y,q.z);
+    Eigen::Vector3d origin(t.x,t.y,t.z);
+    if(!rot.coeffs().allFinite()||std::abs(rot.norm()-1)>.05||!origin.allFinite()){
+      reject("INVALID_MAP_POSE");return;
+    }
+    Eigen::Matrix3d R=rot.normalized().toRotationMatrix();
+    out.current_object_pose_map=mapped.pose;
+    out.current_up_color=name(nvwa::inferredUpColor(R,h));
+    const auto plans=nvwa::planTopFlip(R,h,target_=="RED_UP"?Color::Red:Color::Blue);
+    if(plans.empty()){reject("NO_GEOMETRIC_PLAN");return;}
+    const Eigen::Vector3d half(0,0,.1);
+    const Eigen::Vector3d center=origin+R*half;
+    for(const auto& candidate:plans){
+      nvwa_interfaces::msg::TopFlipCandidate c;
+      c.axis_map.x=candidate.axis_map.x();c.axis_map.y=candidate.axis_map.y();c.axis_map.z=candidate.axis_map.z();
+      c.angle_rad=candidate.angle_rad;
+      Eigen::Matrix3d goal=R;
+      if(candidate.angle_rad>1e-7)goal=Eigen::AngleAxisd(candidate.angle_rad,candidate.axis_map)*R;
+      Eigen::Vector3d position=center-goal*half;
+      Eigen::Quaterniond g(goal);
+      c.target_object_pose_map.position.x=position.x();c.target_object_pose_map.position.y=position.y();c.target_object_pose_map.position.z=position.z();
+      c.target_object_pose_map.orientation.x=g.x();c.target_object_pose_map.orientation.y=g.y();
+      c.target_object_pose_map.orientation.z=g.z();c.target_object_pose_map.orientation.w=g.w();
+      out.candidates.push_back(c);
+    }
+    out.geometry_valid=true;out.reason="GEOMETRIC_CANDIDATES_ONLY";pub_->publish(out);
+  }
+  bool verified_=false;std::string target_;
+  std::map<Key,Pose::ConstSharedPtr> pose_cache_;
+  std::map<Key,Face::ConstSharedPtr> face_cache_;
+  std::shared_ptr<tf2_ros::Buffer> buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> listener_;
+  rclcpp::Publisher<Plan>::SharedPtr pub_;
+  rclcpp::Subscription<Pose>::SharedPtr poses_;
+  rclcpp::Subscription<Face>::SharedPtr faces_;
+};
+int main(int argc,char** argv){
+  rclcpp::init(argc,argv);
+  try{rclcpp::spin(std::make_shared<TopFlipNode>());}
+  catch(const std::exception& e){RCLCPP_FATAL(rclcpp::get_logger("br_top_flip"),"%s",e.what());rclcpp::shutdown();return 1;}
+  rclcpp::shutdown();return 0;
+}

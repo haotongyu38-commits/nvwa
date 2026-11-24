@@ -22,6 +22,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/MissionAck.msg"
  "msg/MissionCheckpoint.msg"
  "msg/TopFaceObservation.msg"
+ "msg/TopFlipCandidate.msg"
+ "msg/TopFlipPlan.msg"
  "msg/NavigationTarget.msg"
  "msg/NavigationOutcome.msg"
  "msg/TowerVerificationEvidence.msg"
