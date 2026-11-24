@@ -1,0 +1,8 @@
+<launch>
+  <arg name="engine_path"/>
+  <arg name="image_topic" default="/br/camera/color/image_raw"/>
+  <node pkg="nvwa_br_tensorrt" exec="br_tensorrt_logo" output="screen">
+    <param name="engine_path" value="$(var engine_path)"/>
+    <param name="image_topic" value="$(var image_topic)"/>
+  </node>
+</launch>
