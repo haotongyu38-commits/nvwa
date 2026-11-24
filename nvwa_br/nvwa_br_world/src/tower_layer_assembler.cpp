@@ -20,6 +20,8 @@ class LayerAssembler final:public rclcpp::Node {
     std::chrono::steady_clock::time_point arrival;
     std::map<int,std::vector<nvwa::FrameLayer>> sites;
     bool invalid=false;
+    uint32_t expected_count=0;
+    std::set<uint32_t> received;
   };
 public:
   LayerAssembler():Node("br_tower_layer_assembler"){
@@ -61,6 +63,11 @@ private:
     auto& f=it->second;
     if(inserted){f.header=m.header;f.arrival=std::chrono::steady_clock::now();}
     if(f.invalid)return;
+    if(m.frame_detection_count==0||m.frame_detection_count>100||
+       m.detection_index>=m.frame_detection_count||
+       (f.expected_count!=0&&f.expected_count!=m.frame_detection_count)||
+       !f.received.insert(m.detection_index).second){f.invalid=true;return;}
+    f.expected_count=m.frame_detection_count;
     geometry_msgs::msg::PoseStamped input;input.header=m.header;input.pose=m.pose.pose;
     geometry_msgs::msg::PoseStamped mapped;
     const auto& iq=input.pose.orientation;
@@ -93,9 +100,10 @@ private:
       if(t-it->second>std::chrono::seconds(2))it=closed_.erase(it);else ++it;
     }
     for(auto it=frames_.begin();it!=frames_.end();){
-      if(t-it->second.arrival<std::chrono::milliseconds(100)){++it;continue;}
       const auto& f=it->second;
-      if(!f.invalid)for(const auto& site:tracker_->sites()){
+      const bool complete=f.expected_count>0&&f.received.size()==f.expected_count;
+      if(!f.invalid&&!complete&&t-f.arrival<std::chrono::milliseconds(350)){++it;continue;}
+      if(!f.invalid&&complete)for(const auto& site:tracker_->sites()){
         auto group=f.sites.find(site.id);if(group==f.sites.end())continue;
         auto result=nvwa::assembleTowerFrame(site,group->second);
         if(!result.geometry_consistent)continue;
@@ -103,7 +111,7 @@ private:
         out.tower_id=site.id;out.site_id=site.id;out.known_site=true;
         out.camera_to_map_tf_verified=true;
         out.evidence_origin="pose_assembly_candidate";
-        // No frame completion marker or visibility proof exists upstream.
+        // All reported detections arrived, but detection completeness is not visibility proof.
         // Never publish these candidates on full_tower_layers.
         out.complete_visible_area=false;out.top_surface_horizontal_verified=false;
         out.upward_top_color_measured=false;out.upward_top_color="UNKNOWN";

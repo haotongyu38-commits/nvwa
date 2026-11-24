@@ -8,3 +8,6 @@ string quality
 float32 reprojection_rmse_px
 uint8 measured_3d_corner_count
 bool pose_valid
+
+# Number of detections in this acquisition after NMS; zero means unknown legacy source.
+uint32 frame_detection_count

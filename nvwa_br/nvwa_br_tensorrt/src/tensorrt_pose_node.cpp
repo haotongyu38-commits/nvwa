@@ -162,6 +162,7 @@ public:
             out.header=image->header;
             out.class_id=static_cast<uint8_t>(b.class_id);
             out.detection_index=detection_index++;
+            out.frame_detection_count=static_cast<uint32_t>(boxes.size());
             out.confidence=b.score;
             out.bbox.x_offset=uint32_t(std::max(0.f,b.x1));
             out.bbox.y_offset=uint32_t(std::max(0.f,b.y1));

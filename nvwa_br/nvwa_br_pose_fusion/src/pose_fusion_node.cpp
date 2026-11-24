@@ -202,6 +202,7 @@ class BRPoseFusion final : public rclcpp::Node {
     nvwa_interfaces::msg::CuboidPose detail;
     detail.header=m.header;
     detail.detection_index=m.detection_index;
+    detail.frame_detection_count=m.frame_detection_count;
     detail.class_id=m.class_id;
     detail.detection_confidence=m.confidence;
     detail.bbox=m.bbox;
