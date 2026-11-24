@@ -17,6 +17,7 @@ from nvwa_interfaces.msg import (
     MaterialPlacementEvidence, MustikaTask, MustikaStageFeedback,
     MustikaStageStatus, MustikaPlacementEvidence, MissionDirective, TowerState,
     EightTowerWorld, TopFlipPlan, TopFlipCandidate, FlipStageStatus, FlipStageFeedback,
+    MissionPlanningSnapshot, MissionGoal, MissionInventoryItem,
 )
 from std_msgs.msg import String
 
@@ -32,10 +33,12 @@ TOPICS = (
     "/br/diagnostics/flip_stage", "/br/diagnostics/flip_stage_feedback",
     "/br/diagnostics/mission_scheduling", "/br/diagnostics/material_checkpoint",
     "/br/mission/ack", "/br/diagnostics/material_target_alignment",
+    "/br/diagnostics/planning_snapshot",
 )
 
 
-def run(automatic=False):
+def run(automatic=False, generated=False):
+    automatic = automatic or generated
     suffix = uuid.uuid4().hex
     prefix = "/nvwa_test_" + suffix
     mapped = {name: prefix + name for name in TOPICS}
@@ -45,7 +48,8 @@ def run(automatic=False):
     subscriptions = []
     pubs = []
     main_events, material_events, ball_events, terminals, flip_events = [], [], [], [], []
-    scheduling_events = []
+    scheduling_events, generated_batches = [], []
+    current_world = None
     health_enabled = True
     next_health = 0.
 
@@ -73,7 +77,10 @@ def run(automatic=False):
         p.publish(m)
 
     health_pub = pub(LocalizationHealth, "/br/localization/health")
-    batches = pub(MissionCandidateBatch, "/br/diagnostics/mission_candidates")
+    batches = None if generated else pub(MissionCandidateBatch, "/br/diagnostics/mission_candidates")
+    if generated:
+        snapshots = pub(MissionPlanningSnapshot, "/br/diagnostics/planning_snapshot")
+        sub(MissionCandidateBatch, "/br/diagnostics/mission_candidates", generated_batches.append)
     plans = pub(MaterialPlan, "/br/diagnostics/material_plan")
     mat_feedback = pub(MaterialStageFeedback, "/br/diagnostics/material_stage_feedback")
     mat_evidence = pub(MaterialPlacementEvidence, "/br/diagnostics/material_placement_evidence")
@@ -159,7 +166,68 @@ def run(automatic=False):
                 c.source_item_ids = ["base-" + identity, "top-" + identity]
         return c
 
+    def planning_snapshot(revision, items, *, stamp=None, approved=True, include_inventory=True):
+        b = MissionPlanningSnapshot()
+        b.header.frame_id = "map"
+        b.header.stamp = stamp if stamp is not None else node.get_clock().now().to_msg()
+        b.world_revision = revision
+        b.remaining_s, b.reserve_s = 60., 2.
+        b.approved_inputs = approved
+        b.safe_to_start = True
+        stock = {}
+        for c in items:
+            g = MissionGoal()
+            g.header = b.header
+            g.goal_id, g.task, g.target_id = c.goal_id, c.task, c.target_id
+            g.rule_id, g.target_up_color, g.repair_action = c.rule_id, c.target_up_color, c.repair_action
+            g.objects = c.objects
+            g.expected_score, g.success_probability = c.expected_score, c.success_probability
+            g.travel_s, g.operation_s = c.travel_s, c.operation_s
+            g.approved = g.destination_verified = g.reachable = g.hardware_ready = True
+            g.destination_empty = c.task != "REPAIR_TOWER"
+            g.destination_id = c.destination_id
+            g.destination_min, g.destination_max = c.destination_min, c.destination_max
+            g.radius_m, g.measured_destination = c.radius_m, c.measured_destination
+            b.goals.append(g)
+            for item_id, kind in zip(c.source_item_ids, c.objects):
+                item = MissionInventoryItem()
+                item.header = b.header
+                item.item_id, item.object = item_id, kind
+                item.available = item.verified = True
+                stock[item_id] = item
+        if include_inventory:
+            b.inventory = list(stock.values())
+        return b
+
+    def update_world(revision, items):
+        nonlocal current_world
+        if not automatic:
+            return
+        if current_world is None or current_world.world_revision != revision:
+            # Every ordinary synthetic scene is empty unless explicitly populated.
+            # Repair fixtures are established separately by repair_world().
+            assert not any(c.task == "REPAIR_TOWER" for c in items)
+            current_world = EightTowerWorld()
+            current_world.world_revision = revision
+        send(world_pub, current_world)
+        pump(.06)
+
     def batch(revision, items):
+        update_world(revision, items)
+        if generated:
+            b = planning_snapshot(revision, items)
+            start = len(generated_batches)
+            snapshots.publish(b)
+            actual = wait(lambda: next((x for x in generated_batches[start:]
+                                        if x.header.stamp == b.header.stamp), None),
+                          "No candidate batch preserving acquisition timestamp")
+            assert actual.approved_inputs and actual.safe_to_start
+            assert actual.world_revision == revision and actual.remaining_s == b.remaining_s
+            assert sorted(x.identity for x in actual.candidates) == sorted(x.identity for x in items)
+            for c in actual.candidates:
+                expected = next(x for x in items if x.identity == c.identity)
+                assert list(c.source_item_ids) == list(expected.source_item_ids)
+            return
         b = MissionCandidateBatch()
         b.world_revision = revision
         b.remaining_s, b.reserve_s = 60., 2.
@@ -209,6 +277,7 @@ def run(automatic=False):
         phase(main_events, "phase", "DONE", seq)
 
     def repair_world(revision, ref_stamp):
+        nonlocal current_world
         # Synthetic fixture only: a known mixed top at site 3, reference red.
         def state(color, version):
             s = TowerState()
@@ -232,6 +301,7 @@ def run(automatic=False):
         w.observed[2] = o
         w.reference_exists[2] = w.observed_fresh[2] = w.unresolved_change[2] = True
         w.change_event_version[2] = 4
+        current_world = w
         send(world_pub, w)
         return r
 
@@ -258,12 +328,31 @@ def run(automatic=False):
         launch("nvwa_br_mission", "br_mustika_shadow", ["enable_shadow:=true", "bind_main_task:=true", "automatic_material_plan:=" + str(automatic).lower()])
         if automatic:
             launch("nvwa_br_top_face", "br_flip_shadow", ["enable_shadow:=true", "bind_main_task:=true"])
+        if generated:
+            launch("nvwa_br_world_state", "br_mission_generator", ["enable_shadow:=true"])
         wait(lambda: all(p.get_subscription_count() > 0 for p in pubs)
              and all(node.count_publishers(topic) > 0 for topic in subscriptions),
              "DDS discovery timeout", 20.)
         pump(.3)
 
         transfer = candidate("TRANSFER", "integration-transfer", 9)
+        if generated:
+            update_world(1, [transfer])
+            bad = planning_snapshot(1, [transfer], include_inventory=False)
+            start = len(generated_batches)
+            snapshots.publish(bad)
+            wait(lambda: next((x for x in generated_batches[start:] if x.header.stamp == bad.header.stamp), None),
+                 "Missing insufficient-inventory result")
+            assert not generated_batches[-1].candidates
+            pump(.08)
+            assert not find(main_events, "phase", "SELECTED", 1)
+            bad = planning_snapshot(1, [transfer], approved=False)
+            start = len(generated_batches)
+            snapshots.publish(bad)
+            result = wait(lambda: next((x for x in generated_batches[start:] if x.header.stamp == bad.header.stamp), None),
+                          "Missing rejected-input result")
+            assert not result.approved_inputs and not result.candidates
+            assert not find(main_events, "phase", "SELECTED", 1)
         batch(1, [transfer])
         selected = phase(main_events, "phase", "SELECTED", 1)
         phase(main_events, "phase", "AWAIT_TASK_ADAPTER", 1)
@@ -324,7 +413,17 @@ def run(automatic=False):
             old.remaining_s, old.reserve_s = 60., 2.
             old.approved_inputs = old.safe_to_start = True
             old.candidates = [candidate("TRANSFER", "pre-boundary-replay", 9)]
-            batches.publish(old)
+            if generated:
+                # Replay the original acquisition through the real generator, not directly to the BT.
+                update_world(2, [])
+                replay = planning_snapshot(2, list(old.candidates), stamp=old.header.stamp)
+                start = len(generated_batches)
+                snapshots.publish(replay)
+                result = wait(lambda: next((x for x in generated_batches[start:] if x.header.stamp == replay.header.stamp), None),
+                              "Generator restamped delayed planning snapshot")
+                assert result.approved_inputs and len(result.candidates) == 1
+            else:
+                batches.publish(old)
             pump(.1)
             assert not find(main_events, "phase", "SELECTED", 2)
         print("PASS: transfer task, wrong stage/target rejection, post-release evidence", flush=True)
@@ -504,4 +603,6 @@ def run(automatic=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--automatic", action="store_true")
-    run(parser.parse_args().automatic)
+    parser.add_argument("--generated", action="store_true", help="Run automatic mode through real candidate generator")
+    args = parser.parse_args()
+    run(args.automatic, args.generated)

@@ -60,6 +60,10 @@ struct Shared {
       reportScheduling("REPAIR_DEFERRED_UNTIL_VERIFIED_TASK_BOUNDARY");
     else if(!deferred.intent())reportScheduling("NO_CURRENT_DEFERRED_REPAIR");
   }
+  bool worldReady(uint64_t revision)const{
+    return world&&revision&&world->world_revision==revision&&world->header.frame_id=="map"&&
+      fresh(world->header,node->now().seconds());
+  }
   bool repairReady(const nvwa_interfaces::msg::MissionCandidate& c,uint64_t revision)const{
     if(!nvwa::validRepairRecipe(c.target_id,c.reference_version,c.change_event_version,c.repair_action,c.identity,c.target_up_color)||
        !c.objects.empty()||!c.source_item_ids.empty()||!world||world->world_revision!=revision||
@@ -97,7 +101,8 @@ public:
     if(!s_->enabled||s_->latched||!s_->batch||!s_->healthy())return BT::NodeStatus::FAILURE;
     const auto b=*s_->batch;s_->batch.reset();
     const double now=s_->node->now().seconds();
-    if(!fresh(b.header,now)||!s_->window.acceptsBatchStamp(stamp(b.header))||!b.approved_inputs||!b.safe_to_start)return BT::NodeStatus::FAILURE;
+    if(!fresh(b.header,now)||!s_->window.acceptsBatchStamp(stamp(b.header))||!b.approved_inputs||!b.safe_to_start||
+       (s_->auto_plan&&!s_->worldReady(b.world_revision)))return BT::NodeStatus::FAILURE;
     std::vector<nvwa::MissionCandidate> items;
     std::set<std::string> ids;
     for(const auto& c:b.candidates){
@@ -162,7 +167,8 @@ public:
       s_->batch=*m;
     });
     world_=create_subscription<World>("/br/world/eight_towers",10,[this](World::ConstSharedPtr m){
-      if(m->header.frame_id=="map"&&fresh(m->header,now().seconds())&&(!s_->world||m->world_revision>=s_->world->world_revision))s_->world=*m;
+      if(m->header.frame_id=="map"&&fresh(m->header,now().seconds())&&m->world_revision&&
+         (!s_->world||(m->world_revision>=s_->world->world_revision&&stamp(m->header)>stamp(s_->world->header))))s_->world=*m;
     });
     health_=create_subscription<Health>("/br/localization/health",10,[this](Health::ConstSharedPtr m){s_->health=*m;});
     feedback_=create_subscription<Feedback>("/br/diagnostics/main_task_feedback",10,[this](Feedback::ConstSharedPtr m){

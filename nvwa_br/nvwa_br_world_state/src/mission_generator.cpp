@@ -46,7 +46,8 @@ private:
     if(!enabled_||in.header.frame_id!="map"||!nvwa::planningFresh(t,now_s)||t<=last_input_||
        in.goals.size()>64||in.inventory.size()>256)return;
     last_input_=t;
-    Batch out;out.header.stamp=now();out.header.frame_id="map";out.world_revision=in.world_revision;
+    // Preserve acquisition time: delayed generation must not rejuvenate an old plan.
+    Batch out;out.header=in.header;out.world_revision=in.world_revision;
     // Publish an empty, non-approved batch to invalidate any buffered candidate
     // when a fresh input loses its safety/evidence prerequisites.
     if(!w_||!h_||!in.world_revision||in.world_revision!=w_->world_revision||
@@ -75,9 +76,10 @@ private:
       goals.push_back({g.goal_id,g.task,g.rule_id,g.target_up_color,g.repair_action,g.target_id,g.objects,
         stamp(g.header),g.expected_score,g.success_probability,g.travel_s,g.operation_s,
         g.approved&&g.header.frame_id=="map"&&stamp(g.header)<=t,g.destination_verified,g.destination_empty,g.reachable,g.hardware_ready});
-    out.remaining_s=in.remaining_s-(now_s-t);out.reserve_s=in.reserve_s;
+    out.remaining_s=in.remaining_s;out.reserve_s=in.reserve_s;
+    const double remaining_now=in.remaining_s-(now_s-t);
     out.approved_inputs=true;out.safe_to_start=true;
-    for(const auto& generated:nvwa::generateMissionTasks(goals,inventory,sites,now_s,out.remaining_s,out.reserve_s,true,true,true)){
+    for(const auto& generated:nvwa::generateMissionTasks(goals,inventory,sites,now_s,remaining_now,out.reserve_s,true,true,true)){
       const auto& c=generated.candidate;nvwa_interfaces::msg::MissionCandidate m;
       m.task=c.task;m.identity=c.identity;m.target_id=c.target_id;m.expected_score=c.expected_score;
       m.success_probability=c.success_probability;m.travel_s=c.travel_s;m.operation_s=c.operation_s;
