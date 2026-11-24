@@ -124,6 +124,25 @@ private:
           m.half_extent_m=l.geometry.edge_m/2;m.confidence=l.observation.confidence;
           m.reprojection_rmse_px=l.observation.reprojection_px;
           m.rgbd_depth_verified=false;m.all_faces_observed=false;
+          const auto& pose=l.observation.map_object;
+          const Eigen::Quaterniond rotation(pose.linear());
+          m.object_pose_map.position.x=pose.translation().x();
+          m.object_pose_map.position.y=pose.translation().y();
+          m.object_pose_map.position.z=pose.translation().z();
+          m.object_pose_map.orientation.x=rotation.x();
+          m.object_pose_map.orientation.y=rotation.y();
+          m.object_pose_map.orientation.z=rotation.z();
+          m.object_pose_map.orientation.w=rotation.w();
+          m.tilt_rad=l.geometry.tilt_rad;
+          m.support_estimate_valid=l.support.has_value();
+          if(l.support){
+            m.offset_from_lower_m.x=l.support->offset_xy.x();
+            m.offset_from_lower_m.y=l.support->offset_xy.y();
+            m.vertical_gap_m=l.support->vertical_gap_m;
+            m.offset_from_lower_m.z=l.support->vertical_gap_m;
+            m.projected_overlap_m2=l.support->overlap_m2;
+            m.projected_support_ratio=l.support->support_ratio;
+          }
           out.measured_layers_bottom_to_top.push_back(m);
         }
         const auto& base=result.layers.front().observation.map_object;

@@ -5,3 +5,12 @@ float32 confidence
 float32 reprojection_rmse_px
 bool rgbd_depth_verified
 bool all_faces_observed
+
+# Pose-derived diagnostics, not direct physical contact measurements.
+geometry_msgs/Pose object_pose_map
+float32 tilt_rad
+bool support_estimate_valid
+geometry_msgs/Vector3 offset_from_lower_m
+float32 vertical_gap_m
+float32 projected_overlap_m2
+float32 projected_support_ratio
