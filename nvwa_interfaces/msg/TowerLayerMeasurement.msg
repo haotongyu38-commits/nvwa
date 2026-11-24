@@ -1,0 +1,7 @@
+string class_name
+geometry_msgs/Point center_map_m
+float32 half_extent_m
+float32 confidence
+float32 reprojection_rmse_px
+bool rgbd_depth_verified
+bool all_faces_observed

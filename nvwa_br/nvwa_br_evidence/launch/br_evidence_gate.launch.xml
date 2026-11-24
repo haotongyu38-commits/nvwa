@@ -1,0 +1,3 @@
+<launch>
+<node pkg="nvwa_br_evidence" exec="br_evidence_gate" name="br_evidence_gate" output="screen"/>
+</launch>

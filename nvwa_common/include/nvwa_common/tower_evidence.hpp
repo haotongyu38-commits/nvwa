@@ -1,0 +1,60 @@
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <vector>
+namespace nvwa {
+struct LayerEvidence {
+  std::string type;
+  double x=0,y=0,z=0;             // map-frame geometric center, metres
+  double half_extent_m=0;         // measured footprint half-width
+  double confidence=0;
+  double reprojection_px=0;
+  bool depth_verified=false;
+  bool fully_observed=false;
+};
+struct TowerEvidenceCheck {
+  bool valid=false;
+  std::string reason="UNKNOWN";
+  double min_confidence=0;
+  double max_reprojection_px=0;
+};
+// Conservative *axis-aligned* screening, NOT a full physical stability proof.
+// Caller must separately verify global TF, top surface orientation and full visual coverage.
+inline TowerEvidenceCheck checkTowerEvidence(
+    const std::vector<LayerEvidence>& layers,
+    const std::vector<std::string>& expected,
+    double support_overlap_m=0.065, double vertical_tol_m=0.045) {
+  TowerEvidenceCheck r;
+  if(expected.empty()||expected.size()>3||layers.size()!=expected.size())
+    {r.reason="WRONG_LAYER_COUNT";return r;}
+  for(size_t i=0;i<layers.size();++i) {
+    const auto& l=layers[i];
+    if(l.type!=expected[i]){r.reason="LAYER_TYPE_MISMATCH";return r;}
+    const double side=l.type=="top200"?0.2:
+      (l.type=="block350_red"||l.type=="block350_blue")?0.35:0.;
+    if(side<=0){r.reason="UNKNOWN_LAYER_CLASS";return r;}
+    if(l.half_extent_m<=0||std::abs(2*l.half_extent_m-side)>.035 ||
+       !std::isfinite(l.x)||!std::isfinite(l.y)||!std::isfinite(l.z)||
+       !std::isfinite(l.confidence)||l.confidence<.8||l.confidence>1.0||
+       !std::isfinite(l.reprojection_px)||l.reprojection_px<0||
+       l.reprojection_px>4.0||!l.depth_verified||!l.fully_observed)
+       {r.reason="LAYER_EVIDENCE_INSUFFICIENT";return r;}
+    if(i>0) {
+      const auto& below=layers[i-1];
+      const auto expected_dz=below.half_extent_m+l.half_extent_m;
+      if(std::abs((l.z-below.z)-expected_dz)>vertical_tol_m)
+        {r.reason="INVALID_VERTICAL_CONTACT";return r;}
+      const double x_overlap=below.half_extent_m+l.half_extent_m-
+                              std::abs(l.x-below.x);
+      const double y_overlap=below.half_extent_m+l.half_extent_m-
+                              std::abs(l.y-below.y);
+      if(x_overlap<support_overlap_m || y_overlap<support_overlap_m)
+        {r.reason="INSUFFICIENT_FOOTPRINT_OVERLAP";return r;}
+    }
+    r.min_confidence=(i==0)?l.confidence:std::min(r.min_confidence,l.confidence);
+    r.max_reprojection_px=std::max(r.max_reprojection_px,l.reprojection_px);
+  }
+  r.valid=true;r.reason="CONSERVATIVE_GEOMETRY_OK";return r;
+}
+} // namespace nvwa
