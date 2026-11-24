@@ -1,6 +1,7 @@
 <launch>
   <arg name="enable_navigation" default="false"/>
   <arg name="start_repair_bt" default="false"/>
+  <arg name="start_world_state" default="false"/>
   <arg name="enable_repair_execution" default="false"/>
   <arg name="enable_controller_bridge" default="false"/>
   <node pkg="nvwa_br_mission" exec="br_nav2_owner" name="br_nav2_owner" output="screen">
@@ -19,4 +20,6 @@
   <include if="$(var start_repair_bt)" file="$(find-pkg-share nvwa_br_repair_bt)/launch/br_repair_bt.launch.xml">
     <arg name="enable_repair_execution" value="$(var enable_repair_execution)"/>
   </include>
+  <include if="$(var start_world_state)"
+    file="$(find-pkg-share nvwa_br_world_state)/launch/br_world_state.launch.xml"/>
 </launch>

@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <stdexcept>
+#include <utility>
 #include <optional>
 #include <string>
 using Directive=nvwa_interfaces::msg::MissionDirective;

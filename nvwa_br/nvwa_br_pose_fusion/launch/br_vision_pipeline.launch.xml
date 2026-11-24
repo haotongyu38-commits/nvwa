@@ -5,6 +5,10 @@
   <arg name="aligned_depth_topic" default="/br/camera/aligned_depth"/>
   <arg name="field_yaml" default=""/>
   <arg name="enable_world" default="false"/>
+  <arg name="enable_evidence_gate" default="false"/>
+  <arg name="enable_verifier" default="false"/>
+  <arg name="rules_yaml" default=""/>
+  <arg name="enable_eight_tower_world" default="false"/>
   <arg name="enable_top_face" default="true"/>
   <include file="$(find-pkg-share nvwa_br_tensorrt)/launch/br_tensorrt_pose.launch.xml">
     <arg name="engine_path" value="$(var engine_path)"/>
@@ -26,4 +30,12 @@
     exec="br_tower_world" name="br_tower_world" output="screen">
     <param name="field_yaml" value="$(var field_yaml)"/>
   </node>
+  <include if="$(var enable_evidence_gate)"
+    file="$(find-pkg-share nvwa_br_evidence)/launch/br_evidence_gate.launch.xml"/>
+  <include if="$(var enable_verifier)"
+    file="$(find-pkg-share nvwa_br_verifier)/launch/br_tower_verifier.launch.xml">
+    <arg name="rules_yaml" value="$(var rules_yaml)"/>
+  </include>
+  <include if="$(var enable_eight_tower_world)"
+    file="$(find-pkg-share nvwa_br_world_state)/launch/br_world_state.launch.xml"/>
 </launch>
