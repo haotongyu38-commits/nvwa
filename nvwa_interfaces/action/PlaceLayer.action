@@ -1,0 +1,21 @@
+# 机械臂放置一层（P3 起用 mock 实现，P7 换真实实现时任务层零改动）。
+#
+# 与 AlignToTarget.action 的关系：那个是"底盘对位"，这个是"机械臂放件"。
+# 两者共用同一套 status 编码，这样任务层的 ActionResultStatus 只需一处映射。
+
+# ---- goal ----
+string tower_slot                   # 目标建塔位（与 vision.yaml 的 slot_id 一致）
+uint8 layer                         # 目标层序 0=底层 1=中层 2=顶层
+geometry_msgs/Pose2D target_pose    # 该层的目标位姿；坐标系约定 base_link
+float64[3] tolerances               # (x, y, yaw) 容差（米/弧度）
+float64 timeout_s                   # 超时秒数，超时即停并返回 TIMEOUT
+---
+# ---- result ----
+# 0=SUCCESS 1=TIMEOUT 2=UNOBSERVABLE 3=COLLISION_RISK 4=TF_UNAVAILABLE 5=PREEMPTED
+uint8 status
+string message
+---
+# ---- feedback ----
+# 0=APPROACH 1=DESCEND 2=RELEASE 3=RETREAT 4=DONE
+uint8 arm_phase
+float64 remaining_m                 # 距目标点的剩余距离（米）

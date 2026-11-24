@@ -1,0 +1,9 @@
+<launch>
+  <arg name="logo_width_m" default="0.0"/>
+  <arg name="logo_height_m" default="0.0"/>
+  <node pkg="nvwa_tr_assist" exec="tr_meic_logo_pose" output="screen">
+    <param name="logo_width_m" value="$(var logo_width_m)"/>
+    <param name="logo_height_m" value="$(var logo_height_m)"/>
+    <param name="min_confidence" value="0.8"/>
+  </node>
+</launch>

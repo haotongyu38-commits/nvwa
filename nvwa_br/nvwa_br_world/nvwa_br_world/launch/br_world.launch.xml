@@ -1,0 +1,9 @@
+<launch>
+  <arg name="field_yaml" default=""/>
+  <node pkg="nvwa_br_world" exec="br_tower_world" name="br_tower_world" output="screen">
+    <param name="field_yaml" value="$(var field_yaml)"/>
+    <param name="min_hits" value="3"/>
+    <param name="block_ttl_s" value="2.0"/>
+    <param name="max_block_distance_m" value="0.18"/>
+  </node>
+</launch>

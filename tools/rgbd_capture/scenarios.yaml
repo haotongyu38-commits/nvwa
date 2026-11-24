@@ -1,0 +1,346 @@
+note: 本文件由 r8/taxonomy/capture_plan.py --emit 生成，不要手改。15 个采集场景 ≠ 30 个塔结构 ≠ 3 个训练类别，详见
+  r8/docs/collection_plan.md
+total_budget: 2250
+view_grid:
+  yaw:
+  - key: front
+    label: 正对
+    deg: 0
+  - key: left30
+    label: 左 30°
+    deg: -30
+  - key: right30
+    label: 右 30°
+    deg: 30
+  - key: left60
+    label: 左 60°
+    deg: -60
+  - key: right60
+    label: 右 60°
+    deg: 60
+  pitch:
+  - key: low
+    label: 低机位（接近桌面）
+    sees_top_face: false
+  - key: mid
+    label: 平视
+    sees_top_face: false
+  - key: high
+    label: 俯视（能看到塔顶面）
+    sees_top_face: true
+  n_cells: 15
+inventory:
+  red: 2
+  blue: 1
+  top: 1
+shootable_budget: 1950
+uncovered_classes:
+- BB
+- BB_TOP_R
+- BB_TOP_B
+- BB_TOP_MIXED_RED_POS_X
+- BB_TOP_MIXED_RED_NEG_X
+- BB_TOP_MIXED_RED_POS_Y
+- BB_TOP_MIXED_RED_NEG_Y
+scenarios:
+- sid: S01
+  key: R
+  title: 单红 R
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_red
+  maps_to:
+  - R
+  cross_cutting: false
+  needs:
+    red: 1
+  prefix: s01_r_
+  session_stem: S01_R
+  session: S01_R_001
+  note: 桌上只放一个红块，四边对齐基准十字；蓝块拿开
+  available: true
+- sid: S02
+  key: B
+  title: 单蓝 B
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_blue
+  maps_to:
+  - B
+  cross_cutting: false
+  needs:
+    blue: 1
+  prefix: s02_b_
+  session_stem: S02_B
+  session: S02_B_001
+  note: 桌上只放一个蓝块，四边对齐基准十字；红块拿开
+  available: true
+- sid: S03
+  key: TOP
+  title: 单塔顶 TOP
+  budget: 150
+  per_view_target: 10
+  instances:
+  - top200
+  maps_to: []
+  cross_cutting: false
+  needs:
+    top: 1
+  prefix: s03_top_
+  session_stem: S03_TOP
+  session: S03_TOP_001
+  note: 只放一个塔顶（半红半蓝）。30 类里没有这种结构，只为教模型认识塔顶实例；四个侧面都要拍到
+  available: true
+- sid: S04
+  key: RR
+  title: 红红 RR
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_red
+  - block350_red
+  maps_to:
+  - RR
+  cross_cutting: false
+  needs:
+    red: 2
+  prefix: s04_rr_
+  session_stem: S04_RR
+  session: S04_RR_001
+  note: 下红上红，两层四边对齐
+  available: true
+- sid: S05
+  key: RB
+  title: 红蓝 RB
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_red
+  - block350_blue
+  maps_to:
+  - RB
+  cross_cutting: false
+  needs:
+    red: 1
+    blue: 1
+  prefix: s05_rb_
+  session_stem: S05_RB
+  session: S05_RB_001
+  note: 下红上蓝，两层四边对齐
+  available: true
+- sid: S06
+  key: BR
+  title: 蓝红 BR
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_blue
+  - block350_red
+  maps_to:
+  - BR
+  cross_cutting: false
+  needs:
+    red: 1
+    blue: 1
+  prefix: s06_br_
+  session_stem: S06_BR
+  session: S06_BR_001
+  note: 下蓝上红，两层四边对齐
+  available: true
+- sid: S07
+  key: BB
+  title: 蓝蓝 BB
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_blue
+  - block350_blue
+  maps_to:
+  - BB
+  cross_cutting: false
+  needs:
+    blue: 2
+  prefix: s07_bb_
+  session_stem: S07_BB
+  session: S07_BB_001
+  note: 下蓝上蓝，两层四边对齐
+  available: false
+- sid: S08
+  key: RR_TOP
+  title: RR + TOP
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_red
+  - block350_red
+  - top200
+  maps_to:
+  - RR_TOP_R
+  - RR_TOP_B
+  - RR_TOP_MIXED_RED_POS_X
+  - RR_TOP_MIXED_RED_NEG_X
+  - RR_TOP_MIXED_RED_POS_Y
+  - RR_TOP_MIXED_RED_NEG_Y
+  cross_cutting: false
+  needs:
+    red: 2
+    top: 1
+  prefix: s08_rr_top_
+  session_stem: S08_RR_TOP
+  session: S08_RR_TOP_001
+  note: 下红上红 + 塔顶，塔顶方向对齐桌面 +X 箭头
+  available: true
+- sid: S09
+  key: RB_TOP
+  title: RB + TOP
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_red
+  - block350_blue
+  - top200
+  maps_to:
+  - RB_TOP_R
+  - RB_TOP_B
+  - RB_TOP_MIXED_RED_POS_X
+  - RB_TOP_MIXED_RED_NEG_X
+  - RB_TOP_MIXED_RED_POS_Y
+  - RB_TOP_MIXED_RED_NEG_Y
+  cross_cutting: false
+  needs:
+    red: 1
+    blue: 1
+    top: 1
+  prefix: s09_rb_top_
+  session_stem: S09_RB_TOP
+  session: S09_RB_TOP_001
+  note: 下红上蓝 + 塔顶，塔顶方向对齐桌面 +X 箭头
+  available: true
+- sid: S10
+  key: BR_TOP
+  title: BR + TOP
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_blue
+  - block350_red
+  - top200
+  maps_to:
+  - BR_TOP_R
+  - BR_TOP_B
+  - BR_TOP_MIXED_RED_POS_X
+  - BR_TOP_MIXED_RED_NEG_X
+  - BR_TOP_MIXED_RED_POS_Y
+  - BR_TOP_MIXED_RED_NEG_Y
+  cross_cutting: false
+  needs:
+    red: 1
+    blue: 1
+    top: 1
+  prefix: s10_br_top_
+  session_stem: S10_BR_TOP
+  session: S10_BR_TOP_001
+  note: 下蓝上红 + 塔顶，塔顶方向对齐桌面 +X 箭头
+  available: true
+- sid: S11
+  key: BB_TOP
+  title: BB + TOP
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_blue
+  - block350_blue
+  - top200
+  maps_to:
+  - BB_TOP_R
+  - BB_TOP_B
+  - BB_TOP_MIXED_RED_POS_X
+  - BB_TOP_MIXED_RED_NEG_X
+  - BB_TOP_MIXED_RED_POS_Y
+  - BB_TOP_MIXED_RED_NEG_Y
+  cross_cutting: false
+  needs:
+    blue: 2
+    top: 1
+  prefix: s11_bb_top_
+  session_stem: S11_BB_TOP
+  session: S11_BB_TOP_001
+  note: 下蓝上蓝 + 塔顶，塔顶方向对齐桌面 +X 箭头
+  available: false
+- sid: S12
+  key: ALIGNED
+  title: 方块整齐叠放
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_red
+  - block350_red
+  maps_to:
+  - RR
+  - RB
+  - BR
+  - BB
+  cross_cutting: true
+  needs:
+    red: 2
+  prefix: s12_aligned_
+  session_stem: S12_ALIGNED
+  session: S12_ALIGNED_001
+  note: 两层整齐对齐；红红/红蓝/蓝红/蓝蓝轮着摆，别只摆一种
+  available: true
+- sid: S13
+  key: MISALIGNED
+  title: 方块错位叠放
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_red
+  - block350_blue
+  maps_to:
+  - RR
+  - RB
+  - BR
+  - BB
+  cross_cutting: true
+  needs:
+    red: 1
+    blue: 1
+  prefix: s13_misaligned_
+  session_stem: S13_MISALIGNED
+  session: S13_MISALIGNED_001
+  note: 故意错位：偏移 5/15/30/60 mm、转角 2/5/10° 都要有
+  available: true
+- sid: S14
+  key: OCCLUDED
+  title: 遮挡、同色接缝不明显
+  budget: 150
+  per_view_target: 10
+  instances:
+  - block350_red
+  - block350_blue
+  maps_to: []
+  cross_cutting: true
+  needs:
+    red: 1
+    blue: 1
+  prefix: s14_occluded_
+  session_stem: S14_OCCLUDED
+  session: S14_OCCLUDED_001
+  note: 手或纸板挡一部分；红挨红接缝要拍糊的、拍看不清的
+  available: true
+- sid: S15
+  key: EMPTY
+  title: 空场景、红蓝背景干扰
+  budget: 150
+  per_view_target: 10
+  instances: []
+  maps_to: []
+  cross_cutting: true
+  needs: {}
+  prefix: s15_empty_
+  session_stem: S15_EMPTY
+  session: S15_EMPTY_001
+  note: 桌上不放塔；换红/蓝衣物、纸箱等干扰物当背景
+  available: true

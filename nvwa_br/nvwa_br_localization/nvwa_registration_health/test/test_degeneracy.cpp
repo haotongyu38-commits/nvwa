@@ -1,0 +1,125 @@
+// 退化检测的回归测试。
+//
+// 守的边界：GICP 收敛 ≠ 位姿被约束。信息矩阵在某个方向上没有特征值时，
+// 优化器照样报 converged，那个方向的解是"随便漂"。
+#include <gtest/gtest.h>
+
+#include <limits>
+
+#include "nvwa_registration_health/degeneracy.hpp"
+
+using nvwa::registration::analyzeDegeneracy;
+using nvwa::registration::DegeneracyParams;
+using nvwa::registration::Dof;
+using nvwa::registration::describe;
+
+namespace
+{
+// 切空间顺序：[rx, ry, rz, tx, ty, tz]
+constexpr int kTz = 5;
+constexpr int kTy = 4;
+constexpr int kRz = 2;
+
+Eigen::Matrix<double, 6, 6> diagonal(double rx, double ry, double rz,
+                                     double tx, double ty, double tz)
+{
+  Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+  H.diagonal() << rx, ry, rz, tx, ty, tz;
+  return H;
+}
+}  // namespace
+
+TEST(Degeneracy, WellConditionedIsNotDegenerate)
+{
+  const auto r = analyzeDegeneracy(diagonal(100, 100, 100, 100, 100, 100), 500);
+  EXPECT_TRUE(r.valid);
+  EXPECT_FALSE(r.degenerate);
+  EXPECT_STREQ(r.reason, "OK");
+  EXPECT_NEAR(r.condition_number, 1.0, 1e-9);
+}
+
+TEST(Degeneracy, ZeroEigenvalueInTzIsDetected)
+{
+  // 平坦地面配准：竖直方向几乎没有约束
+  const auto r = analyzeDegeneracy(diagonal(100, 100, 100, 100, 100, 0.0), 500);
+  EXPECT_TRUE(r.valid);
+  EXPECT_TRUE(r.degenerate);
+  EXPECT_TRUE(r.degenerate_mask & (1u << kTz)) << "应当检出 TZ 退化";
+  EXPECT_EQ(r.weakest, Dof::TZ);
+  // 最弱方向主要是平移分量，应给出方向
+  EXPECT_NEAR(r.weak_translation_dir.norm(), 1.0, 1e-9);
+  EXPECT_NEAR(std::abs(r.weak_translation_dir.z()), 1.0, 1e-6);
+}
+
+TEST(Degeneracy, ZeroEigenvalueInTyGivesYDirection)
+{
+  // 长走廊：沿走廊方向（y）无约束
+  const auto r = analyzeDegeneracy(diagonal(100, 100, 100, 100, 0.0, 100), 500);
+  EXPECT_TRUE(r.degenerate);
+  EXPECT_TRUE(r.degenerate_mask & (1u << kTy));
+  EXPECT_NEAR(std::abs(r.weak_translation_dir.y()), 1.0, 1e-6);
+}
+
+TEST(Degeneracy, WeakButNonZeroEigenvalueIsDetectedByRatio)
+{
+  // 特征值不为 0，但比最大值小 5 个数量级 -> 相对判据要能抓住
+  const auto r = analyzeDegeneracy(diagonal(100, 100, 100, 100, 100, 1e-3), 500);
+  EXPECT_TRUE(r.degenerate);
+  EXPECT_TRUE(r.degenerate_mask & (1u << kTz));
+}
+
+TEST(Degeneracy, ZeroRotationEigenvalueIsDetected)
+{
+  const auto r = analyzeDegeneracy(diagonal(100, 100, 0.0, 100, 100, 100), 500);
+  EXPECT_TRUE(r.degenerate);
+  EXPECT_TRUE(r.degenerate_mask & (1u << kRz));
+  EXPECT_EQ(r.weakest, Dof::RZ);
+}
+
+TEST(Degeneracy, TooFewInliersIsInvalid)
+{
+  DegeneracyParams p;
+  p.min_inliers = 30;
+  const auto r = analyzeDegeneracy(diagonal(100, 100, 100, 100, 100, 100), 5, p);
+  EXPECT_FALSE(r.valid);
+  EXPECT_TRUE(r.degenerate) << "内点太少不能当作可信";
+  EXPECT_STREQ(r.reason, "TOO_FEW_INLIERS");
+}
+
+TEST(Degeneracy, NonFiniteInformationMatrixIsInvalid)
+{
+  auto H = diagonal(100, 100, 100, 100, 100, 100);
+  H(0, 0) = std::numeric_limits<double>::quiet_NaN();
+  const auto r = analyzeDegeneracy(H, 500);
+  EXPECT_FALSE(r.valid);
+  EXPECT_STREQ(r.reason, "H_NOT_FINITE");
+}
+
+TEST(Degeneracy, AllZeroHessianIsDegenerate)
+{
+  const auto r = analyzeDegeneracy(Eigen::Matrix<double, 6, 6>::Zero(), 500);
+  EXPECT_TRUE(r.valid);
+  EXPECT_TRUE(r.degenerate);
+  EXPECT_EQ(r.degenerate_mask, 0x3Fu) << "全部自由度都没有约束";
+}
+
+TEST(Degeneracy, AsymmetricHIsHandled)
+{
+  // 上游累加可能带来微小非对称，不能因此崩掉或给出错误谱
+  auto H = diagonal(100, 100, 100, 100, 0.0, 100);
+  H(0, 1) = 1e-9;
+  const auto r = analyzeDegeneracy(H, 500);
+  EXPECT_TRUE(r.valid);
+  EXPECT_TRUE(r.degenerate_mask & (1u << kTy));
+}
+
+TEST(Degeneracy, DescribeMentionsDegenerateAxes)
+{
+  const auto r = analyzeDegeneracy(diagonal(100, 100, 100, 100, 0.0, 0.0), 500);
+  const std::string text = describe(r);
+  EXPECT_NE(text.find("TY"), std::string::npos) << text;
+  EXPECT_NE(text.find("TZ"), std::string::npos) << text;
+
+  const auto good = analyzeDegeneracy(diagonal(100, 100, 100, 100, 100, 100), 500);
+  EXPECT_EQ(describe(good), "OK");
+}

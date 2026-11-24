@@ -1,0 +1,466 @@
+note: 本文件由 r8/taxonomy/tower_taxonomy.py --emit-profiles 生成，不要手改。采集时用 ./capture.sh
+  --profile <结构名> 直接切换。
+defaults:
+  interval: 0.2
+  count: 120
+profiles:
+  R:
+    session: R_001
+    prefix: r_
+    label: R
+    expected:
+      name: R
+      layers:
+      - R
+      top_face: null
+      mixed_red_axis: null
+      n_layers: 1
+      color_order: R
+      describe: 1层红
+    notes: 1层红
+  B:
+    session: B_001
+    prefix: b_
+    label: B
+    expected:
+      name: B
+      layers:
+      - B
+      top_face: null
+      mixed_red_axis: null
+      n_layers: 1
+      color_order: B
+      describe: 1层蓝
+    notes: 1层蓝
+  RR:
+    session: RR_001
+    prefix: rr_
+    label: RR
+    expected:
+      name: RR
+      layers:
+      - R
+      - R
+      top_face: null
+      mixed_red_axis: null
+      n_layers: 2
+      color_order: RR
+      describe: 1层红；2层红
+    notes: 1层红；2层红
+  RB:
+    session: RB_001
+    prefix: rb_
+    label: RB
+    expected:
+      name: RB
+      layers:
+      - R
+      - B
+      top_face: null
+      mixed_red_axis: null
+      n_layers: 2
+      color_order: RB
+      describe: 1层红；2层蓝
+    notes: 1层红；2层蓝
+  BR:
+    session: BR_001
+    prefix: br_
+    label: BR
+    expected:
+      name: BR
+      layers:
+      - B
+      - R
+      top_face: null
+      mixed_red_axis: null
+      n_layers: 2
+      color_order: BR
+      describe: 1层蓝；2层红
+    notes: 1层蓝；2层红
+  BB:
+    session: BB_001
+    prefix: bb_
+    label: BB
+    expected:
+      name: BB
+      layers:
+      - B
+      - B
+      top_face: null
+      mixed_red_axis: null
+      n_layers: 2
+      color_order: BB
+      describe: 1层蓝；2层蓝
+    notes: 1层蓝；2层蓝
+  RR_TOP_R:
+    session: RR_TOP_R_001
+    prefix: rr_r_
+    label: RR_TOP_R
+    expected:
+      name: RR_TOP_R
+      layers:
+      - R
+      - R
+      top_face: R
+      mixed_red_axis: null
+      n_layers: 3
+      color_order: RR
+      describe: 1层红；2层红；塔顶：纯红面朝上
+    notes: 1层红；2层红；塔顶：纯红面朝上
+  RR_TOP_B:
+    session: RR_TOP_B_001
+    prefix: rr_b_
+    label: RR_TOP_B
+    expected:
+      name: RR_TOP_B
+      layers:
+      - R
+      - R
+      top_face: B
+      mixed_red_axis: null
+      n_layers: 3
+      color_order: RR
+      describe: 1层红；2层红；塔顶：纯蓝面朝上
+    notes: 1层红；2层红；塔顶：纯蓝面朝上
+  RR_TOP_MIXED_RED_POS_X:
+    session: RR_TOP_MIXED_RED_POS_X_001
+    prefix: rr_pos_x_
+    label: RR_TOP_MIXED_RED_POS_X
+    expected:
+      name: RR_TOP_MIXED_RED_POS_X
+      layers:
+      - R
+      - R
+      top_face: M
+      mixed_red_axis: +X
+      n_layers: 3
+      color_order: RR
+      describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 +X
+    notes: 1层红；2层红；塔顶：混色面朝上，红半面朝 +X
+  RR_TOP_MIXED_RED_NEG_X:
+    session: RR_TOP_MIXED_RED_NEG_X_001
+    prefix: rr_neg_x_
+    label: RR_TOP_MIXED_RED_NEG_X
+    expected:
+      name: RR_TOP_MIXED_RED_NEG_X
+      layers:
+      - R
+      - R
+      top_face: M
+      mixed_red_axis: -X
+      n_layers: 3
+      color_order: RR
+      describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 -X
+    notes: 1层红；2层红；塔顶：混色面朝上，红半面朝 -X
+  RR_TOP_MIXED_RED_POS_Y:
+    session: RR_TOP_MIXED_RED_POS_Y_001
+    prefix: rr_pos_y_
+    label: RR_TOP_MIXED_RED_POS_Y
+    expected:
+      name: RR_TOP_MIXED_RED_POS_Y
+      layers:
+      - R
+      - R
+      top_face: M
+      mixed_red_axis: +Y
+      n_layers: 3
+      color_order: RR
+      describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 +Y
+    notes: 1层红；2层红；塔顶：混色面朝上，红半面朝 +Y
+  RR_TOP_MIXED_RED_NEG_Y:
+    session: RR_TOP_MIXED_RED_NEG_Y_001
+    prefix: rr_neg_y_
+    label: RR_TOP_MIXED_RED_NEG_Y
+    expected:
+      name: RR_TOP_MIXED_RED_NEG_Y
+      layers:
+      - R
+      - R
+      top_face: M
+      mixed_red_axis: -Y
+      n_layers: 3
+      color_order: RR
+      describe: 1层红；2层红；塔顶：混色面朝上，红半面朝 -Y
+    notes: 1层红；2层红；塔顶：混色面朝上，红半面朝 -Y
+  RB_TOP_R:
+    session: RB_TOP_R_001
+    prefix: rb_r_
+    label: RB_TOP_R
+    expected:
+      name: RB_TOP_R
+      layers:
+      - R
+      - B
+      top_face: R
+      mixed_red_axis: null
+      n_layers: 3
+      color_order: RB
+      describe: 1层红；2层蓝；塔顶：纯红面朝上
+    notes: 1层红；2层蓝；塔顶：纯红面朝上
+  RB_TOP_B:
+    session: RB_TOP_B_001
+    prefix: rb_b_
+    label: RB_TOP_B
+    expected:
+      name: RB_TOP_B
+      layers:
+      - R
+      - B
+      top_face: B
+      mixed_red_axis: null
+      n_layers: 3
+      color_order: RB
+      describe: 1层红；2层蓝；塔顶：纯蓝面朝上
+    notes: 1层红；2层蓝；塔顶：纯蓝面朝上
+  RB_TOP_MIXED_RED_POS_X:
+    session: RB_TOP_MIXED_RED_POS_X_001
+    prefix: rb_pos_x_
+    label: RB_TOP_MIXED_RED_POS_X
+    expected:
+      name: RB_TOP_MIXED_RED_POS_X
+      layers:
+      - R
+      - B
+      top_face: M
+      mixed_red_axis: +X
+      n_layers: 3
+      color_order: RB
+      describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 +X
+    notes: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 +X
+  RB_TOP_MIXED_RED_NEG_X:
+    session: RB_TOP_MIXED_RED_NEG_X_001
+    prefix: rb_neg_x_
+    label: RB_TOP_MIXED_RED_NEG_X
+    expected:
+      name: RB_TOP_MIXED_RED_NEG_X
+      layers:
+      - R
+      - B
+      top_face: M
+      mixed_red_axis: -X
+      n_layers: 3
+      color_order: RB
+      describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 -X
+    notes: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 -X
+  RB_TOP_MIXED_RED_POS_Y:
+    session: RB_TOP_MIXED_RED_POS_Y_001
+    prefix: rb_pos_y_
+    label: RB_TOP_MIXED_RED_POS_Y
+    expected:
+      name: RB_TOP_MIXED_RED_POS_Y
+      layers:
+      - R
+      - B
+      top_face: M
+      mixed_red_axis: +Y
+      n_layers: 3
+      color_order: RB
+      describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 +Y
+    notes: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 +Y
+  RB_TOP_MIXED_RED_NEG_Y:
+    session: RB_TOP_MIXED_RED_NEG_Y_001
+    prefix: rb_neg_y_
+    label: RB_TOP_MIXED_RED_NEG_Y
+    expected:
+      name: RB_TOP_MIXED_RED_NEG_Y
+      layers:
+      - R
+      - B
+      top_face: M
+      mixed_red_axis: -Y
+      n_layers: 3
+      color_order: RB
+      describe: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 -Y
+    notes: 1层红；2层蓝；塔顶：混色面朝上，红半面朝 -Y
+  BR_TOP_R:
+    session: BR_TOP_R_001
+    prefix: br_r_
+    label: BR_TOP_R
+    expected:
+      name: BR_TOP_R
+      layers:
+      - B
+      - R
+      top_face: R
+      mixed_red_axis: null
+      n_layers: 3
+      color_order: BR
+      describe: 1层蓝；2层红；塔顶：纯红面朝上
+    notes: 1层蓝；2层红；塔顶：纯红面朝上
+  BR_TOP_B:
+    session: BR_TOP_B_001
+    prefix: br_b_
+    label: BR_TOP_B
+    expected:
+      name: BR_TOP_B
+      layers:
+      - B
+      - R
+      top_face: B
+      mixed_red_axis: null
+      n_layers: 3
+      color_order: BR
+      describe: 1层蓝；2层红；塔顶：纯蓝面朝上
+    notes: 1层蓝；2层红；塔顶：纯蓝面朝上
+  BR_TOP_MIXED_RED_POS_X:
+    session: BR_TOP_MIXED_RED_POS_X_001
+    prefix: br_pos_x_
+    label: BR_TOP_MIXED_RED_POS_X
+    expected:
+      name: BR_TOP_MIXED_RED_POS_X
+      layers:
+      - B
+      - R
+      top_face: M
+      mixed_red_axis: +X
+      n_layers: 3
+      color_order: BR
+      describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 +X
+    notes: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 +X
+  BR_TOP_MIXED_RED_NEG_X:
+    session: BR_TOP_MIXED_RED_NEG_X_001
+    prefix: br_neg_x_
+    label: BR_TOP_MIXED_RED_NEG_X
+    expected:
+      name: BR_TOP_MIXED_RED_NEG_X
+      layers:
+      - B
+      - R
+      top_face: M
+      mixed_red_axis: -X
+      n_layers: 3
+      color_order: BR
+      describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 -X
+    notes: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 -X
+  BR_TOP_MIXED_RED_POS_Y:
+    session: BR_TOP_MIXED_RED_POS_Y_001
+    prefix: br_pos_y_
+    label: BR_TOP_MIXED_RED_POS_Y
+    expected:
+      name: BR_TOP_MIXED_RED_POS_Y
+      layers:
+      - B
+      - R
+      top_face: M
+      mixed_red_axis: +Y
+      n_layers: 3
+      color_order: BR
+      describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 +Y
+    notes: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 +Y
+  BR_TOP_MIXED_RED_NEG_Y:
+    session: BR_TOP_MIXED_RED_NEG_Y_001
+    prefix: br_neg_y_
+    label: BR_TOP_MIXED_RED_NEG_Y
+    expected:
+      name: BR_TOP_MIXED_RED_NEG_Y
+      layers:
+      - B
+      - R
+      top_face: M
+      mixed_red_axis: -Y
+      n_layers: 3
+      color_order: BR
+      describe: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 -Y
+    notes: 1层蓝；2层红；塔顶：混色面朝上，红半面朝 -Y
+  BB_TOP_R:
+    session: BB_TOP_R_001
+    prefix: bb_r_
+    label: BB_TOP_R
+    expected:
+      name: BB_TOP_R
+      layers:
+      - B
+      - B
+      top_face: R
+      mixed_red_axis: null
+      n_layers: 3
+      color_order: BB
+      describe: 1层蓝；2层蓝；塔顶：纯红面朝上
+    notes: 1层蓝；2层蓝；塔顶：纯红面朝上
+  BB_TOP_B:
+    session: BB_TOP_B_001
+    prefix: bb_b_
+    label: BB_TOP_B
+    expected:
+      name: BB_TOP_B
+      layers:
+      - B
+      - B
+      top_face: B
+      mixed_red_axis: null
+      n_layers: 3
+      color_order: BB
+      describe: 1层蓝；2层蓝；塔顶：纯蓝面朝上
+    notes: 1层蓝；2层蓝；塔顶：纯蓝面朝上
+  BB_TOP_MIXED_RED_POS_X:
+    session: BB_TOP_MIXED_RED_POS_X_001
+    prefix: bb_pos_x_
+    label: BB_TOP_MIXED_RED_POS_X
+    expected:
+      name: BB_TOP_MIXED_RED_POS_X
+      layers:
+      - B
+      - B
+      top_face: M
+      mixed_red_axis: +X
+      n_layers: 3
+      color_order: BB
+      describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 +X
+    notes: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 +X
+  BB_TOP_MIXED_RED_NEG_X:
+    session: BB_TOP_MIXED_RED_NEG_X_001
+    prefix: bb_neg_x_
+    label: BB_TOP_MIXED_RED_NEG_X
+    expected:
+      name: BB_TOP_MIXED_RED_NEG_X
+      layers:
+      - B
+      - B
+      top_face: M
+      mixed_red_axis: -X
+      n_layers: 3
+      color_order: BB
+      describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 -X
+    notes: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 -X
+  BB_TOP_MIXED_RED_POS_Y:
+    session: BB_TOP_MIXED_RED_POS_Y_001
+    prefix: bb_pos_y_
+    label: BB_TOP_MIXED_RED_POS_Y
+    expected:
+      name: BB_TOP_MIXED_RED_POS_Y
+      layers:
+      - B
+      - B
+      top_face: M
+      mixed_red_axis: +Y
+      n_layers: 3
+      color_order: BB
+      describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 +Y
+    notes: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 +Y
+  BB_TOP_MIXED_RED_NEG_Y:
+    session: BB_TOP_MIXED_RED_NEG_Y_001
+    prefix: bb_neg_y_
+    label: BB_TOP_MIXED_RED_NEG_Y
+    expected:
+      name: BB_TOP_MIXED_RED_NEG_Y
+      layers:
+      - B
+      - B
+      top_face: M
+      mixed_red_axis: -Y
+      n_layers: 3
+      color_order: BB
+      describe: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 -Y
+    notes: 1层蓝；2层蓝；塔顶：混色面朝上，红半面朝 -Y
+  _EMPTY:
+    session: EMPTY_001
+    prefix: empty_
+    label: EMPTY
+    expected: null
+    notes: 空场景负样本：桌面上没有塔
+  _OCCLUDED:
+    session: OCCLUDED_001
+    prefix: occ_
+    label: OCCLUDED
+    expected: null
+    notes: 部分遮挡负样本：塔被手/纸板挡住一部分

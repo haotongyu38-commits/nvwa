@@ -1,0 +1,11 @@
+# 上游参考仓库（**只读**：迁移脚本从这里复制，从不写入）。
+# 用 vcs 工具一次性拉取：vcs import . < dependencies.repos
+repositories:
+  nvwa_vision:
+    type: git
+    url: https://github.com/haotongyu38-commits/nvwa_meic.git
+    version: integration/w1
+  nvwa_update:
+    type: git
+    url: https://github.com/haotongyu38-commits/nvwa_update.git
+    version: main

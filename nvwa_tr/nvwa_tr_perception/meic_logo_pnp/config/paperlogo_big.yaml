@@ -1,0 +1,15 @@
+# 大号纸质 logo（旧）：横向跨度 18.25 cm。每像素距离误差小，适合远距离。
+name: paperlogo_big
+reference_id: 8   # 离 logo 原点最近的点（id=8），距离与横向误差以它为准
+unit: cm
+plane_z_m: 0.0
+points:            # 物件系，src 坐标系，Z=0 共面
+  - {id: 0, x_cm: -5.0, y_cm: 7.0}
+  - {id: 1, x_cm: 4.8, y_cm: 7.0}
+  - {id: 2, x_cm: -8.95, y_cm: -1.5}
+  - {id: 3, x_cm: 9.3, y_cm: -1.2}
+  - {id: 4, x_cm: -7.4, y_cm: -3.7}
+  - {id: 5, x_cm: 7.0, y_cm: -3.6}
+  - {id: 6, x_cm: -3.2, y_cm: -8.3}
+  - {id: 7, x_cm: 3.5, y_cm: -8.0}
+  - {id: 8, x_cm: 1.2, y_cm: 0.7}

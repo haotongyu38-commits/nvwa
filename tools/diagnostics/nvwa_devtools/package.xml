@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_devtools</name>
+  <version>2.0.0</version>
+  <description>
+    离线工具包：合成场景演示（meic_vision_demo）、每帧耗时门禁（meic_vision_profile）、
+    命令行入口（meic_vision_cli）、消费者视角 JSON 导出（meic_vision_scene_json）。
+    全部不需要 ROS 节点、不需要相机，可执行文件装在 lib/nvwa_devtools 下。
+  </description>
+  <maintainer email="team@example.invalid">MEIC</maintainer>
+  <license>Apache-2.0 AND MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- 规则常量 / 事实类型 / 配置 / 终端面板（已定稿的 C++ 公共库） -->
+  <depend>nvwa_facts</depend>
+  <!-- 六个算子 + O_transfer + 编排 + 视角规划 + 节拍账 + 预处理 -->
+  <depend>nvwa_br_perception_core</depend>
+  <depend>yaml-cpp</depend>
+
+  <!-- 2D 色度连通域（cv::connectedComponentsWithStats）。性能门禁的 50 ms 预算按
+       OpenCV 路径定，所以是硬依赖而不是可选依赖。 -->
+  <depend>opencv</depend>
+
+  <!-- 刻意**不**依赖 nvwa_br_detector：scene_json 的字段映射原本复用它的
+       convert.py，但它目前仍是 ament_python 包（CMake 侧没有可 find_package 的导入
+       目标），而且反向依赖会形成环。本包因此在 scene_json.cpp 里按
+       nvwa_interfaces/msg/*.msg 的编码逐条实现纯映射，
+       并由 test_devtools 的 test_enum_codes_match_message_contract 逐条盯住。 -->
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Fast DDS 大消息配置：图像帧 3.69 MB (1280x720 bgra) 超出默认 SHM 段，
+  导致退化为 UDP 分片、吞吐掉到 ~3 MB/s（0.9 Hz）。
+  将共享内存段扩到 512 MB，恢复 15 Hz 全帧率。
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>shm_transport</transport_id>
+      <type>SHM</type>
+      <segment_size>536870912</segment_size>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="shm_large" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>shm_transport</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>

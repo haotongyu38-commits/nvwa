@@ -10,8 +10,18 @@ target_include_directories(nvwa_common_core INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(nvwa_common_core INTERFACE Eigen3::Eigen)
+# 三身份注册表有真正的实现文件（不是纯头），因此单独一个静态库。
+# 纯头模块继续留在 INTERFACE 的 nvwa_common_core 里，避免为了一个 .cpp 让所有
+# 头文件-only 的消费者都被迫链接目标文件。
+add_library(nvwa_common_tracking STATIC src/tower_registry.cpp)
+target_include_directories(nvwa_common_tracking PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(nvwa_common_tracking PUBLIC Eigen3::Eigen)
+set_target_properties(nvwa_common_tracking PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 install(DIRECTORY include/ DESTINATION include)
-install(TARGETS nvwa_common_core EXPORT nvwa_common_targets)
+install(TARGETS nvwa_common_core nvwa_common_tracking EXPORT nvwa_common_targets)
 ament_export_targets(nvwa_common_targets HAS_LIBRARY_TARGET)
 ament_export_dependencies(Eigen3)
 if(BUILD_TESTING)
@@ -122,6 +132,13 @@ if(BUILD_TESTING)
   add_executable(nvwa_layer_geometry_tests test/test_layer_geometry.cpp)
   target_link_libraries(nvwa_layer_geometry_tests PRIVATE nvwa_common_core)
   add_test(NAME nvwa_layer_geometry_tests COMMAND nvwa_layer_geometry_tests)
+  add_executable(nvwa_tower_events_tests test/test_tower_events.cpp)
+  target_link_libraries(nvwa_tower_events_tests PRIVATE nvwa_common_core)
+  add_test(NAME nvwa_tower_events_tests COMMAND nvwa_tower_events_tests)
+  find_package(GTest REQUIRED)
+  add_executable(nvwa_tower_registry_tests test/test_tower_registry.cpp)
+  target_link_libraries(nvwa_tower_registry_tests PRIVATE nvwa_common_tracking GTest::gtest GTest::gtest_main)
+  add_test(NAME nvwa_tower_registry_tests COMMAND nvwa_tower_registry_tests)
   add_executable(nvwa_core_tests test/test_core.cpp)
   target_link_libraries(nvwa_core_tests PRIVATE nvwa_common_core)
   add_test(NAME nvwa_core_tests COMMAND nvwa_core_tests)

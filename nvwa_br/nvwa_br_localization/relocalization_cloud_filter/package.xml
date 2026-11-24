@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>relocalization_cloud_filter</name>
+  <version>0.1.0</version>
+  <description>
+    重定位专用点云过滤：非有限值 / 自车 / 天花板 / 距离 / 体素。
+    高度过滤相对于**当前平台**，支持多层场地；平台高度不可信时跳过高度过滤。
+  </description>
+  <maintainer email="agent@nvwa.invalid">NVWA</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>pcl</depend>
+  <depend>pcl_conversions</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

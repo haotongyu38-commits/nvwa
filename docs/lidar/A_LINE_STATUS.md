@@ -1,0 +1,362 @@
+# A 线（定位导航）任务状态
+
+对照 V5.1 任务书 A01–A12。**判据只有一条：本机跑出来的证据。**
+没有实机验证的一律标"未验证"，不许写成"已完成"。
+
+## 状态总览
+
+| 编号 | 任务 | 状态 | 证据 / 阻塞 |
+|---|---|---|---|
+| A01 | 场地先验配置与校验 | 🟡 **标称几何已导出，摆放仍 UNKNOWN** | 校验器 14 用例；`gen_field_prior.py` 从官方 72 常量导出标称参数（坡道 9.7276°、台阶总升高 0.45 m），6 用例；发现官方台阶尺寸与平台高度不吻合，已告警待复核 |
+| A02 | MID360 + Point-LIO 接入 | **完成（合成数据）** | `scripts/g1_odometry_check.sh` T1–T5 通过：`/aft_mapped_to_init` 10.005 Hz、`/lidar_odometry` 10.000 Hz、`/odometry` 10.009 Hz、静止漂移 3.2–4.5 mm/25–60 s。**实机未验证** |
+| A02b | 开机归零（odometry zero） | **完成（端到端）** | 11 用例 + ROS 节点；实测 `t0=(2,1,yaw0.3)` 归零后 `odometry_zero` 输出 `frame_id=zero`、位置全 0、姿态为单位四元数 |
+| A03 | 两种定位运行模式 | **完成（端到端）** | 12 用例 + ROS 节点；实测 `odom_only` → `health.state=1` 且 `velocity_cmd` 全 0；`prior_gicp` 无全局位姿 → `state=3 (DEGRADED)`、`global_pose_valid=false`、速度全 0（**未降级**） |
+| A03 | 三维 TF 统一 | **部分** | URDF 生成 + `robot_state_publisher` 通路打通；`base_footprint→front_mid360` 实测 `[0.050, 0.094, 0.512]`；`gimbal_yaw_fake` 自变换已修。**多相机外参未标定** |
+| A04 | 手工先验 PCD | ❌ **未做** | 生成工具不存在。**标称几何已可用**（不再被尺寸阻塞），但仍需场地摆放与先验图对齐 |
+| A05 | 天花板/无效点云过滤 | **完成（端到端）** | 库 22 用例 + ROS 2 节点；真实 ROS 图实测：输入 3 点 → 输出 1 点，`removed_self=1`、`removed_height=1`、`ceiling_filter_active=1` |
+| A06 | small_gicp 全局重定位 | **已在真实节点归因并调参达标** | 真实节点四段计时：P95 基线 317.1 ms → 调参后 **227.3 ms**（< 250 ms 预算，诊断从 WARN 转 OK）。主要收益在协方差估计（120.3→59.6）与 KdTree（23.6→11.4） |
+| A07 | 定位健康状态 | **完成（端到端）** | `LocalizationHealthMonitor` 五态 + 滞回 + 单帧跳变拒绝，13 用例；节点已接入并实测：3 帧好帧进 TRACKING，5 m 跳变被拒（`POSITION_JUMP_REJECTED`）且基准未被污染，随后仍 `state=2 GLOBAL_TRACKING` |
+| A08 | Nav2 + 四舵轮适配 | **链路通（有绕障证据）** | 补了 `br_nav2.launch.py` 启动层——之前我们的参数文件根本没有可用启动方式。真实图上：规划器给出 204 点、11.93 m 且绕开 x=5 处墙体的路径；控制器 vx≤1.07、**vy≤2.26 m/s**、wz≡0，与 `enable_rotation: false` 一致。**无实车，不能证明导航质量** |
+| A09 | 地形/台阶/坡道 | **未开始** | 上游 `terrain_analysis` 已入库可编译；NVWA 侧阈值（最大越阶高度、坡度）需机械组给数据 |
+| A10 | 多层平台拓扑规划 | **未开始** | 阻塞于 C02 |
+| A11 | 可选场地特征融合 | **完成（算法）** | `field_localization.hpp`（Gauss-Newton + Huber + 部分可观测性）在上游 main，测试通过；**按 V5.1 降为可选增强，不再阻塞导航** |
+| A12 | 定位导航回归测试 | **部分** | `scripts/test_all.sh`：colcon **1031** 用例（57 包）+ pytest **50 通过 / 1 跳过**，0 失败；**rosbag 回放未做**（无实车数据） |
+
+## A00：分支已推送
+
+- 分支：`origin/pr/migrate-r7-r8`
+- PR 入口：https://github.com/haotongyu38-commits/nvwa/pull/new/pr/migrate-r7-r8
+- 本地领先 main 6 个提交（含两次 origin/main 合并 + A01/A05 成果）
+
+## 本轮新增（A05）
+
+包：`nvwa_br/nvwa_br_localization/relocalization_cloud_filter/`
+
+纯函数库 + ROS 2 节点 + 22 个 gtest 用例。节点 `relocalization_cloud_filter_node`：
+订阅 `/cloud_registered`，按 TF 取平台高度与自车位置，发布 `/br/localization/cloud_filtered`
+与 `/br/localization/filter_diagnostics`（含 P50/P95/P99 与逐项删除计数）。
+
+**端到端实测**（真实 ROS 图 + 静态 TF `odom→base_link z=0.3`）：
+
+| 项 | 值 |
+|---|---|
+| 输入点 | 3（自车 / 天花板 / 场地结构） |
+| 输出点 | 1（只剩场地结构） |
+| `removed_self` | 1 |
+| `removed_height` | 1 |
+| `ceiling_filter_active` | 1 |
+
+设计上的三个硬约束：
+
+1. **高度过滤相对当前平台**，不是绝对高度。机器人站上 0.5 m 平台时，
+   绝对高度阈值会把整个上层结构当天花板切掉，定位会安静退化
+   （GICP 照样收敛、残差还低，但位姿是错的）。
+   → 用例 `KeepsUpperLevelStructureWhenStandingOnUpperPlatform` 守这一条。
+2. **平台高度不可信时不做高度过滤**（`platformZUsable` 返回 false）。
+   宁可用带天花板的点云，也不能用错的平台高度删掉有效结构。
+   → 用例 `InvalidPlatformHeightDisablesHeightFiltering`。
+3. **统计必须自洽**：`input = output + Σremoved`，否则诊断会骗人。
+   → 用例 `StatsAccountForEveryInputPoint`。
+
+还有一条反向用例 `AbsoluteCeilingWouldLoseUpperPlatform`，故意演示"平台高度用错"的后果，
+把它当作文档而不是期望行为。
+
+**接节点时发现并修掉的真缺陷**：原库假设"点云原点即雷达"，而数据链要求先转到重力系——
+那时自车不在原点了。若不修，`self_radius` 会删掉场地、留下机器人自己。
+现在 `FilterParams::self_center` 由节点用 TF 平移填入，并有 `SelfCenterFollowsRobotInGravityFrame` 用例守着。
+
+## 明确没做的事（避免被误读）
+
+- 没有任何实机验证。G1–G3 全部是合成数据/静态场地。
+- 定位精度 **UNKNOWN**。合成房间与真实赛场的差异未量化。
+- `field/field_geometry.yaml` 仍是空壳，状态 UNKNOWN。**这是 A04/A10 与 B 线世界模型共同的 P0 阻塞**，
+  且尺寸只能来自官方图纸或实测，不能由我编造。
+- 未接 `LocalizationHealth` 发布，导航失败时还没有"拒绝开新任务"的闸门。
+
+## A06：真实节点内归因 + 调参达标
+
+> 前提修正：所用 `data/prior_maps/pcd/reality/full_map.pcd` 是 **pb2025 上游示例数据**
+> （与 `ros_ws123/src/pb2025_sentry_nav/.../pcd/reality/full_map.pcd` md5 一致），
+> 是某实验室环境扫描，**不是比赛场地**。所以结论限定为"真实规模的室内点云"，
+> 不能说成"在场地先验上达标"。
+
+第一次答"663.9 ms 是什么"时我给的是错的（说成 9 次迭代 × 74 ms）。查了源码才发现
+上游 `t_start` 在体素降采样**之前**（`small_gicp_relocalization.cpp:433`），
+所以那个数字是「降采样 + 协方差 + KdTree + align」整条流水线。
+
+### 隔离基准（合成源点云，只作下界）
+
+`nvwa_gicp_benchmark` 用 1623712 点先验图分四段计时，400k 源点合计仅 **18.2 ms**。
+而当初日志是 source=2653 / target=3370 —— 比最小档还小，同机却慢 500 倍。
+**点云规模解释不了这个差距**，说明隔离基准测不出真实场景（源点云取自先验图本身，
+对应点天然完美）。所以必须回真实节点测。
+
+### 真实节点内四段计时（决定性数据）
+
+给 `small_gicp_relocalization` 加了分段计时并发布 `/br/localization/gicp_timing`
+（P50/P95/P99 + 预算判定）。两次实测（真实 ROS 图 + 真实先验 PCD）：
+
+| 阶段（P95） | 基线（leaf 0.25 / 累积上限 400k） | 调参后（leaf 0.40 / 100k） | 变化 |
+|---|---|---|---|
+| 体素降采样 | 38.3 ms | 40.8 ms | +6% |
+| **协方差估计** | **120.3 ms** | **59.6 ms** | **−50%** |
+| KdTree 构建 | 23.6 ms | 11.4 ms | −52% |
+| **GICP align** | **134.9 ms** | **115.5 ms** | −14% |
+| 预处理小计 | 182.2 ms | 111.8 ms | −39% |
+| **合计 P95** | **317.1 ms** | **227.3 ms** | **−28%** |
+
+诊断消息也如实翻转：`P95 超出 2 Hz 预算（250 ms）` → `P95 在预算内`。
+
+### 结论
+
+1. **预处理占 57%（182.2 / 317.1）**，不是优化器。上轮的"压迭代次数"方向是错的；
+2. 真正的杠杆是**源点云规模**：`registered_leaf_size` 0.25→0.40 与
+   `max_accumulated_points` 400k→100k 就拿下 28%；
+3. 协方差估计是单段最大头（P50 96 ms），它随点数近似线性，所以继续调体素收益明确。
+
+### 必须说清的局限
+
+**这 28% 是"用减少点数换来的"，精度代价没有测。** 本次数据里源点云与先验图同源，
+对应点天然完美，看不出体素变粗对位姿精度的影响。真机必须复测：
+体素 0.40 在缺少几何特征的区域可能让配准退化。
+
+另外 `num_neighbors`、退化检测、配准超时、最新帧调度仍未做。
+
+## A02 / A03：开机归零与两种模式（核心逻辑完成）
+
+包：`nvwa_br/nvwa_br_localization/point_lio_adapter/`（纯 C++ + Eigen，**不依赖 rclcpp**，
+离线回放 rosbag 时用的是同一份代码，不会出现"回放能过、上车不行"）。
+
+### 为什么不"等 20 帧就归零"
+
+开机时机器人可能还在被人推、在自转，或者 Point-LIO 正在收敛（前几秒位姿会跳）。
+拿这种时刻的位姿当 $t_0$，等于把误差烧进整个比赛过程，而且事后无法区分"漂移"和"一开始就错了"。
+所以必须先确认**静止**（线速度与角速度同时低于阈值），且位姿连续、时间戳连续。
+
+实现的是 $T_{\mathrm{zero,base}}(t) = T_{\mathrm{odom,base}}(t_0)^{-1} \cdot T_{\mathrm{odom,base}}(t)$，
+但加了四道闸门：未冻结 → UNKNOWN（不拿单位矩阵顶）、断流清零、时间倒流作废本帧、过期位姿拒用。
+
+### 两种模式的规则表（已用用例钉死）
+
+| 条件 | `pose_valid` | `velocity_cmd_valid` |
+|---|---|---|
+| `odom_only` | `odom_valid` | **永远 false** |
+| `prior_gicp` + 全局失效 | false | false |
+| `prior_gicp` + 全局有效 + 导航未激活 | true | false |
+| `prior_gicp` + 全局有效 + 导航激活 + 新鲜 | true | true |
+| 任意 + `fault` | false | false |
+
+最关键一条：**`prior_gicp` 失效时禁止自动降级成 `odom_only` 的运动控制。**
+降级会让下位机以为坐标系没变，而 map 已经不可信 —— 车会朝错误方向走。
+正确行为是速度置无效、由上位机安全取消导航，并且**把上一帧速度清零**（不是保留）。
+
+### 节点实测量化（真实 ROS 图）
+
+| 场景 | 观测 |
+|---|---|
+| `odom_only` + `t0=(2,1,yaw0.3)` 静止 10 帧 | `odometry_zero`: `frame_id=zero`, position `(0,0,0)`, orientation 单位四元数 |
+| `odom_only` 健康状态 | `state=1 (ODOM_ONLY)`, `odom_valid=true`, `velocity_cmd` 全 0 |
+| `prior_gicp` 无全局位姿 | `state=3 (DEGRADED)`, `global_pose_valid=false`, `reason=GLOBAL_POSE_UNAVAILABLE`, `velocity_cmd` 全 0 |
+
+最后一行是要点：重定位拿不到全局位姿时，节点**没有**退回纯里程计运动控制，
+而是把速度全部置 0 并报 DEGRADED。
+
+## A07：健康状态机与漂移拒绝
+
+补在 `point_lio_adapter/localization_health.hpp`，13 个用例。
+
+### 为什么"GICP 收敛"不等于"位姿对"
+
+场地有大片对称结构（平台边缘、柱子阵列），**错误配准同样能收敛、残差同样很低**。
+表现是"定位慢慢漂"或"某一帧突然跳到对面平台"。这类数据发给下位机，车就朝错误方向走。
+
+所以判定必须放在配准之外，用**时序一致性**兜底：与上一次**可信**位姿比，
+超阈值就丢弃这一帧。
+
+关键细节：**被拒的帧绝不能更新可信基准**，否则错误位姿会把基准带偏，
+后面每一帧都跟着错。用例 `RejectedJumpDoesNotPolluteBaseline` 专门守这一条。
+
+### 状态机带滞回，不抖
+
+| 条件 | 状态 |
+|---|---|
+| 还没收到里程计 | `UNINITIALIZED` |
+| 里程计无效 | `LOST` |
+| 有里程计、无全局位姿 | `ODOM_ONLY` |
+| 连续 `bad ≥ 2` | `DEGRADED` |
+| 连续 `bad ≥ 10` | `LOST` |
+| 连续 `good ≥ 3` 且有可信位姿 | `GLOBAL_TRACKING` |
+
+故障（急停/串口异常）必须显式 `clearFault`，且清除后**只回到 DEGRADED**，
+要重新累积好帧才回 TRACKING——不允许"故障一清就算好了"。
+
+### 节点实测（真实 ROS 图）
+
+```
+WARN 全局位姿被拒（POSITION_JUMP_REJECTED，跳变 5.00 m / 0.0°），保留上一次可信位姿
+```
+跳变后健康状态仍是 `state: 2`（GLOBAL_TRACKING）、`global_pose_valid: true`，
+随后回到正确位置的帧被正常接受——证明基准没被污染。
+
+## 外围监视器：不碰上游也能把链路盯住
+
+上游 `small_gicp_relocalization` **只发布 map->odom 的 TF，不发布任何话题**，
+信息矩阵 `H` 从外部拿不到。按项目规则不改写上游，所以做 `nvwa_localization_watchdog`
+（自有包），从外部盯住三个可观测信号：
+
+| 信号 | 故障含义 | 判定 |
+|---|---|---|
+| map->odom 停更 | 重定位链路死了 | `LOST` / `MAP_ODOM_STALE` |
+| 单帧修正量突跳 | 错误配准 | `DEGRADED` / `CORRECTION_JUMP` |
+| 静止时修正量持续累积 | **定位在慢慢漂**（最容易被忽略） | `DEGRADED` / `STATIC_DRIFT` |
+
+### 一个真实踩到的坑
+
+`lookupTransform(target, source, TimePointZero)` 取的是**缓冲区里最新的一帧**，
+上游停发之后它照样返回同一个旧变换，**不会自己过期**。所以"能查到 TF"不等于
+"TF 还新鲜"，必须比较变换自带的时间戳（`tf.header.stamp`）：没有更新才只刷新陈旧计时。
+
+第一版就是按"查得到就算新鲜"写的，真实图里停发 TF 之后仍报 `OK`——只有跑起来才暴露。
+
+### 真实 ROS 图三态实测
+
+| 场景 | 期望 | 实测 |
+|---|---|---|
+| 恒定 map->odom + 里程计静止 | `state=2 OK` | ✅ |
+| 车静止但 map->odom 每帧涨 2 cm | `state=3 STATIC_DRIFT` | ✅ |
+| map->odom 停发 3 s（超时 1.5 s） | `state=4 MAP_ODOM_STALE`，诊断 level=ERROR | ✅ |
+
+顺带说明：用 `static_transform_publisher` 测不出新鲜度——它发的是 `/tf_static`，
+时间戳不变，会被正确判成"全局定位没在更新"。
+
+## A08：Nav2 四舵轮全向（真实图验证 + 启动层）
+
+### 之前缺的不是配置，是**启动方式**
+
+我们的 `nav2_params_br.yaml` 里观测源写的是：
+
+```yaml
+topic: <robot_namespace>/terrain_map_ext
+sensor_frame: front_mid360
+```
+
+`<robot_namespace>` 是上游约定的占位符，由 `pb2025_nav_bringup/bringup_launch.py`
+里的 `ReplaceString` 替换。直接 `ros2 run nav2_planner planner_server --params-file`
+会把它原样带进 costmap，configure 阶段硬报错：
+
+```
+Invalid topic name: topic name must not contain characters other than
+alphanumerics, '_', '~', '{', or '}': '<robot_namespace>/terrain_map_ext'
+```
+
+RFC 允许 `~` `{}`、不允许 `<` `>`——所以这不是"看着别扭"，是硬错误。
+**结论：我们的参数文件只能经上游 launch 启动。** 补了 `br_nav2.launch.py`
+（薄包装，复用上游 `bringup_launch.py`，不复制节点、不改上游）。
+
+### 真实 ROS 图验证
+
+用一张 40×40 m 的地图，x=5 处放一段 y∈[2,6] 的墙，从 (0,0) 规划到 (8,8)：
+
+| 检查项 | 结果 |
+|---|---|
+| 规划路径 | 204 点、11.93 m（直线 11.31 m，多出的 0.62 m 是绕墙） |
+| 路径在 x≈5 处 | y=6.94（墙占 2..6）→ 确实绕开，不是穿墙 |
+| 控制器输出 | 82 条 `/cmd_vel`，vx ≤ 1.07 m/s，**vy ≤ 2.26 m/s** |
+| 横移判定 | 81/82 条样本 vy 非零 → 确实是全向底盘 |
+| wz | 恒为 0，与 `enable_rotation: false` 一致 |
+
+代价地图三个插件（`static_layer` / `IntensityVoxelLayer` / `inflation_layer`）
+全部初始化成功，TF 自检通过（无自变换错误）。
+
+### 两个上游的坑（不改，只记录）
+
+1. **上游不安装 PCD**：`pcd/reality/full_map.pcd` 只存在于源码树，installed share 下
+   是空目录。启动层默认值不能指向它，否则必然 `Couldn't read PCD file`。
+   现在默认留空（`NVWA_ROOT` 存在时用本仓库 `data/prior_maps`）。
+2. **插件日志自身不一致**：`pb_omni_pid_pursuit_controller` 创建时打印
+   `pb_omni_pid_pursuit_controller::OmniPidPursuitController`，激活时打印
+   `regulated_pure_pursuit_controller::OmniPidPursuitController`。纯日志字符串，
+   功能正常，属上游代码。
+
+### 回归测试
+
+`tests/localization/test_nav2_config.py`（6 用例）守四件事：
+`robot_base_frame` 必须是 `base_footprint_fake`（否则自变换）、控制器必须是全向插件
+（换回差速不会报错，只会悄悄失去横移）、局部 `odom` / 全局 `map` 不能写反、
+占位符必须经 launch 替换。
+
+## 安全回归：底盘速度出口（A08 收尾）
+
+阶段性验收通过后补的安全回归，**不重构 Nav2、不改上游算法、不动 STM32 协议**。
+
+### 1. 自转速度默认归零
+
+`fake_vel_transform::transformVelocity()` 对**每一条**角速度做加法：
+
+```cpp
+aft_tf_vel.angular.z = twist->angular.z + spin_speed_;
+```
+
+配置里 `init_spin_speed: 3.14` 意味着导航一给速度，底盘就额外自转 180°/s。
+上游自己的 simulation 配置早就改成 0.0 并注明"车原地打转不走"。
+
+**已改 0.0**，实测最终底盘角速度额外量 `+0.000000 rad/s`。
+
+顺带修了**静默无效参数**：`use_relative_base_footprint` 在源码里不存在
+（真名 `use_relative_gimbal_yaw`），一直被忽略。BR 无独立云台，已显式设 `false`，
+不再每帧做 `base_footprint<-base_footprint` 自变换查询。
+
+### 2 & 3. 零速闩锁与失效保护
+
+上游 `fake_vel_transform` **有状态**：缓存最后一条非零速度、在 `odom+local_plan`
+同步回调里反复重发，零速时只发一帧零、**不清缓存**。所以"车已停、导航已取消，
+底盘却又走一下"是真实失效模式。
+
+按规则不改上游源码，从外部加 `nvwa_chassis_velocity_gate`：
+**放行权来自导航命令本身，数值来自变换结果**。
+
+| 场景 | 期望 | 实测 |
+|---|---|---|
+| 非零命令 | 放行 | `vx=+0.600` ✅ |
+| **上游重放历史非零速度** | **零** | 30 条样本全 `+0.000` ✅ |
+| 导航取消 / 恢复 | 零 / 放行 | `NAV_CANCELED` → `PASS` ✅ |
+| 定位 LOST / 无先验图 / 仅里程计 / 退化 | 零 | 四种原因分别拦截 ✅ |
+| 导航命令超时 | 零 | `NAV_COMMAND_TIMEOUT` ✅ |
+| 急停 / 解除 | 零 / 放行 | `ESTOP` → `PASS` ✅ |
+
+**第一版写错过一次**：取消闩锁原本"来了新的非零命令就解除"。真实图上一测就露——
+取消之后 Nav2 的在途命令还会到几帧，一看见非零就解锁，等于取消没生效。
+现在改成**电平语义**：只有任务层显式发 `false` 才恢复。
+
+另有**幅值守恒检查**：绕 z 旋转不改 `hypot(vx,vy)` 的模，`wz` 只差期望自转。
+不满足说明拿到的不是当前命令的变换结果（历史重放），拒绝放行；自转参数配错也会
+在这里被拦下——宁可停，也不能让底盘默默转起来。
+
+### 4. 三个速度接口（已交接 C 线）
+
+见 `docs/lidar/VELOCITY_INTERFACES.md`。核心结论：**三条通路有两条是断的**。
+
+- `/br/controller/cmd_vel_requested` 原来**没有生产者**（`serial_node` 在空等）→
+  本次由闸门补上；
+- `/nvwa/br/cmd_vel` **没有消费者**（视觉对位请求到不了底盘）→ 待 C 线定。
+
+### 5. 无先验 PCD 不得当成重定位成功
+
+没有先验点云时，small_gicp 仍按固定频率发布 `map->odom`（值恒为 `init_pose`）。
+TF 在更新、时间戳在走，看起来"活着"，实际一次配准都没发生。
+
+`WatchdogCore` 增加两条硬约束（`prior_map_available` / `identity_correction_frames`）：
+
+- `prior_map_available=false` → `state=0 UNINITIALIZED`，reason `PRIOR_MAP_MISSING`；
+- `map->odom` 连续 40 帧恰好为单位阵 → `state=1 ODOM_ONLY`，reason `NO_GLOBAL_CORRECTION`。
+
+两者都**永不放行 TRACKING**。闸门侧同步拦截：非 `GLOBAL_TRACKING` 一律零速。
+
+## 下一步
+
+A 线能推进的项已基本做完，剩下都卡在**外部输入**：
+
+1. **A04/A10**：等赛场先验点云 + 场地摆放（尺寸已有官方常量，缺的是摆放）；
+2. **A09**：等机械组给越阶高度/坡度阈值；
+3. **A12**：等实车 rosbag（现在只有合成数据，不能证明导航质量）；
+4. **A08 实车**：配置链路已通，但"能规划"≠"导得好"，需实车验证。

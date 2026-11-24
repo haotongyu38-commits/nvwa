@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_lidar_sim_feed</name>
+  <version>0.1.0</version>
+  <description>
+    合成 Livox MID-360 数据注入器：在无实车/无 rosbag 时产生 CustomMsg 点云 + IMU，
+    用于验证「雷达 → point_lio → 里程计」这条链路的**代码路径**与静止漂移。
+    **不验证精度**：合成几何不是真实环境，精度必须标 UNKNOWN。
+  </description>
+  <maintainer email="nvwa@example.invalid">MEIC</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>livox_ros_driver2</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

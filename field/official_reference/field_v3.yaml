@@ -1,0 +1,67 @@
+# ROBOCON 女娲补天 V3 场地与器材工程参数（依据用户提供的 V3(1).pdf，修订日期 2026-11-05）
+# 单位：米；颜色为 sRGB 0-255 整数输入，渲染器按需转线性/直接调制。
+field_version: "v3_2026-11-05"
+units: "m"
+
+geometry:
+  block350_side_m: 0.350
+  top200_side_m: 0.200
+  build_zone_side_m: 0.500
+  ground_z_m: 0.0
+  L1_top_z_m: 0.600
+  L2_top_z_m: 0.900
+  L1_side_m: 6.0
+  L2_side_m: 3.0
+  full_tower_height_m: 0.900
+  # 塔顶相对 350 中段四边各退 75 mm
+  cap_inset_m: 0.075
+  # 接触容差：仅用于抗闪烁，不得超过 0.2 mm
+  contact_tolerance_m: 0.0002
+
+# 规则附录 RGB（sRGB）
+colors_srgb:
+  block_red:      [223, 34, 34]
+  block_blue:     [50, 0, 255]
+  build_zone_green: [40, 100, 50]
+  L1_red_half:    [235, 180, 160]
+  L1_blue_half:   [150, 215, 220]
+  L1_common:      [245, 240, 200]
+  L2_top_and_wall: [190, 190, 185]
+  ground_red:     [240, 210, 210]
+  ground_blue:    [170, 210, 230]
+  storage_red:    [245, 170, 60]
+  storage_blue:   [60, 170, 245]
+  ramp_red:       [200, 150, 140]
+  ramp_blue:      [130, 180, 200]
+  fence_and_base: [100, 62, 0]
+  robot_dark:     [48, 53, 60]
+  robot_metal:    [95, 100, 108]
+  sky_top:        [38, 44, 54]
+  sky_bottom:     [96, 112, 128]
+
+# 建塔处数量（附录3）
+build_zones:
+  L1_count: 6
+  L2_count: 4
+  total: 10
+
+# 局部裁剪场景：以 L1/L2 平台西南角建塔处为主视角目标
+local_layout:
+  L1_center: [1.25, 1.25]
+  L2_center: [1.25, 1.25]
+  # L2 顶面四个绿色建塔处（相对 L2 中心）
+  L2_zone_centers:
+    - [-0.95, -0.95]
+    - [0.95, -0.95]
+    - [-0.95, 0.95]
+    - [0.95, 0.95]
+  # L1 顶面绿色建塔处（相对 L1 中心），取可见的若干处
+  L1_zone_centers:
+    - [-2.2, -2.2]
+    - [2.2, -2.2]
+    - [-2.2, 2.2]
+    - [2.2, 2.2]
+    - [0.0, -2.4]
+    - [0.0, 2.4]
+
+scoring_note: "L1 有效塔基/中段/塔顶 10/20/40；L2 20/40/80。混色顶自身 0 分，不抹掉下层得分。规则裁判模块未实现时一律 not_evaluated。"

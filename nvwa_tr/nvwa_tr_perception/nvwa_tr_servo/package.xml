@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_tr_servo</name>
+  <version>2.0.0</version>
+  <description>TR logo 视觉伺服：YOLO11 检测 -> 四角点算中心 -> 像素差 -> PID -> 速度指令（C++ / cv::dnn）</description>
+  <maintainer email="team@example.invalid">MEIC</maintainer>
+  <license>Apache-2.0 AND MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>ament_index_cpp</depend>
+  <depend>tf2_ros</depend>
+  <depend>tf2</depend>
+  <depend>nvwa_interfaces</depend>
+  <depend>nvwa_facts</depend>
+
+  <!-- 需要 OpenCV >= 4.8：系统 4.5.4 无法前向 YOLO11 ONNX -->
+  <exec_depend>opencv</exec_depend>
+  <exec_depend>yaml-cpp</exec_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

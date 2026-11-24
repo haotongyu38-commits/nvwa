@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_velocity_arbiter</name>
+  <version>2.0.0</version>
+  <description>
+    底盘速度仲裁器：全系统唯一的 cmd_vel 出口。
+    ESTOP > REMOTE(遥控) > ALIGN(对位) > NAV(导航)；请求过期或全部失效时输出零速。
+    来源：R7 meic_vision_servo（M7），按工作书迁至 nvwa_br_navigation，逻辑未改。
+  </description>
+  <maintainer email="wojiaoyuhaotong@qq.com">yht</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

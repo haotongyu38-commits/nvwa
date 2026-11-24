@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_facts</name>
+  <version>2.0.0</version>
+  <description>
+    V2 规则常量、事实契约、几何/颜色算法、配置解析、世界状态表、TF 替身与标定纯计算。
+    纯 C++17 计算库：除 yaml-cpp 外不依赖任何 ROS 组件，可在没有 rclcpp 的环境里编译与单测。
+  </description>
+  <maintainer email="team@example.invalid">MEIC</maintainer>
+  <license>Apache-2.0 AND MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- 唯一的外部依赖：解析 vision.yaml，并让 VisionConfig::raw 保留原始节点 -->
+  <depend>yaml-cpp</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

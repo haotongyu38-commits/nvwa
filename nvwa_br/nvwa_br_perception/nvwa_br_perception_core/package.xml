@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_br_perception_core</name>
+  <version>2.0.0</version>
+  <description>
+    六个已知模型配准算子（O_box / O_top / O_slot / O_hole / O_ball / O_tag）+ 传递区算子
+    O_transfer + TTL 世界状态表编排（I1/I2/I5）+ 边沿事件派生 + 时序跟踪 + 视角规划 +
+    180 s 节拍账。纯 C++17 计算库：不依赖 rclcpp，可在没有 ROS 的环境里编译与单测。
+  </description>
+  <maintainer email="team@example.invalid">MEIC</maintainer>
+  <license>Apache-2.0 AND MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- 规则常量 / 事实类型 / 几何 / 颜色 / 配置 / 世界状态表 / TF 替身（已定稿的 C++ 公共库）。
+       本包**不允许**修改它的头文件；缺能力在本包内加适配层。 -->
+  <depend>nvwa_facts</depend>
+  <exec_depend>yaml-cpp</exec_depend>
+
+  <!-- 2D 色度连通域：只用到 core + imgproc 的 connectedComponentsWithStats。
+       纯 Python 回退路径已不再移植，因此这里是硬依赖而不是可选依赖。 -->
+  <exec_depend>opencv</exec_depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

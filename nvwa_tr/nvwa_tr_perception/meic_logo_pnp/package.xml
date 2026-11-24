@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>meic_logo_pnp</name><version>0.1.0</version>
+  <description>9-point MEIC logo inference, bbox ROI and planar PnP distance in cm and m</description>
+  <maintainer email="maintainers@example.com">MEIC maintainers</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend><depend>sensor_msgs</depend><depend>geometry_msgs</depend><depend>std_msgs</depend>
+  <depend>libopencv-dev</depend><depend>yaml-cpp</depend>
+  <exec_depend>launch_ros</exec_depend><exec_depend>ament_index_python</exec_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

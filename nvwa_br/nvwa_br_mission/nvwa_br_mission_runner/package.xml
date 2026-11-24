@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_br_mission_runner</name>
+  <version>0.2.0</version>
+  <description>
+    女娲补天竞技赛任务执行层。已实现：P1 mission_domain（任务状态机、规则守卫、可注入比赛时钟）；
+    P2 视觉事实接入（FactStamp/TTL/置信度/坐标系门控、Blackboard、消息转换、黑板节点）。
+    设计见 docs/p0_mission_runner_design.md，各阶段验收见 docs/p1_*.md、docs/p2_*.md。
+    mission_domain 与 mission_convert 刻意不依赖 rclcpp，可在没有 ROS 节点的环境里单测。
+  </description>
+  <maintainer email="team@example.invalid">MEIC</maintainer>
+  <license>Apache-2.0 AND MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- mission_domain 只取规则常量与契约枚举（rules.hpp / contracts.hpp）。 -->
+  <depend>nvwa_facts</depend>
+  <!-- mission_convert 需要消息类型；但**不需要** rclcpp。 -->
+  <depend>nvwa_interfaces</depend>
+  <!-- 只有黑板节点（mission_ros）依赖 rclcpp。 -->
+  <depend>rclcpp</depend>
+  <depend>rclcpp_action</depend>
+  <depend>std_msgs</depend>
+  <depend>builtin_interfaces</depend>
+  <depend>geometry_msgs</depend>
+  <depend>action_msgs</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

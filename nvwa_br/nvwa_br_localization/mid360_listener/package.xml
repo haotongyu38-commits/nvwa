@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>mid360_listener</name>
+  <version>0.0.1</version>
+  <description>ROS 2 Humble subscriber for Livox MID-360 CustomMsg and IMU data.</description>
+  <maintainer email="yht@example.com">yht</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>livox_ros_driver2</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

@@ -1,0 +1,348 @@
+# MEIC_vision 运行配置（V2 规则对齐版）
+#
+# 单位约定：**米、弧度、秒**。所有对外 JSON 才转成毫米/角度。
+# 规则依据见 meic_vision/rules.py 与 docs/rules_alignment.md；
+# 本文件只放"可调参数"，规则常量（350/200/Ø180/500/900…）一律从 rules.py 取，
+# 不允许在这里重复写死 —— 避免"配置文件与规则表各说一套"。
+#
+# 标记：必须实测标定的值。出厂默认值只能保证"能跑通流程"，不能保证精度。
+
+rules:
+  version: V2
+  source: docs/rules/robocon2026_jingsai_rules_V2.pdf
+
+# ---------------------------------------------------------------------------
+# 坐标系与静态外参
+# ---------------------------------------------------------------------------
+frames:
+  base: base_link
+  head_camera: head_camera_link
+  wrist_camera: wrist_camera_link
+  lidar: lidar_link # 雷达只进定位/避障栈，本包不使用
+
+extrinsics:
+  # 头部相机固定在底盘上（约 1.2–1.3 m 高、俯角 15–20°）。
+  # 理由：BR 限高 1.2 m（11.6），L1 上三层塔顶面 1.5 m、L2 上 1.8 m、中央基座座面 1.7 m
+  #  头部相机**永远在塔顶下方**，看不到顶面。所以头部只负责"地面件 + 塔轮廓 + 远距概览"，
+  # 凡是 z_target > z_camera 的任务一律交给腕部相机举高完成。
+  # translation 是 T_base_head（底盘头部），rpy 为 roll,pitch,yaw（ZYX）。
+  #  必须用标定脚本实测替换；此处是 D435i 光学系 X右/Y下/Z前 的典型装法。
+  head_camera_to_base:
+    { translation: [0.22, 0.00, 1.28], rpy: [-1.5707963, 0.0, -1.5707963] }
+
+  # 腕部相机**不允许**写死到 base_link：它随臂运动，必须运行时查
+  # base_link  arm_base  ee_link  wrist_camera_link 的 TF 链（见 ros_node）。
+  # 这里只保留手眼标定的 ee_link  wrist_camera_link 部分，作为 TF 不可用时的诊断参考。
+  #  必须实测替换。
+  wrist_camera_to_ee:
+    { translation: [0.00, 0.00, 0.08], rpy: [-1.5707963, 0.0, -1.5707963] }
+
+# ---------------------------------------------------------------------------
+# 相机
+# ---------------------------------------------------------------------------
+camera:
+  head:
+    # 异构双相机：头部 Azure Kinect（全局感知），腕部 Intel RealSense D455（精细感知）。
+    # 两台相机**独立驱动、独立话题、独立内参、独立时间戳、独立 TF**，禁止共用驱动实例。
+    # topic 以实际 `ros2 topic list` 与 CameraInfo 为准；此处是部署默认值，可被 launch 参数覆盖。
+    type: azure_kinect
+    rgb_topic: /nuwa/camera_head/rgb
+    depth_topic: /nuwa/camera_head/depth
+    points_topic: /nuwa/camera_head/points
+    info_topic: /nuwa/camera_head/camera_info
+    #  出厂默认，运行时优先用 camera_info 覆盖（硬编码内参会在换分辨率时静默错 2 倍）
+    intrinsics:
+      { fx: 447.0, fy: 447.0, cx: 424.0, cy: 240.0, width: 848, height: 480 }
+    # 深度图空间分辨率约 2.24·d mm/px；RGB（1920×1080/69°）约 0.716·d mm/px。
+    # 判色优先用 RGB，量几何优先用深度。
+  wrist:
+    type: realsense_d455
+    rgb_topic: /nuwa/camera_wrist/rgb
+    depth_topic: /nuwa/camera_wrist/depth
+    points_topic: /nuwa/camera_wrist/points
+    info_topic: /nuwa/camera_wrist/camera_info
+    intrinsics:
+      { fx: 447.0, fy: 447.0, cx: 424.0, cy: 240.0, width: 848, height: 480 }
+
+  # 单像素三分类的冷启动门限（未完成自标定时使用）
+  # r_minus_b_min / b_minus_g_min：目标色必须同时压过**另一个**通道，
+  # 否则低饱和灰/暖灰/冷灰会被误判成红/蓝（实拍杂背景的假框主因）。
+  # min_sum 用 40 而不是 60：相机画面偏暗时仍能命中；偏色/光照变化首选 color_calibration 自标定。
+  chromaticity:
+    min_sum: 40
+    red: { r_min: 0.42, r_minus_g_min: 0.10, r_minus_b_min: 0.06 }
+    blue: { b_min: 0.38, b_minus_r_min: 0.10, b_minus_g_min: 0.06 }
+
+  # 颜色自标定（应对光照/白平衡变化，推荐）。
+  # 从当前光照下的红/蓝参考面采样若干像素（RGB），写入后 classify() 改为"到参考色度
+  # 的距离"分类，对整体明暗/色偏鲁棒。留空 = 用上面的固定冷启动门限。
+  # 生成方式：ros2 run nvwa_br_bringup calib_color --red a.png --blue b.png，
+  # 或 meic_vision_replay --red-ref a.png --blue-ref b.png 离线试。
+  color_calibration:
+    red_samples: [] # 例如 [[223,34,34],[210,40,40],...]
+    blue_samples: [] # 例如 [[50,0,255],[40,10,240],...]
+
+  # 面级判据 —— 术语 13/3.5.6 的直接后果，**不要为了"更容易通过"调低 pure_dominance**
+  face:
+    pure_dominance: 0.85 # 纯色面：单色占比 ≥0.85（必须 >0.65，否则半红半蓝会漏过）
+    mixed_low: 0.35 # 半红半蓝带：0.35–0.65
+    mixed_high: 0.65
+    min_coverage: 0.60 # 面内彩色像素覆盖率下限，不足即 UNKNOWN
+    min_samples: 20
+
+  # 2D 候选区域：归一化 ROI（x_min,y_min,x_max,y_max），滤掉画面上方的场地外区域
+  roi_normalized: [0.02, 0.05, 0.98, 0.95]
+  min_component_pixels: 60
+
+# ---------------------------------------------------------------------------
+# 点云：只对 ROI 生效
+# ---------------------------------------------------------------------------
+point_cloud:
+  # 统一约定：进入本包的 PointCloud2 **必须已被驱动转到 base_link**，
+  # 或者在进入时用 TF 转好并在此声明。下面 ROI 是 base_link 系（x 前、y 左、z 上）。
+  # 旧实现把"相机系投影公式"和"base_link 点云"混用并二次变换，是 P0 级错误，
+  # 现在由 pipeline 断言 frame_id 来杜绝。
+  roi:
+    x: [0.10, 2.80]
+    y: [-1.60, 1.60]
+    z: [-0.20, 1.90] # 上界抬到 1.9 m 以便覆盖 L2 上的三层塔（1.8 m）
+  ground:
+    max_iterations: 80
+    distance_threshold: 0.005 # 只剔 ROI 内的塔位底面/地面，阈值取 5 mm
+    normal_hint: [0.0, 0.0, 1.0]
+    max_angle_deg: 20.0
+    min_inlier_ratio: 0.20
+  voxel_size:
+    0.005 #  350 mm 件在 0.6–1.2 m 处的深度噪声约 2–3 mm；
+    # 用 20 mm（旧值）会把件和夹爪压成一团、把 200 mm 件压没
+  outlier: { k_neighbors: 8, stddev_multiplier: 1.5 }
+
+# ---------------------------------------------------------------------------
+# 五条不变量的数值化
+# ---------------------------------------------------------------------------
+scheme:
+  static_before_measurement_s: 0.30 # I1：用于操作的位姿必须来自静止 ≥300 ms 的观测
+  pose_max_age_s: 0.10 # I2：消费方必须拒绝超过此龄期的位姿
+  ttl_s:
+    transfer: 5.0 # 传递区散件变化快（TR 会来送货）
+    tower: 10.0
+    pedestal: 10.0
+    robot_pose: 0.1
+
+  # 六个算子的门限。全部与 docs/scheme.md 的表格一一对应。
+  operators:
+    box: # O_box：350 mm 件（塔基/中段，术语 11/12）
+      plane_rms_max_m: 0.003
+      edge_tolerance_m: 0.020
+      max_view_angle_deg: 60.0
+      min_top_pixels: 3000
+      top_band_m: 0.012 # 只取最高 12 mm 的深度带作为顶面
+      stack_layer_tolerance_m: 0.020
+      min_points: 24
+
+    top: # O_top：200 mm 塔顶的六面分类 + 翻转方案（术语 13 / 4.1.4 / 3.5.8）
+      face_plane_rms_max_m: 0.004
+      # 视角必须是"斜视"：太小只能达臂展 vs 可辨识性"的折中：
+      #   15° 时竖直纯色面在 0.28 m 处仍有约 83 px 宽，够做颜色统计；
+      #   而 25° 会把相机顶到 1.75 m 以上，超过"肩 0.75 m + 臂 0.95 m"的物理上限。
+      min_view_angle_deg: 15.0
+      max_view_angle_deg: 55.0
+      mixed_face_angle_deg: 25.0 # 两个面法向夹角 <25° 视为同一面（避免重复计面）
+      min_points_per_face: 40
+      min_visible_faces: 2 # 少于 2 个面无法判定"哪个纯色面朝向何处"
+      flip_tolerance_deg: 8.0 # 翻转后残余角度容差
+
+    slot: # O_slot：三层塔的层数/层序/垂直度（3.5.1 / 3.5.2 / 8.1.6b）
+      height_tolerance_m: 0.015
+      edge_tolerance_m: 0.025
+      center_tolerance_m: 0.010 # 层间水平偏移 ≤10 mm
+      max_verticality_deg: 3.0
+      max_view_angle_deg: 55.0
+      min_points: 120
+      layer_height_bin_m: 0.005
+
+    hole: # O_hole：看到朝上的面（判不出翻哪侧），太大面被压扁。
+      # 下限取 15° 而不是 25°，是"可中央基座座孔 Ø180（术语 20）
+      radius_tolerance_m: 0.002
+      circle_rms_max_m: 0.002
+      distance_threshold_m: 0.004
+      max_view_angle_deg: 25.0 # 孔深 100 mm，斜视会看到内壁
+      min_points: 24
+
+    ball: # O_ball：五色石 Ø200（术语 14）
+      radius_tolerance_m: 0.003
+      min_inlier_ratio: 0.60
+      max_outlier_ratio_for_fit: 0.40
+      min_points: 30
+
+    logo: # O_logo：YOLO Logo 方位 + 尺寸测距，只用于走近/粗定位
+      # 分数低于此值不写入 robot_pose；误检绝不能成为导航锚点。
+      min_score: 0.80
+      # LogoOffset 超过这个年龄直接弃权；使用上一帧位置等于在相机丢帧时继续导航。
+      max_age_ms: 250.0
+
+    transfer: # O_transfer：传递区散件（3.4.5）
+      max_components: 6
+      min_pixels: 200
+      cluster_tolerance_m: 0.030 # 只用于把 2D 连通域的深度点分组，不做全场聚类
+      max_stack_layers: 2
+      stack_gap_m: 0.120 # z 差 >120 mm 视为上下两层
+
+    cuboid: # 方块棱线 / 立方体重建（M2/M9）。 全部是待实测标定初值
+      canny_low: 50
+      canny_high: 150
+      min_edge_length_px: 20.0 # 2D 棱线候选最短像素长（滤背景噪声线）
+      side_offset_px: 4.0 # 棱线两侧深度采样的垂直像素偏移
+      plane_rms_max_m: 0.004 # 单侧平面拟合 RMS 上限
+      min_plane_angle_deg: 20.0 # 两侧平面夹角下限：更小视为近平行、交线不可靠
+      min_points_per_plane: 12
+      min_top_points: 24
+      # --- M9：几何中心估计（不再用被遮挡点云的质心）---
+      min_top_visible_ratio: 0.55 # 顶面轮廓可见度下限；低于它中心不可唯一确定 -> UNKNOWN
+      max_edge_ratio_error: 0.15 # |实测长边-已知边长|/已知边长 上限，超出视为尺寸判类错/串件
+      edge_obb_tolerance_m: 0.030 # 棱线必须落在 OBB 表面上的容差；超出即不落盘
+      min_center_constraints: 2 # 中心估计的最少独立约束数（轮廓 + 已关联棱线）
+      min_observable_edges: 2 # 中心若依赖棱线（轮廓只钉住一个方向）时的最少棱线条数
+      max_center_uncertainty_m: 0.005 # 中心 1σ 上限；超了不许宣布"中心可用"，报 UNKNOWN
+
+    layer_alignment: # 层间对齐（M3/M9）。 全部是待实测标定初值（0/5/10/20mm、0/1/3/5°）
+      center_tolerance_m: 0.010 # 上下层中心水平偏移上限（m）
+      max_delta_yaw_deg: 3.0 # 相对偏航（按 90° 对称归一）上限（度）
+      max_tilt_deg: 3.0 # 层面法向夹角/整塔竖直度上限（度）
+      min_support_overlap_ratio: 0.80 # 上层底面投影与下层顶面投影重叠面积占比下限
+      # --- M9：对应棱线的逐边误差 ---
+      edge_max_error_m: 0.010 # 上下层对应棱线的最大距离误差（m），与中心容差同源
+      edge_angle_error_deg: 3.0 # 对应棱线方向夹角上限（度）
+      min_edge_matches: 2 # 至少多少对可观测对应棱线，才允许用边线结论
+      # --- M9：层间配对关联（缺一条就会让两座塔交叉配对）---
+      pair_xy_radius_m: 0.400 # 同列水平半径；水平距离超过它绝不配对
+      pair_dz_tolerance_m: 0.050 # |实际 dz - 半高和| 上限
+      max_pair_stamp_delta_s: 0.030 # 两层时间戳差上限；超了不许比较两个 base_link 点
+      pair_center_uncertainty_max_m: 0.005 # 层间判定允许的中心 1σ；超了报 CENTER_UNCERTAIN
+
+    top_orientation: # 塔顶混色方向（M4）。 0 = 未实物校验，保守 UNKNOWN（禁止翻转）
+      pure_red_normal_sign: 0 # 纯红面法向与"红→蓝水平方向"的符号（+1/-1，实物标定）
+      min_horizontal_projection: 0.30 # 红→蓝方向水平投影过短视为俯仰视角退化
+      min_red_blue_separation_m: 0.02 # 红/蓝区域质心过近视为无法区分两侧
+      flip_tolerance_deg: 8.0
+
+  # C：视角规划器参数
+  view:
+    arm_reach_m: 0.95 #  实测：从肩部到抓取点的最大工作半径
+    min_clearance_m: 0.10 # 与塔柱的最小安全间隙
+    candidate_azimuths_deg: [0, 45, 90, 135, 180, 225, 270, 315]
+    candidate_radii_m: [0.75, 1.25]
+    max_view_attempts: 3
+    cost_weights:
+      { nav: 1.0, switch: 1.5, uncertainty: 1.0, occlusion: 2.0, arm: 0.5 }
+    confidence_target:
+      {
+        box: 0.80,
+        top: 0.90,
+        slot: 0.85,
+        hole: 0.90,
+        ball: 0.85,
+        transfer: 0.80,
+      }
+
+  # D：节拍账参数（ 全部需真机实测替换，这里给的是保守初值）
+  budget:
+    speed_ground_mps: 0.80
+    speed_ramp_mps: 0.35
+    speed_stair_mps: 0.15
+    move_to_transfer_m: 3.00
+    move_to_build_m: 1.20
+    climb_ramp_once: true
+    climb_stair_once: true
+    pick_s: 8.0
+    flip_s: 8.0
+    place_layer_s: 9.0
+    verify_layer_s: 3.0
+    verify_tower_s: 5.0
+    turn_s: 3.0
+    stone_pick_s: 10.0
+    stone_align_s: 18.0
+    retry_penalty_s: 15.0 # 5.3.3 强制重试罚时
+
+# ---------------------------------------------------------------------------
+# 世界状态表：**只包含 BR 能观测的区域**（R1 修正）
+# ---------------------------------------------------------------------------
+# 3.4.1/3.4.5/3.4.4 决定 BR 的世界只有 传递区  建塔处  中央基座。
+# 储存区（storage）与 5×5 棋盘（board）属 TR 职责，一旦出现在这里就会被行为树
+# 派发成非法任务，所以 tests/test_rules.py 会断言它们不存在。
+world_slots:
+  transfer:
+    - transfer_01
+    - transfer_02
+    - transfer_03
+    - transfer_04
+    - transfer_05
+    - transfer_06
+  pedestal:
+    - central_base
+  robot_pose:
+    - field_tag
+
+# 建塔处（术语 19）：500×500 绿色正方形。
+# center_map 是 **map 系**坐标，仅供导航"走近哪个塔位"；抓取/叠放一律用当帧 base_link 相对量。
+# 必须现场标定替换。public 与 level 决定保护法则（3.6.1）是否满足。
+towers:
+  - {
+      id: l1_private_1,
+      level: L1,
+      public: false,
+      center_map: [2.20, -1.60, 0.60],
+    }
+  - {
+      id: l1_private_2,
+      level: L1,
+      public: false,
+      center_map: [2.20, 1.60, 0.60],
+    }
+  - {
+      id: l1_public_1,
+      level: L1,
+      public: true,
+      center_map: [3.10, -0.75, 0.60],
+    }
+  - { id: l1_public_2, level: L1, public: true, center_map: [3.10, 0.75, 0.60] }
+  - { id: l2_center_1, level: L2, public: true, center_map: [3.60, 0.00, 0.90] }
+
+# 基座（术语 20 / 8）：BR 只需要"中央基座"——五色石由 TR 从石基座上取下，
+# 再在传递区交给 BR（3.6.3），所以石基座不属于 BR 的职责范围（见 rules.BR_FORBIDDEN_REGIONS）。
+# center_map 为 map 系坐标， 必须现场标定；抓取/对孔一律用当帧 base_link 相对测量。
+pedestals:
+  - id: central_base
+    center_map: [3.60, 0.00, 1.70]
+    rim_z_m: 1.70 # 座面高度（L2 0.9 + 基座 0.8）
+    outer_radius_m: 0.135 # Ø270
+
+# ---------------------------------------------------------------------------
+# 跟踪：只稳定"同一槽位的连续事实"，不分配任务
+# ---------------------------------------------------------------------------
+tracking:
+  backend: botsort # botsort | geometric
+  frame_rate: 15
+  high_threshold: 0.50
+  low_threshold: 0.20
+  new_track_threshold: 0.55
+  match_threshold: 0.75
+  association_distance_m: 0.14
+  min_confirmation_frames: 2
+  max_missed_frames: 8
+  ema_alpha: 0.55
+  # 允许 EMA 融合的相邻观测最大间隔。0 = 按上面的 frame_rate 自动推导
+  # (3 个标称帧间隔：5 FPS->0.60 s，15 FPS->0.20 s，30 FPS->0.10 s)。
+  # 超过它视为"断链"，不融合旧样本，否则融合事实的诚实时刻会落在旧帧上，
+  # 被龄期门控判过期，永远不可抓。
+  # **frame_rate 必须填现场相机实际频率**：填 30 而相机只有 5 FPS 时，
+  # 阈值会退化成 0.10 s，每帧都被判断链，多帧确认永远凑不满。
+  blend_max_gap_s: 0.0
+
+# ---------------------------------------------------------------------------
+# 事件
+# ---------------------------------------------------------------------------
+events:
+  low_confidence_threshold: 0.50
+  low_confidence_repeat_s: 2.0 # 同一槽位的 LOW_CONFIDENCE 最小重复间隔
+  prediction_mismatch_cooldown_s: 1.0

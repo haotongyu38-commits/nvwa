@@ -1,0 +1,49 @@
+# 感知节点的参数文件（本包自有，供 `--params-file` 使用）。
+#
+# 注意：**阈值与槽位不在这里**。那些属于 nvwa_br_bringup 的 vision.yaml
+# （规则常量在 nvwa_facts 的 rules 里，带 V2 条号）。本文件只放"这台机器上
+# 话题怎么接、扫描频率多少"这类部署参数，避免两处各写一份阈值导致漂移。
+#
+# 用法:
+#   ros2 run nvwa_br_detector meic_vision_node \
+#     --ros-args --params-file $(ros2 pkg prefix nvwa_br_detector)/share/nvwa_br_detector/config/detector_params.yaml
+
+meic_vision_node:
+  ros__parameters:
+    # 空字符串 = 走 resolve_config_path 的级联回退（环境变量 -> ament share -> 源码树）。
+    # 写死路径的后果是"换台机器、换个工作区目录就跑不起来"。
+    config_path: ""
+
+    # 本队颜色：影响 TOP_FACE_MISMATCH 与保护法则（3.6.1）统计
+    team: "red"
+
+    # I1 的位姿来源。缺了它所有事实都会是"不静止"，表现为"感知一动不动"
+    odom_topic: "/nuwa/br/odometry"
+    map_frame: "map"
+
+    # 头部相机：地面件 + 塔轮廓 + 远距概览
+    head_rgb_topic: "/nuwa/camera_head/rgb"
+    head_depth_topic: "/nuwa/camera_head/depth"
+    head_info_topic: "/nuwa/camera_head/camera_info"
+    head_points_topic: "/nuwa/camera_head/points"
+
+    # 腕部相机：举臂精测（塔顶六面、座孔、五色石）
+    wrist_rgb_topic: "/nuwa/camera_wrist/rgb"
+    wrist_depth_topic: "/nuwa/camera_wrist/depth"
+    wrist_info_topic: "/nuwa/camera_wrist/camera_info"
+    wrist_points_topic: "/nuwa/camera_wrist/points"
+
+    # 主路径是深度图（比 PointCloud2 快约两个数量级，且与彩色同帧同内参同光学系）。
+    # 只有明确想验证点云回退链路时才置 false。
+    use_depth_image: true
+
+    # 空闲 5 Hz / 被请求 20 Hz。请求带有效期，过期自动作废（一次性消费）。
+    scan_idle_hz: 5.0
+    scan_boost_hz: 20.0
+
+    # 默认只发自定义消息；置 true 时额外在 /nuwa/vision/*_json 上发 JSON（调试旁路）
+    publish_json: false
+
+    # 快照日志的最小间隔。世界状态变化时另有一次；固定 1 s 一次会把终端刷满，
+    # 真正有用的告警（TF 缺失、帧名不符）反而被冲走。
+    log_period_s: 5.0

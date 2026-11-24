@@ -1,0 +1,39 @@
+# 标称场地参数（官方规则导出），不是场地摆放
+provenance: official_rules_v3
+note: 由 gen_field_prior.py 从 rules_v3.yaml 导出，禁止手改；改规则请改官方常量后重新 --emit。
+source: field/official_reference/rules_v3.yaml
+placement: UNKNOWN
+placement_note: 场地在 map 中的位姿（origin/bounds/塔位坐标）不来自官方规则，必须实测或由先验点云对齐；见 field/field_geometry.yaml
+units: m
+platforms:
+  ground:
+    z_m: 0.0
+  l1:
+    side_m: 6.0
+    top_z_m: 0.6
+    fence_m: 0.05
+  l2:
+    side_m: 3.0
+    top_z_m: 0.9
+field:
+  side_m: 11.0
+ramp:
+  length_m: 3.5
+  width_m: 1.0
+  height_m: 0.6
+  slope_deg: 9.7276
+  slope_source: 'derived: atan2(height_m, length_m)'
+  sign_convention: 正值表示沿坡向上；上坡朝 +x 时为 +
+stairs:
+  count: 3
+  rise_m: 0.15
+  tread_m: 0.3
+  total_rise_m: 0.45
+  total_run_m: 0.9
+  reachable_height: UNRESOLVED
+tower:
+  site_count: 8
+  site_count_source: 赛制固定八塔（validate_field.py TOWER_SITE_IDS）
+build_zone:
+  edge_m: 0.5
+revision: '2026-11-05'

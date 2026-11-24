@@ -1,0 +1,11 @@
+# 扫描请求：**只调整 ROI 与扫描频率**，不是动作命令。
+#
+# 设计约束：节点不会因为收到请求就去"找最近的物体"——必须给已知槽位（zone），
+# 否则无法把 2D 连通域关联到世界状态表的某一行。
+
+string kind                          # TRANSFER | BOX | SLOT | TOP | HOLE | BALL
+string zone                          # 目标槽位 id（transfer_01 / l1_public_1 / central_base）
+float64 timeout_ms                   # 请求有效期，超时自动作废（一次性消费）
+---
+bool accepted
+string message

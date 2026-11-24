@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_lidar_bringup</name>
+  <version>0.1.0</version>
+  <description>
+    BR 雷达里程计启动层：用 pb2025_robot_description 的 xmacro 生成 URDF，
+    经 robot_state_publisher 发布 base_footprint→chassis→front_mid360 的 TF，
+    再拉起 point_lio / loam_interface / sensor_scan_generation。
+    只做启动编排，不含算法，也不改上游包。
+  </description>
+  <maintainer email="nvwa@example.invalid">MEIC</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
+  <exec_depend>pb2025_robot_description</exec_depend>
+  <exec_depend>point_lio</exec_depend>
+  <exec_depend>loam_interface</exec_depend>
+  <exec_depend>sensor_scan_generation</exec_depend>
+  <exec_depend>nvwa_lidar_sim_feed</exec_depend>
+  <exec_depend>python3-xmacro</exec_depend>
+  <exec_depend>sdformat_tools</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
