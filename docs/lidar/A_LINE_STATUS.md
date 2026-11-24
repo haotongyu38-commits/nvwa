@@ -198,6 +198,37 @@ WARN 全局位姿被拒（POSITION_JUMP_REJECTED，跳变 5.00 m / 0.0°），�
 跳变后健康状态仍是 `state: 2`（GLOBAL_TRACKING）、`global_pose_valid: true`，
 随后回到正确位置的帧被正常接受——证明基准没被污染。
 
+## 外围监视器：不碰上游也能把链路盯住
+
+上游 `small_gicp_relocalization` **只发布 map->odom 的 TF，不发布任何话题**，
+信息矩阵 `H` 从外部拿不到。按项目规则不改写上游，所以做 `nvwa_localization_watchdog`
+（自有包），从外部盯住三个可观测信号：
+
+| 信号 | 故障含义 | 判定 |
+|---|---|---|
+| map->odom 停更 | 重定位链路死了 | `LOST` / `MAP_ODOM_STALE` |
+| 单帧修正量突跳 | 错误配准 | `DEGRADED` / `CORRECTION_JUMP` |
+| 静止时修正量持续累积 | **定位在慢慢漂**（最容易被忽略） | `DEGRADED` / `STATIC_DRIFT` |
+
+### 一个真实踩到的坑
+
+`lookupTransform(target, source, TimePointZero)` 取的是**缓冲区里最新的一帧**，
+上游停发之后它照样返回同一个旧变换，**不会自己过期**。所以"能查到 TF"不等于
+"TF 还新鲜"，必须比较变换自带的时间戳（`tf.header.stamp`）：没有更新才只刷新陈旧计时。
+
+第一版就是按"查得到就算新鲜"写的，真实图里停发 TF 之后仍报 `OK`——只有跑起来才暴露。
+
+### 真实 ROS 图三态实测
+
+| 场景 | 期望 | 实测 |
+|---|---|---|
+| 恒定 map->odom + 里程计静止 | `state=2 OK` | ✅ |
+| 车静止但 map->odom 每帧涨 2 cm | `state=3 STATIC_DRIFT` | ✅ |
+| map->odom 停发 3 s（超时 1.5 s） | `state=4 MAP_ODOM_STALE`，诊断 level=ERROR | ✅ |
+
+顺带说明：用 `static_transform_publisher` 测不出新鲜度——它发的是 `/tf_static`，
+时间戳不变，会被正确判成"全局定位没在更新"。
+
 ## 下一步
 
 1. **A02/A03 接 ROS 节点**：订阅 `/Odometry`，发布 `/br/localization/odometry`、
