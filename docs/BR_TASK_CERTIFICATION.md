@@ -1,0 +1,7 @@
+# BR task certification and reference lifecycle
+
+Task exterior validation accepts supported vertical exterior faces and a uniquely established color axis, including side-derived color. It does not require hidden contact faces. The clearance witness checks a configured measured region using exact acquisition depth, and is diagnostic only. A finite lattice cannot certify continuous free space. Region coverage and localization health, frame identity, and multi-view unknown handling must be checked before a producer may assert task_clearance_verified. No default measured regions.
+
+BuildReferenceWindow requires an approved rulebook, a new task sequence and operation ID, matching real completion with actuator stop confirmation, then three fresh independent visual observations after completion matching the frozen target. Replays, cancellation, clock regression and deadline faults cannot generate a ready result. The core emits no ROS reference and never actuates. Existing controller protocol does not yet carry BUILD_TOWER completion identity. The ROS builder must connect the agreed task/feedback interface and persist a monotonic site version before publication. A previous journal record is not live observation after restart.
+
+Status: B07 geometry gate and sampled clearance diagnostics implemented; B08 task-window core implemented. No claim of end-to-end certification, hardware execution or measured accuracy. New C++ regressions registered in nvwa_common.
