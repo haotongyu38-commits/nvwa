@@ -29,12 +29,14 @@ public:
         const auto stamp=int64_t(msg->header.stamp.sec)*1000000000LL+msg->header.stamp.nanosec;
         const auto ros_now=now().nanoseconds();
         if(msg->header.stamp.sec<0||msg->header.stamp.nanosec>=1000000000u||stamp<=0||
-           stamp>ros_now||ros_now-stamp>500000000LL||stamp<=last_info_stamp_||
+           stamp>ros_now||ros_now-stamp>500000000LL||
            !msg->width||!msg->height||msg->width>4096||msg->height>4096||
            (msg->distortion_model!="plumb_bob"&&msg->distortion_model!="rational_polynomial")||
            (!msg->d.empty()&&msg->d.size()!=4&&msg->d.size()!=5&&msg->d.size()!=8&&msg->d.size()!=12&&msg->d.size()!=14)){
           ready_=false;return;
         }
+        // Duplicate/out-of-order CameraInfo is not a calibration failure.
+        if(stamp<=last_info_stamp_)return;
         cv::Mat K=cv::Mat::eye(3,3,CV_64F);
         bool finite=true;
         for(int i=0;i<9;++i){if(!std::isfinite(msg->k[i]))finite=false;K.at<double>(i/3,i%3)=msg->k[i];}
