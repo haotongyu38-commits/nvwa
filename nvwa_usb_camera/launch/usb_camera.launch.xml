@@ -1,0 +1,18 @@
+<launch>
+  <arg name="device" default=""/>
+  <arg name="image_topic" default="/tr/camera/image_raw"/>
+  <arg name="info_topic" default="/tr/camera/camera_info"/>
+  <arg name="frame_id" default="tr_usb_optical_frame"/>
+  <arg name="calibration_verified" default="false"/>
+  <arg name="fx" default="0.0"/><arg name="fy" default="0.0"/>
+  <arg name="cx" default="0.0"/><arg name="cy" default="0.0"/>
+  <node pkg="nvwa_usb_camera" exec="nvwa_usb_camera" name="usb_camera" output="screen">
+    <param name="device" value="$(var device)"/>
+    <param name="image_topic" value="$(var image_topic)"/>
+    <param name="info_topic" value="$(var info_topic)"/>
+    <param name="optical_frame" value="$(var frame_id)"/>
+    <param name="calibration_verified" value="$(var calibration_verified)"/>
+    <param name="fx" value="$(var fx)"/><param name="fy" value="$(var fy)"/>
+    <param name="cx" value="$(var cx)"/><param name="cy" value="$(var cy)"/>
+  </node>
+</launch>

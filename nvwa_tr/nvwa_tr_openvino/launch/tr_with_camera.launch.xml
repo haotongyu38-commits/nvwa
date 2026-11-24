@@ -1,0 +1,17 @@
+<launch>
+  <arg name="device" default=""/>
+  <arg name="model_xml" default=""/>
+  <arg name="image_topic" default="/tr/camera/image_raw"/>
+  <arg name="inference_device" default="CPU"/>
+  <arg name="class_count" default="1"/>
+  <include file="$(find-pkg-share nvwa_usb_camera)/launch/usb_camera.launch.xml">
+    <arg name="device" value="$(var device)"/>
+    <arg name="image_topic" value="$(var image_topic)"/>
+  </include>
+  <include file="$(find-pkg-share nvwa_tr_openvino)/launch/tr_openvino.launch.xml">
+    <arg name="model_xml" value="$(var model_xml)"/>
+    <arg name="image_topic" value="$(var image_topic)"/>
+    <arg name="device" value="$(var inference_device)"/>
+    <arg name="class_count" value="$(var class_count)"/>
+  </include>
+</launch>

@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<package format="3">
+<name>nvwa_usb_camera</name><version>0.1.0</version>
+<description>Reusable C++17 V4L2 USB camera publisher for TR or BR</description>
+<maintainer email="nvwa@example.invalid">MEIC</maintainer><license>Apache-2.0</license>
+<buildtool_depend>ament_cmake</buildtool_depend>
+<depend>rclcpp</depend><depend>sensor_msgs</depend>
+<export><build_type>ament_cmake</build_type></export>
+</package>
