@@ -5,7 +5,7 @@ int main(){
   nvwa::serial::Telemetry t;
   t.valid=nvwa::serial::ODOM|nvwa::serial::CUBOID|nvwa::serial::TOWERS;
   t.sequence=3;t.cuboid_class=2;t.cuboid.x=1.2f;
-  t.command_sequence=100;t.command_operation=1;
+  t.controller_command_sequence=100;t.controller_operation=1;
   t.towers[0].site_id=1;t.towers[0].observation_valid=1;
   const auto bytes=nvwa::serial::encode(t);
   assert(bytes.size()==352);
