@@ -1,0 +1,9 @@
+<root main_tree_to_execute="RepairTower" BTCPP_format="3">
+  <BehaviorTree ID="RepairTower">
+    <Sequence name="RepairWithIndependentVerification">
+      <CheckTrustedReference/>
+      <RequestRepairAndWaitForHardware/>
+      <VerifyVisualRecovery/>
+    </Sequence>
+  </BehaviorTree>
+</root>
