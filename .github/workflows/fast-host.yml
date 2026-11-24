@@ -1,0 +1,21 @@
+name: NVWA fast host regressions
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: nvwa-fast-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  fast:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Standard-library-only C++ regressions
+        run: bash scripts/test_fast_core.sh
+      - name: Shell syntax and pure Python metrics tests
+        run: |
+          for f in scripts/*.sh; do bash -n "$f"; done
+          python3 scripts/test_vision_metrics.py
+          python3 -m py_compile scripts/*.py
