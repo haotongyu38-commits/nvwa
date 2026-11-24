@@ -26,3 +26,9 @@ uint8 depth_face_supported_mask
 uint32[6] depth_face_expected_samples
 float32[6] depth_face_coverage
 float32[6] depth_face_occlusion_ratio
+
+# Independent fitted planes and geometrically supported three-plane corners.
+uint8 fitted_plane_mask
+uint8 measured_corner_mask
+float32[6] fitted_plane_rmse_m
+float32 measured_corner_rmse_m
