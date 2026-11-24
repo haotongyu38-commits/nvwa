@@ -1,0 +1,24 @@
+# One RGB-D + any calibrated number of USB cameras.
+cameras:
+  - id: head
+    kind: rgbd
+    enabled: true
+    priority: 0
+    optical_frame: azure_color_optical_frame
+    rgb_topic: /br/head/color/image_raw
+    camera_info_topic: /br/head/color/camera_info
+    aligned_depth_topic: /br/head/aligned_depth
+  - id: usb_front
+    kind: usb_rgb
+    enabled: true
+    priority: 20
+    optical_frame: usb_front_optical_frame
+    rgb_topic: /br/usb_front/image_raw
+    camera_info_topic: /br/usb_front/camera_info
+  - id: usb_side
+    kind: usb_rgb
+    enabled: true
+    priority: 30
+    optical_frame: usb_side_optical_frame
+    rgb_topic: /br/usb_side/image_raw
+    camera_info_topic: /br/usb_side/camera_info

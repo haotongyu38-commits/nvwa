@@ -1,0 +1,14 @@
+<launch>
+  <arg name="cameras_yaml" default=""/>
+  <arg name="engine_path" default=""/>
+  <include file="$(find-pkg-share nvwa_br_camera_flex)/launch/br_cameras.launch.xml">
+    <arg name="cameras_yaml" value="$(var cameras_yaml)"/>
+  </include>
+  <include file="$(find-pkg-share nvwa_br_pose_fusion)/launch/br_vision_pipeline.launch.xml">
+    <arg name="engine_path" value="$(var engine_path)"/>
+    <arg name="image_topic" value="/br/camera/color/image_raw"/>
+    <arg name="camera_info_topic" value="/br/camera/color/camera_info"/>
+    <arg name="aligned_depth_topic" value="/br/camera/aligned_depth"/>
+    <arg name="enable_world" value="false"/>
+  </include>
+</launch>
