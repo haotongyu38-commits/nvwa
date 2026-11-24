@@ -1,0 +1,146 @@
+#include <rclcpp/rclcpp.hpp>
+#include <nvwa_interfaces/msg/cuboid_pose.hpp>
+#include <nvwa_interfaces/msg/tower_layer_evidence_array.hpp>
+#include <nvwa_common/tower_layer_assembler.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#include <yaml-cpp/yaml.h>
+#include <chrono>
+#include <map>
+#include <tuple>
+#include <memory>
+using Pose=nvwa_interfaces::msg::CuboidPose;
+using Output=nvwa_interfaces::msg::TowerLayerEvidenceArray;
+class LayerAssembler final:public rclcpp::Node {
+  using Key=std::tuple<std::string,int32_t,uint32_t>;
+  struct Frame {
+    std_msgs::msg::Header header;
+    std::chrono::steady_clock::time_point arrival;
+    std::map<int,std::vector<nvwa::FrameLayer>> sites;
+    bool invalid=false;
+  };
+public:
+  LayerAssembler():Node("br_tower_layer_assembler"){
+    auto path=declare_parameter<std::string>("field_yaml","");
+    auto root=YAML::LoadFile(path);
+    auto rows=root["tower_sites"];
+    if(!root["frame_id"]||root["frame_id"].as<std::string>()!="map"||
+       !rows||!rows.IsSequence()||rows.size()!=8)
+      throw std::runtime_error("Eight measured map-frame tower sites required");
+    std::vector<nvwa::TowerSite> sites;
+    for(const auto& row:rows){
+      auto xyz=row["xyz_m"];
+      if(!xyz||!xyz.IsSequence()||xyz.size()!=3)throw std::runtime_error("Invalid tower site");
+      nvwa::TowerSite s;s.id=row["id"].as<int>();
+      s.xyz=Eigen::Vector3d(xyz[0].as<double>(),xyz[1].as<double>(),xyz[2].as<double>());
+      s.association_radius_m=row["association_radius_m"]?row["association_radius_m"].as<double>():.65;
+      if(!std::isfinite(s.association_radius_m))throw std::runtime_error("Invalid radius");
+      sites.push_back(s);
+    }
+    tracker_=std::make_unique<nvwa::SiteTowerTracker>(sites);
+    buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
+    listener_=std::make_shared<tf2_ros::TransformListener>(*buffer_);
+    pub_=create_publisher<Output>("/br/vision/tower_layer_candidates",10);
+    sub_=create_subscription<Pose>("/br/vision/cuboid_poses",50,
+      [this](Pose::ConstSharedPtr m){receive(*m);});
+    timer_=create_wall_timer(std::chrono::milliseconds(20),[this]{flush();});
+  }
+private:
+  void receive(const Pose& m){
+    if(m.header.frame_id.empty()||m.header.stamp.sec<0||
+       (m.header.stamp.sec==0&&m.header.stamp.nanosec==0)||
+       m.header.stamp.nanosec>=1000000000u)return;
+    const auto age=(now()-rclcpp::Time(m.header.stamp,get_clock()->get_clock_type())).seconds();
+    if(age<-.05||age>.5)return;
+    Key key{m.header.frame_id,m.header.stamp.sec,m.header.stamp.nanosec};
+    if(closed_.count(key))return;
+    if(!frames_.count(key)&&frames_.size()>=32)return;
+    auto [it,inserted]=frames_.try_emplace(key);
+    auto& f=it->second;
+    if(inserted){f.header=m.header;f.arrival=std::chrono::steady_clock::now();}
+    if(f.invalid)return;
+    geometry_msgs::msg::PoseStamped input;input.header=m.header;input.pose=m.pose.pose;
+    geometry_msgs::msg::PoseStamped mapped;
+    const auto& iq=input.pose.orientation;
+    Eigen::Quaterniond original(iq.w,iq.x,iq.y,iq.z);
+    if(!m.pose_valid||!original.coeffs().allFinite()||std::abs(original.norm()-1)>.05){
+      f.invalid=true;return;
+    }
+    try{mapped=buffer_->transform(input,"map",tf2::durationFromSec(.02));}
+    catch(const tf2::TransformException&){f.invalid=true;return;}
+    const auto& p=mapped.pose.position;const auto& q=mapped.pose.orientation;
+    Eigen::Vector3d xyz(p.x,p.y,p.z);
+    Eigen::Quaterniond rot(q.w,q.x,q.y,q.z);
+    if(!xyz.allFinite()||!rot.coeffs().allFinite()||std::abs(rot.norm()-1)>.05){
+      f.invalid=true;return;
+    }
+    const auto site=tracker_->siteFor(xyz);
+    if(!site){f.invalid=true;return;}
+    nvwa::FrameLayer layer;
+    layer.detection_index=m.detection_index;layer.class_id=m.class_id;
+    layer.map_object.translation()=xyz;layer.map_object.linear()=rot.normalized().toRotationMatrix();
+    layer.confidence=m.detection_confidence;layer.reprojection_px=m.reprojection_rmse_px;
+    layer.depth_supported=m.quality=="GEOMETRIC_FUSION"&&m.measured_3d_corner_count>0;
+    auto& group=f.sites[*site];
+    if(group.size()>=3){f.invalid=true;return;}
+    group.push_back(layer);
+  }
+  void flush(){
+    auto t=std::chrono::steady_clock::now();
+    for(auto it=closed_.begin();it!=closed_.end();){
+      if(t-it->second>std::chrono::seconds(2))it=closed_.erase(it);else ++it;
+    }
+    for(auto it=frames_.begin();it!=frames_.end();){
+      if(t-it->second.arrival<std::chrono::milliseconds(100)){++it;continue;}
+      const auto& f=it->second;
+      if(!f.invalid)for(const auto& site:tracker_->sites()){
+        auto group=f.sites.find(site.id);if(group==f.sites.end())continue;
+        auto result=nvwa::assembleTowerFrame(site,group->second);
+        if(!result.geometry_consistent)continue;
+        Output out;out.header=f.header;out.header.frame_id="map";
+        out.tower_id=site.id;out.site_id=site.id;out.known_site=true;
+        out.camera_to_map_tf_verified=true;
+        out.evidence_origin="pose_assembly_candidate";
+        // No frame completion marker or visibility proof exists upstream.
+        // Never publish these candidates on full_tower_layers.
+        out.complete_visible_area=false;out.top_surface_horizontal_verified=false;
+        out.upward_top_color_measured=false;out.upward_top_color="UNKNOWN";
+        for(const auto& l:result.layers){
+          nvwa_interfaces::msg::TowerLayerMeasurement m;
+          m.class_name=l.observation.class_id==0?"block350_red":
+            l.observation.class_id==1?"block350_blue":"top200";
+          m.center_map_m.x=l.geometry.center.x();m.center_map_m.y=l.geometry.center.y();
+          m.center_map_m.z=l.geometry.center.z();
+          m.half_extent_m=l.geometry.edge_m/2;m.confidence=l.observation.confidence;
+          m.reprojection_rmse_px=l.observation.reprojection_px;
+          m.rgbd_depth_verified=false;m.all_faces_observed=false;
+          out.measured_layers_bottom_to_top.push_back(m);
+        }
+        const auto& base=result.layers.front().observation.map_object;
+        const Eigen::Quaterniond q(base.linear());
+        auto& p=out.tower_pose_map.pose;
+        p.position.x=base.translation().x();p.position.y=base.translation().y();p.position.z=base.translation().z();
+        p.orientation.x=q.x();p.orientation.y=q.y();p.orientation.z=q.z();p.orientation.w=q.w();
+        for(int i=0;i<6;++i)out.tower_pose_map.covariance[7*i]=1.;
+        pub_->publish(out);
+      }
+      closed_[it->first]=t;it=frames_.erase(it);
+    }
+  }
+  std::map<Key,Frame> frames_;
+  std::map<Key,std::chrono::steady_clock::time_point> closed_;
+  std::unique_ptr<nvwa::SiteTowerTracker> tracker_;
+  std::shared_ptr<tf2_ros::Buffer> buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> listener_;
+  rclcpp::Publisher<Output>::SharedPtr pub_;
+  rclcpp::Subscription<Pose>::SharedPtr sub_;
+  rclcpp::TimerBase::SharedPtr timer_;
+};
+int main(int argc,char** argv){
+  rclcpp::init(argc,argv);
+  try{rclcpp::spin(std::make_shared<LayerAssembler>());}
+  catch(const std::exception& e){RCLCPP_FATAL(rclcpp::get_logger("layer_assembler"),"%s",e.what());rclcpp::shutdown();return 1;}
+  rclcpp::shutdown();return 0;
+}
