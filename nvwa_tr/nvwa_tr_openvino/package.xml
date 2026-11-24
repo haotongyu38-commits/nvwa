@@ -4,6 +4,7 @@
 <description>Intel TR independent C++17 OpenVINO visual-assistance detector, no control commands</description>
 <maintainer email="nvwa@example.invalid">MEIC</maintainer><license>Apache-2.0</license>
 <buildtool_depend>ament_cmake</buildtool_depend>
+<exec_depend>nvwa_usb_camera</exec_depend>
 <depend>rclcpp</depend><depend>sensor_msgs</depend><depend>nvwa_interfaces</depend>
 <export><build_type>ament_cmake</build_type></export>
 </package>
