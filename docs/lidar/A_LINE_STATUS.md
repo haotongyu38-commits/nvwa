@@ -479,6 +479,37 @@ TF_UPDATE_PERIOD 只说明"配准跟不跟得上"，**不**说明配准是否算
 
 实车动力学（舵轮转向延迟、打滑、侧偏）仍然 UNKNOWN。
 
+## 操作后果：现在车不会自主移动（有意为之）
+
+A-05.1 落地后，默认配置下整条链是**关闭**的：
+
+```
+watchdog: registration_evidence_available = false
+  -> state = 3 (DEGRADED), reason = REGISTRATION_UNVERIFIED
+  -> global_pose_valid = (state == 2) = false
+  -> 聚合器 global_pose_valid = odom && watchdog = false
+  -> tower_clearance / material_task / mustika_shadow / usart 全部拒绝
+  -> 底盘速度闸门 allow_degraded=false -> deny("LOCALIZATION_DEGRADED")
+  -> Nav2 速度一条都发不出去
+```
+
+**这是裁决要求的直接后果，不是 bug。** "宁愿系统暂时不允许某些高风险任务，
+也不能让一个实际上没有被证明成功的 GICP 配准结果获得 GLOBAL_TRACKING 的可信认证。"
+
+两条恢复途径，都必须显式：
+
+| 途径 | 做法 | 约束 |
+|---|---|---|
+| 接入配准证据 | 上游发 `RegistrationEvidence`，把 `registration_evidence_available` 置 true | 需 C 线推动，见契约文档 |
+| 临时放行 | 设 `allow_degraded: true` | **违反验收表第 I 节第 5 条**，不得用于比赛 |
+
+注意现有 1068 个用例仍在全部通过——因为下游用例是**直接注入** `state=2` 的健康
+消息，不经过真实 Watchdog。所以"测试全绿"**不**代表闭环可用，这两件事要分开看。
+
+`tests/localization/test_registration_boundary.py` 把这个边界钉在代码上：
+谁把 `registration_evidence_available` 默认改成 true、把 `REGISTRATION_UNVERIFIED`
+改成 TRACKING、或者把 `global_pose_valid` 放宽成 `>= 2`，都会立刻红。
+
 ## 下一步
 
 A 线能推进的项已基本做完，剩下都卡在**外部输入**：
