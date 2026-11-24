@@ -57,7 +57,7 @@ def run():
 
     def sub(msg, topic, callback):
         s = node.create_subscription(msg, mapped[topic], callback, 10)
-        subscriptions.append(s)
+        subscriptions.append(mapped[topic])
         return s
 
     def send(p, m):
@@ -180,7 +180,7 @@ def run():
         launch("nvwa_br_mission", "br_material_task_adapter", ["enable_shadow:=true"])
         launch("nvwa_br_mission", "br_mustika_shadow", ["enable_shadow:=true", "bind_main_task:=true"])
         wait(lambda: all(p.get_subscription_count() > 0 for p in pubs)
-             and all(s.get_publisher_count() > 0 for s in subscriptions),
+             and all(node.count_publishers(topic) > 0 for topic in subscriptions),
              "DDS discovery timeout", 20.)
         pump(.3)
 

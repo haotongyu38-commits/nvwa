@@ -138,7 +138,7 @@ def run():
         proc = subprocess.Popen(cmd)
         until(lambda: all(p.get_subscription_count() > 0 for p in
                           (refs, directives, plans, feedback, observations)) and
-              subscription.get_publisher_count() > 0, 15, "DDS discovery timeout")
+              node.count_publishers(mapped["/br/diagnostics/flip_stage"]) > 0, 15, "DDS discovery timeout")
         send(refs, state())
         spin(.15)
         start(1, 1.5707963267948966)
