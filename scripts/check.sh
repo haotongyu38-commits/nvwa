@@ -9,4 +9,5 @@ PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" python3 -m unittest discover -s t
 # 场地先验：结构/数值非法直接失败；只是"没填全"则放行（状态会是 UNKNOWN）。
 # 发车前请改用 --strict。
 echo "== 场地先验校验 =="
+python3 field/generators/gen_field_prior.py --check
 python3 field/generators/validate_field.py

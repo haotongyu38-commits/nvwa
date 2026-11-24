@@ -7,12 +7,12 @@
 
 | 编号 | 任务 | 状态 | 证据 / 阻塞 |
 |---|---|---|---|
-| A01 | pb2025 依赖引入 + Humble 编译 | **完成** | 19 个上游包已入库并编译通过（point_lio / small_gicp / terrain_analysis / pb_nav2_plugins 等），52 包全绿 |
+| A01 | 场地先验配置与校验 | 🟡 **标称几何已导出，摆放仍 UNKNOWN** | 校验器 14 用例；`gen_field_prior.py` 从官方 72 常量导出标称参数（坡道 9.7276°、台阶总升高 0.45 m），6 用例；发现官方台阶尺寸与平台高度不吻合，已告警待复核 |
 | A02 | MID360 + Point-LIO 接入 | **完成（合成数据）** | `scripts/g1_odometry_check.sh` T1–T5 通过：`/aft_mapped_to_init` 10.005 Hz、`/lidar_odometry` 10.000 Hz、`/odometry` 10.009 Hz、静止漂移 3.2–4.5 mm/25–60 s。**实机未验证** |
 | A02b | 开机归零（odometry zero） | **完成（端到端）** | 11 用例 + ROS 节点；实测 `t0=(2,1,yaw0.3)` 归零后 `odometry_zero` 输出 `frame_id=zero`、位置全 0、姿态为单位四元数 |
 | A03 | 两种定位运行模式 | **完成（端到端）** | 12 用例 + ROS 节点；实测 `odom_only` → `health.state=1` 且 `velocity_cmd` 全 0；`prior_gicp` 无全局位姿 → `state=3 (DEGRADED)`、`global_pose_valid=false`、速度全 0（**未降级**） |
 | A03 | 三维 TF 统一 | **部分** | URDF 生成 + `robot_state_publisher` 通路打通；`base_footprint→front_mid360` 实测 `[0.050, 0.094, 0.512]`；`gimbal_yaw_fake` 自变换已修。**多相机外参未标定** |
-| A04 | 手工先验 PCD 生成 | **未开始** | 阻塞于 C02：`field/field_geometry.yaml` 目前全空（状态 UNKNOWN），无尺寸可生成 |
+| A04 | 手工先验 PCD | ❌ **未做** | 生成工具不存在。**标称几何已可用**（不再被尺寸阻塞），但仍需场地摆放与先验图对齐 |
 | A05 | 天花板/无效点云过滤 | **完成（端到端）** | 库 22 用例 + ROS 2 节点；真实 ROS 图实测：输入 3 点 → 输出 1 点，`removed_self=1`、`removed_height=1`、`ceiling_filter_active=1` |
 | A06 | small_gicp 全局重定位 | **已在真实节点归因并调参达标** | 真实节点四段计时：P95 基线 317.1 ms → 调参后 **227.3 ms**（< 250 ms 预算，诊断从 WARN 转 OK）。主要收益在协方差估计（120.3→59.6）与 KdTree（23.6→11.4） |
 | A07 | 定位健康状态 | **完成（端到端）** | `LocalizationHealthMonitor` 五态 + 滞回 + 单帧跳变拒绝，13 用例；节点已接入并实测：3 帧好帧进 TRACKING，5 m 跳变被拒（`POSITION_JUMP_REJECTED`）且基准未被污染，随后仍 `state=2 GLOBAL_TRACKING` |
