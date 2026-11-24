@@ -16,11 +16,11 @@
 | A05 | 天花板/无效点云过滤 | **完成（端到端）** | 库 22 用例 + ROS 2 节点；真实 ROS 图实测：输入 3 点 → 输出 1 点，`removed_self=1`、`removed_height=1`、`ceiling_filter_active=1` |
 | A06 | small_gicp 全局重定位 | **已在真实节点归因并调参达标** | 真实节点四段计时：P95 基线 317.1 ms → 调参后 **227.3 ms**（< 250 ms 预算，诊断从 WARN 转 OK）。主要收益在协方差估计（120.3→59.6）与 KdTree（23.6→11.4） |
 | A07 | 定位健康状态 | **完成（端到端）** | `LocalizationHealthMonitor` 五态 + 滞回 + 单帧跳变拒绝，13 用例；节点已接入并实测：3 帧好帧进 TRACKING，5 m 跳变被拒（`POSITION_JUMP_REJECTED`）且基准未被污染，随后仍 `state=2 GLOBAL_TRACKING` |
-| A08 | Nav2 + 四舵轮适配 | **链路通** | `/planner_server`、`/controller_server`、`/map_server` 均 `active [3]`；目标 `(1.5, 0.0)` 触发 `/cmd_vel`。**无实车，不能证明导航质量** |
+| A08 | Nav2 + 四舵轮适配 | **链路通（有绕障证据）** | 补了 `br_nav2.launch.py` 启动层——之前我们的参数文件根本没有可用启动方式。真实图上：规划器给出 204 点、11.93 m 且绕开 x=5 处墙体的路径；控制器 vx≤1.07、**vy≤2.26 m/s**、wz≡0，与 `enable_rotation: false` 一致。**无实车，不能证明导航质量** |
 | A09 | 地形/台阶/坡道 | **未开始** | 上游 `terrain_analysis` 已入库可编译；NVWA 侧阈值（最大越阶高度、坡度）需机械组给数据 |
 | A10 | 多层平台拓扑规划 | **未开始** | 阻塞于 C02 |
 | A11 | 可选场地特征融合 | **完成（算法）** | `field_localization.hpp`（Gauss-Newton + Huber + 部分可观测性）在上游 main，测试通过；**按 V5.1 降为可选增强，不再阻塞导航** |
-| A12 | 定位导航回归测试 | **部分** | `scripts/test_all.sh`：914 用例 + 12 个 CMake 包 + pytest 全过；**rosbag 回放未做**（无实车数据） |
+| A12 | 定位导航回归测试 | **部分** | `scripts/test_all.sh`：colcon **1005** 用例 + pytest **48 通过 / 1 跳过**，0 失败；**rosbag 回放未做**（无实车数据） |
 
 ## A00：分支已推送
 
@@ -229,10 +229,67 @@ WARN 全局位姿被拒（POSITION_JUMP_REJECTED，跳变 5.00 m / 0.0°），�
 顺带说明：用 `static_transform_publisher` 测不出新鲜度——它发的是 `/tf_static`，
 时间戳不变，会被正确判成"全局定位没在更新"。
 
+## A08：Nav2 四舵轮全向（真实图验证 + 启动层）
+
+### 之前缺的不是配置，是**启动方式**
+
+我们的 `nav2_params_br.yaml` 里观测源写的是：
+
+```yaml
+topic: <robot_namespace>/terrain_map_ext
+sensor_frame: front_mid360
+```
+
+`<robot_namespace>` 是上游约定的占位符，由 `pb2025_nav_bringup/bringup_launch.py`
+里的 `ReplaceString` 替换。直接 `ros2 run nav2_planner planner_server --params-file`
+会把它原样带进 costmap，configure 阶段硬报错：
+
+```
+Invalid topic name: topic name must not contain characters other than
+alphanumerics, '_', '~', '{', or '}': '<robot_namespace>/terrain_map_ext'
+```
+
+RFC 允许 `~` `{}`、不允许 `<` `>`——所以这不是"看着别扭"，是硬错误。
+**结论：我们的参数文件只能经上游 launch 启动。** 补了 `br_nav2.launch.py`
+（薄包装，复用上游 `bringup_launch.py`，不复制节点、不改上游）。
+
+### 真实 ROS 图验证
+
+用一张 40×40 m 的地图，x=5 处放一段 y∈[2,6] 的墙，从 (0,0) 规划到 (8,8)：
+
+| 检查项 | 结果 |
+|---|---|
+| 规划路径 | 204 点、11.93 m（直线 11.31 m，多出的 0.62 m 是绕墙） |
+| 路径在 x≈5 处 | y=6.94（墙占 2..6）→ 确实绕开，不是穿墙 |
+| 控制器输出 | 82 条 `/cmd_vel`，vx ≤ 1.07 m/s，**vy ≤ 2.26 m/s** |
+| 横移判定 | 81/82 条样本 vy 非零 → 确实是全向底盘 |
+| wz | 恒为 0，与 `enable_rotation: false` 一致 |
+
+代价地图三个插件（`static_layer` / `IntensityVoxelLayer` / `inflation_layer`）
+全部初始化成功，TF 自检通过（无自变换错误）。
+
+### 两个上游的坑（不改，只记录）
+
+1. **上游不安装 PCD**：`pcd/reality/full_map.pcd` 只存在于源码树，installed share 下
+   是空目录。启动层默认值不能指向它，否则必然 `Couldn't read PCD file`。
+   现在默认留空（`NVWA_ROOT` 存在时用本仓库 `data/prior_maps`）。
+2. **插件日志自身不一致**：`pb_omni_pid_pursuit_controller` 创建时打印
+   `pb_omni_pid_pursuit_controller::OmniPidPursuitController`，激活时打印
+   `regulated_pure_pursuit_controller::OmniPidPursuitController`。纯日志字符串，
+   功能正常，属上游代码。
+
+### 回归测试
+
+`tests/localization/test_nav2_config.py`（6 用例）守四件事：
+`robot_base_frame` 必须是 `base_footprint_fake`（否则自变换）、控制器必须是全向插件
+（换回差速不会报错，只会悄悄失去横移）、局部 `odom` / 全局 `map` 不能写反、
+占位符必须经 launch 替换。
+
 ## 下一步
 
-1. **A02/A03 接 ROS 节点**：订阅 `/Odometry`，发布 `/br/localization/odometry`、
-   `/br/localization/odometry_zero`、`/br/localization/health`（核心逻辑已就绪）；
-2. **A06 四段计时搬进真实节点**（`TimingStats` 已就绪），在真实系统里归因 663.9 ms；
-3. **A07** 定位健康状态（依赖 1、2 落地）；
-4. **A04/A10** 等 C02 场地数据（尺寸只能来自官方图纸或实测）。
+A 线能推进的项已基本做完，剩下都卡在**外部输入**：
+
+1. **A04/A10**：等赛场先验点云 + 场地摆放（尺寸已有官方常量，缺的是摆放）；
+2. **A09**：等机械组给越阶高度/坡度阈值；
+3. **A12**：等实车 rosbag（现在只有合成数据，不能证明导航质量）；
+4. **A08 实车**：配置链路已通，但"能规划"≠"导得好"，需实车验证。
