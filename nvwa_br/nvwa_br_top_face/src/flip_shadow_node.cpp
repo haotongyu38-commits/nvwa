@@ -212,8 +212,21 @@ private:
     if(i>=p.candidates.size()){reject("CANDIDATE_INDEX_OUT_OF_RANGE");return;}
     const auto& c=p.candidates[i];
     Eigen::Vector3d axis(c.axis_map.x,c.axis_map.y,c.axis_map.z);
-    if(!validPose(c.target_object_pose_map)||!axis.allFinite()||!std::isfinite(c.angle_rad)||
-       (c.angle_rad>1e-7&&std::abs(axis.norm()-1)>.01)){reject("INVALID_CANDIDATE_GEOMETRY");return;}
+    if(!validPose(c.target_object_pose_map)){
+      const auto& q=c.target_object_pose_map.orientation;const auto& t=c.target_object_pose_map.position;
+      const double q_norm=std::sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w);
+      RCLCPP_WARN(get_logger(),"Candidate pose invalid: q=(%.6f,%.6f,%.6f,%.6f) norm=%.6f t=(%.6f,%.6f,%.6f)",
+        q.x,q.y,q.z,q.w,q_norm,t.x,t.y,t.z);
+      reject("TARGET_OBJECT_POSE_INVALID");return;
+    }
+    if(!axis.allFinite()){reject("ROTATION_AXIS_NONFINITE");return;}
+    if(!std::isfinite(c.angle_rad)){reject("ROTATION_ANGLE_NONFINITE");return;}
+    const double axis_norm=axis.norm();
+    if(c.angle_rad>1e-7&&std::abs(axis_norm-1)>.01){
+      RCLCPP_WARN(get_logger(),"Candidate axis invalid: axis=(%.6f,%.6f,%.6f) norm=%.6f angle=%.6f",
+        axis.x(),axis.y(),axis.z(),axis_norm,c.angle_rad);
+      reject("ROTATION_AXIS_NOT_UNIT");return;
+    }
     if(bind_main_){
       if(!selection_){reject("MISSING_MAIN_SELECTION");return;}
       if(!healthy()){reject("LOCALIZATION_HEALTH_INVALID");return;}
