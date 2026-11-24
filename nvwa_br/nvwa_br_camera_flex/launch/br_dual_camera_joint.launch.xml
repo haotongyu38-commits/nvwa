@@ -1,0 +1,41 @@
+<launch>
+  <arg name="engine_path"/>
+  <arg name="camera_a_frame"/>
+  <arg name="camera_b_frame"/>
+  <arg name="camera_a_rgb" default="/br/head/color/image_raw"/>
+  <arg name="camera_a_info" default="/br/head/color/camera_info"/>
+  <arg name="camera_a_depth" default="/br/head/aligned_depth"/>
+  <arg name="camera_b_rgb" default="/br/wrist/color/image_raw"/>
+  <arg name="camera_b_info" default="/br/wrist/color/camera_info"/>
+  <arg name="camera_b_depth" default="/br/wrist/aligned_depth"/>
+  <node pkg="nvwa_br_tensorrt" exec="br_tensorrt_pose" name="br_dual_a_detect" output="screen">
+    <param name="engine_path" value="$(var engine_path)"/>
+    <param name="image_topic" value="$(var camera_a_rgb)"/>
+    <remap from="/br/vision/cuboid_keypoints" to="/br/dual/a/cuboid_keypoints"/>
+  </node>
+  <node pkg="nvwa_br_pose_fusion" exec="br_pose_fusion" name="br_dual_a_pose" output="screen">
+    <param name="keypoints_topic" value="/br/dual/a/cuboid_keypoints"/>
+    <param name="camera_info_topic" value="$(var camera_a_info)"/>
+    <param name="aligned_depth_topic" value="$(var camera_a_depth)"/>
+    <remap from="/br/vision/cuboid_poses" to="/br/dual/a/cuboid_poses"/>
+    <remap from="/br/vision/cuboid_pose" to="/br/dual/a/cuboid_pose"/>
+    <remap from="/br/vision/cuboid_pose_quality" to="/br/dual/a/cuboid_pose_quality"/>
+  </node>
+  <node pkg="nvwa_br_tensorrt" exec="br_tensorrt_pose" name="br_dual_b_detect" output="screen">
+    <param name="engine_path" value="$(var engine_path)"/>
+    <param name="image_topic" value="$(var camera_b_rgb)"/>
+    <remap from="/br/vision/cuboid_keypoints" to="/br/dual/b/cuboid_keypoints"/>
+  </node>
+  <node pkg="nvwa_br_pose_fusion" exec="br_pose_fusion" name="br_dual_b_pose" output="screen">
+    <param name="keypoints_topic" value="/br/dual/b/cuboid_keypoints"/>
+    <param name="camera_info_topic" value="$(var camera_b_info)"/>
+    <param name="aligned_depth_topic" value="$(var camera_b_depth)"/>
+    <remap from="/br/vision/cuboid_poses" to="/br/dual/b/cuboid_poses"/>
+    <remap from="/br/vision/cuboid_pose" to="/br/dual/b/cuboid_pose"/>
+    <remap from="/br/vision/cuboid_pose_quality" to="/br/dual/b/cuboid_pose_quality"/>
+  </node>
+  <node pkg="nvwa_br_world" exec="br_dual_camera_pose" output="screen">
+    <param name="camera_a_frame" value="$(var camera_a_frame)"/>
+    <param name="camera_b_frame" value="$(var camera_b_frame)"/>
+  </node>
+</launch>

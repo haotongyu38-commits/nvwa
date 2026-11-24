@@ -30,6 +30,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/MustikaStageStatus.msg"
  "msg/CuboidKeypoints.msg"
  "msg/CuboidPose.msg"
+ "msg/DualCameraPose.msg"
  "msg/MissionCandidate.msg"
  "msg/MissionCandidateBatch.msg"
  "msg/MaterialPlan.msg"

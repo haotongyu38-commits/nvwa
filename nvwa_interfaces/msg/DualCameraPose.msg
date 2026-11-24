@@ -1,0 +1,15 @@
+std_msgs/Header header
+std_msgs/Header camera_a_header
+std_msgs/Header camera_b_header
+uint32 camera_a_detection_index
+uint32 camera_b_detection_index
+uint8 class_id
+geometry_msgs/Pose pose_map
+float32[2] reprojection_rmse_px
+float32[2] measured_corner_rmse_m
+uint8[2] measured_corner_count
+uint8 distinct_measured_corner_count
+float64 information_condition
+bool valid
+bool diagnostic_only
+string reason

@@ -150,12 +150,13 @@ class BRPoseFusion final : public rclcpp::Node {
     nvwa::FaceCornerFit fitted;
     const nvwa::DepthFrame* depth=nullptr;
     double depth_offset_ms=0;
+    std_msgs::msg::Header depth_header;
     if(rectified){
       auto entry=depth_cache_.nearest(frame_,acquisition,int64_t(std::llround(max_age_*1e9)));
       if(entry&&entry->value.image->width==calibrated_width_&&entry->value.image->height==calibrated_height_){
         auto& cached=entry->value;
         if(!cached.attempted){cached.decoded=decodeDepth(*cached.image);cached.attempted=true;}
-        if(cached.decoded){depth=&*cached.decoded;depth_offset_ms=(entry->stamp_ns-acquisition)*1e-6;}
+        if(cached.decoded){depth=&*cached.decoded;depth_offset_ms=(entry->stamp_ns-acquisition)*1e-6;depth_header=cached.image->header;}
       }
     }
     std::vector<cv::Mat> rotations,translations;
@@ -260,6 +261,19 @@ class BRPoseFusion final : public rclcpp::Node {
       detail.fitted_plane_rmse_m[i]=fitted.planes[i]->rmse;
     }
     for(int i=0;i<8;++i)if(fusion_ok&&evidence[i].depth_corner_camera)detail.measured_corner_mask|=uint8_t(1u<<i);
+    detail.rectified_evidence=rectified;
+    if(rectified){
+      detail.rectified_intrinsics={K_.fx,K_.fy,K_.cx,K_.cy};
+      for(int i=0;i<8;++i)if(evidence[i].yolo_pixel){
+        detail.evidence_keypoint_mask|=uint8_t(1u<<i);
+        detail.evidence_pixels[i].x=uv[i].x();detail.evidence_pixels[i].y=uv[i].y();detail.evidence_confidence[i]=conf[i];
+      }
+    }
+    if(depth)detail.depth_acquisition_header=depth_header;
+    for(int i=0;i<8;++i)if(fusion_ok&&evidence[i].depth_corner_camera){
+      const auto& p=*evidence[i].depth_corner_camera;
+      detail.measured_corners_camera[i].x=p.x();detail.measured_corners_camera[i].y=p.y();detail.measured_corners_camera[i].z=p.z();
+    }
     detail.pose_valid=true;
     detail.depth_frame_matched=depth!=nullptr;
     detail.depth_time_offset_ms=depth?depth_offset_ms:std::numeric_limits<float>::quiet_NaN();
