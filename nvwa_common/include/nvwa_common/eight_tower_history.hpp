@@ -67,6 +67,7 @@ private:
       (f.top=="RED_UP"||f.top=="BLUE_UP"||f.top=="MIXED")&&f.layers.size()<=3&&f.layers.back()=="top200";
   }
   std::array<Slot,8> slots_{};
-  uint64_t revision_=0;
+  // Revision one represents the initial, entirely unknown world.
+  uint64_t revision_=1;
 };
 } // namespace nvwa
