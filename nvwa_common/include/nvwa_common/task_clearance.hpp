@@ -106,6 +106,7 @@ public:
     return out;
   }
   unsigned frames()const{return frames_;}
+  double firstStamp()const{return first_;}
 private:
   bool compatible(const std::vector<TaskLayerEvidence>& layers,const Eigen::Vector3d& axis,
                   const std::vector<uint8_t>& cells)const{

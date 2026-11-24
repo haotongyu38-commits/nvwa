@@ -25,6 +25,7 @@ struct BuildObservation {
   std::string top;
   std::vector<std::string> layers;
   bool independently_verified=false,pose_valid=false;
+  double first_evidence_stamp=0;
 };
 enum class BuildReferencePhase {Idle,WaitingCompletion,WaitingVision,Ready,Fault};
 // No actuator commands or ROS publication. Callers must bind completion to a
@@ -49,10 +50,11 @@ public:
     phase_=BuildReferencePhase::WaitingCompletion;return true;
   }
   bool completion(const BuildCompletion& f,double ros_now,double steady_now){
-    if(!tick(ros_now,steady_now)||phase_!=BuildReferencePhase::WaitingCompletion||
+    if(!tick(ros_now,steady_now)||
        f.sequence!=target_.sequence||f.site!=target_.site||f.operation_id!=target_.operation_id||
        !fresh(f.stamp,ros_now)||f.stamp<=started_)return false;
     if(!f.healthy){fault();return false;}
+    if(phase_!=BuildReferencePhase::WaitingCompletion)return false;
     if(!f.received||!f.completed||!f.physical_verified||!f.stopped)return false;
     completed_=f.stamp;phase_=BuildReferencePhase::WaitingVision;return true;
   }
@@ -62,7 +64,8 @@ public:
        o.stamp<=last_observation_)return false;
     if(last_observation_>0&&o.stamp-last_observation_>.5)hits_=0;
     last_observation_=o.stamp;
-    if(!o.independently_verified||!o.pose_valid||!std::isfinite(o.confidence)||
+    if(!std::isfinite(o.first_evidence_stamp)||o.first_evidence_stamp<=completed_||o.first_evidence_stamp>o.stamp||
+       !o.independently_verified||!o.pose_valid||!std::isfinite(o.confidence)||
        o.confidence<.8||o.confidence>1||o.layers!=target_.layers||o.top!=target_.top){
       hits_=0;return false;
     }

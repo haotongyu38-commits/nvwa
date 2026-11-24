@@ -27,3 +27,6 @@ float32 verified_site_radius_m
 
 # Optical frame of the acquisition before transforming the tower to map.
 string source_camera_frame
+
+# Earliest acquisition contributing to this bounded task evidence.
+std_msgs/Header first_evidence_header

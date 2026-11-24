@@ -29,7 +29,10 @@ private:
     if(names.empty()||names.back()!="top200"||in.measured_layers_bottom_to_top.size()!=names.size())return;
     nvwa::TowerEvidenceCheck checked;
     if(in.evidence_origin=="task_exterior_v2"){
-      if(!in.task_exterior_verified||!in.task_clearance_verified)return;
+      if(!in.task_exterior_verified||!in.task_clearance_verified||in.first_evidence_header.frame_id!="map"||
+         in.first_evidence_header.stamp.sec<0||in.first_evidence_header.stamp.nanosec>=1000000000u)return;
+      const auto duration=(rclcpp::Time(in.header.stamp)-rclcpp::Time(in.first_evidence_header.stamp)).seconds();
+      if(duration<0||duration>2.001)return;
       std::vector<nvwa::TaskLayerEvidence> layers;
       for(size_t i=0;i<names.size();++i){
         const auto& m=in.measured_layers_bottom_to_top[i];
@@ -68,6 +71,7 @@ private:
        !std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.z))return;
     Output out;
     out.header=in.header;
+    out.first_evidence_header=in.evidence_origin=="task_exterior_v2"?in.first_evidence_header:in.header;
     out.state.header=in.header;
     out.state.tower_id=in.tower_id;out.state.site_id=in.site_id;
     out.state.layers_bottom_to_top=names;

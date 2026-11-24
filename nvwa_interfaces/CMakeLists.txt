@@ -15,6 +15,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/EightTowerWorld.msg"
  "msg/TowerEvent.msg"
  "msg/TowerState.msg"
+ "msg/TowerBuildTarget.msg"
+ "msg/TowerBuildCompletion.msg"
  "msg/FeatureObservation.msg"
  "msg/LocalizationHealth.msg"
  "msg/LogoCorners.msg"

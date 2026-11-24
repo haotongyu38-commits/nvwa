@@ -162,6 +162,8 @@ private:
     if(!accumulated.all_samples_free)return;
     Input certified=in;
     certified.evidence_origin="task_exterior_v2";
+    certified.first_evidence_header.frame_id="map";
+    certified.first_evidence_header.stamp=rclcpp::Time(int64_t(std::llround(accumulators_.at(in.site_id).firstStamp()*1e9)),get_clock()->get_clock_type());
     certified.task_exterior_verified=true;certified.task_clearance_verified=true;
     certified.verified_site_origin_map.x=site.origin.x();certified.verified_site_origin_map.y=site.origin.y();certified.verified_site_origin_map.z=site.origin.z();
     certified.verified_site_radius_m=site.radius;
