@@ -42,6 +42,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/MaterialStageFeedback.msg"
  "msg/MaterialPlacementEvidence.msg"
  "msg/MaterialStageStatus.msg"
+ "msg/MaterialRecoveryStop.msg"
+ "msg/MaterialRecoveryAdvice.msg"
  "msg/MainTaskFeedback.msg"
  "msg/MainTaskStatus.msg"
  "msg/MissionDirective.msg"

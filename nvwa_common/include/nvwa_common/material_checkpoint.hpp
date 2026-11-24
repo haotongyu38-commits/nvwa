@@ -104,7 +104,7 @@ struct RecoveryFacts {
   std::string operation_id;
   int target_id=-1;
   std::string observed_top;
-  double stop_stamp=0,observation_stamp=0;
+  double stop_stamp=0,observation_stamp=0,first_observation_stamp=0;
   bool stopped=false,empty_tool=false,independent_prefix_verified=false;
   std::vector<std::string> observed_prefix;
   std::vector<InventoryFact> available;
@@ -121,7 +121,8 @@ inline RecoveryAdvice assessMaterialRecovery(const MaterialCheckpoint& c,const R
      f.operation_id!=c.plan.operation_id||f.target_id!=c.plan.target_id||
      f.world_revision<c.plan.world_revision||!f.stopped||!f.empty_tool||
      !f.independent_prefix_verified||!planningFresh(f.stop_stamp,now)||!planningFresh(f.observation_stamp,now)||
-     f.stop_stamp<=c.stamp||f.observation_stamp<=f.stop_stamp||f.available.size()>256)return out;
+     f.stop_stamp<=c.stamp||!std::isfinite(f.first_observation_stamp)||
+     f.first_observation_stamp<=f.stop_stamp||f.first_observation_stamp>f.observation_stamp||f.available.size()>256)return out;
   const size_t n=c.verified_placement_stamps.size();
   const auto& p=c.plan;
   if(f.observed_prefix!=std::vector<std::string>(p.objects.begin(),p.objects.begin()+n)){

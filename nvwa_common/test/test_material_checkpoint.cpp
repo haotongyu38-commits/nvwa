@@ -30,10 +30,12 @@ int main(){
   bool refused=false;try{MaterialCheckpointJournal existing(dir);}catch(const std::invalid_argument&){refused=true;}
   assert(refused);std::filesystem::remove_all(dir);
   RecoveryFacts f;f.interrupted_sequence=1;f.operation_id=p.operation_id;f.target_id=2;f.world_revision=8;
-  f.stop_stamp=t+.1;f.observation_stamp=t+.2;f.stopped=f.empty_tool=f.independent_prefix_verified=true;
+  f.stop_stamp=t+.1;f.observation_stamp=t+.2;f.first_observation_stamp=t+.15;f.stopped=f.empty_tool=f.independent_prefix_verified=true;
   f.observed_prefix={"block350_red"};f.available={{"top","top200",t+.2,true,true}};
   auto a=assessMaterialRecovery(c,f,t+.3);assert(a.reason=="REPLAN_REMAINING_SUFFIX_ONLY");
   assert(a.remaining_objects==std::vector<std::string>{"top200"}&&a.remaining_source_ids==std::vector<std::string>{"top"});
+  f.first_observation_stamp=t+.05;assert(assessMaterialRecovery(c,f,t+.3).remaining_objects.empty());
+  f.first_observation_stamp=t+.15;
   f.empty_tool=false;assert(assessMaterialRecovery(c,f,t+.3).remaining_objects.empty());f.empty_tool=true;
   f.observed_prefix={};assert(assessMaterialRecovery(c,f,t+.3).reason=="PREFIX_MISMATCH_MANUAL_RECONCILIATION");
   f.observed_prefix={"block350_red"};f.available[0].stamp=t;
