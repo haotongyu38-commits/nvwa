@@ -44,7 +44,7 @@ struct Shared {
 };
 class CheckTrustedReference final : public BT::SyncActionNode {
 public:
-  CheckTrustedReference(const std::string& n,const BT::NodeConfig& c,
+  CheckTrustedReference(const std::string& n,const BT::NodeConfiguration& c,
                         std::shared_ptr<Shared> s):BT::SyncActionNode(n,c),s_(std::move(s)){}
   static BT::PortsList providedPorts(){return {};}
   BT::NodeStatus tick()override{
@@ -64,7 +64,7 @@ private:
 };
 class RequestRepair final : public BT::StatefulActionNode {
 public:
-  RequestRepair(const std::string& n,const BT::NodeConfig& c,
+  RequestRepair(const std::string& n,const BT::NodeConfiguration& c,
                 std::shared_ptr<Shared> s):BT::StatefulActionNode(n,c),s_(std::move(s)){}
   static BT::PortsList providedPorts(){return {};}
   BT::NodeStatus onStart()override{
@@ -108,7 +108,7 @@ private:std::shared_ptr<Shared> s_;
 };
 class VerifyRecovery final : public BT::StatefulActionNode {
 public:
-  VerifyRecovery(const std::string& n,const BT::NodeConfig& c,
+  VerifyRecovery(const std::string& n,const BT::NodeConfiguration& c,
                  std::shared_ptr<Shared> s):BT::StatefulActionNode(n,c),s_(std::move(s)){}
   static BT::PortsList providedPorts(){return {};}
   BT::NodeStatus onStart()override{
