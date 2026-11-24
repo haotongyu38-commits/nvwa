@@ -21,8 +21,8 @@ double intersect(const Box& b,const Eigen::Vector3d& o,const Eigen::Vector3d& ra
   }
   return near>0?near:3;
 }
-Eigen::Isometry3d camera(double angle){
-  const Eigen::Vector3d origin(1.2*std::cos(angle),1.2*std::sin(angle),.175);
+Eigen::Isometry3d camera(double angle,double height=.175){
+  const Eigen::Vector3d origin(1.2*std::cos(angle),1.2*std::sin(angle),height);
   const Eigen::Vector3d forward(-std::cos(angle),-std::sin(angle),0);
   const Eigen::Vector3d right=forward.cross(Eigen::Vector3d::UnitZ());
   const Eigen::Vector3d down=forward.cross(right);
@@ -83,4 +83,37 @@ int main(){
   assert(w.evaluated&&w.free==0&&!w.all_samples_free);
   assert(!checkDepthSurface(d,k,t*layer.pose,.35).supported);
   std::cout<<"PASS rendered obstruction revocation and missing depth\n";
+  // Real robot constraint: approximately one base high, level optical axis.
+  // 135 degrees is an illustrative complementary fixture, NOT a mount instruction.
+  const double pi=3.141592653589793;
+  const Box top{{-.1,-.1,.35},{.1,.1,.55}},
+    second{{-.175,-.175,.35},{.175,.175,.70}},high_top{{-.1,-.1,.70},{.1,.1,.90}};
+  TaskLayerEvidence cap;cap.type="top200";cap.pose.translation().z()=.35;
+  cap.confidence=.99;cap.reprojection_px=1;
+  auto two_view=[&](const std::vector<Box>& boxes,const std::vector<TaskLayerEvidence>& layers,
+                    double height,double azimuth,bool expect_clear){
+    ClearanceRegion scope;scope.min={-.30,-.30,0};scope.max={.30,.30,height};
+    ClearanceAccumulator pair(.5);ClearanceWitness result;
+    for(int i=0;i<4;++i){
+      const auto c=camera(i%2?azimuth:0.,.35);
+      const auto d=render(boxes,c,k);
+      const auto witness=checkTaskClearance(scope,layers,d,k,c);
+      assert(witness.evaluated);
+      result=pair.add(witness,layers,Eigen::Vector3d::UnitZ(),20+i*.08);
+      if(i==0)assert(!result.all_samples_free);
+    }
+    assert(result.all_samples_free==expect_clear);
+    if(!expect_clear)assert(result.unknown>0);
+    std::cout<<"Level 0.35m pair angle "<<azimuth<<" region height "<<height
+             <<" unknown "<<result.unknown<<"/"<<result.sampled<<"\n";
+  };
+  two_view({tower},{layer},.60,pi/4,false);
+  two_view({tower},{layer},.60,3*pi/4,true);
+  two_view({tower,top},{layer,cap},.60,pi/4,false);
+  two_view({tower,top},{layer,cap},.60,3*pi/4,true);
+  TaskLayerEvidence upper=layer;upper.pose.translation().z()=.35;
+  cap.pose.translation().z()=.70;
+  // Upper layers outside a level camera's vertical FOV remain unknown.
+  two_view({tower,second,high_top},{layer,upper,cap},.95,3*pi/4,false);
+  std::cout<<"PASS level dual-view bounded visibility and tall-tower fail-closed\n";
 }

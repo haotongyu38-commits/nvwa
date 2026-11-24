@@ -16,6 +16,7 @@
 #include <Eigen/Geometry>
 #include <cstring>
 #include <memory>
+#include <map>
 #include <chrono>
 using Image=sensor_msgs::msg::Image;
 using Info=sensor_msgs::msg::CameraInfo;
@@ -61,8 +62,15 @@ public:
     }
     pub_=create_publisher<Pose>("/br/vision/mustika_pose",1);
     info_=create_subscription<Info>(declare_parameter<std::string>("camera_info_topic","/br/camera/color/camera_info"),rclcpp::SensorDataQoS(),[this](Info::ConstSharedPtr m){
-      if(camera_&&(camera_->header.frame_id!=m->header.frame_id||camera_->width!=m->width||camera_->height!=m->height||camera_->k!=m->k||camera_->d!=m->d))cache_.clear();
-      camera_=m;
+      if(m->header.frame_id.empty())return;
+      const auto it=cameras_.find(m->header.frame_id);
+      if(it==cameras_.end()&&cameras_.size()>=16)return;
+      if(it!=cameras_.end()){
+        const auto& old=it->second;
+        if(old->width!=m->width||old->height!=m->height||old->k!=m->k||old->d!=m->d||
+           old->distortion_model!=m->distortion_model)cache_.eraseFrame(m->header.frame_id);
+      }
+      cameras_[m->header.frame_id]=m;
     });
     depth_=create_subscription<Image>(declare_parameter<std::string>("aligned_depth_topic","/br/camera/aligned_depth"),rclcpp::SensorDataQoS(),[this](Image::ConstSharedPtr m){
       if(m->header.stamp.sec<0||m->header.stamp.nanosec>=1000000000u)return;
@@ -142,14 +150,16 @@ private:
     Pose out;out.header=m.header;out.radius_m=radius_;out.confidence=m.confidence;
     auto reject=[&](const std::string& reason){out.reason=reason;pub_->publish(out);publishPlacement(out,false);};
     if(!m.valid||!std::isfinite(m.confidence)||m.confidence<.8||m.confidence>1){reject("NO_VALID_DETECTION");return;}
-    if(!camera_||camera_->header.frame_id!=m.header.frame_id||camera_->width!=m.image_width||camera_->height!=m.image_height||
-       std::any_of(camera_->d.begin(),camera_->d.end(),[](double d){return !std::isfinite(d)||std::abs(d)>1e-9;})){
+    const auto camera_it=cameras_.find(m.header.frame_id);
+    const auto camera=camera_it==cameras_.end()?Info::ConstSharedPtr{}:camera_it->second;
+    if(!camera||camera->width!=m.image_width||camera->height!=m.image_height||
+       std::any_of(camera->d.begin(),camera->d.end(),[](double d){return !std::isfinite(d)||std::abs(d)>1e-9;})){
       reject("MATCHED_RECTIFIED_CAMERA_REQUIRED");return;
     }
     const auto* e=cache_.nearest(m.header.frame_id,stamp,int64_t(std::llround(age_*1e9)));
     if(!e||e->value->width!=m.image_width||e->value->height!=m.image_height){reject("NO_MATCHED_DEPTH");return;}
     const auto d=decode(*e->value);if(!d){reject("INVALID_DEPTH");return;}
-    const nvwa::CameraIntrinsics K{camera_->k[0],camera_->k[4],camera_->k[2],camera_->k[5]};
+    const nvwa::CameraIntrinsics K{camera->k[0],camera->k[4],camera->k[2],camera->k[5]};
     const auto r=nvwa::localizeMustika(*d,K,m.x1,m.y1,m.x2,m.y2,radius_);
     out.depth_skew_ms=(e->stamp_ns-stamp)*1e-6;out.surface_coverage=r.coverage;out.occlusion_ratio=r.occlusion;
     out.expected_samples=r.samples;out.matched_samples=r.matched;out.reason=r.reason;
@@ -173,7 +183,7 @@ private:
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr fault_sub_;
   double radius_,scale_,age_;bool active_=false;int64_t last_ns_=0;std_msgs::msg::Header last_header_;
   std::chrono::steady_clock::time_point receipt_{};
-  nvwa::AcquisitionCache<Image::ConstSharedPtr> cache_{16};Info::ConstSharedPtr camera_;
+  nvwa::AcquisitionCache<Image::ConstSharedPtr> cache_{16};std::map<std::string,Info::ConstSharedPtr> cameras_;
   rclcpp::Publisher<Pose>::SharedPtr pub_;rclcpp::Subscription<Info>::SharedPtr info_;
   rclcpp::Subscription<Image>::SharedPtr depth_;rclcpp::Subscription<Detection>::SharedPtr detections_;
   rclcpp::TimerBase::SharedPtr timer_;

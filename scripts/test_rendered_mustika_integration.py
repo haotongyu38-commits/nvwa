@@ -99,6 +99,11 @@ def run():
         d.data=img.tobytes()
         if bad!="missing":pubs["depth"].publish(d)
         pump(.025)
+        # Interleave another camera's different intrinsics before the first camera's detection.
+        other=CameraInfo();stamp(other,frame+"_other",t);other.width,other.height=W,H
+        other.k=[F+30.,0.,CX,0.,F+30.,CY,0.,0.,1.];other.d=[0.]*5
+        other.distortion_model="plumb_bob"
+        pubs["info"].publish(other);pump(.005)
         m=MustikaDetection();stamp(m,frame,t);m.image_width,m.image_height=W,H
         half=F*R/np.sqrt(z*z-R*R)
         m.x1,m.y1,m.x2,m.y2=map(float,(CX-half,CY-half,CX+half,CY+half))

@@ -23,6 +23,7 @@
 using Input=nvwa_interfaces::msg::TowerLayerEvidenceArray;
 using Report=nvwa_interfaces::msg::TowerClearanceEvidence;
 using Image=sensor_msgs::msg::Image;
+using Info=sensor_msgs::msg::CameraInfo;
 using Stage=nvwa_interfaces::msg::MaterialStageStatus;
 using Placement=nvwa_interfaces::msg::MaterialPlacementEvidence;
 class ClearanceNode final:public rclcpp::Node{
@@ -85,11 +86,18 @@ public:
     info_=create_subscription<sensor_msgs::msg::CameraInfo>(declare_parameter<std::string>("camera_info_topic","/br/camera/color/camera_info"),rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m){
         if(m->header.frame_id.empty())return;
-        if(camera_&&(camera_->header.frame_id!=m->header.frame_id||camera_->width!=m->width||camera_->height!=m->height||camera_->k!=m->k||camera_->d!=m->d)){
-          cache_.clear();
-          if(camera_->header.frame_id==m->header.frame_id){accumulators_.clear();recovery_windows_.clear();placement_window_.reset();}
+        const auto it=cameras_.find(m->header.frame_id);
+        if(it==cameras_.end()&&cameras_.size()>=16)return;
+        if(it!=cameras_.end()){
+          const auto& old=it->second;
+          if(old->width!=m->width||old->height!=m->height||old->k!=m->k||old->d!=m->d||
+             old->distortion_model!=m->distortion_model){
+            cache_.eraseFrame(m->header.frame_id);
+            accumulators_.clear();recovery_windows_.clear();placement_window_.reset();
+          }
         }
-        camera_=m;
+        // Different optical frames are independent calibrated streams.
+        cameras_[m->header.frame_id]=m;
       });
     depth_=create_subscription<Image>(declare_parameter<std::string>("aligned_depth_topic","/br/camera/aligned_depth"),rclcpp::SensorDataQoS(),
       [this](Image::ConstSharedPtr m){
@@ -206,15 +214,17 @@ private:
     auto reject=[&](){placement_window_.reset();placement_pub_->publish(out);};
     const std::string type=m.class_id==0?"block350_red":m.class_id==1?"block350_blue":m.class_id==2?"top200":"";
     const double edge=nvwa::taskLayerEdge(type);
+    const auto camera_it=cameras_.find(m.header.frame_id);
+    const auto camera=camera_it==cameras_.end()?Info::ConstSharedPtr{}:camera_it->second;
     if(type!=s.object||edge<=0||!m.pose_valid||m.frame_detection_count!=1||
        !std::isfinite(m.detection_confidence)||m.detection_confidence<.8||m.detection_confidence>1||
        !std::isfinite(m.reprojection_rmse_px)||m.reprojection_rmse_px<0||m.reprojection_rmse_px>3||
-       !healthy(t)||!camera_||camera_->header.frame_id!=m.header.frame_id||
-       std::any_of(camera_->d.begin(),camera_->d.end(),[](double d){return !std::isfinite(d)||std::abs(d)>1e-9;})){
+       !healthy(t)||!camera||camera->header.frame_id!=m.header.frame_id||
+       std::any_of(camera->d.begin(),camera->d.end(),[](double d){return !std::isfinite(d)||std::abs(d)>1e-9;})){
       reject();return;
     }
     const auto entry=cache_.nearest(m.header.frame_id,t,0);
-    if(!entry||entry->value->width!=camera_->width||entry->value->height!=camera_->height){reject();return;}
+    if(!entry||entry->value->width!=camera->width||entry->value->height!=camera->height){reject();return;}
     const auto d=decode(*entry->value);if(!d){reject();return;}
     Eigen::Isometry3d camera_map=Eigen::Isometry3d::Identity(),camera_object=Eigen::Isometry3d::Identity();
     try{
@@ -238,7 +248,7 @@ private:
          (v.head<2>().array()+.02>region.max.head<2>().array()).any()||
          v.z()<region.min.z()-.005||v.z()+.04>region.max.z()){reject();return;}
     }
-    const nvwa::CameraIntrinsics K{camera_->k[0],camera_->k[4],camera_->k[2],camera_->k[5]};
+    const nvwa::CameraIntrinsics K{camera->k[0],camera->k[4],camera->k[2],camera->k[5]};
     const auto surface=nvwa::checkDepthSurface(*d,K,camera_object,edge);
     if(!surface.supported){reject();return;}
     for(int k=0;k<6;++k)if(surface.faces[k].supported)layer.depth_faces|=uint8_t(1u<<k);
@@ -303,13 +313,15 @@ private:
        in.header.stamp.sec<0||in.header.stamp.nanosec>=1000000000u){reject("INVALID_CANDIDATE");return;}
     const auto age=(now().nanoseconds()-ns(in.header.stamp))*1e-9;
     if(age<0||age>.5){reject("STALE_CANDIDATE");return;}
-    if(!camera_||camera_->header.frame_id!=in.source_camera_frame||
-       std::any_of(camera_->d.begin(),camera_->d.end(),[](double d){return !std::isfinite(d)||std::abs(d)>1e-9;})){
+    const auto camera_it=cameras_.find(in.source_camera_frame);
+    const auto camera=camera_it==cameras_.end()?Info::ConstSharedPtr{}:camera_it->second;
+    if(!camera||camera->header.frame_id!=in.source_camera_frame||
+       std::any_of(camera->d.begin(),camera->d.end(),[](double d){return !std::isfinite(d)||std::abs(d)>1e-9;})){
       reject("RECTIFIED_CAMERA_REQUIRED");return;
     }
     // Exact acquisition only. A nearby moving-camera depth frame is not proof of free space.
     const auto entry=cache_.nearest(in.source_camera_frame,ns(in.header.stamp),0);
-    if(!entry||entry->value->width!=camera_->width||entry->value->height!=camera_->height){reject("NO_EXACT_DEPTH");return;}
+    if(!entry||entry->value->width!=camera->width||entry->value->height!=camera->height){reject("NO_EXACT_DEPTH");return;}
     auto d=decode(*entry->value);if(!d){reject("INVALID_DEPTH");return;}
     Eigen::Isometry3d camera_map=Eigen::Isometry3d::Identity();
     try{
@@ -333,7 +345,7 @@ private:
         l.depth_faces|=uint8_t(1u<<k);
       layers.push_back(l);
     }
-    nvwa::CameraIntrinsics K{camera_->k[0],camera_->k[4],camera_->k[2],camera_->k[5]};
+    nvwa::CameraIntrinsics K{camera->k[0],camera->k[4],camera->k[2],camera->k[5]};
     // Independently recheck the actual aligned depth for every model surface.
     // Upstream masks alone cannot establish current visible geometry.
     for(auto& l:layers){
@@ -406,7 +418,7 @@ private:
   rclcpp::Publisher<Input>::SharedPtr full_;
   double scale_=.001;std::map<int,nvwa::ClearanceRegion> regions_;
   nvwa::AcquisitionCache<Image::ConstSharedPtr> cache_{16};
-  sensor_msgs::msg::CameraInfo::ConstSharedPtr camera_;
+  std::map<std::string,Info::ConstSharedPtr> cameras_;
   std::shared_ptr<tf2_ros::Buffer> buffer_;std::shared_ptr<tf2_ros::TransformListener> listener_;
   rclcpp::Publisher<Report>::SharedPtr pub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_;

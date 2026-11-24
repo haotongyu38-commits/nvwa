@@ -36,6 +36,8 @@ BASE = (np.array([-.175, -.175, 0.]), np.array([.175, .175, .35]))
 TOP = (np.array([-.1, -.1, .35]), np.array([.1, .1, .55]))
 EXTRA = (np.array([.22, -.05, .1]), np.array([.29, .05, .22]))
 ANGLES = [0., math.pi/4, math.pi/2, 3*math.pi/4]
+# A deliberately complementary simulated pair; not measured BR mounting angles.
+PAIR = (0, 3)
 NAMES = ["block350_red", "top200"]
 TOPICS = (
     "/tf", "/tf_static", "/br/camera/color/camera_info", "/br/camera/aligned_depth",
@@ -59,7 +61,7 @@ def view(index):
     forward = np.array([-math.cos(a), -math.sin(a), 0.])
     right = np.cross(forward, [0., 0., 1.])
     down = np.cross(forward, right)
-    return np.stack([right, down, forward]), np.array([1.2*math.cos(a), 1.2*math.sin(a), .275])
+    return np.stack([right, down, forward]), np.array([1.2*math.cos(a), 1.2*math.sin(a), .35])
 
 def render(index, boxes):
     rotation, origin = view(index)
@@ -225,6 +227,14 @@ def run(directory, transfer_only=False):
         if exact:
             depth_pub.publish(depth)
         pump(.018)
+        # A different camera's calibration may arrive before this detector result.
+        # Its frame must not overwrite the current candidate's calibration/depth.
+        other=CameraInfo()
+        stamp(other,frames[3 if index==0 else 0],t)
+        other.width,other.height=W,H
+        other.k=[F,0.,CX,0.,F,CY,0.,0.,1.]
+        other.d=[0.]*5;other.distortion_model="plumb_bob"
+        info_pub.publish(other);pump(.005)
         m=TowerLayerEvidenceArray()
         stamp(m,"map",t)
         m.first_evidence_header=m.header
@@ -285,7 +295,7 @@ def run(directory, transfer_only=False):
         # Complete six or more acquisitions within repeated bounded windows.
         # Wait for actual state progression instead of publishing a success message.
         for i in range(24):
-            t,r=frame(n,i%4)
+            t,r=frame(n,PAIR[i%2])
             pump(.005)
             if any(x.stage_sequence>s.stage_sequence or x.stage=="WAIT_COMMITTED_REFERENCE" for x in stages):
                 break
@@ -376,11 +386,11 @@ def run(directory, transfer_only=False):
             for _ in range(3):assert not transfer_frame(0).independently_verified
             for bad in ("class","ambiguous","outside","missing","zero"):
                 assert not transfer_frame(0,bad=bad).independently_verified
-            for i in range(8):assert not transfer_frame(i%4,bad="obstacle").independently_verified
+            for i in range(8):assert not transfer_frame(PAIR[i%2],bad="obstacle").independently_verified
             assert not any(x.completed for x in terminals)
             pump(.55)
             for i in range(32):
-                out=transfer_frame(i%4)
+                out=transfer_frame(PAIR[i%2])
                 if any(x.completed for x in terminals):break
                 pump(.005)
             done=wait(lambda:next((x for x in terminals if x.completed),None),"No transfer terminal")
@@ -416,7 +426,7 @@ def run(directory, transfer_only=False):
         wait(lambda: "WAITING_POST_ACTION_VISION" in statuses,"Build completion not accepted")
         frame(2,0,missing=True)
         for i in range(24):
-            frame(2,i%4)
+            frame(2,PAIR[i%2])
             pump(.01)
             if any(x.completed for x in terminals):
                 break
@@ -443,7 +453,7 @@ def run(directory, transfer_only=False):
                w.repair_suggestion[0]=="FLIP_180_CANDIDATE" and 0<=age<250000000:
                 return w
         for i in range(40):
-            frame(2,i%4,wrong_color=True)
+            frame(2,PAIR[i%2],wrong_color=True)
             pump(.01)
             if changed_world():break
         w=wait(changed_world,"No genuine changed world")
@@ -486,16 +496,16 @@ def run(directory, transfer_only=False):
         pump(.03)
         # Post-release wrong color, no exact depth, zero depth and extra object
         # are not allowed to produce a completed repair.
-        for i in range(8):frame(2,i%4,wrong_color=True)
+        for i in range(8):frame(2,PAIR[i%2],wrong_color=True)
         frame(2,0,exact=False)
         frame(2,0,missing=True)
-        for i in range(8):frame(2,i%4,extra=True)
+        for i in range(8):frame(2,PAIR[i%2],extra=True)
         assert not any(x.sequence==2 and x.completed for x in terminals)
         assert not any(x.event_type=="TOWER_RECOVERED" for x in events)
         # Force an independent post-release window before the restored geometry.
         frame(2,0,missing=True)
         for i in range(40):
-            frame(2,i%4)
+            frame(2,PAIR[i%2])
             pump(.01)
             if any(x.sequence==2 and x.completed for x in terminals) and \
                any(x.event_type=="TOWER_RECOVERED" for x in events):break
