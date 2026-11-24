@@ -24,6 +24,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/TopFaceObservation.msg"
  "msg/TopFlipCandidate.msg"
  "msg/TopFlipPlan.msg"
+ "msg/FlipStageStatus.msg"
+ "msg/FlipStageFeedback.msg"
  "msg/NavigationTarget.msg"
  "msg/NavigationOutcome.msg"
  "msg/TowerVerificationEvidence.msg"
