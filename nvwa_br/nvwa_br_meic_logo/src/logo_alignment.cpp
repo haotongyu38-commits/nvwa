@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <stdexcept>
 using Corners=nvwa_interfaces::msg::LogoCorners;
 using Alignment=nvwa_interfaces::msg::LogoAlignment;
 class LogoAlignmentNode final:public rclcpp::Node{

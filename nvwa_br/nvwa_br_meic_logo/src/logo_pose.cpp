@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <stdexcept>
+#include <vector>
 using Corners=nvwa_interfaces::msg::LogoCorners;
 class LogoPoseNode : public rclcpp::Node {
 public:
