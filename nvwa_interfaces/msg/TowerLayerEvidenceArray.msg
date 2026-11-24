@@ -11,3 +11,8 @@ bool top_surface_horizontal_verified
 string upward_top_color
 bool upward_top_color_measured
 string evidence_origin
+
+# Semantic color can be inferred from side/bottom evidence; never mark it directly measured.
+string semantic_up_color
+string semantic_color_source
+geometry_msgs/Vector3 red_axis_map

@@ -4,6 +4,7 @@
 #include <nvwa_interfaces/msg/tower_layer_evidence_array.hpp>
 #include <nvwa_common/tower_layer_assembler.hpp>
 #include <nvwa_common/tower_view_coverage.hpp>
+#include <nvwa_common/top_color_evidence.hpp>
 #include <nvwa_interfaces/msg/tower_view_coverage.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <tf2_ros/buffer.h>
@@ -28,6 +29,7 @@ class LayerAssembler final:public rclcpp::Node {
     uint32_t expected_count=0;
     std::set<uint32_t> received;
     std::map<uint32_t,Face> faces;
+    std::map<uint32_t,geometry_msgs::msg::Pose> camera_poses;
     std::set<uint32_t> ambiguous_faces;
   };
 public:
@@ -61,14 +63,10 @@ public:
   }
 private:
   void receiveFace(const Face& m){
-    if(!m.valid||!m.pure_face_measured||m.class_id!=2||m.header.frame_id.empty()||
+    if(m.class_id!=2||m.header.frame_id.empty()||
        m.header.stamp.sec<0||m.header.stamp.nanosec>=1000000000u||
        (m.header.stamp.sec==0&&m.header.stamp.nanosec==0)||m.detection_index>=100||
-       !std::isfinite(m.confidence)||m.confidence<.85||m.confidence>1||
-       !std::isfinite(m.red_fraction)||!std::isfinite(m.blue_fraction)||
-       m.red_fraction<0||m.red_fraction>1||m.blue_fraction<0||m.blue_fraction>1||
-       !((m.orientation=="RED_UP"&&m.red_fraction>=.85&&m.blue_fraction<=.05)||
-         (m.orientation=="BLUE_UP"&&m.blue_fraction>=.85&&m.red_fraction<=.05)))return;
+       m.red_face_hypotheses.size()!=1)return;
     const auto age=(now()-rclcpp::Time(m.header.stamp,get_clock()->get_clock_type())).seconds();
     if(age<-.05||age>.5)return;
     Key key{m.header.frame_id,m.header.stamp.sec,m.header.stamp.nanosec};
@@ -78,7 +76,7 @@ private:
     if(inserted){f.header=m.header;f.arrival=std::chrono::steady_clock::now();}
     if(f.ambiguous_faces.count(m.detection_index))return;
     auto old=f.faces.find(m.detection_index);
-    if(old!=f.faces.end()&&old->second.orientation!=m.orientation){
+    if(old!=f.faces.end()){
       f.faces.erase(old);f.ambiguous_faces.insert(m.detection_index);return;
     }
     f.faces.emplace(m.detection_index,m);
@@ -143,6 +141,7 @@ private:
     auto& group=f.sites[*site];
     if(group.size()>=3){f.invalid=true;return;}
     group.push_back(layer);
+    if(m.class_id==2)f.camera_poses.emplace(m.detection_index,m.pose.pose);
   }
   void flush(){
     auto t=std::chrono::steady_clock::now();
@@ -171,11 +170,29 @@ private:
         out.upward_top_color_measured=false;out.upward_top_color="UNKNOWN";
         const auto& top=result.layers.back();
         auto face=f.faces.find(top.observation.detection_index);
-        if(top.observation.class_id==2&&top.geometry.tilt_rad<=.0872664626&&
-           top.observation.depth_supported&&(top.observation.face_supported_mask&(1u<<4))&&face!=f.faces.end()){
-          out.top_surface_horizontal_verified=true;
-          out.upward_top_color_measured=true;
-          out.upward_top_color=face->second.orientation;
+        out.semantic_up_color="UNKNOWN";out.semantic_color_source="UNKNOWN";
+        nvwa::TopColorEvidence semantic;
+        auto original=f.camera_poses.find(top.observation.detection_index);
+        if(top.observation.class_id==2&&top.observation.depth_supported&&face!=f.faces.end()&&original!=f.camera_poses.end()){
+          const auto& a=original->second;const auto& b=face->second.camera_pose.pose;
+          const Eigen::Vector3d pa(a.position.x,a.position.y,a.position.z),pb(b.position.x,b.position.y,b.position.z);
+          const Eigen::Quaterniond qa(a.orientation.w,a.orientation.x,a.orientation.y,a.orientation.z);
+          const Eigen::Quaterniond qb(b.orientation.w,b.orientation.x,b.orientation.y,b.orientation.z);
+          // Reject a same-ID message carrying a different camera pose.
+          if(pa.allFinite()&&pb.allFinite()&&qa.coeffs().allFinite()&&qb.coeffs().allFinite()&&
+             std::abs(qa.norm()-1)<.05&&std::abs(qb.norm()-1)<.05&&
+             (pa-pb).norm()<.001&&std::abs(qa.normalized().dot(qb.normalized()))>.99999){
+            semantic=nvwa::inferTopColorEvidence(top.observation.map_object.linear(),
+              top.observation.face_supported_mask,face->second.face_colors,face->second.face_confidences,
+              face->second.mixed_red_direction_faces,face->second.red_face_hypotheses);
+          }
+        }
+        if(semantic.valid){
+          out.semantic_up_color=semantic.color;out.semantic_color_source=semantic.source;
+          out.red_axis_map.x=semantic.red_axis_map.x();out.red_axis_map.y=semantic.red_axis_map.y();out.red_axis_map.z=semantic.red_axis_map.z();
+          out.upward_top_color=semantic.color;
+          out.top_surface_horizontal_verified=semantic.source=="DIRECT_TOP_FACE";
+          out.upward_top_color_measured=out.top_surface_horizontal_verified&&semantic.color!="MIXED";
         }
         for(const auto& l:result.layers){
           nvwa_interfaces::msg::TowerLayerMeasurement m;
@@ -235,6 +252,7 @@ private:
         for(const auto& l:result.layers)view.layers.push_back({l.observation.class_id,l.geometry.center,
           l.observation.map_object.linear(),l.observation.face_supported_mask});
         if(out.upward_top_color_measured)view.directly_measured_up=out.upward_top_color;
+        if(semantic.valid){view.semantic_up=semantic.color;view.semantic_source=semantic.source;view.red_axis_map=semantic.red_axis_map;}
         auto coverage=view_accumulators_[site.id].add(view);
         if(!coverage.valid)continue;
         if(coverage.frames==1){
@@ -249,6 +267,8 @@ private:
         report.accumulated_face_masks=coverage.masks;report.anchor_object_poses_map=view_anchors_[site.id];
         for(const auto& l:out.measured_layers_bottom_to_top)report.layer_classes.push_back(l.class_name);
         report.directly_measured_up_color=coverage.directly_measured_up;
+        report.semantic_up_color=coverage.semantic_up;report.semantic_color_source=coverage.semantic_source;
+        if(coverage.red_axis_map){report.red_axis_map.x=coverage.red_axis_map->x();report.red_axis_map.y=coverage.red_axis_map->y();report.red_axis_map.z=coverage.red_axis_map->z();}
         report.candidate_valid=true;report.reason=coverage.reason;coverage_pub_->publish(report);
       }
       closed_[it->first]=t;it=frames_.erase(it);
