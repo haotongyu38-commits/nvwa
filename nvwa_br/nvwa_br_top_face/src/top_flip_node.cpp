@@ -61,7 +61,7 @@ public:
     faults_=create_subscription<std_msgs::msg::String>("/br/mission/fault",10,[this](std_msgs::msg::String::ConstSharedPtr){window_.cancel();fault_latched_=true;});
     watchdog_=create_wall_timer(std::chrono::milliseconds(100),[this]{window_.expire(steadySeconds());});
     directives_=create_subscription<nvwa_interfaces::msg::MissionDirective>("/br/mission/directives",10,[this](nvwa_interfaces::msg::MissionDirective::ConstSharedPtr d){
-      if(d->operation!="REPAIR_TOWER"||d->tower_id<1||d->tower_id>8||d->sequence==0||d->source_event_id.empty()||!fresh(d->header))return;
+      if(d->operation!="REPAIR_TOWER"||d->tower_id<1||d->tower_id>8||d->sequence==0||d->source_event_id.empty()||!fresh(d->header,false))return;
       if(fault_latched_)return;
       window_.expire(steadySeconds());
       auto ref=references_.find(d->tower_id);
@@ -87,8 +87,8 @@ public:
 private:
   static double steadySeconds(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
   static Key key(const std_msgs::msg::Header& h,uint32_t i){return {h.frame_id,h.stamp.sec,h.stamp.nanosec,i};}
-  bool fresh(const std_msgs::msg::Header& h){
-    if(h.frame_id.empty()||h.stamp.sec<0||h.stamp.nanosec>=1000000000u||
+  bool fresh(const std_msgs::msg::Header& h,bool require_frame=true){
+    if((require_frame&&h.frame_id.empty())||h.stamp.sec<0||h.stamp.nanosec>=1000000000u||
        (h.stamp.sec==0&&h.stamp.nanosec==0))return false;
     const double age=(now()-rclcpp::Time(h.stamp,get_clock()->get_clock_type())).seconds();
     return age>=-.05&&age<=.5;
