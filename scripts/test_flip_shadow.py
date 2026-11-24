@@ -58,6 +58,8 @@ def run():
         raise RuntimeError(error)
     def send(publisher, message):
         message.header.stamp = node.get_clock().now().to_msg()
+        if isinstance(message, TowerState):
+            message.first_evidence_header = message.header
         publisher.publish(message)
     def wait_phase(phase, seq=1):
         result = None

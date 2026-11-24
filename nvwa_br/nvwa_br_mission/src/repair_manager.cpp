@@ -115,16 +115,20 @@ private:
       a.success=false;a.reason="NO_VERIFIED_ORIGINAL_TOWER_REFERENCE";
       ack_pub_->publish(a);return;
     }
-    active_=d;
+    const double age=now().seconds()-toSeconds(d.header.stamp);
+    if(d.sequence<=last_sequence_||d.source_event_id.empty()||age<0||age>.5){verification_.fail("STALE_DIRECTIVE");return;}
+    last_sequence_=d.sequence;active_=d;
     phase_start_=std::chrono::steady_clock::now();
     Command cmd;cmd.header.stamp=now();cmd.sequence=d.sequence;
     cmd.operation="REPAIR_TOWER";cmd.tower_id=d.tower_id;
-    cmd.operation_id=d.source_event_id;
+    cmd.operation_id=d.source_event_id;command_stamp_=toSeconds(cmd.header.stamp);
     command_pub_->publish(cmd);
   }
   void feedback(const Feedback& f){
     if(!active_||f.operation!="REPAIR_TOWER"||
        f.sequence!=active_->sequence||f.tower_id!=active_->tower_id)return;
+    const double age=now().seconds()-toSeconds(f.header.stamp);
+    if(age<0||age>.5||toSeconds(f.header.stamp)<=command_stamp_)return;
     if(!f.fault.empty()||!f.controller_healthy){
       verification_.fail("LOWER_CONTROLLER_FAULT");
       publishAck(false,"LOWER_CONTROLLER_FAULT:"+f.fault);return;
@@ -135,13 +139,15 @@ private:
     const double receipt=now().seconds();
     if(verification_.onFeedback(static_cast<uint32_t>(f.sequence),
         f.command_received,f.controller_healthy,f.operation_completed,
-        f.physical_result_verified,receipt)){
-      phase_start_=std::chrono::steady_clock::now();
+        f.physical_result_verified&&f.actuator_stopped,receipt)){
+      post_action_stamp_=receipt;phase_start_=std::chrono::steady_clock::now();
     }
   }
   void observed(const Tower& s){
     if(!active_||verification_.phase()!=nvwa::RepairPhase::WAIT_VISUAL||
        s.tower_id!=active_->tower_id)return;
+    const double ts=toSeconds(s.header.stamp),first=toSeconds(s.first_evidence_header.stamp),age=now().seconds()-ts;
+    if(s.first_evidence_header.frame_id!="map"||first<=post_action_stamp_||first>ts||age<0||age>.5||!std::isfinite(s.confidence)||s.confidence>1)return;
     const bool complete=verification_.observe(snapshot(s));
 #ifndef NVWA_HAS_BTCPP
     // BehaviorTree.CPP not installed: independent fail-closed state machine.
@@ -179,6 +185,8 @@ private:
        publishAck(false,"VISUAL_RECHECK_TIMEOUT");
     }
   }
+  uint64_t last_sequence_=0;
+  double command_stamp_=0,post_action_stamp_=0;
   bool enabled_=false;
   double controller_timeout_=15.,visual_timeout_=8.;
   nvwa::RepairVerification verification_;

@@ -73,6 +73,7 @@ private:
     out.header=in.header;
     out.first_evidence_header=in.evidence_origin=="task_exterior_v2"?in.first_evidence_header:in.header;
     out.state.header=in.header;
+    out.state.first_evidence_header=out.first_evidence_header;
     out.state.tower_id=in.tower_id;out.state.site_id=in.site_id;
     out.state.layers_bottom_to_top=names;
     out.state.top_orientation=in.upward_top_color;

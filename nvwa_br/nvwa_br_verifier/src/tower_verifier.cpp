@@ -5,6 +5,8 @@
 #include <yaml-cpp/yaml.h>
 #include <cmath>
 #include <map>
+#include <deque>
+#include <algorithm>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -78,18 +80,21 @@ private:
     auto it=references_.find(s.tower_id);
     if(it!=references_.end() && s.state_version<=it->second.state_version)return;
     references_[s.tower_id]=s;
+    history_.erase(s.tower_id);
   }
   void handle(const Evidence& e) {
     const State& s=e.state;
     const double age=now().seconds()-time(e.header.stamp);
-    const bool trusted=std::isfinite(age) && age>=-0.05 && age<=max_age_ &&e.header.frame_id=="map" && s.header.frame_id=="map" &&
+    const double first=time(e.first_evidence_header.stamp),last_stamp=time(e.header.stamp);
+    const bool trusted=e.first_evidence_header.frame_id=="map"&&first>0&&first<=last_stamp&&last_stamp-first<=2.5&&
+      e.header.stamp.nanosec<1000000000u&&e.first_evidence_header.stamp.nanosec<1000000000u&&std::isfinite(age) && age>=-0.05 && age<=max_age_ &&e.header.frame_id=="map" && s.header.frame_id=="map" &&
       s.tower_id>=1 && s.tower_id<=8 && s.site_id==s.tower_id &&
       time(e.header.stamp)>0 &&
       std::abs(time(e.header.stamp)-time(s.header.stamp))<.08 &&
       e.all_layers_visible && e.geometry_consistent &&
       e.coordinate_frame_verified && e.top_semantics_verified &&
       e.occlusion_free && !s.layers_bottom_to_top.empty() &&
-      s.top_orientation!="UNKNOWN" &&
+      (s.top_orientation=="RED_UP"||s.top_orientation=="BLUE_UP"||s.top_orientation=="MIXED") &&
       std::isfinite(s.confidence) && s.confidence>=min_confidence_ && s.confidence<=1.0 &&
       std::isfinite(e.reprojection_rmse_px) &&
       e.reprojection_rmse_px>=0 && e.reprojection_rmse_px<=max_rmse_;
@@ -112,6 +117,7 @@ private:
     const bool reference_aware_anomaly=
        reference!=references_.end() &&
        s.layers_bottom_to_top.size()==reference->second.layers_bottom_to_top.size() &&
+       time(e.first_evidence_header.stamp)>time(reference->second.header.stamp) &&
        !s.layers_bottom_to_top.empty() &&
        s.top_orientation!="UNKNOWN" &&
        e.top_semantics_verified && e.coordinate_frame_verified &&
@@ -127,16 +133,19 @@ private:
     double timestamp=time(e.header.stamp);
     if(timestamp<=last.timestamp)return;
     if(signature!=last.signature || timestamp-last.timestamp>0.5) {
-      last.signature=signature;last.count=1;
-    } else ++last.count;
+      last.signature=signature;last.starts.clear();
+    }
+    last.starts.push_back(e.first_evidence_header);
+    while(last.starts.size()>static_cast<size_t>(confirmations_))last.starts.pop_front();
     last.timestamp=timestamp;
-    if(last.count<confirmations_)return;
+    if(last.starts.size()<static_cast<size_t>(confirmations_))return;
     State out=s;
+    out.first_evidence_header=*std::min_element(last.starts.begin(),last.starts.end(),[](const auto& a,const auto& b){return time(a.stamp)<time(b.stamp);});
     out.verified=true;
     out.state_version=0; // monitor owns official version numbers
     publisher_->publish(out);
   }
-  struct Confirm {std::string signature;double timestamp=0;int count=0;};
+  struct Confirm {std::string signature;double timestamp=0;std::deque<std_msgs::msg::Header> starts;};
   nvwa::TowerRulebook rulebook_;
   double min_confidence_=0.8,max_rmse_=4,max_age_=0.5;
   int confirmations_=3;
