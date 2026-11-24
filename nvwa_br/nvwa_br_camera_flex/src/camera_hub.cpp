@@ -6,6 +6,7 @@
 #include <nvwa_common/acquisition_cache.hpp>
 #include <nvwa_common/depth_wait_budget.hpp>
 #include <nvwa_common/fair_camera_scheduler.hpp>
+#include <nvwa_common/frame_age_gate.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -95,7 +96,12 @@ public:
         a.depth_sub=create_subscription<Image>(c.depth,rclcpp::SensorDataQoS(),
           [this,id=c.id,frame=c.frame](Image::ConstSharedPtr m){
             if(m->header.frame_id!=frame||m->header.stamp.sec<0||m->header.stamp.nanosec>=1000000000u)return;
-            const auto stamp=ns(m->header.stamp);streams_.at(id).depths.insert(frame,stamp,std::move(m));
+            const auto stamp=ns(m->header.stamp);
+            if(nvwa::classifyFrameAge(stamp,now().nanoseconds(),170000000LL)!=nvwa::FrameAgeState::Fresh){
+              std_msgs::msg::String rejected;rejected.data=id+":DEPTH_TIMESTAMP_STALE_OR_FUTURE";
+              status_->publish(rejected);return;
+            }
+            streams_.at(id).depths.insert(frame,stamp,std::move(m));
           });
     }
     timer_=create_wall_timer(std::chrono::milliseconds(15),[this]{tick();});
@@ -106,7 +112,7 @@ private:
     const auto im=ns(s.image->header.stamp),inf=ns(s.info->header.stamp);
     if(im<=0||im>now_ns||now_ns-im>150000000LL)return false;
     if(s.image->header.frame_id!=c.frame||s.info->header.frame_id!=c.frame)return false;
-    if(inf<=0||std::llabs(im-inf)>500000000LL)return false;
+    if(inf<=0||inf>now_ns||std::llabs(im-inf)>500000000LL)return false;
     if(!s.image->width||!s.image->height||s.info->header.stamp.nanosec>=1000000000u||s.image->header.stamp.nanosec>=1000000000u||
        !std::all_of(s.info->k.begin(),s.info->k.end(),[](double x){return std::isfinite(x);})||
        !std::all_of(s.info->d.begin(),s.info->d.end(),[](double x){return std::isfinite(x);}))return false;
@@ -114,10 +120,11 @@ private:
        std::isfinite(s.info->k[0])&&std::isfinite(s.info->k[4])&&
        s.info->k[0]>0&&s.info->k[4]>0;
   }
-  Image::ConstSharedPtr matchingDepth(const Spec& c,Stream& s)const {
+  Image::ConstSharedPtr matchingDepth(const Spec& c,Stream& s,int64_t now_ns)const {
     if(c.depth.empty()||!s.image)return {};
     auto* d=s.depths.nearest(c.frame,ns(s.image->header.stamp),20000000LL);
-    if(!d||d->value->width!=s.image->width||d->value->height!=s.image->height)return {};
+    if(!d||d->stamp_ns>now_ns||now_ns-d->stamp_ns>170000000LL||
+       d->value->width!=s.image->width||d->value->height!=s.image->height)return {};
     return d->value;
   }
   void tick() {
@@ -131,7 +138,7 @@ private:
       if(!valid(c,s,current)){s.wait.reset();return false;}
       const auto stamp=ns(s.image->header.stamp);
       if(stamp<=s.last_published)return false;
-      const auto depth=matchingDepth(c,s);
+      const auto depth=matchingDepth(c,s,current);
       if(!s.wait.ready(!c.depth.empty(),bool(depth),steady)){
         message.data=c.id+":WAITING_FOR_DEPTH";status_->publish(message);
         // Another camera may have a complete fresh acquisition.

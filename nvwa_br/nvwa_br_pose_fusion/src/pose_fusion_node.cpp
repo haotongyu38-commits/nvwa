@@ -18,6 +18,7 @@
 #include <nvwa_common/geometry.hpp>
 #include <nvwa_common/rgbd.hpp>
 #include <nvwa_common/acquisition_cache.hpp>
+#include <nvwa_common/frame_age_gate.hpp>
 #include <nvwa_common/depth_surface.hpp>
 #include <nvwa_common/face_corner_fit.hpp>
 #include <nvwa_common/corner_matcher.hpp>
@@ -193,6 +194,13 @@ class BRPoseFusion final : public rclcpp::Node {
         cancelPendingForCamera(m->header.frame_id,stamp);
         publishFrameInvalid(m->header,"INVALID_DEPTH_FRAME");
       }
+      return;
+    }
+    const auto age_state=nvwa::classifyFrameAge(stamp,now().nanoseconds(),350000000LL);
+    if(age_state!=nvwa::FrameAgeState::Fresh){
+      cancelPendingForCamera(m->header.frame_id,stamp);
+      publishFrameInvalid(m->header,age_state==nvwa::FrameAgeState::Future?
+        "FUTURE_DEPTH_TIMESTAMP":"STALE_DEPTH_TIMESTAMP");
       return;
     }
     const size_t bytes=m->encoding=="32FC1"?4u:2u;
@@ -437,6 +445,7 @@ class BRPoseFusion final : public rclcpp::Node {
     const auto stamp=stampNs(c.header.stamp);
     if(old!=calibrations_.end()&&stamp<old->second.stamp)return;
     auto invalid=[&]{calibrations_.erase(c.header.frame_id);depth_cache_.eraseFrame(c.header.frame_id);cancelPendingForCamera(c.header.frame_id,stamp);publishFrameInvalid(c.header,"INVALID_CAMERA_MODEL");auto w=camera_watch_.find(c.header.frame_id);if(w!=camera_watch_.end())w->second.invalidated=true;};
+    if(stamp>now().nanoseconds()){invalid();status("FUTURE_CAMERA_INFO_TIMESTAMP");return;}
     const nvwa::CameraIntrinsics K{c.k[0],c.k[4],c.k[2],c.k[5]};
     if(!c.width||!c.height||c.width>4096||c.height>4096||!K.valid()||
        (c.distortion_model!="plumb_bob"&&c.distortion_model!="rational_polynomial")||
@@ -518,7 +527,9 @@ class BRPoseFusion final : public rclcpp::Node {
     std_msgs::msg::Header depth_header;
     if(rectified){
       auto entry=depth_cache_.nearest(frame_,acquisition,int64_t(std::llround(max_age_*1e9)));
-      if(entry&&entry->value.image->width==calibrated_width_&&entry->value.image->height==calibrated_height_){
+      const auto ros_now=now().nanoseconds();
+      if(entry&&entry->stamp_ns<=ros_now&&ros_now-entry->stamp_ns<=350000000LL&&
+         entry->value.image->width==calibrated_width_&&entry->value.image->height==calibrated_height_){
         auto& cached=entry->value;
         if(!cached.attempted){cached.decoded=decodeDepth(*cached.image);cached.attempted=true;}
         if(cached.decoded){depth=&*cached.decoded;depth_offset_ms=(entry->stamp_ns-acquisition)*1e-6;depth_header=cached.image->header;}
