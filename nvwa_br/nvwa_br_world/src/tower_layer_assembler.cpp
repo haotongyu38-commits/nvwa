@@ -1,5 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nvwa_interfaces/msg/cuboid_pose.hpp>
+#include <nvwa_interfaces/msg/top_face_observation.hpp>
 #include <nvwa_interfaces/msg/tower_layer_evidence_array.hpp>
 #include <nvwa_common/tower_layer_assembler.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -12,6 +13,7 @@
 #include <tuple>
 #include <memory>
 using Pose=nvwa_interfaces::msg::CuboidPose;
+using Face=nvwa_interfaces::msg::TopFaceObservation;
 using Output=nvwa_interfaces::msg::TowerLayerEvidenceArray;
 class LayerAssembler final:public rclcpp::Node {
   using Key=std::tuple<std::string,int32_t,uint32_t>;
@@ -22,6 +24,8 @@ class LayerAssembler final:public rclcpp::Node {
     bool invalid=false;
     uint32_t expected_count=0;
     std::set<uint32_t> received;
+    std::map<uint32_t,Face> faces;
+    std::set<uint32_t> ambiguous_faces;
   };
 public:
   LayerAssembler():Node("br_tower_layer_assembler"){
@@ -47,9 +51,34 @@ public:
     pub_=create_publisher<Output>("/br/vision/tower_layer_candidates",10);
     sub_=create_subscription<Pose>("/br/vision/cuboid_poses",50,
       [this](Pose::ConstSharedPtr m){receive(*m);});
+    face_sub_=create_subscription<Face>("/br/vision/top_face_observations",50,
+      [this](Face::ConstSharedPtr m){receiveFace(*m);});
     timer_=create_wall_timer(std::chrono::milliseconds(20),[this]{flush();});
   }
 private:
+  void receiveFace(const Face& m){
+    if(!m.valid||!m.pure_face_measured||m.class_id!=2||m.header.frame_id.empty()||
+       m.header.stamp.sec<0||m.header.stamp.nanosec>=1000000000u||
+       (m.header.stamp.sec==0&&m.header.stamp.nanosec==0)||m.detection_index>=100||
+       !std::isfinite(m.confidence)||m.confidence<.85||m.confidence>1||
+       !std::isfinite(m.red_fraction)||!std::isfinite(m.blue_fraction)||
+       m.red_fraction<0||m.red_fraction>1||m.blue_fraction<0||m.blue_fraction>1||
+       !((m.orientation=="RED_UP"&&m.red_fraction>=.85&&m.blue_fraction<=.05)||
+         (m.orientation=="BLUE_UP"&&m.blue_fraction>=.85&&m.red_fraction<=.05)))return;
+    const auto age=(now()-rclcpp::Time(m.header.stamp,get_clock()->get_clock_type())).seconds();
+    if(age<-.05||age>.5)return;
+    Key key{m.header.frame_id,m.header.stamp.sec,m.header.stamp.nanosec};
+    if(closed_.count(key)||(!frames_.count(key)&&frames_.size()>=32))return;
+    auto [it,inserted]=frames_.try_emplace(key);
+    auto& f=it->second;
+    if(inserted){f.header=m.header;f.arrival=std::chrono::steady_clock::now();}
+    if(f.ambiguous_faces.count(m.detection_index))return;
+    auto old=f.faces.find(m.detection_index);
+    if(old!=f.faces.end()&&old->second.orientation!=m.orientation){
+      f.faces.erase(old);f.ambiguous_faces.insert(m.detection_index);return;
+    }
+    f.faces.emplace(m.detection_index,m);
+  }
   void receive(const Pose& m){
     if(m.header.frame_id.empty()||m.header.stamp.sec<0||
        (m.header.stamp.sec==0&&m.header.stamp.nanosec==0)||
@@ -112,7 +141,10 @@ private:
     for(auto it=frames_.begin();it!=frames_.end();){
       const auto& f=it->second;
       const bool complete=f.expected_count>0&&f.received.size()==f.expected_count;
-      if(!f.invalid&&!complete&&t-f.arrival<std::chrono::milliseconds(350)){++it;continue;}
+      bool waiting_face=false;
+      for(const auto& group:f.sites)for(const auto& layer:group.second)
+        if(layer.class_id==2&&!f.faces.count(layer.detection_index))waiting_face=true;
+      if(!f.invalid&&(!complete||waiting_face)&&t-f.arrival<std::chrono::milliseconds(350)){++it;continue;}
       if(!f.invalid&&complete)for(const auto& site:tracker_->sites()){
         auto group=f.sites.find(site.id);if(group==f.sites.end())continue;
         auto result=nvwa::assembleTowerFrame(site,group->second);
@@ -125,6 +157,14 @@ private:
         // Never publish these candidates on full_tower_layers.
         out.complete_visible_area=false;out.top_surface_horizontal_verified=false;
         out.upward_top_color_measured=false;out.upward_top_color="UNKNOWN";
+        const auto& top=result.layers.back();
+        auto face=f.faces.find(top.observation.detection_index);
+        if(top.observation.class_id==2&&top.geometry.tilt_rad<=.0872664626&&
+           top.observation.depth_supported&&face!=f.faces.end()){
+          out.top_surface_horizontal_verified=true;
+          out.upward_top_color_measured=true;
+          out.upward_top_color=face->second.orientation;
+        }
         for(const auto& l:result.layers){
           nvwa_interfaces::msg::TowerLayerMeasurement m;
           m.class_name=l.observation.class_id==0?"block350_red":
@@ -179,6 +219,7 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> listener_;
   rclcpp::Publisher<Output>::SharedPtr pub_;
   rclcpp::Subscription<Pose>::SharedPtr sub_;
+  rclcpp::Subscription<Face>::SharedPtr face_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 int main(int argc,char** argv){
