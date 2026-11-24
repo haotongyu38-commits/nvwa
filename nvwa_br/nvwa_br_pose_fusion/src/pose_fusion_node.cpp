@@ -7,6 +7,7 @@
 #include <std_msgs/msg/string.hpp>
 #include <nvwa_common/geometry.hpp>
 #include <nvwa_common/rgbd.hpp>
+#include <nvwa_common/acquisition_cache.hpp>
 #include <nvwa_common/depth_surface.hpp>
 #include <nvwa_common/face_corner_fit.hpp>
 #include <nvwa_common/corner_matcher.hpp>
@@ -32,10 +33,11 @@ class BRPoseFusion final : public rclcpp::Node {
       "camera_info_topic","/br/camera/color/camera_info");
     const std::string depth_topic=declare_parameter<std::string>(
       "aligned_depth_topic","/br/camera/aligned_depth");
-    max_age_=declare_parameter<double>("max_depth_age_s",0.055);
+    max_age_=declare_parameter<double>("max_depth_age_s",0.020);
     depth_scale_=declare_parameter<double>("depth_scale_16uc1_m",0.001);
     max_reproj_=declare_parameter<double>("max_reprojection_rmse_px",3.0);
     if(!std::isfinite(max_reproj_)||max_reproj_<=0)throw std::invalid_argument("Invalid reprojection threshold");
+    if(!std::isfinite(max_age_)||max_age_<0||max_age_>.1||!std::isfinite(depth_scale_)||depth_scale_<=0)throw std::invalid_argument("Invalid depth timing or scale");
     rich_pub_=create_publisher<nvwa_interfaces::msg::CuboidPose>(
       "/br/vision/cuboid_poses",10);
     pose_pub_=create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
@@ -45,7 +47,10 @@ class BRPoseFusion final : public rclcpp::Node {
     info_sub_=create_subscription<CameraInfo>(info_topic,rclcpp::SensorDataQoS(),
       [this](CameraInfo::ConstSharedPtr m){onCameraInfo(*m);});
     depth_sub_=create_subscription<Image>(depth_topic,rclcpp::SensorDataQoS(),
-      [this](Image::ConstSharedPtr m){last_depth_=m;});
+      [this](Image::ConstSharedPtr m){
+        if(m->header.stamp.sec<0||m->header.stamp.nanosec>=1000000000u)return;
+        depth_cache_.insert(m->header.frame_id,stampNs(m->header.stamp),CachedDepth{m,{},false});
+      });
     key_sub_=create_subscription<Keypoints>(key_topic,10,
       [this](Keypoints::ConstSharedPtr m){onKeypoints(*m);});
     RCLCPP_INFO(get_logger(),"BR C++ RGB-D cuboid pose estimation ready (inputs required)");
@@ -54,14 +59,14 @@ class BRPoseFusion final : public rclcpp::Node {
   void status(const std::string& value) {
     std_msgs::msg::String s;s.data=value;state_pub_->publish(s);
   }
-  static double stamp(const builtin_interfaces::msg::Time& s) {
-    return double(s.sec)+double(s.nanosec)*1e-9;
-  }
+  static int64_t stampNs(const builtin_interfaces::msg::Time& s){return int64_t(s.sec)*1000000000LL+s.nanosec;}
+  struct CachedDepth {Image::ConstSharedPtr image;std::optional<nvwa::DepthFrame> decoded;bool attempted=false;};
   void onCameraInfo(const CameraInfo& c) {
-    if(c.header.frame_id.empty() || c.k[0]<=0 || c.k[4]<=0)return;
+    if(c.header.frame_id.empty()||!c.width||!c.height||!std::isfinite(c.k[0])||!std::isfinite(c.k[4])||c.k[0]<=0||c.k[4]<=0||!std::isfinite(c.k[2])||!std::isfinite(c.k[5]))return;
     if(c.distortion_model!="plumb_bob" && c.distortion_model!="rational_polynomial"){
       status("INVALID_CAMERA_MODEL");return;
     }
+    if(!frame_.empty()&&(frame_!=c.header.frame_id||calibrated_width_!=c.width||calibrated_height_!=c.height||K_.fx!=c.k[0]||K_.fy!=c.k[4]||K_.cx!=c.k[2]||K_.cy!=c.k[5]))depth_cache_.clear();
     K_=nvwa::CameraIntrinsics{c.k[0],c.k[4],c.k[2],c.k[5]};
     frame_=c.header.frame_id;
     calibrated_width_=c.width;calibrated_height_=c.height;
@@ -126,11 +131,16 @@ class BRPoseFusion final : public rclcpp::Node {
     }
     int accepted_depth_corners=0;
     nvwa::FaceCornerFit fitted;
-    std::optional<nvwa::DepthFrame> depth;
-    if(rectified && last_depth_ && last_depth_->width==calibrated_width_ &&
-       last_depth_->height==calibrated_height_ && last_depth_->header.frame_id==frame_ &&
-       std::abs(stamp(m.header.stamp)-stamp(last_depth_->header.stamp))<=max_age_){
-      depth=decodeDepth(*last_depth_);
+    const nvwa::DepthFrame* depth=nullptr;
+    double depth_offset_ms=0;
+    if(rectified&&m.header.stamp.sec>=0&&m.header.stamp.nanosec<1000000000u){
+      const auto ns=stampNs(m.header.stamp);
+      auto entry=depth_cache_.nearest(frame_,ns,int64_t(std::llround(max_age_*1e9)));
+      if(entry&&entry->value.image->width==calibrated_width_&&entry->value.image->height==calibrated_height_){
+        auto& cached=entry->value;
+        if(!cached.attempted){cached.decoded=decodeDepth(*cached.image);cached.attempted=true;}
+        if(cached.decoded){depth=&*cached.decoded;depth_offset_ms=(entry->stamp_ns-ns)*1e-6;}
+      }
     }
     if(depth){
       fitted=nvwa::fitVisibleCuboidCorners(*depth,K_,initial,edge);
@@ -198,6 +208,8 @@ class BRPoseFusion final : public rclcpp::Node {
     }
     for(int i=0;i<8;++i)if(evidence[i].depth_corner_camera)detail.measured_corner_mask|=uint8_t(1u<<i);
     detail.pose_valid=true;
+    detail.depth_frame_matched=depth!=nullptr;
+    detail.depth_time_offset_ms=depth?depth_offset_ms:std::numeric_limits<float>::quiet_NaN();
     if(depth){
         const auto surface=nvwa::checkDepthSurface(*depth,K_,pose,edge);
         detail.depth_surface_evaluated=surface.evaluated;
@@ -221,8 +233,8 @@ class BRPoseFusion final : public rclcpp::Node {
   std::string frame_;
   uint32_t calibrated_width_=0,calibrated_height_=0;
   cv::Mat intrinsics_cv_,distortion_;
-  double max_age_=0.055,depth_scale_=0.001,max_reproj_=6.0;
-  Image::ConstSharedPtr last_depth_;
+  double max_age_=0.020,depth_scale_=0.001,max_reproj_=3.0;
+  nvwa::AcquisitionCache<CachedDepth> depth_cache_{16};
   rclcpp::Subscription<CameraInfo>::SharedPtr info_sub_;
   rclcpp::Subscription<Image>::SharedPtr depth_sub_;
   rclcpp::Subscription<Keypoints>::SharedPtr key_sub_;

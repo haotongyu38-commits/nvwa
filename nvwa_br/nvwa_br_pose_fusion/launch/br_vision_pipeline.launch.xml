@@ -18,7 +18,7 @@
     <param name="keypoints_topic" value="/br/vision/cuboid_keypoints"/>
     <param name="camera_info_topic" value="$(var camera_info_topic)"/>
     <param name="aligned_depth_topic" value="$(var aligned_depth_topic)"/>
-    <param name="max_depth_age_s" value="0.055"/>
+    <param name="max_depth_age_s" value="0.020"/>
     <param name="depth_scale_16uc1_m" value="0.001"/>
     <param name="max_reprojection_rmse_px" value="3.0"/>
   </node>

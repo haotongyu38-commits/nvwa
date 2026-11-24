@@ -32,3 +32,7 @@ uint8 fitted_plane_mask
 uint8 measured_corner_mask
 float32[6] fitted_plane_rmse_m
 float32 measured_corner_rmse_m
+
+# Signed aligned-depth acquisition time minus RGB keypoint acquisition time.
+float32 depth_time_offset_ms
+bool depth_frame_matched
