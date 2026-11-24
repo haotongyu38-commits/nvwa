@@ -4,7 +4,7 @@ on:
   pull_request:
 concurrency:
   group: nvwa-cpp-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   build_and_test:
     runs-on: ubuntu-22.04
@@ -17,12 +17,14 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y libeigen3-dev libopencv-dev libyaml-cpp-dev ros-humble-rosidl-default-generators ros-humble-rclcpp ros-humble-tf2-ros ros-humble-behaviortree-cpp-v3 ros-humble-nav2-msgs ros-humble-tf2-geometry-msgs ros-humble-geometry-msgs ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-nav-msgs
+          sudo apt-get install -y python3-numpy libeigen3-dev libopencv-dev libyaml-cpp-dev ros-humble-rosidl-default-generators ros-humble-rclcpp ros-humble-tf2-ros ros-humble-behaviortree-cpp-v3 ros-humble-nav2-msgs ros-humble-tf2-geometry-msgs ros-humble-geometry-msgs ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-nav-msgs
       - name: Validate deployment shell scripts
         run: |
           bash -n scripts/*.sh
           test -f deployment/systemd/nvwa-br.service.in
           test -f deployment/systemd/nvwa-tr.service.in
+      - name: Test offline calibration solver
+        run: python3 scripts/test_camera_mounts.py
       - name: Build C++ ROS2 packages
         shell: bash
         run: |

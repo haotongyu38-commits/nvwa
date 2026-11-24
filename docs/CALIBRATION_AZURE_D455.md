@@ -101,3 +101,16 @@ ros2 run tf2_ros tf2_echo base_link d455_color_optical_frame
 4. 腕部移动时位置变换连续且无明显滞后；
 5. rosbag 重新回放的估计结果与实时同源，无遮挡视角变化时不会发生 90/180° 假翻转；
 6. TF、深度或标定失效时系统明确降级且不执行精对齐。
+
+## G. 离线安装外参求解器（B05）
+
+新增 `scripts/calibrate_camera_mounts.py`。输入 JSON 模板：`configs/cameras/mount_calibration.template.json`。使用实际测量的 T_base_board、PnP T_camera_board 和（运动腕部）同一时刻的 T_base_parent，求解 T_parent_camera = inverse(T_base_parent) * T_base_board * inverse(T_camera_board)。固定安装的 parent 为 base_link，运动腕部的 parent 必须是实际腕部 TF。矩阵为齐次 4x4，米，列向量约定。
+
+每台相机至少 6 个拟合样本和 3 个独立验证样本，采集时间不能重复。拟合使用一致性 medoid 与 SO(3) SVD 平均，验证不剔除失败样本。阈值由实测要求填写，不以合成数据替代。数据必须来自有可靠坐标基准的标定板；本工具不能凭图像单独推断机器人安装外参，也不能替代无已知板位姿时的手眼标定。
+
+```bash
+python3 scripts/calibrate_camera_mounts.py measured.json calibration_report.json
+python3 scripts/test_camera_mounts.py
+```
+
+输出仅为候选外参和独立验证误差，拒绝覆盖已有文件，永远不自动授权 TF 发布。实际录制、物理验证及部署仍需完成。
