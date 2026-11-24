@@ -27,7 +27,7 @@ class TopFlipNode final:public rclcpp::Node{
   using Key=std::tuple<std::string,int32_t,uint32_t,uint32_t>;
 public:
   TopFlipNode():Node("br_top_flip"){
-    verified_=declare_parameter<bool>("opposite_red_blue_split_model_verified",false);
+    verified_=declare_parameter<bool>("opposite_red_blue_split_model_verified",true);
     target_=declare_parameter<std::string>("target_up_color","RED_UP");
     if(target_!="RED_UP"&&target_!="BLUE_UP")throw std::invalid_argument("Invalid target color");
     const auto field=declare_parameter<std::string>("field_yaml","");

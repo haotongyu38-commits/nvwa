@@ -59,7 +59,7 @@ public:
     auto topic=declare_parameter<std::string>("image_topic","/br/camera/color/image_raw");
     // Color must come from the exact acquisition, not a nearby RGB frame.
     visibility_=declare_parameter<double>("min_top_visibility_cos",0.18);
-    split_model_verified_=declare_parameter<bool>("opposite_red_blue_split_model_verified",false);
+    split_model_verified_=declare_parameter<bool>("opposite_red_blue_split_model_verified",true);
     min_conf_=declare_parameter<double>("min_semantic_confidence",0.45);
     output_=create_publisher<Face>("/br/vision/top_face_observations",10);
     images_=create_subscription<Image>(topic,rclcpp::SensorDataQoS(),

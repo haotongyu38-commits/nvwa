@@ -33,11 +33,13 @@ inline FaceCornerFit fitVisibleCuboidCorners(const DepthFrame& depth,
   const Eigen::Matrix3d Rt=pose.linear().transpose();
   const Eigen::Vector3d origin=-Rt*pose.translation();
   std::array<std::vector<Eigen::Vector3d>,6> samples;
+  std::array<bool,6> visible{};
+  for(int i=0;i<6;++i)visible[i]=faceVisibilityCos(pose,i,edge)>=.15;
   for(int y=int(std::ceil(y0));y<=int(std::floor(y1));y+=stride)
     for(int x=int(std::ceil(x0));x<=int(std::floor(x1));x+=stride){
       const Eigen::Vector3d ray((x-K.cx)/K.fx,(y-K.cy)/K.fy,1);
       const auto hit=predictedCuboidHit(origin,Rt*ray,edge);
-      if(!hit||faceVisibilityCos(pose,hit->face,edge)<.15)continue;
+      if(!hit||!visible[hit->face])continue;
       const Eigen::Vector3d local=origin+Rt*ray*hit->depth;
       // Ignore mixed depth pixels near projected edges; retain interior support.
       const Eigen::Vector3d centered=local-Eigen::Vector3d(0,0,edge/2);

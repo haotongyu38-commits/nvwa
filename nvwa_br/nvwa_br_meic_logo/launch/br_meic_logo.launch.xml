@@ -1,4 +1,12 @@
 <launch>
+  <arg name="target_u_px" default="-1.0"/>
+  <arg name="target_v_px" default="-1.0"/>
+  <arg name="camera_info_topic" default="/br/camera/color/camera_info"/>
+  <node pkg="nvwa_br_meic_logo" exec="br_meic_logo_alignment" output="screen">
+    <param name="target_u_px" value="$(var target_u_px)"/>
+    <param name="target_v_px" value="$(var target_v_px)"/>
+    <param name="camera_info_topic" value="$(var camera_info_topic)"/>
+  </node>
   <arg name="logo_width_m" default="0.0"/>
   <arg name="logo_height_m" default="0.0"/>
   <node pkg="nvwa_br_meic_logo" exec="br_meic_logo_pose" name="br_meic_logo_pose" output="screen">

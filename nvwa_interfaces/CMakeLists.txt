@@ -17,6 +17,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/FeatureObservation.msg"
  "msg/LocalizationHealth.msg"
  "msg/LogoCorners.msg"
+ "msg/LogoAlignment.msg"
  "msg/CuboidKeypoints.msg"
  "msg/CuboidPose.msg"
  "msg/MissionDirective.msg"

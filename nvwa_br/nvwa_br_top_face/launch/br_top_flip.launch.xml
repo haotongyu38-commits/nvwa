@@ -1,6 +1,6 @@
 <launch>
   <arg name="target_up_color" default="RED_UP"/>
-  <arg name="opposite_red_blue_split_model_verified" default="false"/>
+  <arg name="opposite_red_blue_split_model_verified" default="true"/>
   <arg name="field_yaml" default=""/>
   <arg name="grasp_yaml" default=""/>
   <node pkg="nvwa_br_top_face" exec="br_top_flip" name="br_top_flip" output="screen">
