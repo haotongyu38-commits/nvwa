@@ -1,0 +1,11 @@
+<launch>
+  <!-- Only listens for directives. No motor commands until enable_repair=true. -->
+  <arg name="enable_repair" default="false"/>
+  <node pkg="nvwa_br_mission" exec="br_repair_manager"
+        name="br_repair_manager" output="screen">
+    <param name="enable_repair" value="$(var enable_repair)"/>
+    <param name="controller_timeout_s" value="15.0"/>
+    <param name="visual_timeout_s" value="8.0"/>
+    <param name="required_visual_frames" value="3"/>
+  </node>
+</launch>
