@@ -190,6 +190,7 @@ class BRPoseFusion final : public rclcpp::Node {
     if(!m->header.frame_id.empty()&&stamp>0&&m->header.stamp.sec>=0&&
        m->header.stamp.nanosec<1000000000u){
       const auto age_state=nvwa::classifyFrameAge(stamp,now().nanoseconds(),350000000LL);
+      if(age_state==nvwa::FrameAgeState::Invalid){status("INVALID_DEPTH_TIMESTAMP");return;}
       if(age_state==nvwa::FrameAgeState::Stale){status("STALE_DEPTH_TIMESTAMP");return;}
       if(age_state==nvwa::FrameAgeState::Future){
         cancelPendingForCamera(m->header.frame_id,stamp);
