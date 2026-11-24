@@ -51,6 +51,7 @@ public:
          (p.top!="RED_UP"&&p.top!="BLUE_UP"))return false;
       for(size_t i=0;i+1<p.objects.size();++i)if(p.objects[i]=="top200")return false;
     }else if(p.task!="TRANSFER"||p.objects.size()!=1)return false;
+    verified_placement_stamps_.clear();failed_from_=MaterialStage::Idle;
     plan_=p;last_sequence_=p.sequence;index_=0;stage_sequence_=0;timeout_=timeout;
     last_ros_=ros;last_steady_=steady;deadline_=steady+total;release_stamp_=first_evidence_=0;
     reason_.clear();advance(MaterialStage::Acquire,ros,steady);return true;
@@ -104,6 +105,7 @@ public:
     if(!e.independently_verified||!e.destination_verified){hits_=0;first_evidence_=0;return false;}
     if(!hits_)first_evidence_=e.first_stamp;else first_evidence_=std::min(first_evidence_,e.first_stamp);
     if(++hits_<3)return false;
+    verified_placement_stamps_.push_back(e.stamp);
     if(index_+1<plan_.objects.size()){++index_;advance(MaterialStage::Acquire,ros,steady);}
     else{phase_=MaterialStage::Done;reason_="PLACEMENT_SEQUENCE_CONFIRMED";}
     return true;
@@ -113,6 +115,8 @@ public:
   bool active()const{return phase_!=MaterialStage::Idle&&phase_!=MaterialStage::Done&&phase_!=MaterialStage::Fault;}
   MaterialStage phase()const{return phase_;}
   const MaterialPlan& plan()const{return plan_;}
+  const std::vector<double>& verifiedPlacementStamps()const{return verified_placement_stamps_;}
+  MaterialStage failedFrom()const{return failed_from_;}
   const std::string& object()const{return plan_.objects.at(index_);}
   uint32_t stageSequence()const{return stage_sequence_;}
   size_t index()const{return index_;}
@@ -125,7 +129,8 @@ private:
     phase_=s;++stage_sequence_;stage_ros_=ros;stage_deadline_=steady+timeout_;
     last_feedback_=last_observation_=ros;hits_=0;first_evidence_=0;
   }
-  void fail(const char* why){phase_=MaterialStage::Fault;reason_=why;}
+  void fail(const char* why){failed_from_=phase_;phase_=MaterialStage::Fault;reason_=why;}
+  std::vector<double> verified_placement_stamps_;MaterialStage failed_from_=MaterialStage::Idle;
   MaterialPlan plan_;MaterialStage phase_=MaterialStage::Idle;uint64_t last_sequence_=0;
   uint32_t stage_sequence_=0;size_t index_=0;unsigned hits_=0;
   double timeout_=0,last_ros_=0,last_steady_=0,deadline_=0,stage_deadline_=0,stage_ros_=0,

@@ -12,6 +12,7 @@ tests=(
   test_build_reference_window
   test_controller_command_window
   test_material_sequence
+  test_material_checkpoint
   test_repair_opportunity
   test_repair_event_gate
   test_main_task_window
