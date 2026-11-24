@@ -15,7 +15,7 @@ public:
     min_conf_=declare_parameter<double>("min_confidence",0.8);
     max_error_=declare_parameter<double>("max_reprojection_error_px",4.0);
     camera_=create_subscription<sensor_msgs::msg::CameraInfo>(
-      "/br/camera/camera_info",10,
+      declare_parameter<std::string>("camera_info_topic","/br/camera/color/camera_info"),rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
         for(int i=0;i<9;++i)K_.at<double>(i/3,i%3)=msg->k[i];
         D_=cv::Mat(msg->d).clone().reshape(1,1);
@@ -31,7 +31,7 @@ public:
 private:
   void handle(const Corners& msg) {
     if(!ready_||width_<=0||height_<=0||msg.label!="MEIC_LOGO"||
-       msg.confidence<min_conf_||msg.header.frame_id!=frame_)return;
+       !std::isfinite(msg.confidence)||msg.confidence<min_conf_||msg.confidence>1||msg.header.frame_id!=frame_)return;
     // A calibrated BR camera observes the MEIC LOGO on TR; this is BR-side perception.
     const double x=width_/2,y=height_/2;
     std::vector<cv::Point3d> xyz{{-x,-y,0},{x,-y,0},{x,y,0},{-x,y,0}};

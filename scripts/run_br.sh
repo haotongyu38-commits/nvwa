@@ -29,5 +29,15 @@ if [[ "$PROFILE" == disabled ]];then
   exec ros2 launch nvwa_br_pose_fusion br_vision_pipeline.launch.xml \
     engine_path:="$ENGINE" image_topic:="$IMAGE_TOPIC" enable_world:=false
 fi
+LOGO_ARGS=()
+if [[ "${NVWA_BR_ENABLE_LOGO:-false}" == true ]];then
+  LOGO_ENGINE="${NVWA_BR_LOGO_ENGINE:-$NVWA_ROOT/models/br/meic_logo/best.engine}"
+  [[ -s "$LOGO_ENGINE" && -x "$NVWA_ROOT/install/nvwa_br_tensorrt/lib/nvwa_br_tensorrt/br_tensorrt_logo" ]] || {
+    echo "Missing Logo engine or BR Logo binary; export and build first" >&2;exit 1;
+  }
+  LOGO_ARGS=(enable_logo:=true logo_engine_path:="$LOGO_ENGINE"
+    logo_image_topic:="${NVWA_BR_LOGO_IMAGE_TOPIC:-/br/camera/color/image_raw}"
+    logo_camera_info_topic:="${NVWA_BR_LOGO_INFO_TOPIC:-/br/camera/color/camera_info}")
+fi
 exec ros2 launch nvwa_br_camera_flex br_camera_vision.launch.xml \
-  engine_path:="$ENGINE" cameras_yaml:="$CAMERA_YAML"
+  engine_path:="$ENGINE" cameras_yaml:="$CAMERA_YAML" "${LOGO_ARGS[@]}"

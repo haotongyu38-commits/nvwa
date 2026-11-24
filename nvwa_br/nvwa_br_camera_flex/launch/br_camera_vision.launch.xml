@@ -1,14 +1,64 @@
 <launch>
   <arg name="cameras_yaml" default=""/>
   <arg name="engine_path" default=""/>
-  <include file="$(find-pkg-share nvwa_br_camera_flex)/launch/br_cameras.launch.xml">
-    <arg name="cameras_yaml" value="$(var cameras_yaml)"/>
-  </include>
+  <arg name="enable_logo" default="false"/>
+  <arg name="logo_engine_path" default=""/>
+  <arg name="logo_image_topic" default="/br/camera/color/image_raw"/>
+  <arg name="logo_camera_info_topic" default="/br/camera/color/camera_info"/>
+  <arg name="target_u_px" default="-1.0"/>
+  <arg name="target_v_px" default="-1.0"/>
+  <arg name="preferred_camera_id" default=""/>
+  <arg name="enable_world" default="false"/>
+  <arg name="field_yaml" default=""/>
+  <arg name="regions_yaml" default=""/>
+  <arg name="rules_yaml" default=""/>
+  <arg name="enable_task_certification" default="false"/>
+  <arg name="enable_reference_builder" default="false"/>
+  <arg name="reference_store_path" default=""/>
+  <arg name="grasp_yaml" default=""/>
+  <node pkg="nvwa_br_camera_flex" exec="br_flexible_camera_hub" output="screen">
+    <param name="cameras_yaml" value="$(var cameras_yaml)"/>
+    <param name="preferred_camera_id" value="$(var preferred_camera_id)"/>
+  </node>
   <include file="$(find-pkg-share nvwa_br_pose_fusion)/launch/br_vision_pipeline.launch.xml">
     <arg name="engine_path" value="$(var engine_path)"/>
-    <arg name="image_topic" value="/br/camera/color/image_raw"/>
-    <arg name="camera_info_topic" value="/br/camera/color/camera_info"/>
-    <arg name="aligned_depth_topic" value="/br/camera/aligned_depth"/>
     <arg name="enable_world" value="false"/>
+    <arg name="enable_evidence_gate" value="$(var enable_world)"/>
+    <arg name="enable_verifier" value="$(var enable_world)"/>
+    <arg name="rules_yaml" value="$(var rules_yaml)"/>
+    <arg name="enable_eight_tower_world" value="$(var enable_world)"/>
   </include>
+  <group if="$(var enable_logo)">
+    <include file="$(find-pkg-share nvwa_br_tensorrt)/launch/br_logo_detect.launch.xml">
+      <arg name="engine_path" value="$(var logo_engine_path)"/>
+      <arg name="image_topic" value="$(var logo_image_topic)"/>
+    </include>
+    <include file="$(find-pkg-share nvwa_br_meic_logo)/launch/br_meic_logo.launch.xml">
+      <arg name="observation_source" value="bbox"/>
+      <arg name="camera_info_topic" value="$(var logo_camera_info_topic)"/>
+      <arg name="target_u_px" value="$(var target_u_px)"/>
+      <arg name="target_v_px" value="$(var target_v_px)"/>
+    </include>
+  </group>
+  <group if="$(var enable_world)">
+    <include file="$(find-pkg-share nvwa_br_world)/launch/br_tower_layer_assembler.launch.xml">
+      <arg name="field_yaml" value="$(var field_yaml)"/>
+    </include>
+    <include file="$(find-pkg-share nvwa_br_evidence)/launch/br_tower_clearance.launch.xml">
+      <arg name="regions_yaml" value="$(var regions_yaml)"/>
+      <arg name="enable_task_certification" value="$(var enable_task_certification)"/>
+    </include>
+    <include file="$(find-pkg-share nvwa_br_monitor)/launch/tower_monitor.launch.xml">
+      <arg name="field_yaml" value="$(var field_yaml)"/>
+    </include>
+    <include file="$(find-pkg-share nvwa_br_top_face)/launch/br_top_flip.launch.xml">
+      <arg name="field_yaml" value="$(var field_yaml)"/>
+      <arg name="grasp_yaml" value="$(var grasp_yaml)"/>
+    </include>
+    <include if="$(var enable_reference_builder)" file="$(find-pkg-share nvwa_br_world)/launch/br_finished_reference_builder.launch.xml">
+      <arg name="rules_yaml" value="$(var rules_yaml)"/>
+      <arg name="reference_store_path" value="$(var reference_store_path)"/>
+      <arg name="enable_reference_publication" value="false"/>
+    </include>
+  </group>
 </launch>

@@ -31,7 +31,7 @@ std::vector<Spec> load(const std::string& path){
   const auto doc=YAML::LoadFile(path), cameras=doc["cameras"];
   if(!cameras||!cameras.IsSequence()||cameras.size()==0)
     throw std::invalid_argument("cameras must contain at least one camera");
-  std::vector<Spec> v;std::set<std::string> used;
+  std::vector<Spec> v;std::set<std::string> used,frames,topics;
   for(const auto& c:cameras){
     Spec s;
     s.id=c["id"].as<std::string>();
@@ -44,7 +44,9 @@ std::vector<Spec> load(const std::string& path){
     if(kind=="rgbd")s.depth=c["aligned_depth_topic"].as<std::string>();
     else if(kind!="usb_rgb")throw std::invalid_argument("unknown camera kind");
     if(s.id.empty()||s.frame.empty()||s.image.empty()||s.info.empty()||
-       !used.insert(s.id).second)throw std::invalid_argument("invalid duplicate/empty camera");
+       !used.insert(s.id).second||!frames.insert(s.frame).second||
+       !topics.insert(s.image).second||!topics.insert(s.info).second||
+       (!s.depth.empty()&&!topics.insert(s.depth).second))throw std::invalid_argument("invalid duplicate/empty camera");
     v.push_back(std::move(s));
   }
   std::stable_sort(v.begin(),v.end(),[](const Spec& a,const Spec& b){
@@ -63,6 +65,8 @@ class CameraHub : public rclcpp::Node {
 public:
   CameraHub():Node("br_flexible_camera_hub"),
     cameras_(load(declare_parameter<std::string>("cameras_yaml",""))){
+    preferred_id_=declare_parameter<std::string>("preferred_camera_id","");
+    if(!preferred_id_.empty()&&std::none_of(cameras_.begin(),cameras_.end(),[this](const Spec& s){return s.id==preferred_id_&&s.enabled;}))throw std::invalid_argument("Unknown/disabled preferred_camera_id");
     img_out_=create_publisher<Image>("/br/camera/color/image_raw",rclcpp::SensorDataQoS());
     info_out_=create_publisher<Info>("/br/camera/color/camera_info",rclcpp::SensorDataQoS());
     depth_out_=create_publisher<Image>("/br/camera/aligned_depth",rclcpp::SensorDataQoS());
@@ -81,11 +85,14 @@ public:
   }
 private:
   bool valid(const Spec& c,const Stream& s,int64_t now_ns)const {
-    if(!c.enabled||!s.image||!s.info)return false;
+    if(!c.enabled||(!preferred_id_.empty()&&c.id!=preferred_id_)||!s.image||!s.info)return false;
     const auto im=ns(s.image->header.stamp),inf=ns(s.info->header.stamp);
     if(im<=0||im>now_ns||now_ns-im>150000000LL)return false;
     if(s.image->header.frame_id!=c.frame||s.info->header.frame_id!=c.frame)return false;
     if(inf<=0||std::llabs(im-inf)>500000000LL)return false;
+    if(!s.image->width||!s.image->height||s.info->header.stamp.nanosec>=1000000000u||s.image->header.stamp.nanosec>=1000000000u||
+       !std::all_of(s.info->k.begin(),s.info->k.end(),[](double x){return std::isfinite(x);})||
+       !std::all_of(s.info->d.begin(),s.info->d.end(),[](double x){return std::isfinite(x);}))return false;
     return s.info->width==s.image->width&&s.info->height==s.image->height&&
        std::isfinite(s.info->k[0])&&std::isfinite(s.info->k[4])&&
        s.info->k[0]>0&&s.info->k[4]>0;
@@ -95,7 +102,7 @@ private:
     return s.depth->header.frame_id==c.frame &&
       s.depth->width==s.image->width && s.depth->height==s.image->height &&
       ns(s.depth->header.stamp)>0 &&
-      std::llabs(ns(s.depth->header.stamp)-ns(s.image->header.stamp))<=30000000LL;
+      std::llabs(ns(s.depth->header.stamp)-ns(s.image->header.stamp))<=20000000LL;
   }
   void tick() {
     const int64_t current=now().nanoseconds();
@@ -110,21 +117,25 @@ private:
       status_->publish(message);return;
     }
     const auto& s=streams_.at(picked->id);
-    message.data=picked->id+(matchingDepth(*picked,s)?":RGBD":":RGB_ONLY");
-    status_->publish(message);
+    const bool depth_ok=matchingDepth(*picked,s);
     const auto stamp=ns(s.image->header.stamp);
+    if(!picked->depth.empty()&&!depth_ok&&current-stamp<40000000LL){
+      message.data=picked->id+":WAITING_FOR_DEPTH";status_->publish(message);return;
+    }
+    message.data=picked->id+(depth_ok?":RGBD":":RGB_ONLY");
+    status_->publish(message);
     if(last_id_==picked->id && last_stamp_==stamp)return;
     last_id_=picked->id;last_stamp_=stamp;
     // Never change frame IDs. Never use depth from another camera.
-    img_out_->publish(*s.image);
     info_out_->publish(*s.info);
-    if(matchingDepth(*picked,s))depth_out_->publish(*s.depth);
+    if(depth_ok)depth_out_->publish(*s.depth);
+    img_out_->publish(*s.image);
     // With no matching depth the downstream timestamp/frame gate must reject
     // any previously published stale depth, and fall back to monocular PnP.
   }
   std::vector<Spec> cameras_;
   std::map<std::string,Stream> streams_;
-  std::string last_id_;
+  std::string last_id_,preferred_id_;
   int64_t last_stamp_=0;
   rclcpp::Publisher<Image>::SharedPtr img_out_,depth_out_;
   rclcpp::Publisher<Info>::SharedPtr info_out_;
