@@ -38,7 +38,7 @@ public:
           invalidate("INVALID_CAMERA_INFO_TIMESTAMP");return;
         }
         if(stamp<=last_info_stamp_)return;
-        const auto update=camera_binding_.update(m->header.frame_id,m->width,m->height);
+        const auto update=camera_binding_.update(m->header.frame_id,m->width,m->height,stamp);
         if(update==nvwa::LogoCameraInfoUpdate::Invalid){
           invalidate("INVALID_CAMERA_INFO_DIMENSIONS");last_stamp_=0;return;
         }
@@ -71,7 +71,7 @@ private:
        h.stamp.sec<0||h.stamp.nanosec>=1000000000u)return false;
     const int64_t ns=int64_t(h.stamp.sec)*1000000000LL+h.stamp.nanosec;
     const double age=(now().nanoseconds()-ns)*1e-9;
-    if(ns<=last_stamp_||age<0||age>max_age_)return false;
+    if(!camera_binding_.acceptsObservation(h.frame_id,ns)||ns<=last_stamp_||age<0||age>max_age_)return false;
     last_stamp_=ns;last_header_=h;++sequence_;
 
     return true;

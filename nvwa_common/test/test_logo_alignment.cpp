@@ -11,14 +11,17 @@ int main(){
   p[0].x()=-1;assert(!nvwa::logoCenter(p,640,480));
 
   nvwa::LogoCameraBinding binding;binding.setExpectedFrame("front_optical");
-  assert(binding.update("rear_optical",640,480)==nvwa::LogoCameraInfoUpdate::Ignored);
+  assert(binding.update("rear_optical",640,480,100)==nvwa::LogoCameraInfoUpdate::Ignored);
   assert(!binding.ready());
-  assert(binding.update("front_optical",640,480)==nvwa::LogoCameraInfoUpdate::Ready);
+  assert(binding.update("front_optical",640,480,100)==nvwa::LogoCameraInfoUpdate::Ready);
   assert(binding.matches("front_optical",640,480));
-  assert(binding.update("rear_optical",1280,720)==nvwa::LogoCameraInfoUpdate::Ignored);
+  assert(binding.acceptsObservation("front_optical",100));
+  assert(binding.update("rear_optical",1280,720,200)==nvwa::LogoCameraInfoUpdate::Ignored);
   assert(binding.matches("front_optical",640,480));
-  assert(binding.update("front_optical",1280,720)==nvwa::LogoCameraInfoUpdate::ResolutionChanged);
+  assert(binding.update("front_optical",1280,720,200)==nvwa::LogoCameraInfoUpdate::ResolutionChanged);
   assert(binding.matches("front_optical",1280,720));
-  assert(binding.update("front_optical",0,720)==nvwa::LogoCameraInfoUpdate::Invalid);
+  assert(!binding.acceptsObservation("front_optical",199));
+  assert(binding.acceptsObservation("front_optical",200));
+  assert(binding.update("front_optical",0,720,300)==nvwa::LogoCameraInfoUpdate::Invalid);
   assert(!binding.ready());
 }
