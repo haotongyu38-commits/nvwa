@@ -2,6 +2,7 @@
 #include <nvwa_common/task_tower_evidence.hpp>
 #include <nvwa_common/rgbd.hpp>
 #include <limits>
+#include <stdexcept>
 namespace nvwa {
 struct ClearanceRegion {
   Eigen::Vector3d min=Eigen::Vector3d::Zero(),max=Eigen::Vector3d::Zero();
@@ -10,7 +11,8 @@ struct ClearanceRegion {
 struct ClearanceWitness {
   size_t sampled=0,excluded_model=0,free=0,unknown=0;
   bool evaluated=false,all_samples_free=false;
-  // Stable lattice order: 0 unknown, 1 free, 2 excluded model volume.
+  // Stable lattice order: 0 unknown, 1 free, 2 excluded model volume,
+  // 3 observed surface near the sample (conflict; counted as unknown).
   std::vector<uint8_t> cells;
 };
 // A bounded lattice witness, NOT a proof of continuous empty volume.
@@ -63,13 +65,15 @@ inline ClearanceWitness checkTaskClearance(const ClearanceRegion& r,
     if(!std::isfinite(u)||!std::isfinite(v)||u<1.5||v<1.5||
        u>=double(depth.width)-1.5||v>=double(depth.height)-1.5){++out.unknown;out.cells.push_back(0);continue;}
     const int x=int(std::lround(u)),y=int(std::lround(v));
-    bool free=true;
+    bool free=true,conflict=false;
     for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
       const float d=depth.meters[size_t(y+dy)*depth.width+size_t(x+dx)];
-      if(!std::isfinite(d)||d<=q.z()+radius+depth_margin_m)free=false;
+      const double band=radius+depth_margin_m;
+      if(!std::isfinite(d)||d<=q.z()+band)free=false;
+      if(std::isfinite(d)&&d>0&&std::abs(d-q.z())<=band)conflict=true;
     }
     if(free)++out.free;else ++out.unknown;
-    out.cells.push_back(free?1:0);
+    out.cells.push_back(free?1:(conflict?3:0));
   }
   out.evaluated=out.sampled>0;
   out.all_samples_free=out.evaluated&&out.unknown==0;
@@ -80,22 +84,30 @@ inline ClearanceWitness checkTaskClearance(const ClearanceRegion& r,
 // This remains sampled evidence, not a continuous-volume collision certificate.
 class ClearanceAccumulator {
 public:
+  explicit ClearanceAccumulator(double span=2.0):span_(span){
+    if(!std::isfinite(span_)||span_<=0||span_>2.0)throw std::invalid_argument("Invalid clearance window");
+  }
   void reset(){anchor_.clear();cells_.clear();first_=last_=0;frames_=0;axis_.setZero();}
   ClearanceWitness add(const ClearanceWitness& w,const std::vector<TaskLayerEvidence>& layers,
       const Eigen::Vector3d& axis,double stamp){
     ClearanceWitness out;
     if(!w.evaluated||w.cells.empty()||w.cells.size()>100000||layers.empty()||layers.size()>3||
        !axis.allFinite()||std::abs(axis.norm()-1)>1e-5||!std::isfinite(stamp)||stamp<=0||
-       std::any_of(w.cells.begin(),w.cells.end(),[](uint8_t x){return x>2;})||
+       std::any_of(w.cells.begin(),w.cells.end(),[](uint8_t x){return x>3;})||
        w.sampled!=w.free+w.unknown||w.cells.size()!=w.sampled+w.excluded_model||
        size_t(std::count(w.cells.begin(),w.cells.end(),uint8_t(1)))!=w.free||
        size_t(std::count(w.cells.begin(),w.cells.end(),uint8_t(2)))!=w.excluded_model){
       reset();return out;
     }
     if(last_>0&&stamp<=last_)return out;
-    if(!anchor_.empty()&&(stamp-last_>.5||stamp-first_>2.0||!compatible(layers,axis,w.cells)))reset();
+    if(!anchor_.empty()&&(stamp-last_>.5||stamp-first_>span_||!compatible(layers,axis,w.cells)))reset();
     if(anchor_.empty()){anchor_=layers;axis_=axis;cells_=w.cells;first_=stamp;}
-    else for(size_t i=0;i<cells_.size();++i)if(w.cells[i]==1)cells_[i]=1;
+    else for(size_t i=0;i<cells_.size();++i){
+      // A nearer return intersecting the sample overrides any historical free
+      // ray. Keep the conflict until this bounded window expires or resets.
+      if(w.cells[i]==3||cells_[i]==3)cells_[i]=3;
+      else if(w.cells[i]==1)cells_[i]=1;
+    }
     last_=stamp;++frames_;
     out.cells=cells_;
     for(auto x:cells_)if(x==2)++out.excluded_model;else{
@@ -128,7 +140,7 @@ private:
   }
   std::vector<TaskLayerEvidence> anchor_;std::vector<uint8_t> cells_;
   Eigen::Vector3d axis_=Eigen::Vector3d::Zero();
-  double first_=0,last_=0;unsigned frames_=0;
+  double span_=2.0,first_=0,last_=0;unsigned frames_=0;
 };
 
 }

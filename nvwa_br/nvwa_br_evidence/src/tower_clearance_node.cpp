@@ -9,6 +9,7 @@
 #include <tf2_ros/transform_listener.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <nvwa_common/task_clearance.hpp>
+#include <nvwa_common/depth_surface.hpp>
 #include <nvwa_common/placement_prefix.hpp>
 #include <nvwa_interfaces/msg/material_stage_status.hpp>
 #include <nvwa_interfaces/msg/material_placement_evidence.hpp>
@@ -57,13 +58,16 @@ public:
     health_sub_=create_subscription<nvwa_interfaces::msg::LocalizationHealth>("/br/localization/health",10,
       [this](nvwa_interfaces::msg::LocalizationHealth::ConstSharedPtr m){
         health_=m;health_receipt_=std::chrono::steady_clock::now();
-        if(!healthy(now().nanoseconds())){accumulators_.clear();recovery_windows_.clear();}
+        if(!healthy(now().nanoseconds())){accumulators_.clear();recovery_windows_.clear();placement_window_.reset();}
       });
     pub_=create_publisher<Report>("/br/vision/tower_clearance_evidence",10);
     info_=create_subscription<sensor_msgs::msg::CameraInfo>(declare_parameter<std::string>("camera_info_topic","/br/camera/color/camera_info"),rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m){
         if(m->header.frame_id.empty())return;
-        if(camera_&&(camera_->header.frame_id!=m->header.frame_id||camera_->width!=m->width||camera_->height!=m->height||camera_->k!=m->k||camera_->d!=m->d))cache_.clear();
+        if(camera_&&(camera_->header.frame_id!=m->header.frame_id||camera_->width!=m->width||camera_->height!=m->height||camera_->k!=m->k||camera_->d!=m->d)){
+          cache_.clear();
+          if(camera_->header.frame_id==m->header.frame_id){accumulators_.clear();recovery_windows_.clear();placement_window_.reset();}
+        }
         camera_=m;
       });
     depth_=create_subscription<Image>(declare_parameter<std::string>("aligned_depth_topic","/br/camera/aligned_depth"),rclcpp::SensorDataQoS(),
@@ -81,7 +85,7 @@ public:
         const auto stamp=ns(m->header.stamp),age=now().nanoseconds()-stamp;
         if(m->header.frame_id!="map"||stamp<=last_stage_stamp_||stamp<=0||age<0||age>500000000LL||
            m->header.stamp.sec<0||m->header.stamp.nanosec>=1000000000u||!m->diagnostic_only||m->execution_authorized)return;
-        last_stage_stamp_=stamp;active_stage_.reset();placement_anchor_.clear();last_placement_stamp_=0;
+        last_stage_stamp_=stamp;active_stage_.reset();placement_window_.reset();last_placement_stamp_=0;
         if(m->stage!="VERIFY"||m->task!="BUILD_TOWER"||!m->mission_sequence||!m->stage_sequence||
            m->operation_id.empty()||!sites_.count(m->target_id)||m->expected_layers_bottom_to_top.empty()||
            m->expected_layers_bottom_to_top.size()!=size_t(m->object_index)+1||
@@ -128,7 +132,7 @@ private:
        std::chrono::duration<double>(std::chrono::steady_clock::now()-stage_receipt_).count()>8.)return;
     last_placement_stamp_=stamp;
     const auto& site=sites_.at(in.site_id);const auto& axis=in.red_axis_map;const auto& region=regions_.at(in.site_id);
-    bool ok=healthy(stamp)&&w.evaluated&&w.all_samples_free&&
+    bool ok=healthy(stamp)&&w.evaluated&&
       nvwa::checkPlacementPrefix(layers,s.expected_layers_bottom_to_top,site.origin,site.placement_tol,
         Eigen::Vector3d(axis.x,axis.y,axis.z),in.semantic_up_color,in.semantic_color_source,s.target_up_color);
     for(const auto& l:in.measured_layers_bottom_to_top){
@@ -140,19 +144,22 @@ private:
       const Eigen::Vector3d q=l.pose*p;
       if((q.array()<region.min.array()).any()||(q.array()>region.max.array()).any()||q.z()+.04>region.max.z())ok=false;
     }
-    if(ok&&!placement_anchor_.empty()&&!nvwa::samePlacementGeometry(placement_anchor_,layers))ok=false;
-    if(ok&&placement_anchor_.empty())placement_anchor_=layers;
-    if(!ok)placement_anchor_.clear();
+    const Eigen::Vector3d red=layers.empty()||layers.back().type!="top200"?
+      Eigen::Vector3d(0,0,1):Eigen::Vector3d(axis.x,axis.y,axis.z);
+    nvwa::ClearanceWitness combined;
+    if(ok)combined=placement_window_.add(w,layers,red,stamp*1e-9);
+    else placement_window_.reset();
+    ok=ok&&combined.all_samples_free;
     Placement out;out.header=in.header;out.first_evidence_header=in.header;
+    if(ok)out.first_evidence_header.stamp=rclcpp::Time(
+      int64_t(std::llround(placement_window_.firstStamp()*1e9)),get_clock()->get_clock_type());
     out.mission_sequence=s.mission_sequence;out.operation_id=s.operation_id;out.stage_sequence=s.stage_sequence;
     out.target_id=s.target_id;out.object=s.object;out.source_item_id=s.source_item_id;out.independently_verified=ok;out.destination_verified=ok;
     placement_pub_->publish(out);
   }
   struct RecoveryWindow{
-    std::vector<nvwa::TaskLayerEvidence> anchor;
-    Eigen::Vector3d red=Eigen::Vector3d::Zero();
-    std_msgs::msg::Header first;
-    int64_t last=0;unsigned hits=0;
+    nvwa::ClearanceAccumulator clearance{.5};
+    int64_t last=0;
   };
   void recovery(const Input& in,const std::vector<nvwa::TaskLayerEvidence>& layers,const nvwa::ClearanceWitness& w){
     if(!enable_recovery_||!sites_.count(in.site_id)||in.header.frame_id!="map"||
@@ -165,7 +172,7 @@ private:
     std::vector<std::string> observed;for(const auto& l:layers)observed.push_back(l.type);
     const bool top=!observed.empty()&&observed.back()=="top200";
     const auto& a=in.red_axis_map;const Eigen::Vector3d red(a.x,a.y,a.z);
-    bool ok=healthy(t)&&w.evaluated&&w.all_samples_free&&
+    bool ok=healthy(t)&&w.evaluated&&
       nvwa::checkPlacementPrefix(layers,observed,site.origin,site.placement_tol,red,
         in.semantic_up_color,in.semantic_color_source,top?in.semantic_up_color:"");
     for(const auto& m:in.measured_layers_bottom_to_top)
@@ -179,14 +186,12 @@ private:
     Input result=in;result.evidence_origin="recovery_prefix_diagnostic";
     result.task_exterior_verified=false;result.task_clearance_verified=false;
     result.first_evidence_header=in.header;result.expected_layers_bottom_to_top.clear();
-    if(!ok){window=RecoveryWindow{};window.last=t;recovery_pub_->publish(result);return;}
-    if(!window.hits||t-window.last>500000000LL||t-ns(window.first.stamp)>500000000LL||
-       !nvwa::samePlacementGeometry(window.anchor,layers)||(top&&red.dot(window.red)<.99939)){
-      window=RecoveryWindow{};window.anchor=layers;window.red=red;window.first=in.header;
-    }
-    window.last=t;++window.hits;
-    if(window.hits>=3){
-      result.first_evidence_header=window.first;
+    window.last=t;
+    if(!ok){window.clearance.reset();recovery_pub_->publish(result);return;}
+    const auto combined=window.clearance.add(w,layers,top?red:Eigen::Vector3d(0,0,1),t*1e-9);
+    if(combined.all_samples_free){
+      result.first_evidence_header.stamp=rclcpp::Time(
+        int64_t(std::llround(window.clearance.firstStamp()*1e9)),get_clock()->get_clock_type());
       result.task_exterior_verified=result.task_clearance_verified=true;
       result.verified_site_origin_map.x=site.origin.x();result.verified_site_origin_map.y=site.origin.y();result.verified_site_origin_map.z=site.origin.z();
       result.verified_site_radius_m=site.radius;
@@ -235,6 +240,14 @@ private:
       layers.push_back(l);
     }
     nvwa::CameraIntrinsics K{camera_->k[0],camera_->k[4],camera_->k[2],camera_->k[5]};
+    // Independently recheck the actual aligned depth for every model surface.
+    // Upstream masks alone cannot establish current visible geometry.
+    for(auto& l:layers){
+      const auto surface=nvwa::checkDepthSurface(*d,K,camera_map*l.pose,nvwa::taskLayerEdge(l.type));
+      uint8_t measured=0;
+      if(surface.supported)for(int k=0;k<6;++k)if(surface.faces[k].supported)measured|=uint8_t(1u<<k);
+      l.depth_faces&=measured;
+    }
     const auto w=nvwa::checkTaskClearance(regions_.at(in.site_id),layers,*d,K,camera_map);
     out.sampled=w.sampled;out.excluded_model=w.excluded_model;out.free_samples=w.free;out.unknown_samples=w.unknown;
     out.evaluated=w.evaluated;out.all_samples_free=w.all_samples_free;
@@ -285,7 +298,7 @@ private:
   rclcpp::Publisher<Input>::SharedPtr recovery_pub_;
   Stage::ConstSharedPtr active_stage_;int64_t last_stage_stamp_=0,last_placement_stamp_=0;
   std::chrono::steady_clock::time_point stage_receipt_{};
-  std::vector<nvwa::TaskLayerEvidence> placement_anchor_;
+  nvwa::ClearanceAccumulator placement_window_{.5};
   rclcpp::Publisher<Placement>::SharedPtr placement_pub_;
   rclcpp::Subscription<Stage>::SharedPtr stage_;
   rclcpp::Subscription<Input>::SharedPtr partial_;
