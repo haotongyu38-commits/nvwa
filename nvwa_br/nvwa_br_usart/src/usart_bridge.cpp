@@ -222,9 +222,9 @@ public:
         if(operation==0 || msg->sequence>UINT32_MAX || msg->tower_id<0 ||
            msg->tower_id>8)return;
         pending_command_=*msg;
-        telemetry_.command_sequence=static_cast<uint32_t>(msg->sequence);
-        telemetry_.command_operation=operation;
-        telemetry_.command_tower_id=static_cast<uint8_t>(msg->tower_id);
+        telemetry_.controller_command_sequence=static_cast<uint32_t>(msg->sequence);
+        telemetry_.controller_operation=operation;
+        telemetry_.controller_tower_id=static_cast<uint8_t>(msg->tower_id);
         telemetry_.valid|=nvwa::serial::CONTROLLER_COMMAND;
       });
     timer_=create_wall_timer(std::chrono::milliseconds(period_ms_),[this]{onTick();});
@@ -310,10 +310,10 @@ private:
       msg.physical_result_verified=f.physical_result_verified!=0;
       if(f.fault_code!=0)msg.fault="STM32_FAULT_"+std::to_string(f.fault_code);
       feedback_pub_->publish(msg);
-      if(msg.command_received && (msg.operation_completed || msg.actuator_stopped ||
+      if(msg.command_received && ((msg.operation=="STOP_HOLD" && msg.actuator_stopped) || msg.operation_completed ||
           !msg.controller_healthy || !msg.fault.empty())){
         telemetry_.valid&=~uint32_t(nvwa::serial::CONTROLLER_COMMAND);
-        telemetry_.command_operation=0;
+        telemetry_.controller_operation=0;
         pending_command_.reset();
       }
     }

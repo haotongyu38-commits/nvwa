@@ -69,6 +69,7 @@ private:
     if(mission_.phase()==nvwa::MissionPhase::CANCEL_PENDING &&
        waiting_.empty()) {
       active_event_id_=m.event_id;
+      active_repair_tower_=m.tower_id;
       // An external Nav2/BT owner must cancel current goal and send sequenced ACK.
       send("CANCEL_CURRENT_NAV",m.tower_id,"",m.current_version);
     }
@@ -86,7 +87,7 @@ private:
     }
     if(waiting_=="CANCEL_CURRENT_NAV") {
       waiting_.clear();
-      send("CONFIRM_SAFE_HOLD",mission_.active()?mission_.active()->target_id:-1,"",0);
+      send("CONFIRM_SAFE_HOLD",active_repair_tower_,"",0);
     } else if(waiting_=="CONFIRM_SAFE_HOLD") {
       waiting_.clear();
       // Both Nav2 cancellation AND chassis hold separately acknowledged.
@@ -111,6 +112,7 @@ private:
   }
   nvwa::InterruptManager mission_;
   uint64_t sequence_=0;
+  int active_repair_tower_=-1;
   bool fault_latched_=false;
   double ack_timeout_s_=10.0;
   rclcpp::Time sent_at_{0,0,RCL_ROS_TIME};

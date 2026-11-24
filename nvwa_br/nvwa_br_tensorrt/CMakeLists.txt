@@ -17,7 +17,7 @@ if(NVWA_BUILD_TENSORRT)
   add_executable(br_tensorrt_pose src/tensorrt_pose_node.cpp)
   target_include_directories(br_tensorrt_pose PRIVATE ${TENSORRT_INCLUDE_DIR})
   ament_target_dependencies(br_tensorrt_pose rclcpp sensor_msgs nvwa_interfaces nvwa_common)
-  target_link_libraries(br_tensorrt_pose PRIVATE
+  target_link_libraries(br_tensorrt_pose
     ${TENSORRT_LIBRARY} CUDA::cudart ${OpenCV_LIBS})
   install(TARGETS br_tensorrt_pose DESTINATION lib/${PROJECT_NAME})
 else()
