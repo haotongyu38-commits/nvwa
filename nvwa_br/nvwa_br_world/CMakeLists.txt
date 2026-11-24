@@ -18,6 +18,10 @@ ament_target_dependencies(br_tower_world rclcpp geometry_msgs
 target_link_libraries(br_tower_world Eigen3::Eigen yaml-cpp)
 add_executable(br_tower_journal src/tower_journal_node.cpp)
 ament_target_dependencies(br_tower_journal rclcpp nvwa_interfaces nvwa_common std_msgs)
-install(TARGETS br_tower_world br_tower_journal DESTINATION lib/${PROJECT_NAME})
+add_executable(br_tower_layer_assembler src/tower_layer_assembler.cpp)
+ament_target_dependencies(br_tower_layer_assembler rclcpp std_msgs geometry_msgs
+  nvwa_interfaces nvwa_common tf2_ros tf2_geometry_msgs)
+target_link_libraries(br_tower_layer_assembler Eigen3::Eigen yaml-cpp)
+install(TARGETS br_tower_world br_tower_journal br_tower_layer_assembler DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch)
 ament_package()
