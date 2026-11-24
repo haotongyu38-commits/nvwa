@@ -17,7 +17,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y libeigen3-dev libopencv-dev libyaml-cpp-dev ros-humble-rosidl-default-generators ros-humble-rclcpp ros-humble-tf2-ros ros-humble-nav2-msgs ros-humble-tf2-geometry-msgs ros-humble-geometry-msgs ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-nav-msgs
+          sudo apt-get install -y libeigen3-dev libopencv-dev libyaml-cpp-dev ros-humble-rosidl-default-generators ros-humble-rclcpp ros-humble-tf2-ros ros-humble-behaviortree-cpp-v3 ros-humble-nav2-msgs ros-humble-tf2-geometry-msgs ros-humble-geometry-msgs ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-nav-msgs
       - name: Validate deployment shell scripts
         run: |
           bash -n scripts/*.sh
@@ -29,6 +29,10 @@ jobs:
           source /opt/ros/humble/setup.bash
           colcon list
           colcon build --event-handlers console_direct+
+      - name: Confirm BehaviorTree.CPP repair executable is compiled
+        shell: bash
+        run: |
+          test -x install/nvwa_br_repair_bt/lib/nvwa_br_repair_bt/br_repair_bt
       - name: Test C++ algorithms
         shell: bash
         run: |
