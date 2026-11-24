@@ -54,7 +54,7 @@ public:
         if(m->stage=="VERIFY"&&m->possession_known&&!m->holding&&m->mission_sequence&&m->stage_sequence)
           stage_=m;
       });
-      health_sub_=create_subscription<Health>("/br/localization/health",10,[this](Health::ConstSharedPtr m){health_=m;});
+      health_sub_=create_subscription<Health>("/br/localization/health",10,[this](Health::ConstSharedPtr m){health_=m;health_receipt_=std::chrono::steady_clock::now();});
       fault_sub_=create_subscription<std_msgs::msg::String>("/br/mission/fault",10,[this](std_msgs::msg::String::ConstSharedPtr){
         faulted_=true;selection_.reset();stage_.reset();
       });
@@ -98,7 +98,11 @@ private:
     out.mission_sequence=p.sequence;out.operation_id=p.identity;out.destination_id=p.destination_id;
     out.source_item_id=s.source_item_id;out.radius_m=radius_;out.confidence=pose.confidence;
     if(exact&&pose.valid&&health_&&fresh(health_->header)&&health_->header.frame_id=="map"&&
-       std::abs(ns(health_->header.stamp)-t)<=500000000LL&&health_->odom_valid&&health_->global_pose_valid){
+       std::abs(ns(health_->header.stamp)-t)<=250000000LL&&now().nanoseconds()-ns(health_->header.stamp)<=250000000LL&&
+       std::chrono::duration<double>(std::chrono::steady_clock::now()-health_receipt_).count()<=.25&&
+       health_->odom_valid&&health_->global_pose_valid&&std::isfinite(health_->position_std_m)&&
+       health_->position_std_m>=0&&health_->position_std_m<=.05&&std::isfinite(health_->yaw_std_rad)&&
+       health_->yaw_std_rad>=0&&health_->yaw_std_rad<=.0872664626){
       try{
         const auto tf=buffer_->lookupTransform("map",pose.header.frame_id,rclcpp::Time(pose.header.stamp));
         const auto& q=tf.transform.rotation;const auto& v=tf.transform.translation;
@@ -160,6 +164,7 @@ private:
   bool enable_placement_=false,faulted_=false;
   uint64_t last_selection_=0;int64_t last_stage_stamp_=0;
   Selection::ConstSharedPtr selection_;Stage::ConstSharedPtr stage_;Health::ConstSharedPtr health_;
+  std::chrono::steady_clock::time_point health_receipt_{};
   std::shared_ptr<tf2_ros::Buffer> buffer_;std::shared_ptr<tf2_ros::TransformListener> listener_;
   rclcpp::Publisher<Evidence>::SharedPtr placement_;
   rclcpp::Subscription<Selection>::SharedPtr selection_sub_;

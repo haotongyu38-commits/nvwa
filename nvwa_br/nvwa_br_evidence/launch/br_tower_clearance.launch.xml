@@ -1,5 +1,6 @@
 <launch>
   <arg name="regions_yaml"/>
+  <arg name="transfer_regions_yaml" default=""/>
   <arg name="enable_recovery_prefix" default="false"/>
   <arg name="enable_placement_evidence" default="false"/>
   <arg name="enable_task_certification" default="false"/>
@@ -8,5 +9,6 @@
     <param name="enable_placement_evidence" value="$(var enable_placement_evidence)"/>
     <param name="enable_task_certification" value="$(var enable_task_certification)"/>
     <param name="regions_yaml" value="$(var regions_yaml)"/>
+    <param name="transfer_regions_yaml" value="$(var transfer_regions_yaml)" type="str"/>
   </node>
 </launch>

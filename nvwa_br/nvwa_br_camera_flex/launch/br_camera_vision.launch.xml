@@ -4,6 +4,7 @@
   <arg name="enable_mustika" default="false"/>
   <arg name="mustika_engine_path" default=""/>
   <arg name="mustika_radius_m" default="0.0"/>
+  <arg name="enable_mustika_placement_evidence" default="false"/>
   <arg name="enable_logo" default="false"/>
   <arg name="logo_engine_path" default=""/>
   <arg name="logo_image_topic" default="/br/camera/color/image_raw"/>
@@ -14,6 +15,7 @@
   <arg name="enable_world" default="false"/>
   <arg name="field_yaml" default=""/>
   <arg name="regions_yaml" default=""/>
+  <arg name="transfer_regions_yaml" default=""/>
   <arg name="rules_yaml" default=""/>
   <arg name="enable_recovery_prefix" default="false"/>
   <arg name="enable_placement_evidence" default="false"/>
@@ -49,6 +51,7 @@
     <include file="$(find-pkg-share nvwa_br_pose_fusion)/launch/br_mustika.launch.xml">
       <arg name="engine_path" value="$(var mustika_engine_path)"/>
       <arg name="measured_radius_m" value="$(var mustika_radius_m)"/>
+      <arg name="enable_placement_evidence" value="$(var enable_mustika_placement_evidence)"/>
     </include>
   </group>
   <group if="$(var enable_world)">
@@ -57,6 +60,7 @@
     </include>
     <include file="$(find-pkg-share nvwa_br_evidence)/launch/br_tower_clearance.launch.xml">
       <arg name="regions_yaml" value="$(var regions_yaml)"/>
+      <arg name="transfer_regions_yaml" value="$(var transfer_regions_yaml)"/>
       <arg name="enable_recovery_prefix" value="$(var enable_recovery_prefix)"/>
       <arg name="enable_placement_evidence" value="$(var enable_placement_evidence)"/>
       <arg name="enable_task_certification" value="$(var enable_task_certification)"/>
