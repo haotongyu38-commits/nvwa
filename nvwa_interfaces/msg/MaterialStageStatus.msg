@@ -14,3 +14,6 @@ string reason
 string task
 string[] expected_layers_bottom_to_top
 string target_up_color
+
+# Inventory identity selected by automatic material allocation.
+string source_item_id

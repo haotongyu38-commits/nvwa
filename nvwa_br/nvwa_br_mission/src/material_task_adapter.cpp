@@ -1,5 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nvwa_common/material_sequence.hpp>
+#include <nvwa_common/material_recipe.hpp>
 #include <nvwa_interfaces/msg/main_task_status.hpp>
 #include <nvwa_interfaces/msg/main_task_feedback.hpp>
 #include <nvwa_interfaces/msg/material_plan.hpp>
@@ -26,6 +27,7 @@ public:
   MaterialAdapter():Node("br_material_task_adapter"){
     enabled_=declare_parameter<bool>("enable_shadow",false);
     require_binding_=declare_parameter<bool>("require_target_binding",false);
+    auto_plan_=declare_parameter<bool>("automatic_material_plan",false);
     binding_=create_subscription<nvwa_interfaces::msg::MaterialTargetAlignment>("/br/diagnostics/material_target_alignment",10,[this](nvwa_interfaces::msg::MaterialTargetAlignment::ConstSharedPtr m){binding_value_=m;});
     timeout_=declare_parameter<double>("stage_timeout_s",8.);
     total_=declare_parameter<double>("task_timeout_s",120.);
@@ -36,16 +38,25 @@ public:
     selected_=create_subscription<Selection>("/br/diagnostics/main_task_status",10,[this](Selection::ConstSharedPtr m){
       if(!enabled_||latched_||m->header.frame_id!="map"||!fresh(m->header)||!m->diagnostic_only||m->execution_authorized)return;
       if(m->phase=="INTERRUPTED_STOP_UNCONFIRMED"||m->phase=="FAULT_OR_INTERRUPTED"||m->phase=="INTERRUPTED"){stop();return;}
-      if(m->phase=="SELECTED"&&m->sequence&&m->world_revision&&!m->identity.empty()&&(m->task=="BUILD_TOWER"||m->task=="TRANSFER")&&!sequence_.active()&&!waiting_ref_)selection_=*m;
+      if(m->phase=="SELECTED"&&m->sequence&&m->world_revision&&!m->identity.empty()&&(m->task=="BUILD_TOWER"||m->task=="TRANSFER")&&!sequence_.active()&&!waiting_ref_){
+        if(auto_plan_){
+          nvwa::MaterialRecipe r{m->task,m->identity,m->goal_id,m->rule_id,m->target_up_color,m->target_id,m->objects,m->source_item_ids};
+          if(!m->automatic_plan||!healthy()||!nvwa::validMaterialRecipe(r))return;
+          if(sequence_.start({m->sequence,m->world_revision,m->identity,m->task,m->identity,m->rule_id,
+            m->target_up_color,m->target_id,m->objects},now().seconds(),steady(),timeout_,total_)){
+            source_ids_=m->source_item_ids;selection_.reset();publish();
+          }
+        }else if(!m->automatic_plan)selection_=*m;
+      }
     });
     health_=create_subscription<Health>("/br/localization/health",10,[this](Health::ConstSharedPtr m){health_snapshot_=m;});
     plans_=create_subscription<Plan>("/br/diagnostics/material_plan",10,[this](Plan::ConstSharedPtr m){
-      if(!enabled_||latched_||!selection_||!healthy()||!fresh(m->header)||m->header.frame_id!="map"||
+      if(auto_plan_||!enabled_||latched_||!selection_||!healthy()||!fresh(m->header)||m->header.frame_id!="map"||
          !m->approved_plan||m->mission_sequence!=selection_->sequence||m->world_revision!=selection_->world_revision||
          m->identity!=selection_->identity||m->task!=selection_->task||m->target_id!=selection_->target_id||
          m->operation_id!=m->identity||stamp(m->header)<stamp(selection_->header))return;
       if(sequence_.start({m->mission_sequence,m->world_revision,m->identity,m->task,m->operation_id,m->rule_id,
-        m->target_up_color,m->target_id,m->objects},now().seconds(),steady(),timeout_,total_)){selection_.reset();publish();}
+        m->target_up_color,m->target_id,m->objects},now().seconds(),steady(),timeout_,total_)){source_ids_.clear();selection_.reset();publish();}
     });
     feedback_=create_subscription<Feedback>("/br/diagnostics/material_stage_feedback",10,[this](Feedback::ConstSharedPtr m){
       if(!enabled_||latched_||!healthy()||!fresh(m->header))return;
@@ -99,6 +110,7 @@ private:
     m.stage_sequence=sequence_.stageSequence();m.object_index=sequence_.index();
     if(p.sequence){
       m.object=sequence_.object();m.task=p.task;
+      if(sequence_.index()<source_ids_.size())m.source_item_id=source_ids_[sequence_.index()];
       if(p.task=="BUILD_TOWER"){
         m.expected_layers_bottom_to_top.assign(p.objects.begin(),p.objects.begin()+sequence_.index()+1);
         if(m.object=="top200")m.target_up_color=p.top;
@@ -132,7 +144,8 @@ private:
     }
   }
   void stop(){if(!enabled_||latched_)return;latched_=true;selection_.reset();if(sequence_.active()||waiting_ref_){sequence_.cancel();finish(false);}}
-  bool require_binding_=false;
+  bool require_binding_=false,auto_plan_=false;
+  std::vector<std::string> source_ids_;
   nvwa_interfaces::msg::MaterialTargetAlignment::ConstSharedPtr binding_value_;
   rclcpp::Subscription<nvwa_interfaces::msg::MaterialTargetAlignment>::SharedPtr binding_;
   bool enabled_=false,latched_=false,waiting_ref_=false;double timeout_,total_,ref_deadline_=0;

@@ -17,6 +17,7 @@ tests=(
   test_mustika_sequence
   test_mission_rank
   test_mission_generation
+  test_material_recipe
   test_logo_decode
   test_acquisition_cache
   test_depth_wait_budget

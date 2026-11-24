@@ -1,7 +1,9 @@
 <launch>
+  <arg name="automatic_material_plan" default="false"/>
   <arg name="require_target_binding" default="false"/>
   <arg name="start_material_shadow" default="false"/>
   <node if="$(var start_material_shadow)" pkg="nvwa_br_mission" exec="br_material_task_adapter" output="screen">
+    <param name="automatic_material_plan" value="$(var automatic_material_plan)"/>
     <param name="enable_shadow" value="true"/>
     <param name="require_target_binding" value="$(var require_target_binding)"/>
   </node>

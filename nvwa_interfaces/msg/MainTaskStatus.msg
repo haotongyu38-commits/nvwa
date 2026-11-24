@@ -9,3 +9,11 @@ string phase
 bool execution_authorized
 bool diagnostic_only
 string reason
+
+# Frozen automatic material recipe (diagnostic only).
+bool automatic_plan
+string goal_id
+string rule_id
+string target_up_color
+string[] objects
+string[] source_item_ids

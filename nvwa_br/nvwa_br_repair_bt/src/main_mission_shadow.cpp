@@ -2,6 +2,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <nvwa_common/main_task_window.hpp>
+#include <nvwa_common/material_recipe.hpp>
 #include <nvwa_interfaces/msg/mission_candidate_batch.hpp>
 #include <nvwa_interfaces/msg/main_task_feedback.hpp>
 #include <nvwa_interfaces/msg/main_task_status.hpp>
@@ -20,9 +21,13 @@ bool fresh(const std_msgs::msg::Header& h,double now){
   return h.stamp.sec>=0&&h.stamp.nanosec<1000000000u&&stamp(h)>0&&now>=stamp(h)&&now-stamp(h)<=.5;
 }
 double steady(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+nvwa::MaterialRecipe recipe(const nvwa_interfaces::msg::MissionCandidate& m){
+  return {m.task,m.identity,m.goal_id,m.rule_id,m.target_up_color,m.target_id,m.objects,m.source_item_ids};
+}
 struct Shared {
   rclcpp::Node* node=nullptr;nvwa::MainTaskWindow window;
   std::optional<Batch> batch;std::optional<Health> health;
+  bool auto_plan=false;nvwa::MaterialSourceLedger ledger;std::optional<nvwa_interfaces::msg::MissionCandidate> selected_recipe;
   bool enabled=false,latched=false;double last_batch_stamp=0;
   rclcpp::Publisher<Status>::SharedPtr pub;
   bool healthy()const{
@@ -35,6 +40,10 @@ struct Shared {
     if(window.active()){
       const auto& r=*window.active();m.identity=r.candidate.identity;m.task=r.candidate.task;
       m.target_id=r.candidate.target_id;m.utility=r.utility;
+    }
+    if(auto_plan&&selected_recipe){
+      const auto& r=*selected_recipe;m.automatic_plan=true;m.goal_id=r.goal_id;m.rule_id=r.rule_id;
+      m.target_up_color=r.target_up_color;m.objects=r.objects;m.source_item_ids=r.source_item_ids;
     }
     pub->publish(m);
   }
@@ -49,9 +58,20 @@ public:
     const double now=s_->node->now().seconds();
     if(!fresh(b.header,now)||!b.approved_inputs||!b.safe_to_start)return BT::NodeStatus::FAILURE;
     std::vector<nvwa::MissionCandidate> items;
-    for(const auto& c:b.candidates)items.push_back({c.task,c.identity,c.target_id,c.expected_score,c.success_probability,c.travel_s,c.operation_s,c.legal,c.evidence_fresh,c.reachable,c.hardware_ready});
+    std::set<std::string> ids;
+    for(const auto& c:b.candidates){
+      if(c.identity.empty()||!ids.insert(c.identity).second)return BT::NodeStatus::FAILURE;
+      if(s_->auto_plan&&!s_->ledger.available(recipe(c)))continue;
+      items.push_back({c.task,c.identity,c.target_id,c.expected_score,c.success_probability,c.travel_s,c.operation_s,c.legal,c.evidence_fresh,c.reachable,c.hardware_ready});
+    }
     if(!s_->window.select(items,b.world_revision,now,steady(),b.remaining_s-(now-stamp(b.header)),b.reserve_s,true,true))
       return BT::NodeStatus::FAILURE;
+    s_->selected_recipe.reset();
+    if(s_->auto_plan){
+      const auto it=std::find_if(b.candidates.begin(),b.candidates.end(),[&](const auto& c){return c.identity==s_->window.active()->candidate.identity;});
+      if(it==b.candidates.end()||!s_->ledger.claim(recipe(*it))){s_->window.interrupt();s_->latched=true;s_->publish("FAULT_OR_INTERRUPTED");return BT::NodeStatus::FAILURE;}
+      s_->selected_recipe=*it;
+    }
     s_->publish("SELECTED");return BT::NodeStatus::SUCCESS;
   }
 private:std::shared_ptr<Shared> s_;
@@ -79,6 +99,7 @@ class MainShadow final:public rclcpp::Node{
 public:
   MainShadow():Node("br_main_mission_shadow"){
     s_=std::make_shared<Shared>();s_->node=this;s_->enabled=declare_parameter<bool>("enable_shadow",false);
+    s_->auto_plan=declare_parameter<bool>("automatic_material_plan",false);
     s_->pub=create_publisher<Status>("/br/diagnostics/main_task_status",10);
     batch_=create_subscription<Batch>("/br/diagnostics/mission_candidates",10,[this](Batch::ConstSharedPtr m){
       if(!s_->enabled||s_->latched||s_->window.phase()!=nvwa::MainTaskPhase::Idle||m->header.frame_id!="map"||

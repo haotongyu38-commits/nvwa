@@ -1,6 +1,8 @@
 <launch>
+  <arg name="automatic_material_plan" default="false"/>
   <arg name="enable_shadow" default="false"/>
   <node pkg="nvwa_br_repair_bt" exec="br_main_mission_shadow" output="screen">
+    <param name="automatic_material_plan" value="$(var automatic_material_plan)"/>
     <param name="enable_shadow" value="$(var enable_shadow)"/>
   </node>
 </launch>
