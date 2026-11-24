@@ -25,7 +25,7 @@ from nvwa_interfaces.msg import (
     MaterialStageFeedback, MaterialPlacementEvidence, TowerLayerEvidenceArray,
     TowerLayerMeasurement, TowerClearanceEvidence, TowerVerificationEvidence,
     TowerBuildTarget, TowerBuildCompletion, TowerState, TowerEvent, EightTowerWorld,
-    TopFlipPlan, TopFlipCandidate, FlipStageStatus, FlipStageFeedback,
+    TopFlipPlan, TopFlipCandidate, FlipStageStatus, FlipStageFeedback, CuboidPose,
 )
 
 W, H, F = 320, 240, 300.
@@ -51,6 +51,7 @@ TOPICS = (
     "/br/tower/observed", "/br/tower/rejected_observation", "/br/tower/events", "/br/world/eight_towers",
     "/br/mission/directives", "/br/mission/ack", "/br/vision/top_flip_candidates",
     "/br/diagnostics/flip_stage", "/br/diagnostics/flip_stage_feedback",
+    "/br/vision/cuboid_poses",
 )
 
 def view(index):
@@ -73,7 +74,7 @@ def render(index, boxes):
         depth = np.minimum(depth, np.where((near > 0) & (far >= near), near, 3.))
     return np.ascontiguousarray(depth, dtype="<f4")
 
-def run(directory):
+def run(directory, transfer_only=False):
     token = uuid.uuid4().hex
     prefix = "/nvwa_rendered_" + token
     mapped = {x: prefix+x for x in TOPICS}
@@ -149,6 +150,7 @@ def run(directory):
     completion_pub = pub(TowerBuildCompletion,"/br/controller/build_completion")
     flip_plan_pub = pub(TopFlipPlan,"/br/vision/top_flip_candidates")
     flip_feedback_pub = pub(FlipStageFeedback,"/br/diagnostics/flip_stage_feedback")
+    cuboid_pub = pub(CuboidPose,"/br/vision/cuboid_poses",discover=transfer_only)
     tf_pub = pub(TFMessage,"/tf_static",QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
     watched = [
         sub(MaterialStageStatus,"/br/diagnostics/material_stage",stages.append),
@@ -169,6 +171,9 @@ def run(directory):
         "".join(f"  - id: {i}\n    min_xyz_m: [{3*(i-1)-.30}, -.30, 0.]\n"
                 f"    max_xyz_m: [{3*(i-1)+.30}, .30, .60]\n    site_origin_xyz_m: [{3*(i-1)}, 0., 0.]\n"
                 "    association_radius_m: .40\n    placement_xy_tolerance_m: .03\n" for i in range(1,9)))
+    transfer_regions = Path(directory)/"synthetic_transfer.yaml"
+    transfer_regions.write_text("frame_id: map\nmeasured_config: true\ntask_scope_reviewed: true\n"
+                                "targets:\n  - id: 9\n    min_xyz_m: [-.30, -.30, 0.]\n    max_xyz_m: [.30, .30, .60]\n")
     rules = Path(directory)/"synthetic_rules.yaml"
     rules.write_text("approved: true\nsource_document: SYNTHETIC_TEST_ONLY\nsource_revision: fixture-v1\n"
                      "rules:\n  - id: fixture-rule\n    layers_bottom_to_top: [block350_red, top200]\n"
@@ -296,7 +301,8 @@ def run(directory):
     try:
         launch("nvwa_br_mission","br_material_task_adapter",["enable_shadow:=true","automatic_material_plan:=true"])
         launch("nvwa_br_evidence","br_tower_clearance",["enable_placement_evidence:=true",
-               "enable_task_certification:=true","regions_yaml:="+str(regions)])
+               "enable_task_certification:=true","regions_yaml:="+str(regions)]+
+               (["transfer_regions_yaml:="+str(transfer_regions)] if transfer_only else []))
         launch("nvwa_br_evidence","br_evidence_gate",[])
         launch("nvwa_br_world","br_finished_reference_builder",["enable_reference_publication:=true",
                "rules_yaml:="+str(rules),"reference_store_path:="+str(journal)])
@@ -321,6 +327,69 @@ def run(directory):
             tf.transforms.append(t)
         tf_pub.publish(tf)
         pump(.15)
+        if transfer_only:
+            identity="goal:fixture-transfer"
+            m=MainTaskStatus()
+            m.sequence,m.world_revision,m.target_id=1,1,9
+            m.task,m.phase,m.identity="TRANSFER","SELECTED",identity
+            m.goal_id="fixture-transfer";m.objects=["block350_red"];m.source_item_ids=["fixture-transfer-base"]
+            m.automatic_plan=m.diagnostic_only=True
+            send(selection_pub,m)
+            for name,held in (("ACQUIRE",False),("ALIGN",False),("GRASP",True),("CARRY",True),
+                              ("PLACE",True),("RELEASE",False)):
+                s=stage(0,name);pump(.025)
+                f=MaterialStageFeedback()
+                f.mission_sequence,f.operation_id,f.stage_sequence=1,identity,s.stage_sequence
+                f.stage,f.object,f.source_item_id=s.stage,s.object,s.source_item_id
+                f.healthy=f.completed=f.confirmed=f.actuator_stopped=f.possession_known=f.target_bound=True
+                f.holding=held;stamp(f);f.evidence_header=f.header
+                feedback_pub.publish(f)
+            verify=stage(0,"VERIFY");pump(.025)
+            def transfer_frame(index, *, bad=None):
+                a=ANGLES[index];rotation,origin=view(index)
+                t=node.get_clock().now().to_msg()
+                info=CameraInfo();stamp(info,frames[index],t);info.width,info.height=W,H
+                info.k=[F,0.,CX,0.,F,CY,0.,0.,1.];info.d=[0.]*5;info.distortion_model="plumb_bob"
+                info_pub.publish(info);pump(.012)
+                depth=Image();stamp(depth,frames[index],t)
+                depth.width,depth.height,depth.step,depth.encoding=W,H,4*W,"32FC1"
+                offset=np.array([.2,0.,0.]) if bad=="outside" else np.zeros(3)
+                boxes=[(BASE[0]+offset,BASE[1]+offset)]
+                if bad=="obstacle":boxes.append(EXTRA)
+                depth.data=(np.zeros((H,W),dtype="<f4") if bad=="zero" else render(index,boxes)).tobytes()
+                if bad!="missing":depth_pub.publish(depth)
+                pump(.018)
+                msg=CuboidPose();stamp(msg,frames[index],t)
+                msg.pose_valid=True;msg.class_id=1 if bad=="class" else 0
+                msg.frame_detection_count=2 if bad=="ambiguous" else 1
+                msg.detection_confidence=.99;msg.reprojection_rmse_px=1.
+                p=rotation@(offset-origin)
+                msg.pose.pose.position.x,msg.pose.pose.position.y,msg.pose.pose.position.z=map(float,p)
+                c,s=math.cos(a/2),math.sin(a/2)
+                # Inverse of map<-optical static rotation (camera<-map).
+                q=msg.pose.pose.orientation
+                q.x,q.y,q.z,q.w=(c-s)/2,(c+s)/2,-(c+s)/2,(c-s)/2
+                before=len(placements);cuboid_pub.publish(msg)
+                result=wait(lambda:next((x for x in placements[before:] if x.header.stamp==t),None),
+                            "No transfer placement evidence")
+                return result
+            for _ in range(3):assert not transfer_frame(0).independently_verified
+            for bad in ("class","ambiguous","outside","missing","zero"):
+                assert not transfer_frame(0,bad=bad).independently_verified
+            for i in range(8):assert not transfer_frame(i%4,bad="obstacle").independently_verified
+            assert not any(x.completed for x in terminals)
+            pump(.55)
+            for i in range(32):
+                out=transfer_frame(i%4)
+                if any(x.completed for x in terminals):break
+                pump(.005)
+            done=wait(lambda:next((x for x in terminals if x.completed),None),"No transfer terminal")
+            assert done.task=="TRANSFER" and done.hardware_confirmed and done.vision_confirmed and done.empty_tool_confirmed
+            assert done.target_id==9 and done.identity==identity
+            positives=[x for x in placements if x.independently_verified]
+            assert len(positives)>=3 and all(x.source_item_id=="fixture-transfer-base" and x.destination_verified for x in positives)
+            print("PASS: transfer real depth -> bounded region -> material adapter terminal",flush=True)
+            return
         target=TowerBuildTarget()
         target.mission_sequence,target.site_id,target.operation_id=1,1,identity
         target.rule_id,target.target_up_color= "fixture-rule","RED_UP"
@@ -455,5 +524,9 @@ def run(directory):
         rclpy.shutdown()
 
 if __name__=="__main__":
+    import argparse
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--transfer",action="store_true")
+    args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="nvwa_rendered_fixture_") as path:
-        run(path)
+        run(path,transfer_only=args.transfer)
