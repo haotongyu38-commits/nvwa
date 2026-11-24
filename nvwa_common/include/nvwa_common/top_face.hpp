@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <vector>
 namespace nvwa {
 struct TopFaceState {
   std::string orientation="UNKNOWN";
@@ -18,7 +19,10 @@ inline TopFaceState estimateTopFaceBgr(
   TopFaceState out;
   if(bgr.empty() || bgr.type()!=CV_8UC3 || size<32)return out;
   for(auto p:image_top_corners)
-    if(!std::isfinite(p.x)||!std::isfinite(p.y))return out;
+    if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<0||p.y<0||
+       p.x>=bgr.cols||p.y>=bgr.rows)return out;
+  std::vector<cv::Point2f> contour(image_top_corners.begin(),image_top_corners.end());
+  if(!cv::isContourConvex(contour)||std::abs(cv::contourArea(contour))<100)return out;
   const std::array<cv::Point2f,4> dest{{
     cv::Point2f(0,0),cv::Point2f(float(size-1),0),
     cv::Point2f(float(size-1),float(size-1)),cv::Point2f(0,float(size-1))}};
@@ -39,6 +43,12 @@ inline TopFaceState estimateTopFaceBgr(
   const auto nred=cv::countNonZero(red),nblue=cv::countNonZero(blue);
   const double total=double(area.area());
   out.red_fraction=nred/total;out.blue_fraction=nblue/total;
+  if(out.red_fraction>=.85 && out.blue_fraction<=.05){
+    out.orientation="RED_UP";out.confidence=out.red_fraction;out.valid=true;return out;
+  }
+  if(out.blue_fraction>=.85 && out.red_fraction<=.05){
+    out.orientation="BLUE_UP";out.confidence=out.blue_fraction;out.valid=true;return out;
+  }
   if(nred<total*.10 || nblue<total*.10)return out;
   cv::Moments mr=cv::moments(red,true),mb=cv::moments(blue,true);
   if(mr.m00<=0||mb.m00<=0)return out;

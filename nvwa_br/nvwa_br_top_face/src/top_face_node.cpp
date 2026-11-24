@@ -56,7 +56,7 @@ class TopFaceNode final:public rclcpp::Node {
 public:
   TopFaceNode():Node("br_top_face") {
     auto topic=declare_parameter<std::string>("image_topic","/br/camera/color/image_raw");
-    max_age_=declare_parameter<double>("max_image_age_s",0.03);
+    // Color must come from the exact acquisition, not a nearby RGB frame.
     visibility_=declare_parameter<double>("min_top_visibility_cos",0.18);
     min_conf_=declare_parameter<double>("min_semantic_confidence",0.45);
     output_=create_publisher<Face>("/br/vision/top_face_observations",10);
@@ -88,7 +88,8 @@ private:
       Image::ConstSharedPtr img;
       for(const auto& i:images_cache_)
         if(i->header.frame_id==p->header.frame_id &&
-           std::abs(stampSec(i->header.stamp)-stampSec(p->header.stamp))<=max_age_){
+           i->header.stamp.sec==p->header.stamp.sec &&
+           i->header.stamp.nanosec==p->header.stamp.nanosec){
            img=i;break;
         }
       if(!img)continue;
@@ -115,10 +116,11 @@ private:
       result.red_fraction=static_cast<float>(state.red_fraction);
       result.blue_fraction=static_cast<float>(state.blue_fraction);
       result.valid=true;
+      result.pure_face_measured=state.orientation=="RED_UP"||state.orientation=="BLUE_UP";
       output_->publish(result);
     }
   }
-  double max_age_=0.03,visibility_=0.18,min_conf_=0.45;
+  double visibility_=0.18,min_conf_=0.45;
   std::deque<Image::ConstSharedPtr> images_cache_;
   std::deque<Keypoints::ConstSharedPtr> keypoints_cache_;
   std::deque<Pose::ConstSharedPtr> pose_cache_;
