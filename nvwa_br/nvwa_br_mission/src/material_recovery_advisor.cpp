@@ -47,7 +47,14 @@ public:
       accept(prefix_,m,.5);
     });
     snapshot_sub_=create_subscription<Snapshot>("/br/diagnostics/planning_snapshot",10,[this](Snapshot::ConstSharedPtr m){
-      if(!active_||m->inventory.size()>256)return;
+      if(!active_)return;
+      if(m->inventory.size()>256){
+        const double t=stamp(m->header);
+        if(m->header.frame_id=="map"&&t>inventory_.last&&nvwa::planningFresh(t,now().seconds())){
+          inventory_.last=t;inventory_.reset();
+        }
+        return;
+      }
       accept(inventory_,m,.5);
     });
     world_sub_=create_subscription<World>("/br/world/eight_towers",10,[this](World::ConstSharedPtr m){

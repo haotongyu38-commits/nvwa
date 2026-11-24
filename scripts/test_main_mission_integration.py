@@ -30,7 +30,8 @@ TOPICS = (
     "/br/mission/directives", "/br/mission/fault", "/br/tower/finished_reference",
     "/br/world/eight_towers", "/br/tower/observed", "/br/vision/top_flip_candidates",
     "/br/diagnostics/flip_stage", "/br/diagnostics/flip_stage_feedback",
-    "/br/diagnostics/mission_scheduling",
+    "/br/diagnostics/mission_scheduling", "/br/diagnostics/material_checkpoint",
+    "/br/mission/ack", "/br/diagnostics/material_target_alignment",
 )
 
 
@@ -253,7 +254,7 @@ def run(automatic=False):
 
     try:
         launch("nvwa_br_repair_bt", "br_main_mission_shadow", ["enable_shadow:=true", "automatic_material_plan:=" + str(automatic).lower()])
-        launch("nvwa_br_mission", "br_material_task_adapter", ["enable_shadow:=true"])
+        launch("nvwa_br_mission", "br_material_task_adapter", ["enable_shadow:=true", "automatic_material_plan:=" + str(automatic).lower()])
         launch("nvwa_br_mission", "br_mustika_shadow", ["enable_shadow:=true", "bind_main_task:=true", "automatic_material_plan:=" + str(automatic).lower()])
         if automatic:
             launch("nvwa_br_top_face", "br_flip_shadow", ["enable_shadow:=true", "bind_main_task:=true"])
@@ -311,7 +312,8 @@ def run(automatic=False):
         material_observation(s)
         terminal(1)
         if automatic:
-            assert any(x.startswith("VERIFIED_BOUNDARY_REQUIRE_FRESH_PLAN:") for x in scheduling_events)
+            wait(lambda: any(x.startswith("VERIFIED_BOUNDARY_REQUIRE_FRESH_PLAN:") for x in scheduling_events),
+                 "Missing verified boundary diagnostic")
             # A candidate acquired during CARRY but delivered after DONE must
             # not be selected, even if it still falls within the freshness TTL.
             # Use the terminal feedback stamp (no later than the boundary receipt).

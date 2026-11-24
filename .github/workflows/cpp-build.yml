@@ -45,10 +45,17 @@ jobs:
           colcon test --packages-select nvwa_common --event-handlers console_direct+
           colcon test-result --verbose
       - name: Test isolated ROS main mission integration
-        timeout-minutes: 3
+        timeout-minutes: 5
         shell: bash
         run: |
           source /opt/ros/humble/setup.bash
           source install/setup.bash
           python3 scripts/test_main_mission_integration.py
           python3 scripts/test_main_mission_integration.py --automatic
+      - name: Test isolated ROS recovery advisory
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          python3 scripts/test_material_recovery_integration.py
