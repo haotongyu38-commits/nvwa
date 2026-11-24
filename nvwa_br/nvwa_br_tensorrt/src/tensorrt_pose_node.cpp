@@ -4,6 +4,7 @@
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
 #include <nvwa_common/latest_camera_frame_queue.hpp>
+#include <nvwa_common/frame_age_gate.hpp>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -26,8 +27,10 @@ public:
     const auto topic=declare_parameter<std::string>("image_topic","/br/camera/color/image_raw");
     threshold_=declare_parameter<double>("confidence",.55);
     iou_=declare_parameter<double>("nms_iou",.5);
-    if(!std::isfinite(threshold_)||threshold_<=0||threshold_>1||!std::isfinite(iou_)||iou_<=0||iou_>=1)
-      throw std::invalid_argument("Invalid pose thresholds");
+    max_inference_age_s_=declare_parameter<double>("max_inference_age_s",.15);
+    if(!std::isfinite(threshold_)||threshold_<=0||threshold_>1||!std::isfinite(iou_)||iou_<=0||iou_>=1||
+       !std::isfinite(max_inference_age_s_)||max_inference_age_s_<=0||max_inference_age_s_>1.)
+      throw std::invalid_argument("Invalid pose thresholds or inference age");
     if(path.empty())throw std::runtime_error("engine_path must be an existing TensorRT 10 engine");
     engine_=std::make_unique<Engine>(path);
     check_only_=declare_parameter<bool>("check_model_only",false);
@@ -118,6 +121,24 @@ private:
       }
       out.status.push_back(std::move(s));frame_status_publisher_->publish(out);
     };
+    const auto age_state=nvwa::classifyFrameAge(
+      int64_t(image->header.stamp.sec)*1000000000LL+image->header.stamp.nanosec,
+      now().nanoseconds(),int64_t(std::llround(max_inference_age_s_*1e9)));
+    if(age_state!=nvwa::FrameAgeState::Fresh){
+      const auto camera=image->header.frame_id;
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if(age_state==nvwa::FrameAgeState::Stale)++stale_age_drops_total_[camera];
+        else if(age_state==nvwa::FrameAgeState::Future)++future_timestamp_drops_total_[camera];
+      }
+      if(age_state==nvwa::FrameAgeState::Stale)
+        publishFrameStatus(diagnostic_msgs::msg::DiagnosticStatus::WARN,"STALE_FRAME_REJECTED",0);
+      else if(age_state==nvwa::FrameAgeState::Future)
+        publishFrameStatus(diagnostic_msgs::msg::DiagnosticStatus::ERROR,"FUTURE_FRAME_REJECTED",0);
+      else
+        publishFrameStatus(diagnostic_msgs::msg::DiagnosticStatus::ERROR,"INVALID_FRAME_TIMESTAMP",0);
+      return;
+    }
     try{
       auto input=preprocess(*image,engine_->width,engine_->height);
       auto raw=engine_->infer(input.chw);
@@ -160,12 +181,14 @@ private:
   }
   void publishStats(){
     std::map<std::string,nvwa::LatestCameraFrameQueue<Image::ConstSharedPtr>::Stats> snapshot;
-    std::map<std::string,uint64_t> detections,completed;
+    std::map<std::string,uint64_t> detections,completed,stale_drops,future_drops;
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
       snapshot=frame_queue_.stats();
       detections=detection_count_total_;
       completed=inference_completed_total_;
+      stale_drops=stale_age_drops_total_;
+      future_drops=future_timestamp_drops_total_;
     }
     const auto steady=steadyNs();
     diagnostic_msgs::msg::DiagnosticArray out;out.header.stamp=now();
@@ -190,6 +213,8 @@ private:
       add("stale_frames_rejected_total",std::to_string(item.second.stale_rejected));
       add("worker_selected_frames_total",std::to_string(item.second.selected));
       add("inference_frames_total",std::to_string(completed[item.first]));
+      add("stale_age_drops_total",std::to_string(stale_drops[item.first]));
+      add("future_timestamp_drops_total",std::to_string(future_drops[item.first]));
       add("keypoint_detections_total",std::to_string(detections[item.first]));
       add("input_fps",std::to_string(rate.input_fps));
       add("inference_fps",std::to_string(rate.inference_fps));
@@ -199,7 +224,7 @@ private:
   }
 
   bool check_only_=false;
-  double threshold_,iou_;
+  double threshold_,iou_,max_inference_age_s_=.15;
   std::unique_ptr<Engine> engine_;
   std::map<std::string,uint64_t> frame_sequences_;
   nvwa::LatestCameraFrameQueue<Image::ConstSharedPtr> frame_queue_{16};
@@ -208,6 +233,7 @@ private:
   std::atomic<bool> stop_worker_{false};
   std::thread worker_;
   std::map<std::string,uint64_t> detection_count_total_,inference_completed_total_;
+  std::map<std::string,uint64_t> stale_age_drops_total_,future_timestamp_drops_total_;
   std::map<std::string,RateBaseline> rate_baselines_;
   rclcpp::Subscription<Image>::SharedPtr subscriber_;
   rclcpp::Publisher<Keypoints>::SharedPtr publisher_;
