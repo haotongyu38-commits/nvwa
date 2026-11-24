@@ -33,6 +33,7 @@ class VisionFrameTracker {
   struct Entry {
     VisionFrameProgress progress;
     std::set<uint32_t> indices;
+    bool overflow=false;
   };
 public:
   explicit VisionFrameTracker(std::size_t capacity=64):capacity_(capacity) {
@@ -47,9 +48,14 @@ public:
     if(p.expected_known&&p.expected!=expected){
       out.accepted=false;out.mismatch=true;out.progress=p;return out;
     }
+    // Keypoints may race ahead of the frame heartbeat. Validate every
+    // previously observed index once the authoritative count becomes known.
+    for(const auto index:entry.indices)if(index>=expected)entry.overflow=true;
     p.expected_known=true;p.expected=expected;
-    refresh(p);
-    out.progress=p;trim();return out;
+    refresh(p,entry.overflow);
+    out.progress=p;
+    if(p.overflow){out.accepted=false;out.mismatch=true;}
+    trim();return out;
   }
 
   VisionFrameUpdate record(const VisionFrameKey& key,uint32_t index,bool valid) {
@@ -60,12 +66,12 @@ public:
     if(entry.indices.count(index)){
       out.accepted=false;out.duplicate=true;out.progress=p;return out;
     }
-    if(p.expected_known&&(index>=p.expected||p.processed>=p.expected)){
-      p.overflow=true;out.accepted=false;out.progress=p;return out;
+    if(index>=256||(p.expected_known&&(index>=p.expected||p.processed>=p.expected))){
+      entry.overflow=true;p.overflow=true;out.accepted=false;out.progress=p;return out;
     }
     entry.indices.insert(index);++p.processed;
     if(valid)++p.valid;else ++p.rejected;
-    refresh(p);out.progress=p;trim();return out;
+    refresh(p,entry.overflow);out.progress=p;trim();return out;
   }
 
   bool contains(const VisionFrameKey& key,uint32_t index)const {
@@ -84,9 +90,9 @@ public:
   }
   std::size_t size()const{return entries_.size();}
 private:
-  static void refresh(VisionFrameProgress& p) {
-    p.overflow=p.expected_known&&p.processed>p.expected;
-    p.complete=p.expected_known&&p.processed==p.expected;
+  static void refresh(VisionFrameProgress& p,bool sticky_overflow) {
+    p.overflow=sticky_overflow||(p.expected_known&&p.processed>p.expected);
+    p.complete=p.expected_known&&p.processed==p.expected&&!p.overflow;
   }
   void trim() {
     while(entries_.size()>capacity_)entries_.erase(entries_.begin());

@@ -45,6 +45,18 @@ int main(){
   auto bad=t.record(bad_index,2,true);
   assert(!bad.accepted&&bad.progress.overflow&&bad.progress.processed==0);
 
+  // An out-of-range index may arrive before the frame-complete heartbeat.
+  // It must remain invalid when the expected count arrives later.
+  const VisionFrameKey late_bad_index{"front_optical",2200000000LL};
+  assert(t.record(late_bad_index,2,true).accepted);
+  auto late_bad=t.begin(late_bad_index,1);
+  assert(!late_bad.accepted&&late_bad.mismatch&&late_bad.progress.overflow&&!late_bad.progress.complete);
+
+  // Unknown-count legacy frames are still bounded to the detector's NMS limit.
+  const VisionFrameKey huge_index{"front_optical",2300000000LL};
+  auto huge=t.record(huge_index,256,true);
+  assert(!huge.accepted&&huge.progress.overflow&&huge.progress.processed==0);
+
   // Too many detections cannot silently satisfy a declared frame count.
   const VisionFrameKey overflow{"front_optical",3000000000LL};
   assert(t.begin(overflow,1).accepted);
