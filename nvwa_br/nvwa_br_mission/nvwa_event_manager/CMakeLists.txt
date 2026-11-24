@@ -23,6 +23,17 @@ install(TARGETS ${PROJECT_NAME} EXPORT ${PROJECT_NAME}Targets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(EXPORT ${PROJECT_NAME}Targets
+  FILE ${PROJECT_NAME}Targets.cmake
+  NAMESPACE nvwa::
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME})
+
+# 手写最小 Config：普通 CMake 包也要能被 find_package 消费，
+# 否则 ament 包（nvwa_br_mission 的事件调度器）在配置阶段直接失败。
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
+  "include(\"\${CMAKE_CURRENT_LIST_DIR}/${PROJECT_NAME}Targets.cmake\")\n")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME})
 
 # include(CTest) 而不是裸 enable_testing()：它会定义 BUILD_TESTING 选项并生成
 # DartConfiguration.tcl。少了它，colcon test 会报 "Cannot find file: DartConfiguration.tcl"，
@@ -35,4 +46,10 @@ if(BUILD_TESTING)
   target_link_libraries(test_event_interrupt_manager ${PROJECT_NAME}
     GTest::gtest GTest::gtest_main)
   add_test(NAME test_event_interrupt_manager COMMAND test_event_interrupt_manager)
+
+  # 任务检查点/中断状态机（远端 interrupt.hpp 移植过来的独立测试）
+  add_executable(test_mission_checkpoint test/test_mission_checkpoint.cpp)
+  target_link_libraries(test_mission_checkpoint ${PROJECT_NAME}
+    GTest::gtest GTest::gtest_main)
+  add_test(NAME test_mission_checkpoint COMMAND test_mission_checkpoint)
 endif()

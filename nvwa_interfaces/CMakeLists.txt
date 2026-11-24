@@ -11,6 +11,7 @@ find_package(builtin_interfaces REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(action_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
 
 # 统一接口包：**一份包，两套来源**
 #   1) 世界模型与结构化事实（塔状态/事件/定位健康/Logo 角点）—— 来自 BR 世界模型实现；
@@ -24,6 +25,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/FeatureObservation.msg"
   "msg/LocalizationHealth.msg"
   "msg/LogoCorners.msg"
+  "msg/CuboidKeypoints.msg"
   # --- R7 视觉事实 ---
   "msg/StoneObservation.msg"
   "msg/StoneObservationArray.msg"
@@ -53,13 +55,22 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/VisionDiagnostic.msg"
   "msg/VisionDiagnosticArray.msg"
   "msg/VisionInputRate.msg"
+  # --- 塔顶视觉语义 / 任务调度 / Nav2 适配（远端新增）---
+  "msg/CuboidPose.msg"
+  "msg/MissionAck.msg"
+  "msg/MissionCheckpoint.msg"
+  "msg/MissionDirective.msg"
+  "msg/NavigationOutcome.msg"
+  "msg/NavigationTarget.msg"
+  "msg/TopFaceObservation.msg"
+
   # --- 服务与动作 ---
   "srv/RequestScan.srv"
   "action/AlignToTarget.action"
   "action/PlaceLayer.action"
   "action/VisualAlign.action"
   "action/RequestOperation.action"
-  DEPENDENCIES builtin_interfaces std_msgs geometry_msgs action_msgs
+  DEPENDENCIES builtin_interfaces std_msgs geometry_msgs action_msgs sensor_msgs
 )
 
 ament_export_dependencies(rosidl_default_runtime)

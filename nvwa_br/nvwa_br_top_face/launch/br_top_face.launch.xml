@@ -1,0 +1,9 @@
+<launch>
+  <arg name="image_topic" default="/br/camera/color/image_raw"/>
+  <node pkg="nvwa_br_top_face" exec="br_top_face" output="screen">
+    <param name="image_topic" value="$(var image_topic)"/>
+    <param name="min_top_visibility_cos" value="0.18"/>
+    <param name="max_image_age_s" value="0.03"/>
+    <param name="min_semantic_confidence" value="0.45"/>
+  </node>
+</launch>

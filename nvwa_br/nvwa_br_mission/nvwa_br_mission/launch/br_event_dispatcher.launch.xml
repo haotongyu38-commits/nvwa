@@ -1,0 +1,4 @@
+<launch>
+  <node pkg="nvwa_br_mission" exec="br_event_dispatcher" name="br_event_dispatcher"
+    output="screen"/>
+</launch>

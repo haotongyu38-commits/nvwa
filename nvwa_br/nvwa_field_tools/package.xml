@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<package format="3">
+<name>nvwa_field_tools</name><version>0.1.0</version>
+<description>C++ official field geometric prior PGM map generator</description>
+<maintainer email="nvwa@example.invalid">MEIC</maintainer>
+<license>Apache-2.0</license>
+<buildtool_depend>ament_cmake</buildtool_depend>
+<depend>opencv</depend><depend>yaml-cpp</depend>
+<export><build_type>ament_cmake</build_type></export>
+</package>

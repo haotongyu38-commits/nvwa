@@ -1,0 +1,10 @@
+<launch>
+  <arg name="engine_path" default=""/>
+  <arg name="image_topic" default="/br/camera/color/image_raw"/>
+  <node pkg="nvwa_br_tensorrt" exec="br_tensorrt_pose" name="br_tensorrt_pose" output="screen">
+    <param name="engine_path" value="$(var engine_path)"/>
+    <param name="image_topic" value="$(var image_topic)"/>
+    <param name="confidence" value="0.55"/>
+    <param name="nms_iou" value="0.5"/>
+  </node>
+</launch>

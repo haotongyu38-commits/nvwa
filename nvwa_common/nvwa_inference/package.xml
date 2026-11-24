@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_inference</name>
+  <version>2.0.0</version>
+  <description>
+    推理输入层（C++17 + Eigen，无 ROS 依赖）：YOLO11-Pose 31 通道张量解码 + 类感知 NMS、
+    对齐深度 ROI 前景提取与反投影。
+  </description>
+  <maintainer email="nvwa@example.invalid">MEIC</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>eigen3_cmake_module</depend>
+  <depend>eigen</depend>
+  <depend>nvwa_geometry</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

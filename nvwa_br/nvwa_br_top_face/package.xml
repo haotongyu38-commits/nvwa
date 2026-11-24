@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<package format="3">
+<name>nvwa_br_top_face</name><version>0.1.0</version>
+<description>BR top200 canonical RGB red-blue color orientation observation, C++17</description>
+<maintainer email="nvwa@example.invalid">MEIC</maintainer><license>Apache-2.0</license>
+<buildtool_depend>ament_cmake</buildtool_depend>
+<depend>rclcpp</depend><depend>sensor_msgs</depend><depend>geometry_msgs</depend>
+<depend>nvwa_interfaces</depend><depend>nvwa_inference</depend><depend>opencv</depend>
+<export><build_type>ament_cmake</build_type></export>
+</package>

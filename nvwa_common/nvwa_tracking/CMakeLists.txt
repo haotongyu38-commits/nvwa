@@ -12,10 +12,15 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# tower_tracks.hpp 需要 Eigen（八塔 3D 位姿）。Eigen 是系统库，不引入 ROS 依赖，
+# 所以仍然满足"纯库可脱离 ROS 构建"这条验收要求（C05）。
+find_package(Eigen3 REQUIRED)
+
 add_library(${PROJECT_NAME} src/tower_registry.cpp)
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
+target_link_libraries(${PROJECT_NAME} PUBLIC Eigen3::Eigen)
 set_target_properties(${PROJECT_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 include(GNUInstallDirs)
@@ -32,7 +37,7 @@ install(EXPORT ${PROJECT_NAME}Targets
 # 手写一个最小 Config：普通 CMake 包也用 find_package 才能被下游（例如 nvwa_change_detector）
 # 正常消费。没有这个文件，下游会在 CMake 配置阶段报 "nvwa_tracking_DIR not found"。
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
-  "include(\"\${CMAKE_CURRENT_LIST_DIR}/${PROJECT_NAME}Targets.cmake\")\n")
+  "include(CMakeFindDependencyMacro)\nfind_dependency(Eigen3)\ninclude(\"\${CMAKE_CURRENT_LIST_DIR}/${PROJECT_NAME}Targets.cmake\")\n")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}Config.cmake"
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/${PROJECT_NAME})
 
@@ -47,4 +52,16 @@ if(BUILD_TESTING)
   target_link_libraries(test_tower_registry ${PROJECT_NAME}
     GTest::gtest GTest::gtest_main)
   add_test(NAME test_tower_registry COMMAND test_tower_registry)
+
+  # 塔顶方向多帧确认（顶面语义的时间一致性）
+  add_executable(test_top_consensus test/test_top_consensus.cpp)
+  target_link_libraries(test_top_consensus ${PROJECT_NAME}
+    GTest::gtest GTest::gtest_main)
+  add_test(NAME test_top_consensus COMMAND test_top_consensus)
+
+  # 八塔 3D 长期跟踪
+  add_executable(test_tower_tracks test/test_tower_tracks.cpp)
+  target_link_libraries(test_tower_tracks ${PROJECT_NAME}
+    GTest::gtest GTest::gtest_main)
+  add_test(NAME test_tower_tracks COMMAND test_tower_tracks)
 endif()

@@ -1,0 +1,136 @@
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <nvwa_interfaces/msg/cuboid_keypoints.hpp>
+#include <nvwa_interfaces/msg/cuboid_pose.hpp>
+#include <nvwa_interfaces/msg/top_face_observation.hpp>
+#include <nvwa_inference/top_face.hpp>
+#include <Eigen/Geometry>
+#include <opencv2/imgproc.hpp>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using Image=sensor_msgs::msg::Image;
+using Keypoints=nvwa_interfaces::msg::CuboidKeypoints;
+using Pose=nvwa_interfaces::msg::CuboidPose;
+using Face=nvwa_interfaces::msg::TopFaceObservation;
+namespace {
+double stampSec(const builtin_interfaces::msg::Time& t) {
+  return static_cast<double>(t.sec)+static_cast<double>(t.nanosec)*1e-9;
+}
+std::string key(const std_msgs::msg::Header& h,uint32_t idx) {
+  return h.frame_id+":"+std::to_string(h.stamp.sec)+":"+std::to_string(h.stamp.nanosec)+
+         ":"+std::to_string(idx);
+}
+bool visibleTop(const Pose& m,double threshold) {
+  const auto& q=m.pose.pose.orientation;
+  const auto& p=m.pose.pose.position;
+  Eigen::Quaterniond rot(q.w,q.x,q.y,q.z);
+  if(!rot.coeffs().allFinite()||std::abs(rot.norm()-1.0)>0.05) return false;
+  Eigen::Vector3d top(0,0,0.2);
+  Eigen::Vector3d center(p.x,p.y,p.z);
+  Eigen::Vector3d camera_top=center+rot*top;
+  if(!camera_top.allFinite()||camera_top.norm()<1e-4)return false;
+  return (rot*Eigen::Vector3d::UnitZ()).dot(-camera_top.normalized())>threshold;
+}
+cv::Mat asBgr(const Image& image) {
+  if(image.width==0||image.height==0||image.is_bigendian||
+     (image.encoding!="bgr8"&&image.encoding!="rgb8")||
+     image.step<size_t(image.width)*3||
+     image.data.size()<size_t(image.step)*image.height) return {};
+  cv::Mat wrapped(int(image.height),int(image.width),CV_8UC3,
+                  const_cast<uint8_t*>(image.data.data()),image.step);
+  cv::Mat out;
+  if(image.encoding=="rgb8")cv::cvtColor(wrapped,out,cv::COLOR_RGB2BGR);
+  else out=wrapped.clone();
+  return out;
+}
+}
+class TopFaceNode final:public rclcpp::Node {
+public:
+  TopFaceNode():Node("br_top_face") {
+    auto topic=declare_parameter<std::string>("image_topic","/br/camera/color/image_raw");
+    max_age_=declare_parameter<double>("max_image_age_s",0.03);
+    visibility_=declare_parameter<double>("min_top_visibility_cos",0.18);
+    min_conf_=declare_parameter<double>("min_semantic_confidence",0.45);
+    output_=create_publisher<Face>("/br/vision/top_face_observations",10);
+    images_=create_subscription<Image>(topic,rclcpp::SensorDataQoS(),
+      [this](Image::ConstSharedPtr m){images_cache_.push_back(m);prune();process();});
+    kpts_=create_subscription<Keypoints>("/br/vision/cuboid_keypoints",10,
+      [this](Keypoints::ConstSharedPtr m){keypoints_cache_.push_back(m);prune();process();});
+    poses_=create_subscription<Pose>("/br/vision/cuboid_poses",10,
+      [this](Pose::ConstSharedPtr m){pose_cache_.push_back(m);prune();process();});
+  }
+private:
+  void prune(){
+    while(images_cache_.size()>8)images_cache_.pop_front();
+    while(keypoints_cache_.size()>64)keypoints_cache_.pop_front();
+    while(pose_cache_.size()>64)pose_cache_.pop_front();
+    // A bounded set prevents unbounded memory when running long matches.
+    if(seen_.size()>500)seen_.clear();
+  }
+  void process(){
+    for(const auto& p:pose_cache_) {
+      if(p->class_id!=2||!p->pose_valid||p->header.frame_id.empty())continue;
+      const auto id=key(p->header,p->detection_index);
+      if(seen_.count(id))continue;
+      Keypoints::ConstSharedPtr kp;
+      for(const auto& k:keypoints_cache_)
+        if(k->class_id==2&&k->detection_index==p->detection_index &&
+           key(k->header,k->detection_index)==id){kp=k;break;}
+      if(!kp)continue;
+      Image::ConstSharedPtr img;
+      for(const auto& i:images_cache_)
+        if(i->header.frame_id==p->header.frame_id &&
+           std::abs(stampSec(i->header.stamp)-stampSec(p->header.stamp))<=max_age_){
+           img=i;break;
+        }
+      if(!img)continue;
+      seen_.insert(id);
+      if(!visibleTop(*p,visibility_))continue;
+      std::array<cv::Point2f,4> top;
+      bool valid=true;
+      for(int j=0;j<4;++j){
+        if(kp->keypoint_confidence[j+4]<0.5f)valid=false;
+        top[j]={kp->keypoints[j+4].x,kp->keypoints[j+4].y};
+      }
+      if(!valid)continue;
+      auto bgr=asBgr(*img);
+      if(bgr.empty())continue;
+      auto state=nvwa::inference::estimateTopFaceBgr(bgr,top);
+      if(!state.valid||state.confidence<min_conf_)continue;
+      Face result;
+      result.header=p->header;
+      result.detection_index=p->detection_index;
+      result.class_id=2;
+      result.camera_pose=p->pose;
+      result.orientation=state.orientation;
+      result.confidence=static_cast<float>(state.confidence);
+      result.red_fraction=static_cast<float>(state.red_fraction);
+      result.blue_fraction=static_cast<float>(state.blue_fraction);
+      result.valid=true;
+      output_->publish(result);
+    }
+  }
+  double max_age_=0.03,visibility_=0.18,min_conf_=0.45;
+  std::deque<Image::ConstSharedPtr> images_cache_;
+  std::deque<Keypoints::ConstSharedPtr> keypoints_cache_;
+  std::deque<Pose::ConstSharedPtr> pose_cache_;
+  std::set<std::string> seen_;
+  rclcpp::Subscription<Image>::SharedPtr images_;
+  rclcpp::Subscription<Keypoints>::SharedPtr kpts_;
+  rclcpp::Subscription<Pose>::SharedPtr poses_;
+  rclcpp::Publisher<Face>::SharedPtr output_;
+};
+int main(int argc,char**argv){
+  rclcpp::init(argc,argv);
+  rclcpp::spin(std::make_shared<TopFaceNode>());
+  rclcpp::shutdown();
+  return 0;
+}

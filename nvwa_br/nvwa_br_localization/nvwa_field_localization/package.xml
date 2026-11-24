@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_field_localization</name>
+  <version>2.0.0</version>
+  <description>
+    场地特征定位（C++17 + Eigen，无 ROS 依赖）：点/线约束的 SE(2) local->map 估计 +
+    可观测性秩判定 + 信息矩阵。平面假设，不是 6DoF 场地 SLAM。
+  </description>
+  <maintainer email="nvwa@example.invalid">MEIC</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>eigen3_cmake_module</depend>
+  <depend>eigen</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

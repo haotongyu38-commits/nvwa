@@ -1,21 +1,21 @@
 # 由人工/脚本核对生成；权重文件本身不入库。
 note: 模型权重不入库（见 .gitignore）。本清单记录应有的文件与 sha256，用于现场核对"我装的是不是那一份权重"。
 models:
-- path: nvwa_tr/nvwa_tr_perception/nvwa_tr_servo/models/logo_yolo.onnx
-  bytes: 5355348
-  sha256: c8ebcfc0403fe15f11c439488465acb757b76fc20b853ec92df206261b86611e
-  purpose: MEIC LOGO 对位检测（ONNX，TensorRT 前的通用格式）
-- path: nvwa_tr/nvwa_tr_perception/nvwa_tr_servo/models/logo_yolo_fp32.onnx
-  bytes: 10604183
-  sha256: bc4da4161776ac6125d948d32678ee75ef35d9c8ec9f0700b985c9f9c322661a
-  purpose: MEIC LOGO 对位检测（ONNX，TensorRT 前的通用格式）
-- path: /data/workspace/models/logo/best.pt
-  bytes: 5768776
-  sha256: 36cfd6689f25767eeefcdf90f566d83df7c2f189fbda15b8c84784bf585ae64c
-  purpose: LOGO YOLO 权重（PyTorch 源）
-  note: 未入库；按 sha256 在本地/发布页放置
-- path: /data/workspace/models/logo/best.engine
-  bytes: 11714484
-  sha256: fcfad961ddbc962b67365c898eb0efaf75683bd409b9439c0b1339f951b520bc
-  purpose: LOGO YOLO 权重（TensorRT engine，与具体 GPU/驱动绑定）
-  note: 未入库；按 sha256 在本地/发布页放置
+  - path: nvwa_tr/nvwa_tr_perception/nvwa_tr_servo/models/logo_yolo.onnx
+    bytes: 5355348
+    sha256: c8ebcfc0403fe15f11c439488465acb757b76fc20b853ec92df206261b86611e
+    purpose: MEIC LOGO 对位检测（ONNX，TensorRT 前的通用格式）
+  - path: nvwa_tr/nvwa_tr_perception/nvwa_tr_servo/models/logo_yolo_fp32.onnx
+    bytes: 10604183
+    sha256: bc4da4161776ac6125d948d32678ee75ef35d9c8ec9f0700b985c9f9c322661a
+    purpose: MEIC LOGO 对位检测（ONNX，TensorRT 前的通用格式）
+  - path: /data/workspace/models/logo/best.pt
+    bytes: 5768776
+    sha256: 36cfd6689f25767eeefcdf90f566d83df7c2f189fbda15b8c84784bf585ae64c
+    purpose: LOGO YOLO 权重（PyTorch 源）
+    note: 未入库；按 sha256 在本地/发布页放置
+  - path: /data/workspace/models/logo/best.engine
+    bytes: 11714484
+    sha256: fcfad961ddbc962b67365c898eb0efaf75683bd409b9439c0b1339f951b520bc
+    purpose: LOGO YOLO 权重（TensorRT engine，与具体 GPU/驱动绑定）
+    note: 未入库；按 sha256 在本地/发布页放置

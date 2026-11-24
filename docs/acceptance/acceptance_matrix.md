@@ -8,12 +8,12 @@
 > - `NOT_IMPLEMENTED` —— 没有
 > - `BLOCKED_*` —— 外部条件缺失（硬件 / 依赖 / 规则澄清）
 >
-> 最近一次全量证据（合并远端协作者实现后，分支 `pr/migrate-r7-r8`，18 个包）：
-> * `colcon test-result --all` = **1219 tests, 0 errors, 0 failures**
-> * 纯 CMake 包（colcon 不收集其 ctest 结果，`scripts/test_all.sh` 单独跑）= **34 个用例全过**
->   （`nvwa_tracking` 12 / `nvwa_event_manager` 10 / `nvwa_change_detector` 12）
+> 最近一次全量证据（**42 个包**：自有 C++ 工程 + 原样复用的雷达/导航包，工作区未提交）：
+> * 自有包 `colcon test-result` = **1231 tests, 0 errors, 0 failures**
+>   （第三方雷达包的 lint 不计入质量门，构建失败仍是硬错误）
+> * 纯 CMake 包（colcon 不收集其 ctest 结果）= **6 包 / 10 个 ctest 可执行全过**
+>   （tracking / event_manager / change_detector / route_planner / geometry / inference）
 > * `python3 -m pytest` = **147 passed**（我这一侧）
-> * `scripts/check.sh`（远端协作包）= **21 个 unittest 全过**
 > * 合并审查：`docs/migration/remote_collaborator_review.md`（保留 8 / 需改 7 / 裁决 3）
 
 ## A. 迁移与工程骨架

@@ -54,3 +54,6 @@ research/**/_legacy_copy/
 .idea/
 *.swp
 .DS_Store
+
+# 先验点云/栅格地图：数据不入库（大文件），只保留目录结构与 README
+/data/prior_maps/

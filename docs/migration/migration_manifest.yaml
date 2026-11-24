@@ -18,15 +18,14 @@ meta:
   merge_target:
     branch: pr/migrate-r7-r8
     base: origin/main @ 3f55169   # 远端协作者的 14 次提交，全部保留
-    packages_total: 18            # 远端 4 + 迁移 14
+    packages_total: 20            # 合并 + 拆包后（远端 C++ 化 12 提交已并入）
     review_doc: docs/migration/remote_collaborator_review.md
   counts:
     r7_packages_migrated: 10
     r8_files_migrated: 22
-    cpp_tests: 1219          # 合并后 colcon test-result 收集到的
-    pure_cpp_tests: 34       # 普通 CMake 包，用 ctest 单独跑（colcon 不收集）
-    python_tests: 147        # 我这一侧 pytest
-    collaborator_python_tests: 21  # 远端 unittest（scripts/check.sh）
+    cpp_tests: 1226          # 合并后 colcon test-result 收集到的
+    pure_cpp_tests: 10       # 纯 CMake 包（6 个）的 10 个 ctest 可执行，colcon 不收集
+    python_tests: 147        # 我这一侧 pytest（远端 Python 已在 C++ 化中移除）
 
 packages:
   - id: NVWA-MIG-001
@@ -247,6 +246,14 @@ technical_debt:
     acceptance_ref: C05
     notes:
       - 替代方案（改成 ament 包）会破坏「无 ROS 也能构建」的验证，故保留普通 CMake 并在脚本里显式跑 ctest
+
+  - id: NVWA-DEBT-009
+    what: 我的 8 点 PnP 策略（pnp_solver，534 行：多解枚举 + 重投影 GN 精修 + 深度证伪 + FULL/PARTIAL/UNKNOWN 分级）未接线，暂存 nvwa_geometry/reference/se3_pnp_policy/
+    status: NOT_IMPLEMENTED
+    acceptance_ref: D03/D04
+    notes:
+      - 几何层以远端已测实现（pose_fusion / plane_geometry / corner_matcher）为基线，本策略作为增量合入
+      - 按 AGENTS.md §0：未接线、无测试的实现不得计入"已完成"
 
 renames:
   packages:
