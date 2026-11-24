@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_registration_health</name>
+  <version>0.1.0</version>
+  <description>
+    配准健康判据：从 small_gicp 的信息矩阵 H 判断自由度是否退化。
+    收敛不等于约束充分——长走廊/对称平台会让某个方向随便漂而优化器照样报收敛。
+  </description>
+  <maintainer email="agent@nvwa.invalid">NVWA</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>eigen</depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

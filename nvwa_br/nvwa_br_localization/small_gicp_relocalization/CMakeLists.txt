@@ -40,7 +40,6 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
   src/small_gicp_relocalization.cpp
 )
 
-ament_target_dependencies(${PROJECT_NAME} rclcpp diagnostic_msgs)
 target_link_libraries(${PROJECT_NAME} OpenMP::OpenMP_CXX small_gicp)
 
 # 组件形式（供 nav2_container 组合加载，保持原有行为）

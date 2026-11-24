@@ -75,6 +75,11 @@
 
 ## A06：真实节点内归因 + 调参达标
 
+> 前提修正：所用 `data/prior_maps/pcd/reality/full_map.pcd` 是 **pb2025 上游示例数据**
+> （与 `ros_ws123/src/pb2025_sentry_nav/.../pcd/reality/full_map.pcd` md5 一致），
+> 是某实验室环境扫描，**不是比赛场地**。所以结论限定为"真实规模的室内点云"，
+> 不能说成"在场地先验上达标"。
+
 第一次答"663.9 ms 是什么"时我给的是错的（说成 9 次迭代 × 74 ms）。查了源码才发现
 上游 `t_start` 在体素降采样**之前**（`small_gicp_relocalization.cpp:433`），
 所以那个数字是「降采样 + 协方差 + KdTree + align」整条流水线。
