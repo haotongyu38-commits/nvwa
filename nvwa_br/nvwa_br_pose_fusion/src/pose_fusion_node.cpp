@@ -5,6 +5,7 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <nvwa_common/geometry.hpp>
 #include <nvwa_common/rgbd.hpp>
 #include <nvwa_common/acquisition_cache.hpp>
@@ -47,6 +48,8 @@ class BRPoseFusion final : public rclcpp::Node {
       "/br/vision/cuboid_pose",10);
     state_pub_=create_publisher<std_msgs::msg::String>(
       "/br/vision/cuboid_pose_quality",10);
+    diagnose_=declare_parameter<bool>("publish_hypothesis_diagnostics",true);
+    if(diagnose_)hypothesis_pub_=create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/br/diagnostics/pnp_hypotheses",10);
     info_sub_=create_subscription<CameraInfo>(info_topic,rclcpp::SensorDataQoS(),
       [this](CameraInfo::ConstSharedPtr m){onCameraInfo(*m);});
     depth_sub_=create_subscription<Image>(depth_topic,rclcpp::SensorDataQoS(),
@@ -61,6 +64,27 @@ class BRPoseFusion final : public rclcpp::Node {
  private:
   void status(const std::string& value) {
     std_msgs::msg::String s;s.data=value;state_pub_->publish(s);
+  }
+  void reportHypotheses(const Keypoints& m,const std::vector<nvwa::PoseHypothesis>& candidates,
+      double edge,const nvwa::PoseChoice& choice){
+    if(!hypothesis_pub_)return;
+    const auto d=nvwa::describePoseHypotheses(candidates,edge,max_reproj_);
+    diagnostic_msgs::msg::DiagnosticArray out;out.header=m.header;
+    diagnostic_msgs::msg::DiagnosticStatus s;s.name="br_pose_fusion/pnp_hypotheses";s.hardware_id=m.header.frame_id;
+    s.level=!choice.index?s.ERROR:(d.symmetry_relabel_pairs||d.distinct_geometry_pairs?s.WARN:s.OK);
+    s.message=choice.reason;
+    auto add=[&](const std::string& key,const std::string& value){diagnostic_msgs::msg::KeyValue v;v.key=key;v.value=value;s.values.push_back(std::move(v));};
+    add("detection_index",std::to_string(m.detection_index));
+    add("class_id",std::to_string(m.class_id));
+    add("generated_candidates",std::to_string(candidates.size()));
+    add("eligible_candidates",std::to_string(d.eligible));
+    add("duplicate_label_pairs",std::to_string(d.duplicate_label_pairs));
+    add("symmetry_relabel_pairs",std::to_string(d.symmetry_relabel_pairs));
+    add("distinct_geometry_pairs",std::to_string(d.distinct_geometry_pairs));
+    add("max_equivalent_rotation_deg",std::to_string(d.max_equivalent_rotation_deg));
+    add("selected_index",choice.index?std::to_string(*choice.index):"NONE");
+    add("semantic_orientation_verified","false");
+    out.status.push_back(std::move(s));hypothesis_pub_->publish(out);
   }
   static int64_t stampNs(const builtin_interfaces::msg::Time& s){return int64_t(s.sec)*1000000000LL+s.nanosec;}
   struct CachedDepth {Image::ConstSharedPtr image;std::optional<nvwa::DepthFrame> decoded;bool attempted=false;};
@@ -193,6 +217,7 @@ class BRPoseFusion final : public rclcpp::Node {
       hypotheses.push_back(std::move(h));
     }
     const auto choice=nvwa::choosePoseHypothesis(hypotheses,edge,max_reproj_);
+    reportHypotheses(m,hypotheses,edge,choice);
     if(!choice.index){status(choice.reason);return;}
     const auto initial=hypotheses[*choice.index].pose;
     if(depth){
@@ -305,6 +330,8 @@ class BRPoseFusion final : public rclcpp::Node {
   rclcpp::Publisher<nvwa_interfaces::msg::CuboidPose>::SharedPtr rich_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr pose_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
+  bool diagnose_=true;
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr hypothesis_pub_;
 };
 int main(int argc,char** argv) {
   rclcpp::init(argc,argv);
