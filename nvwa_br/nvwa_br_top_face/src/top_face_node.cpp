@@ -4,6 +4,7 @@
 #include <nvwa_interfaces/msg/cuboid_pose.hpp>
 #include <nvwa_interfaces/msg/top_face_observation.hpp>
 #include <nvwa_common/top_face.hpp>
+#include <nvwa_common/top_orientation.hpp>
 #include <Eigen/Geometry>
 #include <opencv2/imgproc.hpp>
 #include <array>
@@ -94,29 +95,56 @@ private:
         }
       if(!img)continue;
       seen_.insert(id);
-      if(!visibleTop(*p,visibility_))continue;
-      std::array<cv::Point2f,4> top;
-      bool valid=true;
-      for(int j=0;j<4;++j){
-        if(kp->keypoint_confidence[j+4]<0.5f)valid=false;
-        top[j]={kp->keypoints[j+4].x,kp->keypoints[j+4].y};
-      }
-      if(!valid)continue;
       auto bgr=asBgr(*img);
       if(bgr.empty())continue;
-      auto state=nvwa::estimateTopFaceBgr(bgr,top);
-      if(!state.valid||state.confidence<min_conf_)continue;
+      const auto& q=p->pose.pose.orientation;
+      const auto& pos=p->pose.pose.position;
+      Eigen::Quaterniond rot(q.w,q.x,q.y,q.z);
+      if(!rot.coeffs().allFinite()||std::abs(rot.norm()-1)>.05)continue;
+      Eigen::Isometry3d camera_object=Eigen::Isometry3d::Identity();
+      camera_object.linear()=rot.normalized().toRotationMatrix();
+      camera_object.translation()=Eigen::Vector3d(pos.x,pos.y,pos.z);
       Face result;
-      result.header=p->header;
-      result.detection_index=p->detection_index;
-      result.class_id=2;
-      result.camera_pose=p->pose;
-      result.orientation=state.orientation;
-      result.confidence=static_cast<float>(state.confidence);
-      result.red_fraction=static_cast<float>(state.red_fraction);
-      result.blue_fraction=static_cast<float>(state.blue_fraction);
-      result.valid=true;
-      result.pure_face_measured=state.orientation=="RED_UP"||state.orientation=="BLUE_UP";
+      result.header=p->header;result.detection_index=p->detection_index;
+      result.class_id=2;result.camera_pose=p->pose;
+      result.orientation="UNKNOWN";
+      const auto faces=nvwa::cuboidFaces();
+      std::vector<nvwa::FaceColorObservation> observations;
+      for(int face=0;face<6;++face){
+        result.face_colors[face]="UNKNOWN";
+        if(nvwa::faceVisibilityCos(camera_object,face,.2)<visibility_)continue;
+        std::array<cv::Point2f,4> polygon;
+        bool valid=true;
+        for(int j=0;j<4;++j){
+          const int k=faces[face].corners[j];
+          if(!std::isfinite(kp->keypoint_confidence[k])||kp->keypoint_confidence[k]<.5f)valid=false;
+          polygon[j]={kp->keypoints[k].x,kp->keypoints[k].y};
+        }
+        if(!valid)continue;
+        auto state=nvwa::estimateTopFaceBgr(bgr,polygon);
+        if(!state.valid||state.confidence<min_conf_)continue;
+        auto color=nvwa::FaceColor::Unknown;
+        if(state.orientation=="RED_UP")color=nvwa::FaceColor::Red;
+        else if(state.orientation=="BLUE_UP")color=nvwa::FaceColor::Blue;
+        else if(state.red_fraction>=.25&&state.blue_fraction>=.25&&
+                state.red_fraction+state.blue_fraction>=.85)color=nvwa::FaceColor::Mixed;
+        if(color==nvwa::FaceColor::Unknown)continue;
+        result.face_colors[face]=color==nvwa::FaceColor::Red?"RED":
+          color==nvwa::FaceColor::Blue?"BLUE":"MIXED";
+        result.face_confidences[face]=state.confidence;
+        observations.push_back({face,color});
+        if(face==4){
+          result.orientation=state.orientation;result.confidence=state.confidence;
+          result.red_fraction=state.red_fraction;result.blue_fraction=state.blue_fraction;
+          result.pure_face_measured=color==nvwa::FaceColor::Red||color==nvwa::FaceColor::Blue;
+        }
+      }
+      if(observations.empty())continue;
+      const auto hypotheses=nvwa::redFaceHypotheses(observations);
+      if(hypotheses.empty())continue;
+      result.red_face_hypotheses.assign(hypotheses.begin(),hypotheses.end());
+      // Legacy valid means a directly observed CAD +Z face only.
+      result.valid=result.orientation!="UNKNOWN";
       output_->publish(result);
     }
   }
