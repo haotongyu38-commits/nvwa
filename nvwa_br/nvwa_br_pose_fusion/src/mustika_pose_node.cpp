@@ -5,6 +5,15 @@
 #include <nvwa_interfaces/msg/mustika_pose.hpp>
 #include <nvwa_common/mustika_fit.hpp>
 #include <nvwa_common/acquisition_cache.hpp>
+#include <nvwa_interfaces/msg/mustika_placement_evidence.hpp>
+#include <nvwa_interfaces/msg/mustika_stage_status.hpp>
+#include <nvwa_interfaces/msg/main_task_status.hpp>
+#include <nvwa_interfaces/msg/localization_health.hpp>
+#include <nvwa_common/material_recipe.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include <Eigen/Geometry>
 #include <cstring>
 #include <memory>
 #include <chrono>
@@ -20,6 +29,36 @@ public:
     age_=declare_parameter<double>("max_depth_skew_s",.020);
     if(!std::isfinite(radius_)||radius_<.03||radius_>.25||!std::isfinite(scale_)||scale_<=0||
        !std::isfinite(age_)||age_<0||age_>.020)throw std::invalid_argument("Measured radius and valid depth configuration required");
+    enable_placement_=declare_parameter<bool>("enable_placement_evidence",false);
+    if(enable_placement_){
+      buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
+      listener_=std::make_shared<tf2_ros::TransformListener>(*buffer_);
+      placement_=create_publisher<Evidence>("/br/diagnostics/mustika_placement_evidence",10);
+      selection_sub_=create_subscription<Selection>("/br/diagnostics/main_task_status",10,[this](Selection::ConstSharedPtr m){
+        if(!fresh(m->header)||m->header.frame_id!="map"||!m->diagnostic_only||m->execution_authorized)return;
+        if(m->phase=="INTERRUPTED"||m->phase=="INTERRUPTED_STOP_UNCONFIRMED"||m->phase=="FAULT_OR_INTERRUPTED"){
+          faulted_=true;selection_.reset();stage_.reset();return;
+        }
+        if(m->phase!="SELECTED"||m->task!="COLLECT_MUSTIKA"||!m->automatic_plan||
+           !m->sequence||!m->world_revision||m->sequence<=last_selection_)return;
+        nvwa::MaterialRecipe recipe{m->task,m->identity,m->goal_id,m->rule_id,m->target_up_color,m->target_id,m->objects,m->source_item_ids,
+          m->destination_id,{m->destination_min.x,m->destination_min.y,m->destination_min.z},
+          {m->destination_max.x,m->destination_max.y,m->destination_max.z},m->radius_m,m->measured_destination};
+        if(!nvwa::validMaterialRecipe(recipe)||std::abs(m->radius_m-radius_)>.005)return;
+        last_selection_=m->sequence;selection_=m;
+      });
+      stage_sub_=create_subscription<Stage>("/br/diagnostics/mustika_stage",10,[this](Stage::ConstSharedPtr m){
+        if(!fresh(m->header)||m->header.frame_id!="map"||!m->diagnostic_only||m->execution_authorized||
+           ns(m->header.stamp)<=last_stage_stamp_)return;
+        last_stage_stamp_=ns(m->header.stamp);stage_.reset();
+        if(m->stage=="VERIFY"&&m->possession_known&&!m->holding&&m->mission_sequence&&m->stage_sequence)
+          stage_=m;
+      });
+      health_sub_=create_subscription<Health>("/br/localization/health",10,[this](Health::ConstSharedPtr m){health_=m;});
+      fault_sub_=create_subscription<std_msgs::msg::String>("/br/mission/fault",10,[this](std_msgs::msg::String::ConstSharedPtr){
+        faulted_=true;selection_.reset();stage_.reset();
+      });
+    }
     pub_=create_publisher<Pose>("/br/vision/mustika_pose",1);
     info_=create_subscription<Info>(declare_parameter<std::string>("camera_info_topic","/br/camera/color/camera_info"),rclcpp::SensorDataQoS(),[this](Info::ConstSharedPtr m){
       if(camera_&&(camera_->header.frame_id!=m->header.frame_id||camera_->width!=m->width||camera_->height!=m->height||camera_->k!=m->k||camera_->d!=m->d))cache_.clear();
@@ -38,6 +77,46 @@ public:
     });
   }
 private:
+  using Evidence=nvwa_interfaces::msg::MustikaPlacementEvidence;
+  using Selection=nvwa_interfaces::msg::MainTaskStatus;
+  using Stage=nvwa_interfaces::msg::MustikaStageStatus;
+  using Health=nvwa_interfaces::msg::LocalizationHealth;
+  bool fresh(const std_msgs::msg::Header& h){
+    const auto t=ns(h.stamp),age=now().nanoseconds()-t;
+    return h.stamp.sec>=0&&h.stamp.nanosec<1000000000u&&t>0&&age>=0&&age<=500000000LL;
+  }
+  // Diagnostic geometry only: the source ID is the frozen allocation, NOT a
+  // visually observed identity. Real inventory/empty destination is not proven here.
+  void publishPlacement(const Pose& pose,bool exact){
+    if(!enable_placement_||faulted_||!selection_||!stage_)return;
+    const auto& s=*stage_;const auto& p=*selection_;
+    const auto t=ns(pose.header.stamp),started=ns(s.header.stamp);
+    if(s.mission_sequence!=p.sequence||s.operation_id!=p.identity||s.destination_id!=p.destination_id||
+       s.source_item_id!=p.source_item_ids.front()||started<ns(p.header.stamp)||t<=started||
+       t-started>5000000000LL||!fresh(pose.header))return;
+    Evidence out;out.header=pose.header;out.header.frame_id="map";out.first_evidence_header=out.header;
+    out.mission_sequence=p.sequence;out.operation_id=p.identity;out.destination_id=p.destination_id;
+    out.source_item_id=s.source_item_id;out.radius_m=radius_;out.confidence=pose.confidence;
+    if(exact&&pose.valid&&health_&&fresh(health_->header)&&health_->header.frame_id=="map"&&
+       std::abs(ns(health_->header.stamp)-t)<=500000000LL&&health_->odom_valid&&health_->global_pose_valid){
+      try{
+        const auto tf=buffer_->lookupTransform("map",pose.header.frame_id,rclcpp::Time(pose.header.stamp));
+        const auto& q=tf.transform.rotation;const auto& v=tf.transform.translation;
+        Eigen::Quaterniond rot(q.w,q.x,q.y,q.z);
+        const Eigen::Vector3d trans(v.x,v.y,v.z),center(pose.center_camera.x,pose.center_camera.y,pose.center_camera.z);
+        if(rot.coeffs().allFinite()&&std::abs(rot.norm()-1.)<.001&&trans.allFinite()&&center.allFinite()){
+          const Eigen::Vector3d c=rot.normalized()*center+trans;
+          out.center_map.x=c.x();out.center_map.y=c.y();out.center_map.z=c.z();
+          const Eigen::Vector3d lo(p.destination_min.x,p.destination_min.y,p.destination_min.z);
+          const Eigen::Vector3d hi(p.destination_max.x,p.destination_max.y,p.destination_max.z);
+          // Reserve the fit tolerance on top of the measured sphere radius.
+          const double margin=std::max(radius_,p.radius_m)+.012;
+          out.independently_verified=c.allFinite()&&(c.array()-margin>=lo.array()).all()&&(c.array()+margin<=hi.array()).all();
+        }
+      }catch(const tf2::TransformException&){}
+    }
+    placement_->publish(out);
+  }
   static int64_t ns(const builtin_interfaces::msg::Time& s){return int64_t(s.sec)*1000000000LL+s.nanosec;}
   std::optional<nvwa::DepthFrame> decode(const Image& m){
     const size_t bytes=m.encoding=="32FC1"?4:m.encoding=="16UC1"?2:0;
@@ -57,7 +136,7 @@ private:
     if(stamp<=0||lag<0||lag>200000000LL||(m.header.frame_id==last_header_.frame_id&&stamp<=last_ns_))return;
     last_ns_=stamp;last_header_=m.header;active_=false;
     Pose out;out.header=m.header;out.radius_m=radius_;out.confidence=m.confidence;
-    auto reject=[&](const std::string& reason){out.reason=reason;pub_->publish(out);};
+    auto reject=[&](const std::string& reason){out.reason=reason;pub_->publish(out);publishPlacement(out,false);};
     if(!m.valid||!std::isfinite(m.confidence)||m.confidence<.8||m.confidence>1){reject("NO_VALID_DETECTION");return;}
     if(!camera_||camera_->header.frame_id!=m.header.frame_id||camera_->width!=m.image_width||camera_->height!=m.image_height||
        std::any_of(camera_->d.begin(),camera_->d.end(),[](double d){return !std::isfinite(d)||std::abs(d)>1e-9;})){
@@ -76,7 +155,17 @@ private:
       active_=true;receipt_=std::chrono::steady_clock::now();
     }
     pub_->publish(out);
+    publishPlacement(out,e->stamp_ns==stamp);
   }
+  bool enable_placement_=false,faulted_=false;
+  uint64_t last_selection_=0;int64_t last_stage_stamp_=0;
+  Selection::ConstSharedPtr selection_;Stage::ConstSharedPtr stage_;Health::ConstSharedPtr health_;
+  std::shared_ptr<tf2_ros::Buffer> buffer_;std::shared_ptr<tf2_ros::TransformListener> listener_;
+  rclcpp::Publisher<Evidence>::SharedPtr placement_;
+  rclcpp::Subscription<Selection>::SharedPtr selection_sub_;
+  rclcpp::Subscription<Stage>::SharedPtr stage_sub_;
+  rclcpp::Subscription<Health>::SharedPtr health_sub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr fault_sub_;
   double radius_,scale_,age_;bool active_=false;int64_t last_ns_=0;std_msgs::msg::Header last_header_;
   std::chrono::steady_clock::time_point receipt_{};
   nvwa::AcquisitionCache<Image::ConstSharedPtr> cache_{16};Info::ConstSharedPtr camera_;
