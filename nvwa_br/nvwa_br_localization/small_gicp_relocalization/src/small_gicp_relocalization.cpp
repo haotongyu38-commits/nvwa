@@ -187,6 +187,13 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     scan_sub_options);
 
   // 触发定时器与 TF 发布定时器分属不同回调组，互不阻塞
+  gicp_timing_pub_ = this->create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
+    "/br/localization/gicp_timing", 10);
+  t_down_.reserve(kTimingCapacity);
+  t_cov_.reserve(kTimingCapacity);
+  t_tree_.reserve(kTimingCapacity);
+  t_align_.reserve(kTimingCapacity);
+
   register_timer_ = this->create_wall_timer(
     std::chrono::milliseconds(registration_period_ms_),
     std::bind(&SmallGicpRelocalizationNode::triggerRegistration, this), registration_cb_group_);
@@ -432,10 +439,15 @@ void SmallGicpRelocalizationNode::processRegistration(const pcl::PointCloud<pcl:
 
   const auto t_start = std::chrono::steady_clock::now();
 
+  StageTiming stage;
+
   // 体素降采样（多线程），把这一轮累积的点云压到可配准的规模
+  auto t_stage = std::chrono::steady_clock::now();
   auto source = small_gicp::voxelgrid_sampling_omp<
     pcl::PointCloud<pcl::PointXYZ>, pcl::PointCloud<pcl::PointCovariance>>(
     cloud, registered_leaf_size_, num_threads_);
+  stage.downsample_ms = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - t_stage).count();
 
   if (!source || static_cast<int>(source->size()) < min_source_points_) {
     RCLCPP_WARN_THROTTLE(
@@ -445,9 +457,16 @@ void SmallGicpRelocalizationNode::processRegistration(const pcl::PointCloud<pcl:
   }
 
   // 协方差估计 + KdTree 构建（都是多线程）
+  t_stage = std::chrono::steady_clock::now();
   small_gicp::estimate_covariances_omp(*source, num_neighbors_, num_threads_);
+  stage.covariance_ms = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - t_stage).count();
+
+  t_stage = std::chrono::steady_clock::now();
   auto source_tree = std::make_shared<small_gicp::KdTree<pcl::PointCloud<pcl::PointCovariance>>>(
     source, small_gicp::KdTreeBuilderOMP(num_threads_));
+  stage.kdtree_ms = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - t_stage).count();
 
   register_->reduction.num_threads = num_threads_;
   register_->rejector.max_dist_sq = max_dist_sq_;
@@ -459,7 +478,11 @@ void SmallGicpRelocalizationNode::processRegistration(const pcl::PointCloud<pcl:
     init_guess = previous_result_t_;
   }
 
+  t_stage = std::chrono::steady_clock::now();
   auto result = register_->align(*target_, *source, *target_tree_, init_guess);
+  stage.align_ms = std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - t_stage).count();
+  recordTiming(stage);
 
   if (!result.converged || !result.T_target_source.matrix().allFinite()) {
     if (!has_result_valid_) {
@@ -550,8 +573,90 @@ void SmallGicpRelocalizationNode::processRegistration(const pcl::PointCloud<pcl:
     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
   RCLCPP_INFO_THROTTLE(
     this->get_logger(), *this->get_clock(), 5000,
-    "GICP 配准完成: source=%zu, target=%zu, 耗时 %.1f ms (%d 线程)", source->size(),
-    target_->size(), elapsed_ms, num_threads_);
+    "GICP 配准完成: source=%zu, target=%zu, 耗时 %.1f ms (%d 线程) | "
+    "分段 down=%.1f cov=%.1f tree=%.1f align=%.1f | P95 合计=%.1f ms",
+    source->size(), target_->size(), elapsed_ms, num_threads_,
+    stage.downsample_ms, stage.covariance_ms, stage.kdtree_ms, stage.align_ms,
+    timingPercentile(t_down_, 0.95) + timingPercentile(t_cov_, 0.95) +
+    timingPercentile(t_tree_, 0.95) + timingPercentile(t_align_, 0.95));
+}
+
+void SmallGicpRelocalizationNode::recordTiming(const StageTiming & sample)
+{
+  auto push = [](std::vector<double> & v, double value) {
+      if (value < 0.0 || !std::isfinite(value)) {
+        return;  // 负值/非有限值不许进统计
+      }
+      if (v.size() >= kTimingCapacity) {
+        v.erase(v.begin());
+      }
+      v.push_back(value);
+    };
+  push(t_down_, sample.downsample_ms);
+  push(t_cov_, sample.covariance_ms);
+  push(t_tree_, sample.kdtree_ms);
+  push(t_align_, sample.align_ms);
+
+  diagnostic_msgs::msg::DiagnosticArray array;
+  array.header.stamp = this->now();
+  array.header.frame_id = "map";
+
+  diagnostic_msgs::msg::DiagnosticStatus status;
+  status.name = "small_gicp_relocalization/timing";
+  status.hardware_id = base_frame_;
+  // 预处理占大头就给 WARN：说明该调源点云规模，而不是调迭代次数
+  const double preprocess =
+    timingPercentile(t_down_, 0.95) + timingPercentile(t_cov_, 0.95) +
+    timingPercentile(t_tree_, 0.95);
+  const double p95_total = preprocess + timingPercentile(t_align_, 0.95);
+  status.level = p95_total > 250.0 ?
+    diagnostic_msgs::msg::DiagnosticStatus::WARN : diagnostic_msgs::msg::DiagnosticStatus::OK;
+  status.message = p95_total > 250.0 ?
+    "P95 超出 2 Hz 预算（250 ms）" : "P95 在预算内";
+
+  auto kv = [&status](const std::string & key, double value) {
+      diagnostic_msgs::msg::KeyValue item;
+      item.key = key;
+      item.value = std::to_string(value);
+      status.values.push_back(item);
+    };
+  kv("downsample_ms_p50", timingPercentile(t_down_, 0.50));
+  kv("downsample_ms_p95", timingPercentile(t_down_, 0.95));
+  kv("downsample_ms_p99", timingPercentile(t_down_, 0.99));
+  kv("covariance_ms_p50", timingPercentile(t_cov_, 0.50));
+  kv("covariance_ms_p95", timingPercentile(t_cov_, 0.95));
+  kv("kdtree_ms_p50", timingPercentile(t_tree_, 0.50));
+  kv("kdtree_ms_p95", timingPercentile(t_tree_, 0.95));
+  kv("align_ms_p50", timingPercentile(t_align_, 0.50));
+  kv("align_ms_p95", timingPercentile(t_align_, 0.95));
+  kv("align_ms_p99", timingPercentile(t_align_, 0.99));
+  kv("preprocess_ms_p95", preprocess);
+  kv("total_ms_p95", p95_total);
+  kv("samples", static_cast<double>(t_align_.size()));
+
+  array.status.push_back(status);
+  gicp_timing_pub_->publish(array);
+}
+
+double SmallGicpRelocalizationNode::timingPercentile(
+  const std::vector<double> & samples, double p) const
+{
+  if (samples.empty()) {
+    return 0.0;
+  }
+  std::vector<double> sorted(samples);
+  std::sort(sorted.begin(), sorted.end());
+  if (p <= 0.0) {
+    return sorted.front();
+  }
+  if (p >= 1.0) {
+    return sorted.back();
+  }
+  const double idx = p * static_cast<double>(sorted.size() - 1);
+  const auto lo = static_cast<std::size_t>(idx);
+  const auto hi = std::min(lo + 1, sorted.size() - 1);
+  const double w = idx - static_cast<double>(lo);
+  return sorted[lo] * (1.0 - w) + sorted[hi] * w;
 }
 
 void SmallGicpRelocalizationNode::publishTransform()

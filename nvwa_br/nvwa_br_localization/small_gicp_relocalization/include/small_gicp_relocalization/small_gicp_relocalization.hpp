@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
 #include "pcl/io/pcd_io.h"
 #include "pcl/point_cloud.h"
@@ -55,6 +56,23 @@ private:
   void triggerRegistration();
   // 20 Hz：只读取最新结果并发 TF，永远不会被 GICP 阻塞
   void publishTransform();
+
+  // ---- A06 分层计时 ----
+  // 上游原来的 663.9 ms 从体素降采样之前开始计，把四段混成一个数字，
+  // 导致"到底是迭代慢还是预处理慢"无法判断。这里分开记，并发布 P50/P95/P99。
+  struct StageTiming
+  {
+    double downsample_ms = 0.0;
+    double covariance_ms = 0.0;
+    double kdtree_ms = 0.0;
+    double align_ms = 0.0;
+  };
+  void recordTiming(const StageTiming & sample);
+  double timingPercentile(const std::vector<double> & samples, double p) const;
+  static constexpr std::size_t kTimingCapacity = 120;
+
+  std::vector<double> t_down_, t_cov_, t_tree_, t_align_;
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr gicp_timing_pub_;
 
   // ---- 后台配准线程 ----
   void registrationLoop();
