@@ -5,6 +5,7 @@
 #include <yaml-cpp/yaml.h>
 #include <nvwa_common/acquisition_cache.hpp>
 #include <nvwa_common/depth_wait_budget.hpp>
+#include <nvwa_common/fair_camera_scheduler.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -78,7 +79,7 @@ public:
     status_=create_publisher<std_msgs::msg::String>("/br/camera/status",10);
     for(const auto& c:cameras_){
       auto& a=streams_[c.id];
-      a.image_sub=create_subscription<Image>(c.image,rclcpp::SensorDataQoS(),
+      a.image_sub=create_subscription<Image>(c.image,rclcpp::SensorDataQoS().keep_last(1),
         [this,id=c.id,frame=c.frame](Image::ConstSharedPtr m){
           auto& s=streams_.at(id);
           if(m->header.frame_id!=frame||m->header.stamp.sec<0||m->header.stamp.nanosec>=1000000000u||ns(m->header.stamp)<=0)return;
@@ -124,26 +125,29 @@ private:
     const int64_t steady=std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
     std_msgs::msg::String message;
-    for(const auto& c:cameras_){
+    const bool published=scheduler_.dispatch(cameras_.size(),[&](std::size_t index){
+      const auto& c=cameras_[index];
       auto& s=streams_.at(c.id);
-      if(!valid(c,s,current)){s.wait.reset();continue;}
+      if(!valid(c,s,current)){s.wait.reset();return false;}
       const auto stamp=ns(s.image->header.stamp);
-      if(stamp<=s.last_published)continue;
+      if(stamp<=s.last_published)return false;
       const auto depth=matchingDepth(c,s);
       if(!s.wait.ready(!c.depth.empty(),bool(depth),steady)){
         message.data=c.id+":WAITING_FOR_DEPTH";status_->publish(message);
-        // A lower-priority camera may have a complete fresh acquisition.
-        continue;
+        // Another camera may have a complete fresh acquisition.
+        return false;
       }
       s.last_published=stamp;s.wait.reset();
       info_out_->publish(*s.info);
       if(depth)depth_out_->publish(*depth);
       img_out_->publish(*s.image);
-      message.data=c.id+(depth?":RGBD":":RGB_ONLY");status_->publish(message);return;
-    }
+      message.data=c.id+(depth?":RGBD":":RGB_ONLY");status_->publish(message);return true;
+    });
+    if(published)return;
     if(message.data.empty()){message.data="NO_NEW_CALIBRATED_FRESH_CAMERA";status_->publish(message);}
   }
   std::vector<Spec> cameras_;
+  nvwa::FairCameraScheduler scheduler_;
   std::map<std::string,Stream> streams_;
   std::string preferred_id_;
   rclcpp::Publisher<Image>::SharedPtr img_out_,depth_out_;
