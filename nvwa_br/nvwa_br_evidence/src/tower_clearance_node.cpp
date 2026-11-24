@@ -27,11 +27,12 @@ public:
   ClearanceNode():Node("br_tower_clearance"){
     enable_certification_=declare_parameter<bool>("enable_task_certification",false);
     enable_placement_=declare_parameter<bool>("enable_placement_evidence",false);
+    enable_recovery_=declare_parameter<bool>("enable_recovery_prefix",false);
     const auto path=declare_parameter<std::string>("regions_yaml","");
     if(path.empty())throw std::invalid_argument("Measured task regions YAML required");
     auto root=YAML::LoadFile(path);
     if(root["frame_id"].as<std::string>()!="map"||!root["measured_config"].as<bool>())throw std::invalid_argument("Unmeasured task regions");
-    if((enable_certification_||enable_placement_)&&(!root["task_scope_reviewed"]||!root["task_scope_reviewed"].as<bool>()))throw std::invalid_argument("Explicitly reviewed task scope required");
+    if((enable_certification_||enable_placement_||enable_recovery_)&&(!root["task_scope_reviewed"]||!root["task_scope_reviewed"].as<bool>()))throw std::invalid_argument("Explicitly reviewed task scope required");
     const auto sites=root["sites"];
     if(!sites.IsSequence()||sites.size()!=8)throw std::invalid_argument("Eight measured regions required");
     for(const auto& s:sites){
@@ -39,11 +40,11 @@ public:
       nvwa::ClearanceRegion r;r.min=xyz(s["min_xyz_m"]);r.max=xyz(s["max_xyz_m"]);
       if(id<1||id>8||regions_.count(id)||(r.max.array()<=r.min.array()).any())throw std::invalid_argument("Invalid site region");
       regions_[id]=r;
-      if(enable_certification_||enable_placement_){
+      if(enable_certification_||enable_placement_||enable_recovery_){
         Site site;site.origin=xyz(s["site_origin_xyz_m"]);site.radius=s["association_radius_m"].as<double>();
         if(!std::isfinite(site.radius)||site.radius<=0||site.radius>.65||
            (site.origin.array()<r.min.array()).any()||(site.origin.array()>r.max.array()).any())throw std::invalid_argument("Invalid reviewed site origin/radius");
-        if(enable_placement_){
+        if(enable_placement_||enable_recovery_){
           site.placement_tol=s["placement_xy_tolerance_m"].as<double>();
           if(!std::isfinite(site.placement_tol)||site.placement_tol<=0||site.placement_tol>.05)throw std::invalid_argument("Measured placement tolerance required (0..0.05 m)");
         }
@@ -56,7 +57,7 @@ public:
     health_sub_=create_subscription<nvwa_interfaces::msg::LocalizationHealth>("/br/localization/health",10,
       [this](nvwa_interfaces::msg::LocalizationHealth::ConstSharedPtr m){
         health_=m;health_receipt_=std::chrono::steady_clock::now();
-        if(!healthy(now().nanoseconds()))accumulators_.clear();
+        if(!healthy(now().nanoseconds())){accumulators_.clear();recovery_windows_.clear();}
       });
     pub_=create_publisher<Report>("/br/vision/tower_clearance_evidence",10);
     info_=create_subscription<sensor_msgs::msg::CameraInfo>(declare_parameter<std::string>("camera_info_topic","/br/camera/color/camera_info"),rclcpp::SensorDataQoS(),
@@ -71,9 +72,11 @@ public:
         cache_.insert(m->header.frame_id,ns(m->header.stamp),m);
       });
     candidates_=create_subscription<Input>("/br/vision/tower_layer_candidates",10,[this](Input::ConstSharedPtr m){check(*m);});
+    if(enable_recovery_)recovery_pub_=create_publisher<Input>("/br/diagnostics/recovery_prefix",10);
+    if(enable_placement_||enable_recovery_)
+      partial_=create_subscription<Input>("/br/vision/partial_tower_candidates",10,[this](Input::ConstSharedPtr m){check(*m);});
     if(enable_placement_){
       placement_pub_=create_publisher<Placement>("/br/diagnostics/material_placement_evidence",10);
-      partial_=create_subscription<Input>("/br/vision/partial_tower_candidates",10,[this](Input::ConstSharedPtr m){check(*m);});
       stage_=create_subscription<Stage>("/br/diagnostics/material_stage",10,[this](Stage::ConstSharedPtr m){
         const auto stamp=ns(m->header.stamp),age=now().nanoseconds()-stamp;
         if(m->header.frame_id!="map"||stamp<=last_stage_stamp_||stamp<=0||age<0||age>500000000LL||
@@ -145,13 +148,59 @@ private:
     out.target_id=s.target_id;out.object=s.object;out.source_item_id=s.source_item_id;out.independently_verified=ok;out.destination_verified=ok;
     placement_pub_->publish(out);
   }
+  struct RecoveryWindow{
+    std::vector<nvwa::TaskLayerEvidence> anchor;
+    Eigen::Vector3d red=Eigen::Vector3d::Zero();
+    std_msgs::msg::Header first;
+    int64_t last=0;unsigned hits=0;
+  };
+  void recovery(const Input& in,const std::vector<nvwa::TaskLayerEvidence>& layers,const nvwa::ClearanceWitness& w){
+    if(!enable_recovery_||!sites_.count(in.site_id)||in.header.frame_id!="map"||
+       in.header.stamp.sec<0||in.header.stamp.nanosec>=1000000000u)return;
+    const int64_t t=ns(in.header.stamp),age=now().nanoseconds()-t;
+    if(t<=0||age<0||age>500000000LL)return;
+    auto& window=recovery_windows_[in.site_id];
+    if(t<=window.last)return;
+    const auto& site=sites_.at(in.site_id);const auto& region=regions_.at(in.site_id);
+    std::vector<std::string> observed;for(const auto& l:layers)observed.push_back(l.type);
+    const bool top=!observed.empty()&&observed.back()=="top200";
+    const auto& a=in.red_axis_map;const Eigen::Vector3d red(a.x,a.y,a.z);
+    bool ok=healthy(t)&&w.evaluated&&w.all_samples_free&&
+      nvwa::checkPlacementPrefix(layers,observed,site.origin,site.placement_tol,red,
+        in.semantic_up_color,in.semantic_color_source,top?in.semantic_up_color:"");
+    for(const auto& m:in.measured_layers_bottom_to_top)
+      if(!m.depth_surface_evaluated||!m.depth_surface_supported||m.depth_expected_samples<30||
+         !std::isfinite(m.depth_surface_coverage)||m.depth_surface_coverage<.8||m.depth_surface_coverage>1||
+         !std::isfinite(m.depth_occlusion_ratio)||m.depth_occlusion_ratio<0||m.depth_occlusion_ratio>.05)ok=false;
+    for(const auto& l:layers)for(const auto& p:nvwa::cuboidCorners(nvwa::taskLayerEdge(l.type))){
+      const Eigen::Vector3d q=l.pose*p;
+      if((q.array()<region.min.array()).any()||(q.array()>region.max.array()).any()||q.z()+.04>region.max.z())ok=false;
+    }
+    Input result=in;result.evidence_origin="recovery_prefix_diagnostic";
+    result.task_exterior_verified=false;result.task_clearance_verified=false;
+    result.first_evidence_header=in.header;result.expected_layers_bottom_to_top.clear();
+    if(!ok){window=RecoveryWindow{};window.last=t;recovery_pub_->publish(result);return;}
+    if(!window.hits||t-window.last>500000000LL||t-ns(window.first.stamp)>500000000LL||
+       !nvwa::samePlacementGeometry(window.anchor,layers)||(top&&red.dot(window.red)<.99939)){
+      window=RecoveryWindow{};window.anchor=layers;window.red=red;window.first=in.header;
+    }
+    window.last=t;++window.hits;
+    if(window.hits>=3){
+      result.first_evidence_header=window.first;
+      result.task_exterior_verified=result.task_clearance_verified=true;
+      result.verified_site_origin_map.x=site.origin.x();result.verified_site_origin_map.y=site.origin.y();result.verified_site_origin_map.z=site.origin.z();
+      result.verified_site_radius_m=site.radius;
+      for(auto& l:result.measured_layers_bottom_to_top)l.task_exterior_observed=true;
+    }
+    recovery_pub_->publish(result);
+  }
   void check(const Input& in){
     Report out;out.header=in.header;out.site_id=in.site_id;out.source_camera_frame=in.source_camera_frame;
     auto reject=[&](const std::string& reason){accumulators_.erase(in.site_id);out.reason=reason;pub_->publish(out);
-      if(in.header.frame_id=="map"&&in.header.stamp.sec>=0&&in.header.stamp.nanosec<1000000000u&&ns(in.header.stamp)<=now().nanoseconds()&&now().nanoseconds()-ns(in.header.stamp)<=500000000LL)placement(in,{},{});
+      if(in.header.frame_id=="map"&&in.header.stamp.sec>=0&&in.header.stamp.nanosec<1000000000u&&ns(in.header.stamp)<=now().nanoseconds()&&now().nanoseconds()-ns(in.header.stamp)<=500000000LL){placement(in,{},{});recovery(in,{},{});}
     };
     if(in.header.frame_id!="map"||in.site_id!=in.tower_id||!regions_.count(in.site_id)||
-       (in.evidence_origin!="pose_assembly_candidate"&&(!enable_placement_||in.evidence_origin!="partial_assembly_candidate"))||!in.known_site||!in.camera_to_map_tf_verified||
+       (in.evidence_origin!="pose_assembly_candidate"&&((!enable_placement_&&!enable_recovery_)||in.evidence_origin!="partial_assembly_candidate"))||!in.known_site||!in.camera_to_map_tf_verified||
        in.header.stamp.sec<0||in.header.stamp.nanosec>=1000000000u){reject("INVALID_CANDIDATE");return;}
     const auto age=(now().nanoseconds()-ns(in.header.stamp))*1e-9;
     if(age<0||age>.5){reject("STALE_CANDIDATE");return;}
@@ -191,6 +240,7 @@ private:
     out.evaluated=w.evaluated;out.all_samples_free=w.all_samples_free;
     out.reason=w.all_samples_free?"SAMPLED_CLEARANCE_ONLY":"CLEARANCE_UNKNOWN";pub_->publish(out);
     placement(in,layers,w);
+    recovery(in,layers,w);
     if(!enable_certification_||in.evidence_origin!="pose_assembly_candidate")return;
     if(!healthy(ns(in.header.stamp))){accumulators_.clear();return;}
     const auto& site=sites_.at(in.site_id);const auto& axis=in.red_axis_map;
@@ -230,7 +280,9 @@ private:
     // Downstream verifier owns rule checks; reference builder owns goal matching.
     full_->publish(certified);
   }
-  bool enable_certification_=false,enable_placement_=false;
+  bool enable_certification_=false,enable_placement_=false,enable_recovery_=false;
+  std::map<int,RecoveryWindow> recovery_windows_;
+  rclcpp::Publisher<Input>::SharedPtr recovery_pub_;
   Stage::ConstSharedPtr active_stage_;int64_t last_stage_stamp_=0,last_placement_stamp_=0;
   std::chrono::steady_clock::time_point stage_receipt_{};
   std::vector<nvwa::TaskLayerEvidence> placement_anchor_;

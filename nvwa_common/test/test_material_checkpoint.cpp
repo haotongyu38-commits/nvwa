@@ -39,4 +39,9 @@ int main(){
   f.observed_prefix={"block350_red"};f.available[0].stamp=t;
   assert(assessMaterialRecovery(c,f,t+.3).reason=="REMAINING_INVENTORY_UNCONFIRMED");
   f.available[0].stamp=t+.2;assert(assessMaterialRecovery(c,f,t+1).remaining_objects.empty());
+  auto running=c;running.phase="ACQUIRE";assert(assessMaterialRecovery(running,f,t+.3).remaining_objects.empty());
+  auto full=c;full.verified_placement_stamps.push_back(t+.01);full.stamp=t+.02;
+  f.observed_prefix=p.objects;f.observed_top="BLUE_UP";
+  assert(assessMaterialRecovery(full,f,t+.3).reason=="TOP_COLOR_MISMATCH");
+  f.observed_top="RED_UP";assert(assessMaterialRecovery(full,f,t+.3).reason=="VERIFY_AND_COMMIT_REFERENCE_ONLY");
 }

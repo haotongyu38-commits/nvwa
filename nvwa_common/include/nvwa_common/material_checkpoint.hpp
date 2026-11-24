@@ -103,6 +103,7 @@ struct RecoveryFacts {
   uint64_t interrupted_sequence=0,world_revision=0;
   std::string operation_id;
   int target_id=-1;
+  std::string observed_top;
   double stop_stamp=0,observation_stamp=0;
   bool stopped=false,empty_tool=false,independent_prefix_verified=false;
   std::vector<std::string> observed_prefix;
@@ -115,7 +116,7 @@ struct RecoveryAdvice {
 // Advisory only. No state reset, actuator command or release of allocated IDs.
 inline RecoveryAdvice assessMaterialRecovery(const MaterialCheckpoint& c,const RecoveryFacts& f,double now){
   RecoveryAdvice out;
-  if(!validMaterialCheckpoint(c)||c.phase=="DONE"||c.plan.task!="BUILD_TOWER"||
+  if(!validMaterialCheckpoint(c)||(c.phase!="FAULT_STOP_UNCONFIRMED"&&c.phase!="FAULT")||c.plan.task!="BUILD_TOWER"||
      c.source_ids.size()!=c.plan.objects.size()||f.interrupted_sequence!=c.plan.sequence||
      f.operation_id!=c.plan.operation_id||f.target_id!=c.plan.target_id||
      f.world_revision<c.plan.world_revision||!f.stopped||!f.empty_tool||
@@ -126,7 +127,10 @@ inline RecoveryAdvice assessMaterialRecovery(const MaterialCheckpoint& c,const R
   if(f.observed_prefix!=std::vector<std::string>(p.objects.begin(),p.objects.begin()+n)){
     out.reason="PREFIX_MISMATCH_MANUAL_RECONCILIATION";return out;
   }
-  if(n==p.objects.size()){out.reason="VERIFY_AND_COMMIT_REFERENCE_ONLY";return out;}
+  if(n==p.objects.size()){
+    if(f.observed_top!=p.top){out.reason="TOP_COLOR_MISMATCH";return out;}
+    out.reason="VERIFY_AND_COMMIT_REFERENCE_ONLY";return out;
+  }
   std::map<std::string,InventoryFact> inventory;
   for(const auto& item:f.available)if(!validPlanningId(item.id)||!inventory.emplace(item.id,item).second)return out;
   for(size_t i=n;i<p.objects.size();++i){

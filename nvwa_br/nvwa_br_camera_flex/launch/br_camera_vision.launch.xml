@@ -15,6 +15,7 @@
   <arg name="field_yaml" default=""/>
   <arg name="regions_yaml" default=""/>
   <arg name="rules_yaml" default=""/>
+  <arg name="enable_recovery_prefix" default="false"/>
   <arg name="enable_placement_evidence" default="false"/>
   <arg name="enable_task_certification" default="false"/>
   <arg name="enable_reference_builder" default="false"/>
@@ -56,6 +57,7 @@
     </include>
     <include file="$(find-pkg-share nvwa_br_evidence)/launch/br_tower_clearance.launch.xml">
       <arg name="regions_yaml" value="$(var regions_yaml)"/>
+      <arg name="enable_recovery_prefix" value="$(var enable_recovery_prefix)"/>
       <arg name="enable_placement_evidence" value="$(var enable_placement_evidence)"/>
       <arg name="enable_task_certification" value="$(var enable_task_certification)"/>
     </include>
