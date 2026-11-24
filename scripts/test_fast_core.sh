@@ -24,6 +24,7 @@ tests=(
   test_acquisition_cache
   test_depth_wait_budget
   test_fair_camera_scheduler
+  test_vision_frame_tracker
   test_tower_rules
   test_eight_tower_history
   test_repair_verification
