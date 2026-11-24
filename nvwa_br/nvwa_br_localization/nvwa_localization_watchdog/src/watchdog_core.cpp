@@ -1,5 +1,6 @@
 #include "nvwa_localization_watchdog/watchdog_core.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace nvwa
@@ -23,16 +24,16 @@ void WatchdogCore::reset(const WatchdogParams & params)
   report_ = WatchdogReport{};
   has_last_correction_ = false;
   last_correction_.setIdentity();
-  last_correction_time_s_ = 0.0;
+  last_correction_source_s_ = 0.0;
+  last_correction_receipt_s_ = 0.0;
   drift_anchor_valid_ = false;
   drift_anchor_.setIdentity();
   static_frames_ = 0;
   identity_frames_ = 0;
   consecutive_bad_ = 0;
-  period_min_s_ = 0.0;
-  period_max_s_ = 0.0;
-  period_sum_s_ = 0.0;
+  period_window_.fill(0.0);
   period_count_ = 0;
+  period_head_ = 0;
 }
 
 void WatchdogCore::reset()
@@ -40,19 +41,73 @@ void WatchdogCore::reset()
   reset(params_);
 }
 
-void WatchdogCore::onCorrection(const Eigen::Isometry3d & map_to_odom, double now_s)
+void WatchdogCore::pushPeriod(double period_s)
 {
-  if (!map_to_odom.matrix().allFinite() || !std::isfinite(now_s)) {
+  const int window = std::clamp(params_.period_window, 1, static_cast<int>(kMaxPeriodWindow));
+  period_window_[static_cast<std::size_t>(period_head_)] = period_s;
+  period_head_ = (period_head_ + 1) % window;
+  if (period_count_ < window) {
+    ++period_count_;
+  }
+  recomputePeriodStats();
+}
+
+void WatchdogCore::recomputePeriodStats()
+{
+  // 只统计窗口内**有效**样本：环形缓冲里未写过的位置是 0，
+  // 必须按 period_count_ 截断，否则均值会被一堆 0 拉低。
+  const int n = period_count_;
+  report_.period_samples = n;
+  if (n == 0) {
+    report_.mean_period_s = 0.0;
+    report_.p95_period_s = 0.0;
+    report_.max_period_s = 0.0;
+    return;
+  }
+
+  std::array<double, kMaxPeriodWindow> sorted{};
+  double sum = 0.0;
+  double worst = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const double value = period_window_[static_cast<std::size_t>(i)];
+    sorted[static_cast<std::size_t>(i)] = value;
+    sum += value;
+    worst = std::max(worst, value);
+  }
+  report_.mean_period_s = sum / static_cast<double>(n);
+  report_.max_period_s = worst;
+
+  std::sort(sorted.begin(), sorted.begin() + n);
+  // 最近秩法 P95：向上取整，n=30 时取第 29 个（index 28）。
+  const int index = std::clamp(
+    static_cast<int>(std::ceil(0.95 * static_cast<double>(n))) - 1, 0, n - 1);
+  report_.p95_period_s = sorted[static_cast<std::size_t>(index)];
+}
+
+void WatchdogCore::onCorrection(
+  const Eigen::Isometry3d & map_to_odom, double source_stamp_s, double receipt_s)
+{
+  if (!map_to_odom.matrix().allFinite() ||
+    !std::isfinite(source_stamp_s) || !std::isfinite(receipt_s))
+  {
     return;
   }
 
   report_.has_tf = true;
   report_.tf_stale = false;
   report_.tf_age_s = 0.0;
+  report_.tf_receipt_age_s = 0.0;
   report_.last_correction_m = 0.0;
   report_.last_correction_yaw_deg = 0.0;
 
   if (has_last_correction_) {
+    // 周期用**源时间戳**算：这是 TF_UPDATE_PERIOD（发布节奏）。
+    // 它不是 GICP 的计算耗时——后者只在配准器内部，外部无法推算。
+    const double period = source_stamp_s - last_correction_source_s_;
+    if (period > 0.0) {
+      pushPeriod(period);
+    }
+
     // 修正量的变化量 = 这一帧相对上一帧的"跳"
     const Eigen::Isometry3d delta = last_correction_.inverse() * map_to_odom;
     const double d_trans = delta.translation().norm();
@@ -68,18 +123,6 @@ void WatchdogCore::onCorrection(const Eigen::Isometry3d & map_to_odom, double no
     report_.last_correction_m = d_trans;
     report_.last_correction_yaw_deg = d_yaw_deg;
 
-    // 周期统计：真实配准的耗时随点云/收敛情况波动，定时器空转则几乎恒定。
-    // 只作诊断量输出，**不**参与状态判定（判定需要真实配准信息，见 A05 文档）。
-    const double period = now_s - last_correction_time_s_;
-    if (period > 0.0) {
-      period_min_s_ = (period_count_ == 0) ? period : std::min(period_min_s_, period);
-      period_max_s_ = (period_count_ == 0) ? period : std::max(period_max_s_, period);
-      period_sum_s_ += period;
-      ++period_count_;
-      report_.mean_period_s = period_sum_s_ / static_cast<double>(period_count_);
-      report_.period_jitter_s = period_max_s_ - period_min_s_;
-    }
-
     if (d_trans > params_.max_correction_m || d_yaw_deg > params_.max_correction_yaw_deg) {
       ++report_.jump_count;
       ++consecutive_bad_;
@@ -90,7 +133,6 @@ void WatchdogCore::onCorrection(const Eigen::Isometry3d & map_to_odom, double no
       consecutive_bad_ = 0;
     }
     report_.consecutive_bad = consecutive_bad_;
-
   }
 
   // 静止期间的缓慢漂移：锚点固定在进入静止后第一帧的修正量。
@@ -107,20 +149,29 @@ void WatchdogCore::onCorrection(const Eigen::Isometry3d & map_to_odom, double no
   }
 
   // "没有全局修正"的指纹：map->odom 恰好是单位变换（init_pose 直发）。
-  // 注意判的是**变换本身**，不是"它变了多少"——否则零速时也会误判。
+  //
+  // **只作诊断**。单位阵既可能是"配准成功且恰在初始位姿"，也可能是"从未配准"，
+  // 无法区分，所以它不能决定健康状态（A-05.1）。
   constexpr double kIdentityEpsM = 1e-9;
   constexpr double kIdentityEpsRad = 1e-12;
   const bool identity = map_to_odom.translation().norm() < kIdentityEpsM &&
-                        std::abs(yawOf(map_to_odom)) < kIdentityEpsRad;
+    std::abs(yawOf(map_to_odom)) < kIdentityEpsRad;
   identity_frames_ = identity ? identity_frames_ + 1 : 0;
   report_.identity_frames = identity_frames_;
 
   last_correction_ = map_to_odom;
-  last_correction_time_s_ = now_s;
+  last_correction_source_s_ = source_stamp_s;
+  last_correction_receipt_s_ = receipt_s;
   has_last_correction_ = true;
   ++report_.updates;
 
-  refresh(now_s);
+  refresh(receipt_s);
+}
+
+void WatchdogCore::onCorrection(const Eigen::Isometry3d & map_to_odom, double now_s)
+{
+  // 离线回放/单测：源时间戳与接收时间相同。
+  onCorrection(map_to_odom, now_s, now_s);
 }
 
 void WatchdogCore::onVelocity(double linear_speed, double now_s)
@@ -161,7 +212,9 @@ void WatchdogCore::refresh(double now_s)
     return;
   }
 
-  report_.tf_age_s = std::max(0.0, now_s - last_correction_time_s_);
+  // 陈旧判定用**源时间戳**：一份挂了两分钟的旧 TF，不会因为我们刚读到它就变新鲜。
+  report_.tf_age_s = std::max(0.0, now_s - last_correction_source_s_);
+  report_.tf_receipt_age_s = std::max(0.0, now_s - last_correction_receipt_s_);
   report_.tf_stale = report_.tf_age_s > params_.tf_timeout_s;
 
   if (report_.tf_stale) {
@@ -170,21 +223,9 @@ void WatchdogCore::refresh(double now_s)
     return;
   }
   // 没有先验点云：不存在全局定位，绝不能报 TRACKING。
-  // 这是"初始 map->odom 不等于重定位成功"的硬约束。
   if (!params_.prior_map_available) {
     report_.state = 0;  // UNINITIALIZED
     report_.reason = "PRIOR_MAP_MISSING";
-    return;
-  }
-  // TF 在更新但修正量恒为单位阵：只发布了初始位姿，没有真正配准。
-  if (identity_frames_ >= params_.identity_correction_frames) {
-    report_.state = 1;  // ODOM_ONLY
-    report_.reason = "NO_GLOBAL_CORRECTION";
-    return;
-  }
-  if (report_.static_drift_m > params_.static_drift_limit_m) {
-    report_.state = 3;  // DEGRADED：车没动但修正在涨
-    report_.reason = "STATIC_DRIFT";
     return;
   }
   // 连续错误配准：单次突跳可能只是重定位收敛，**连续**突跳就是配准在锁错。
@@ -192,6 +233,11 @@ void WatchdogCore::refresh(double now_s)
   if (consecutive_bad_ >= std::max(1, params_.max_consecutive_bad_corrections)) {
     report_.state = 4;  // LOST
     report_.reason = "CONSECUTIVE_BAD_CORRECTIONS";
+    return;
+  }
+  if (report_.static_drift_m > params_.static_drift_limit_m) {
+    report_.state = 3;  // DEGRADED：车没动但修正在涨
+    report_.reason = "STATIC_DRIFT";
     return;
   }
   if (report_.jump_count > 0 && report_.last_correction_m > params_.max_correction_m) {
@@ -202,10 +248,18 @@ void WatchdogCore::refresh(double now_s)
   // 配准太慢：GICP 跟不上，但 map->odom 还在更新（真断了会是 MAP_ODOM_STALE）。
   // 这时候定位"还在"，只是越来越旧——必须降级，不能报 TRACKING。
   if (report_.mean_period_s > params_.registration_period_degraded_s &&
-    period_count_ >= static_cast<std::uint64_t>(std::max(1, params_.min_period_samples)))
+    period_count_ >= std::max(1, params_.min_period_samples))
   {
     report_.state = 3;  // DEGRADED
     report_.reason = "REGISTRATION_SLOW";
+    return;
+  }
+  // 没有配准证据：所有外围指标都"没发现异常"，但配准是否成功**不可判定**。
+  // 因此天花板就是 DEGRADED —— 宁可暂时不让高风险任务跑，
+  // 也不能把"没发现异常"当成"定位可信"。
+  if (!params_.registration_evidence_available) {
+    report_.state = 3;  // DEGRADED
+    report_.reason = "REGISTRATION_UNVERIFIED";
     return;
   }
   report_.state = 2;  // GLOBAL_TRACKING

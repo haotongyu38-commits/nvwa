@@ -4,14 +4,31 @@
 // 不发布任何话题，信息矩阵 H 拿不到。按项目规则，上游代码只当教科书不改写，
 // 所以就在外围把**能观测到的**信号盯住：
 //
-//   - map->odom 的更新是否停止（TF 陈旧）
+//   - map->odom 的更新是否停止（TF 源时间戳陈旧）
 //   - 每次更新的跳变量（单帧突跳 = 错误配准）
 //   - 静止时 map->odom 的累积漂移（车没动但修正量一直在涨 = 定位在慢慢漂）
+//   - 更新周期是否变慢（配准跟不上 -> A-06 症状）
 //
-// 这些都是"从外面看得见"的量，不需要侵入上游。
+// ## 边界：这里是"未发现异常"，不是"定位可信"
+//
+// 这些全是**外围代理指标**。它们无法区分下面两种情况：
+//
+//   A. 机器人恰好在初始位姿，GICP 成功；
+//   B. GICP 从未运行，只把 init_pose 原样发成 map->odom。
+//
+// 两者的 `map->odom` 完全一样。能把 A/B 分开的只有配准证据
+// （inlier 数 / 位姿协方差 / H 退化程度），而那在配准器内部。
+//
+// 因此：
+//   * `identity_frames`（连续为单位阵）**只是诊断量**，不参与状态判定；
+//   * 没有 `registration_evidence_available` 时，**天花板是 DEGRADED**
+//     （reason `REGISTRATION_UNVERIFIED`），永不放行 GLOBAL_TRACKING。
+//
+// 详见 docs/lidar/registration_evidence_contract.md。
 #ifndef NVWA_LOCALIZATION_WATCHDOG__WATCHDOG_CORE_HPP_
 #define NVWA_LOCALIZATION_WATCHDOG__WATCHDOG_CORE_HPP_
 
+#include <array>
 #include <cstdint>
 
 #include <Eigen/Geometry>
@@ -23,7 +40,10 @@ namespace watchdog
 
 struct WatchdogParams
 {
-  /// map->odom 超过这么久没更新就判陈旧。
+  /// map->odom 的**源时间戳**超过这么久没更新就判陈旧。
+  ///
+  /// 判的是 TF 自带的采集时间，不是"Watchdog 什么时候读到它"——
+  /// 否则一份挂了两分钟的旧 TF 只要刚被读到就会被当成新鲜数据。
   double tf_timeout_s = 1.0;
   /// 单次修正量超过它判为突跳（米）。
   double max_correction_m = 0.5;
@@ -38,25 +58,35 @@ struct WatchdogParams
   /// 先验点云是否可用。为 false 时**永远不许**报 GLOBAL_TRACKING：
   /// 没有先验图就没有全局定位，small_gicp 只会把初始位姿原样发成 map->odom。
   bool prior_map_available = true;
-  /// map->odom 连续多少帧恰好等于单位变换就判为"没有全局修正"。
+  /// map->odom 连续多少帧恰好等于单位变换就记一次诊断（**不参与状态判定**）。
   ///
-  /// 为什么需要它：没有先验点云时，small_gicp 仍然以固定频率发布 map->odom，
-  /// 值恒为 init_pose（默认单位阵）。TF 在更新、时间戳在走，看起来"活着"，
-  /// 实际上一次配准都没发生。真配准的修正量几乎不可能连续几十帧恰好为零。
+  /// 为什么只作诊断：单位阵同时对应"配准成功且恰在初始位姿"和"从未配准"，
+  /// 一个无法区分两者的指标不能承担安全决策职责。
   int identity_correction_frames = 40;
   /// 连续多少次"错误配准"就升级为 LOST。
   ///
   /// 单次突跳只判 DEGRADED（可能是正常的重定位收敛）；但**连续**突跳说明配准
-  /// 一直在失败或一直在锁错，这时候继续跑就是拿错误位姿导航。
+  /// 一直在失败或一直在锁错解，这时候继续跑就是拿错误位姿导航。
   int max_consecutive_bad_corrections = 3;
   /// 配准周期超过它判为"配准太慢"（秒）。
   ///
   /// 任务书要求 GICP 不阻塞 Point-LIO。配准本身在配准器内部（上游代码，不改写），
-  /// 但它变慢会**外部可见**：map->odom 的更新周期被拉长。所以在外围盯住这个症状。
-  /// 注意这只说明"配准跟不上了"，不能反推配准是否成功——那是 A-05 的另一半。
+  /// 但它变慢会**外部可见**：map->odom 的更新周期被拉长。
+  /// 注意这只说明"配准跟不上了"，不能反推配准是否成功——那是配准证据的事。
   double registration_period_degraded_s = 0.5;
   /// 至少要攒够这么多次更新才判"太慢"，避免启动阶段误报。
   int min_period_samples = 10;
+  /// 周期统计的滑动窗口长度。
+  ///
+  /// 必须是**滑动窗口**而不是从启动以来累计的平均：否则前面 100 次快速更新会把
+  /// 后面 10 次明显变慢的样本稀释掉，性能退化被历史数据掩盖。
+  int period_window = 30;
+  /// 是否已经拿到真实的配准证据（inlier / 协方差 / 退化程度）。
+  ///
+  /// 默认 false：没有证据就不许声明 GLOBAL_TRACKING 代表定位可信。
+  /// 打开它的唯一途径是接入 RegistrationEvidence 接口，
+  /// 见 docs/lidar/registration_evidence_contract.md。
+  bool registration_evidence_available = false;
 };
 
 /// 监视器输出。`state` 直接映射到 nvwa_interfaces/LocalizationHealth.state。
@@ -64,21 +94,28 @@ struct WatchdogReport
 {
   bool has_tf = false;
   bool tf_stale = true;
+  /// TF **源时间戳**年龄：位姿本身有多旧。
   double tf_age_s = 0.0;
+  /// 消息**接收**年龄：我们最后一次收到它是多久以前。
+  ///
+  /// 与源年龄分开记：接收年龄小但源年龄大，说明发布者还在发、内容却是旧的
+  /// （典型的"定时器空转，位姿不更新"）。
+  double tf_receipt_age_s = 0.0;
   double last_correction_m = 0.0;
   double last_correction_yaw_deg = 0.0;
   double static_drift_m = 0.0;
   std::uint64_t updates = 0;
   std::uint64_t jump_count = 0;
   bool stationary = false;
-  /// map->odom 连续为单位变换的帧数（无先验图/未配准的指纹）。
+  /// map->odom 连续为单位变换的帧数（**诊断量**，不参与判定）。
   int identity_frames = 0;
   /// 连续错误配准次数（单次突跳 / 超阈修正）。
   int consecutive_bad = 0;
-  /// 相邻更新的平均周期（诊断用：判断发布者是"真在算"还是定时器空转）。
+  /// 滑动窗口内的更新周期统计（TF_UPDATE_PERIOD，外部观测值）。
   double mean_period_s = 0.0;
-  /// 更新周期的抖动（最大-最小，诊断用）。
-  double period_jitter_s = 0.0;
+  double p95_period_s = 0.0;
+  double max_period_s = 0.0;
+  int period_samples = 0;
   /// 0=UNINITIALIZED 1=ODOM_ONLY 2=GLOBAL_TRACKING 3=DEGRADED 4=LOST
   std::uint8_t state = 0;
   const char * reason = "NO_DATA";
@@ -91,7 +128,14 @@ public:
   WatchdogCore() = default;
   explicit WatchdogCore(const WatchdogParams & params) : params_(params) {}
 
-  /// 收到一次 map->odom 更新。`now_s` 是本次更新时刻。
+  /// 收到一次 map->odom 更新。
+  ///
+  /// `source_stamp_s` 是 TF 自带的采集时间，`receipt_s` 是我们读到它的时刻。
+  /// 两者必须分开传：用接收时间当采集时间，旧 TF 会看起来永远是新鲜的。
+  void onCorrection(
+    const Eigen::Isometry3d & map_to_odom, double source_stamp_s, double receipt_s);
+
+  /// 离线回放/单测用：源时间戳与接收时间相同。
   void onCorrection(const Eigen::Isometry3d & map_to_odom, double now_s);
 
   /// 收到一次里程计速度（用于判静止）。
@@ -111,24 +155,28 @@ public:
 
 private:
   void refresh(double now_s);
+  void pushPeriod(double period_s);
+  void recomputePeriodStats();
 
   WatchdogParams params_{};
   WatchdogReport report_{};
 
   bool has_last_correction_ = false;
   Eigen::Isometry3d last_correction_ = Eigen::Isometry3d::Identity();
-  double last_correction_time_s_ = 0.0;
+  double last_correction_source_s_ = 0.0;
+  double last_correction_receipt_s_ = 0.0;
   /// 静止起点时的修正量，用来算累积漂移
   bool drift_anchor_valid_ = false;
   Eigen::Isometry3d drift_anchor_ = Eigen::Isometry3d::Identity();
   int static_frames_ = 0;
   int identity_frames_ = 0;
   int consecutive_bad_ = 0;
-  // 周期统计（只保留最近一段，避免无界增长）
-  double period_min_s_ = 0.0;
-  double period_max_s_ = 0.0;
-  double period_sum_s_ = 0.0;
-  std::uint64_t period_count_ = 0;
+
+  // 周期滑动窗口（环形缓冲）
+  static constexpr int kMaxPeriodWindow = 64;
+  std::array<double, kMaxPeriodWindow> period_window_{};
+  int period_count_ = 0;   // 已写入的有效样本数（<= 窗口长度）
+  int period_head_ = 0;    // 下一个写入位置
 };
 
 }  // namespace watchdog

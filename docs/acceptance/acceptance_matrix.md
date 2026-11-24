@@ -98,3 +98,54 @@
 | H02 | `vision.yaml` 环境变量仍叫 `MEIC_VISION_CONFIG` | `MIGRATED`（保留兼容，未改名） | `docs/migration/migration_manifest.yaml` |
 | H03 | `nvwa_facts` 仍同时容纳几何/颜色/标定（未拆到 `nvwa_geometry`） | `MIGRATED`（记录待拆） | `docs/migration/migration_manifest.yaml` |
 | H04 | 塔顶重量规则冲突 | `BLOCKED_RULES_CLARIFICATION` | 镜像已标 `ambiguous`，禁止用作品类判据 |
+| H05 | 定位不确定性曾被填 `0.0f`（`watchdog_node` / `point_lio_adapter` 两处），下游把"未测量"当成"完美精度" | `FIXED` | 改为 `quiet_NaN()`；`tests/localization/test_health_uncertainty.py` 静态守 |
+| H06 | 底盘速度闸门未检查定位健康状态时效，定位节点崩溃后最后一条 `GLOBAL_TRACKING` 会一直放行 | `FIXED` | `LOCALIZATION_STALE` / `_UNKNOWN` / `_TIMESTAMP_INVALID`，见 `docs/lidar/VELOCITY_INTERFACES.md` |
+| H07 | 幅值守恒抓不到"同模长、不同方向"的历史速度重放 | `FIXED` | 旋转偏移连续性 `TRANSFORM_INCONSISTENT` |
+| H08 | 定位健康有两条通路，Watchdog 的全局漂移判定到不了消费者 | `FIXED` | `nvwa_localization_health` 聚合器独占权威出口 |
+| H09 | `identity_frames` 曾直接判定 `ODOM_ONLY`，把不可判定的指标当结论 | `FIXED` | 降为诊断量；无配准证据时天花板 = `DEGRADED` + `REGISTRATION_UNVERIFIED` |
+| H10 | 配准周期用累计平均，历史快速样本会掩盖近期性能退化 | `FIXED` | 滑动窗口 + P95 + 最大值 |
+| H11 | Watchdog 用接收时间当采集时间，旧 TF 刚被读到就算"新鲜" | `FIXED` | 源时间戳年龄与接收年龄分开记录 |
+
+## I. 能力边界（不可绕过）
+
+> 以下不是待办事项，是**系统当前能力的边界**。
+> 不得通过修改阈值、增加代理指标或调整状态名称绕过。
+
+### A-05：全局配准可信度限制
+
+如果 C 线决定不修改上游配准器，不引入真实配准证据接口，那么：
+
+**配准是否成功在系统层面不可判定。**
+
+现有 Watchdog 只能通过 TF 更新、时间戳、修正量突变和静止漂移等外围指标发现部分异常。
+
+这些指标只能证明：
+
+- 没有发现明显的 TF 停发。
+- 没有发现超过阈值的位姿突跳。
+- 没有发现已观测到的静止漂移。
+- TF 更新周期没有超过当前诊断阈值。
+
+这些指标不能证明：
+
+- GICP 确实执行并成功收敛。
+- 当前配准结果具有足够的有效对应点。
+- 当前位姿不存在退化方向。
+- 使用的是正确版本的场地先验地图。
+- 当前全局位姿符合真实场地坐标。
+
+因此，在没有真实 RegistrationEvidence 的情况下：
+
+1. 不得仅凭 map->odom 持续更新声明 GLOBAL_TRACKING。
+2. 不得仅凭 map->odom 为单位阵认定配准失败。
+3. 不得将没有发现异常等价为定位可信。
+4. 健康状态最多只能表达为未发现外围异常，但配准可信度仍为 UNKNOWN。
+5. 不得允许依赖 GLOBAL_TRACKING 认证的高风险任务仅凭外围代理指标放行。
+6. A12 真实定位精度必须保持 UNKNOWN，直到获得真实场地真值数据。
+
+该限制属于系统能力边界，不得通过修改阈值、增加代理指标或调整状态名称绕过。
+
+**代码落点**：`WatchdogParams::registration_evidence_available`（默认 `false`）——
+未接入配准证据时，监视器天花板是 `DEGRADED` + `REGISTRATION_UNVERIFIED`，
+`GLOBAL_TRACKING` 不可达。接口契约见
+`docs/lidar/registration_evidence_contract.md`。

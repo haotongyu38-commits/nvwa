@@ -413,6 +413,10 @@ Watchdog 的全局漂移判定发到 `/br/localization/wd_health`，而 12 个�
   连续突跳说明配准一直在锁错）；
 - 输出更新周期统计（均值/抖动）作诊断量。
 
+**代码侧已按裁决修改**（A-05.1）：`identity_frames` 不再决定 `ODOM_ONLY`，
+降为纯诊断量；没有配准证据时健康状态天花板是 `DEGRADED` + `REGISTRATION_UNVERIFIED`，
+`GLOBAL_TRACKING` **不可达**（默认参数下）。
+
 **仍缺（需要上游暴露，不是 A 线能自己补的）**：真实配准状态、inlier 数、
 H 矩阵退化程度。这三项要由 C 线推动上游 `small_gicp_relocalization` 发布，
 或在外部重写配准——后者违反"上游当教科书"的规则。
@@ -437,10 +441,24 @@ Point-LIO——这些都在上游 `small_gicp_relocalization` 内部，按规则
 **不能因为 227.3 ms 就认定 A06 完成。**
 
 已做能做的部分：配准变慢**在外部可见**（`map->odom` 的更新周期被拉长）。
-`WatchdogCore` 现在盯 `mean_period_s`：超过 `registration_period_degraded_s`
+`WatchdogCore` 盯 `mean_period_s`：超过 `registration_period_degraded_s`
 （0.5 s）且样本足够（≥10 次）就报 `REGISTRATION_SLOW`（DEGRADED）。
 
-这条只说明"配准跟不上"，**不**说明配准是否算对——后者是 A-05 的另一半。
+**统计口径已改**（A-06.1）：原来是**从启动以来累计平均**，前面 100 次快速更新
+会把后面 10 次明显变慢的样本稀释掉，性能退化被历史数据掩盖。现在是固定长度
+滑动窗口（`period_window`，默认 30），同时给出 `p95_period_s` 与 `max_period_s`。
+
+**两种指标已分开**（A-06.2）：
+
+| 指标 | 语义 | 来源 |
+|---|---|---|
+| `TF_UPDATE_PERIOD` | TF 输出更新周期 | 外部观测（源时间戳之差）✅ |
+| `REGISTRATION_PROCESSING_TIME` | GICP 实际计算耗时 | **配准器内部，外部不可推算** |
+
+同时 `tf_age_s`（源时间戳年龄）与 `tf_receipt_age_s`（接收年龄）分开记录：
+用接收时间当采集时间的话，一份挂了两秒的旧位姿只要刚被读到就会看起来"刚刚更新"。
+
+TF_UPDATE_PERIOD 只说明"配准跟不跟得上"，**不**说明配准是否算对——后者是 A-05。
 
 ### A-07：四舵轮约束（P1，部分）
 

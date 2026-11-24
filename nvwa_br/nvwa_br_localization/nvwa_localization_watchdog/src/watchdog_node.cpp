@@ -42,6 +42,19 @@ public:
     params.prior_map_available = declare_parameter<bool>("prior_map_available", true);
     params.identity_correction_frames = static_cast<int>(
       declare_parameter<int>("identity_correction_frames", 40));
+    params.max_consecutive_bad_corrections = static_cast<int>(
+      declare_parameter<int>("max_consecutive_bad_corrections", 3));
+    params.registration_period_degraded_s = declare_parameter<double>(
+      "registration_period_degraded_s", 0.5);
+    params.min_period_samples = static_cast<int>(
+      declare_parameter<int>("min_period_samples", 10));
+    params.period_window = static_cast<int>(declare_parameter<int>("period_window", 30));
+    // 配准证据（inlier / 协方差 / 退化程度）只在配准器内部。
+    // 没有它就不许声明 GLOBAL_TRACKING 代表定位可信——天花板是 DEGRADED。
+    // 打开它的唯一途径是接入 RegistrationEvidence，见
+    // docs/lidar/registration_evidence_contract.md。
+    params.registration_evidence_available = declare_parameter<bool>(
+      "registration_evidence_available", false);
     core_.reset(params);
 
     tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
@@ -89,7 +102,9 @@ private:
         static_cast<double>(tf.header.stamp.nanosec) * 1e-9;
       if (stamp_s > last_consumed_stamp_s_) {
         last_consumed_stamp_s_ = stamp_s;
-        core_.onCorrection(toIso(tf.transform), t);
+        // 源时间戳（采集时刻）与接收时刻分开传：
+        // 用接收时间当采集时间，一份挂了两分钟的旧 TF 只要刚被读到就是"新鲜"的。
+        core_.onCorrection(toIso(tf.transform), stamp_s, t);
       } else {
         core_.tick(t);
       }
