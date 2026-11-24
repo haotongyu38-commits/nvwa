@@ -1,4 +1,5 @@
 #include <nvwa_common/plane_geometry.hpp>
+#include <nvwa_common/geometry.hpp>
 #include <cassert>
 #include <cmath>
 #include <iostream>
