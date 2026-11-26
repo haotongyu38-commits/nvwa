@@ -43,7 +43,7 @@ public:
        !std::isfinite(max_inference_age_s_)||max_inference_age_s_<=0||max_inference_age_s_>1.)
       throw std::invalid_argument("Invalid pose thresholds or inference age");
     if(path.empty())throw std::runtime_error("engine_path must be an existing TensorRT 10 engine");
-    engine_=std::make_unique<Engine>(path);
+    engine_=std::make_unique<Engine>(path,31,false,"pose");
     check_only_=declare_parameter<bool>("check_model_only",false);
     if(check_only_){nvwa_trt::selfCheck(*engine_,declare_parameter<int>("model_check_runs",20));return;}
     publisher_=create_publisher<Keypoints>("/br/vision/cuboid_keypoints",10);
@@ -168,7 +168,10 @@ private:
     const auto inference_start=steadyNs();
     try{
       auto input=preprocess(*image,engine_->width,engine_->height);
-      auto raw=engine_->infer(input.chw);
+      const auto stamp_ns=int64_t(image->header.stamp.sec)*1000000000LL+image->header.stamp.nanosec;
+      const auto remaining_ns=ageLimitNs()-(now().nanoseconds()-stamp_ns);
+      if(remaining_ns<=0){publishFrameStatus(diagnostic_msgs::msg::DiagnosticStatus::WARN,"EXPIRED_BEFORE_GPU_ADMISSION",0);return;}
+      auto raw=engine_->infer(input.chw,remaining_ns/1000000LL);
       const nvwa::PoseTensorView view{raw.data(),engine_->anchors,31,engine_->channels_first};
       auto boxes=nvwa::decodeYolo11Pose(view,input.info,float(threshold_),float(iou_),100);
       const auto after=nvwa::classifyFrameAge(
@@ -278,6 +281,12 @@ private:
       }
       add("input_fps",std::to_string(rate.input_fps));
       add("inference_fps",std::to_string(rate.inference_fps));
+      add("gpu_admission_wait_last_ms",std::to_string(engine_->last_gpu_wait_ms.load()));
+      add("gpu_stream_last_ms",std::to_string(engine_->last_gpu_stream_ms.load()));
+      add("gpu_lock_hold_last_ms",std::to_string(engine_->last_gpu_lock_ms.load()));
+      add("gpu_inference_total",std::to_string(engine_->gpu_inference_count.load()));
+      add("gpu_free_after_load_bytes",std::to_string(engine_->gpu_free_after_bytes));
+      add("gpu_total_bytes",std::to_string(engine_->gpu_total_bytes));
       out.status.push_back(std::move(s));
     }
     stats_publisher_->publish(out);
