@@ -194,7 +194,7 @@ class InventoryConsensus:
     def current(self, now_ns: int) -> InventoryState:
         if not _is_int(now_ns) or now_ns <= 0:
             return self.reject("INVALID_CLOCK")
-        if self.last_seen_ns and now_ns < self.last_seen_ns:
+        if self.last_stamp_ns and now_ns < self.last_stamp_ns:
             return self.reject("CLOCK_REVERSED")
         if self.last_seen_ns and now_ns - self.last_seen_ns >= self.ttl_ns:
             return self.reject("EXPIRED", self.last_seen_ns)
