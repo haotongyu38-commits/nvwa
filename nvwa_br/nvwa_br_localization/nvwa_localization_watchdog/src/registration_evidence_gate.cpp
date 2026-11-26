@@ -16,11 +16,14 @@ const char * evidenceStatusName(EvidenceStatus status)
     case EvidenceStatus::kStale: return "REGISTRATION_EVIDENCE_STALE";
     case EvidenceStatus::kMapMismatch: return "PRIOR_MAP_MISMATCH";
     case EvidenceStatus::kNotConverged: return "REGISTRATION_NOT_CONVERGED";
-    case EvidenceStatus::kLowInlierRatio: return "LOW_INLIER_RATIO";
     case EvidenceStatus::kTooFewCorrespondences: return "TOO_FEW_CORRESPONDENCES";
+    case EvidenceStatus::kInconsistentCounts: return "INCONSISTENT_INLIER_COUNTS";
+    case EvidenceStatus::kTooFewInliers: return "TOO_FEW_INLIERS";
+    case EvidenceStatus::kInconsistentInlierRatio: return "INLIER_RATIO_MISMATCH";
+    case EvidenceStatus::kLowInlierRatio: return "LOW_INLIER_RATIO";
     case EvidenceStatus::kCovarianceUnknown: return "POSE_COVARIANCE_UNKNOWN";
-    case EvidenceStatus::kPositionDegenerate: return "POSITION_DEGENERATE";
-    case EvidenceStatus::kYawDegenerate: return "YAW_DEGENERATE";
+    case EvidenceStatus::kDuplicateEvidence: return "REGISTRATION_EVIDENCE_DUPLICATE";
+    case EvidenceStatus::kSequenceRegression: return "REGISTRATION_SEQUENCE_REGRESSION";
     case EvidenceStatus::kTfMismatch: return "EVIDENCE_TF_MISMATCH";
     case EvidenceStatus::kAcquiring: return "REGISTRATION_ACQUIRING";
     case EvidenceStatus::kValid: return "OK";
@@ -28,28 +31,10 @@ const char * evidenceStatusName(EvidenceStatus status)
   return "REGISTRATION_UNVERIFIED";
 }
 
-namespace
+void RegistrationEvidenceGate::clearCounters()
 {
-// 6x6 行优先：(x, y, z, roll, pitch, yaw)
-constexpr std::size_t kVarX = 0 * 6 + 0;
-constexpr std::size_t kVarY = 1 * 6 + 1;
-constexpr std::size_t kVarZ = 2 * 6 + 2;
-constexpr std::size_t kVarYaw = 5 * 6 + 5;
-
-bool finiteRatio(const EvidenceSample & sample, double & out)
-{
-  // 优先用对方给的比例；为 NaN 就自己从计数推——计数是事实，比例可能是漏填。
-  if (std::isfinite(sample.inlier_ratio)) {
-    out = sample.inlier_ratio;
-    return true;
-  }
-  if (sample.correspondences == 0) {
-    return false;
-  }
-  out = static_cast<double>(sample.inliers) / static_cast<double>(sample.correspondences);
-  return true;
+  consecutive_good_ = 0;
 }
-}  // namespace
 
 void RegistrationEvidenceGate::reset(const EvidencePolicy & policy)
 {
@@ -60,6 +45,11 @@ void RegistrationEvidenceGate::reset(const EvidencePolicy & policy)
   last_receipt_s_ = 0.0;
   consecutive_good_ = 0;
   consecutive_not_converged_ = 0;
+  has_sequence_ = false;
+  last_sequence_ = 0;
+  has_accepted_stamp_ = false;
+  last_accepted_source_stamp_ = 0.0;
+  last_was_duplicate_ = false;
 }
 
 void RegistrationEvidenceGate::reset()
@@ -69,6 +59,10 @@ void RegistrationEvidenceGate::reset()
 
 void RegistrationEvidenceGate::setExpectedMapId(std::string map_id)
 {
+  if (map_id != expected_map_id_) {
+    // 换图意味着之前的连续可信是**基于另一张图**得到的，必须重新累积。
+    clearCounters();
+  }
   expected_map_id_ = std::move(map_id);
 }
 
@@ -93,37 +87,47 @@ EvidenceVerdict RegistrationEvidenceGate::classify(const EvidenceSample & sample
     out.reason = evidenceStatusName(out.status);
     return out;
   }
-  double ratio = 0.0;
-  if (!finiteRatio(sample, ratio) || ratio < policy_.min_inlier_ratio) {
+  // 内点数不可能多于对应点数。反过来说明发布端把字段搞混了，
+  // 此时"比例"这个东西已经不可解释，不能继续往下算。
+  if (sample.inliers > sample.correspondences) {
+    out.status = EvidenceStatus::kInconsistentCounts;
+    out.reason = evidenceStatusName(out.status);
+    return out;
+  }
+  if (sample.inliers < policy_.min_inliers) {
+    out.status = EvidenceStatus::kTooFewInliers;
+    out.reason = evidenceStatusName(out.status);
+    return out;
+  }
+
+  // 比例**自己算**，不采信消息里的字段。
+  // 曾经优先相信消息给的 inlier_ratio：1000 个对应点里只有 1 个内点、
+  // 却声称 ratio=0.95，照样能过。计数是事实，比例是可能填错的结论。
+  const double computed_ratio =
+    static_cast<double>(sample.inliers) / static_cast<double>(sample.correspondences);
+  if (std::isfinite(sample.inlier_ratio) &&
+    std::abs(static_cast<double>(sample.inlier_ratio) - computed_ratio) >
+    policy_.max_ratio_inconsistency)
+  {
+    out.status = EvidenceStatus::kInconsistentInlierRatio;
+    out.reason = evidenceStatusName(out.status);
+    return out;
+  }
+  if (computed_ratio < policy_.min_inlier_ratio) {
     out.status = EvidenceStatus::kLowInlierRatio;
     out.reason = evidenceStatusName(out.status);
     return out;
   }
-  // 协方差缺失就**不能**证明未退化。不许把"不知道"当成"没有退化"。
-  if (!sample.has_covariance) {
+
+  // 协方差的合法性交给数学库，这里不重复实现。
+  const auto cov = nvwa::registration::validateRosCovariance(
+    sample.pose_covariance, policy_.covariance);
+  out.covariance = cov;
+  if (!cov.valid) {
     out.status = EvidenceStatus::kCovarianceUnknown;
-    out.reason = evidenceStatusName(out.status);
-    return out;
-  }
-  const double var_x = sample.pose_covariance[kVarX];
-  const double var_y = sample.pose_covariance[kVarY];
-  const double var_z = sample.pose_covariance[kVarZ];
-  const double var_yaw = sample.pose_covariance[kVarYaw];
-  if (!std::isfinite(var_x) || !std::isfinite(var_y) || !std::isfinite(var_z)) {
-    out.status = EvidenceStatus::kCovarianceUnknown;
-    out.reason = evidenceStatusName(out.status);
-    return out;
-  }
-  if (var_x > policy_.max_position_var_m2 || var_y > policy_.max_position_var_m2 ||
-    var_z > policy_.max_position_var_m2)
-  {
-    out.status = EvidenceStatus::kPositionDegenerate;
-    out.reason = evidenceStatusName(out.status);
-    return out;
-  }
-  if (!std::isfinite(var_yaw) || var_yaw > policy_.max_yaw_var_rad2) {
-    out.status = EvidenceStatus::kYawDegenerate;
-    out.reason = evidenceStatusName(out.status);
+    // 用数学库给出的具体原因（COV_NEGATIVE_VARIANCE / COV_NOT_PSD / ...），
+    // 比笼统的 POSE_COVARIANCE_UNKNOWN 更能定位问题。
+    out.reason = cov.reason;
     return out;
   }
 
@@ -139,17 +143,64 @@ void RegistrationEvidenceGate::onEvidence(const EvidenceSample & sample, double 
     return;
   }
 
+  // ---- 防重放 ----
+  bool duplicate = false;
+  bool regression = false;
+  if (sample.sequence != 0) {
+    if (has_sequence_) {
+      if (sample.sequence == last_sequence_) {
+        duplicate = true;
+      } else if (sample.sequence < last_sequence_) {
+        regression = true;
+      }
+    }
+  } else if (has_accepted_stamp_) {
+    // 对方没有提供序号时，退化为"采集时间完全没变就当成同一条结果"。
+    // 真实配准每次都会用新的点云，同一时间戳重复出现只可能是重放或冻结。
+    if (sample.source_stamp_s == last_accepted_source_stamp_) {
+      duplicate = true;
+    }
+  }
+
   last_sample_ = sample;
   last_receipt_s_ = receipt_s;
   has_sample_ = true;
+  last_was_duplicate_ = duplicate;
+
+  if (regression) {
+    // 序号倒退 = 配准器重启或消息乱序。之前的连续计数属于另一条时间线，
+    // 不能继承。
+    clearCounters();
+    consecutive_not_converged_ = 0;
+    last_was_duplicate_ = false;
+    has_sequence_ = true;
+    last_sequence_ = sample.sequence;
+    if (sample.sequence == 0) {
+      has_sequence_ = false;
+    }
+    has_accepted_stamp_ = true;
+    last_accepted_source_stamp_ = sample.source_stamp_s;
+    return;
+  }
+  if (duplicate) {
+    // 重复不计为新的一次成功，但**也不重置**计数器——
+    // 否则"重发三次"会变成"三次都从头开始"，仍然能骗过滞回。
+    return;
+  }
+
+  if (sample.sequence != 0) {
+    has_sequence_ = true;
+    last_sequence_ = sample.sequence;
+  }
+  has_accepted_stamp_ = true;
+  last_accepted_source_stamp_ = sample.source_stamp_s;
 
   const EvidenceVerdict v = classify(sample);
   if (v.status == EvidenceStatus::kValid) {
     ++consecutive_good_;
     consecutive_not_converged_ = 0;
   } else {
-    // 任何一次不合格立刻撤销：不靠"等它自己好"。
-    consecutive_good_ = 0;
+    clearCounters();
     if (v.status == EvidenceStatus::kNotConverged) {
       ++consecutive_not_converged_;
     } else {
@@ -159,7 +210,7 @@ void RegistrationEvidenceGate::onEvidence(const EvidenceSample & sample, double 
 }
 
 EvidenceVerdict RegistrationEvidenceGate::verdict(
-  double now_s, double current_tf_stamp_s) const
+  double now_s, double current_tf_stamp_s)
 {
   EvidenceVerdict out;
   out.consecutive_good = consecutive_good_;
@@ -173,38 +224,57 @@ EvidenceVerdict RegistrationEvidenceGate::verdict(
   if (!std::isfinite(now_s) || !std::isfinite(last_sample_.source_stamp_s)) {
     out.status = EvidenceStatus::kTimestampInvalid;
     out.reason = evidenceStatusName(out.status);
+    clearCounters();
     return out;
   }
   // 采集时间超前：会让 age 变负，过期判定永远不成立。
   if (last_sample_.source_stamp_s > now_s + std::max(policy_.max_future_skew_s, 0.0)) {
     out.status = EvidenceStatus::kTimestampInvalid;
     out.reason = evidenceStatusName(out.status);
+    clearCounters();
     return out;
   }
   // 过期按**采集时间**算：刚收到但采于两秒前的证据是旧的。
   if (now_s - last_sample_.source_stamp_s > policy_.max_age_s) {
     out.status = EvidenceStatus::kStale;
     out.reason = evidenceStatusName(out.status);
+    clearCounters();
     return out;
   }
 
   const EvidenceVerdict content = classify(last_sample_);
+  out.covariance = content.covariance;
   if (content.status != EvidenceStatus::kValid) {
     out.status = content.status;
     out.reason = content.reason;
+    clearCounters();
     return out;
   }
-  if (consecutive_not_converged_ >= std::max(1, policy_.max_consecutive_not_converged)) {
-    out.status = EvidenceStatus::kNotConverged;
+
+  if (last_was_duplicate_) {
+    // 内容合格，但这是同一条结果的重发：它不能算作新的独立配准，
+    // 因此既不能提升可信等级，也不能利用它维持旧的可信等级。
+    out.status = EvidenceStatus::kDuplicateEvidence;
     out.reason = evidenceStatusName(out.status);
     return out;
   }
 
+  if (consecutive_not_converged_ >= std::max(1, policy_.max_consecutive_not_converged)) {
+    out.status = EvidenceStatus::kNotConverged;
+    out.reason = evidenceStatusName(out.status);
+    clearCounters();
+    return out;
+  }
+
   // 证据必须绑定到我们实际使用的那一条 map->odom。
-  // 否则"证据说这次配准很好"和"位姿来自哪一帧"可能是两回事。
-  if (!std::isfinite(current_tf_stamp_s)) {
+  // 两个时间戳都要显式查有限性：`abs(NaN - x) > tol` 恒为 false，
+  // 不先判 NaN 的话这个比较会**静默通过**，绑定检查形同虚设。
+  if (!std::isfinite(current_tf_stamp_s) ||
+    !std::isfinite(last_sample_.tf_source_stamp_s))
+  {
     out.status = EvidenceStatus::kTfMismatch;
     out.reason = evidenceStatusName(out.status);
+    clearCounters();
     return out;
   }
   if (std::abs(last_sample_.tf_source_stamp_s - current_tf_stamp_s) >
@@ -212,6 +282,7 @@ EvidenceVerdict RegistrationEvidenceGate::verdict(
   {
     out.status = EvidenceStatus::kTfMismatch;
     out.reason = evidenceStatusName(out.status);
+    clearCounters();
     return out;
   }
 
@@ -224,6 +295,7 @@ EvidenceVerdict RegistrationEvidenceGate::verdict(
   out.status = EvidenceStatus::kValid;
   out.reason = "OK";
   out.verified = true;
+  out.consecutive_good = consecutive_good_;
   return out;
 }
 

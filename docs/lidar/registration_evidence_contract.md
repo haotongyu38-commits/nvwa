@@ -180,9 +180,18 @@ string prior_map_id           # 先验点云的版本/文件校验和
 | `include/.../registration_evidence_gate.hpp` | 证据门声明与策略参数 |
 | `src/registration_evidence_gate.cpp` | 逐项拒绝逻辑 |
 | `src/watchdog_core.cpp` | 状态次第改为由证据门驱动 |
-| `src/watchdog_node.cpp` | 订阅 `/br/registration/evidence`，参数 `prior_map_id` |
-| `test/test_registration_evidence_gate.cpp` | 21 用例 |
-| `test/test_watchdog_core.cpp` | 29 用例（含证据路径） |
+| `src/watchdog_node.cpp` | 订阅 `/br/localization/registration_evidence`，参数 `prior_map_id` |
+| `test/test_registration_evidence_gate.cpp` | 36 用例（含 F01～F04 反例） |
+| `test/test_watchdog_core.cpp` | 37 用例（含证据路径、F07/F09） |
+
+数学判据不在本包重复实现：
+
+| 包 | 作用 |
+|---|---|
+| `nvwa_registration_health/degeneracy.hpp` | 信息矩阵分析：非有限、非对称、负特征值、有效秩、退化方向 |
+| `nvwa_registration_health/covariance.hpp` | 协方差完整性校验 + H→ROS 协方差换算（含轴序重排） |
+| `test/test_covariance.cpp` | 20 用例 |
+| `test/test_degeneracy.cpp` | 16 用例 |
 
 ### 拒绝顺序与原因码
 
@@ -194,13 +203,16 @@ string prior_map_id           # 先验点云的版本/文件校验和
 | 4 | 先验图身份不符或未配置 | `PRIOR_MAP_MISMATCH` | DEGRADED |
 | 5 | 未收敛 | `REGISTRATION_NOT_CONVERGED` | DEGRADED |
 | 6 | 对应点太少 | `TOO_FEW_CORRESPONDENCES` | DEGRADED |
-| 7 | 有效点比例过低 | `LOW_INLIER_RATIO` | DEGRADED |
-| 8 | 协方差缺失或为 NaN | `POSE_COVARIANCE_UNKNOWN` | DEGRADED |
-| 9 | 平移方向退化 | `POSITION_DEGENERATE` | DEGRADED |
-| 10 | 偏航退化 | `YAW_DEGENERATE` | DEGRADED |
-| 11 | 证据与实际使用的 TF 不是同一帧 | `EVIDENCE_TF_MISMATCH` | DEGRADED |
-| 12 | 合格帧数不足（滞回） | `REGISTRATION_ACQUIRING` | DEGRADED |
-| 13 | 全部通过 | `OK` | **GLOBAL_TRACKING** |
+| 7 | 内点数**大于**对应点数 | `INCONSISTENT_INLIER_COUNTS` | DEGRADED |
+| 8 | 绝对内点数不足 | `TOO_FEW_INLIERS` | DEGRADED |
+| 9 | 声称比例与实际计数矛盾 | `INLIER_RATIO_MISMATCH` | DEGRADED |
+| 10 | 实际有效比例过低 | `LOW_INLIER_RATIO` | DEGRADED |
+| 11 | 协方差非法/退化（数学库具体原因） | `COV_NOT_FINITE` / `COV_NEGATIVE_VARIANCE` / `COV_ASYMMETRIC` / `COV_NOT_PSD` / `COV_POSITION_VARIANCE_HIGH` / `COV_TILT_VARIANCE_HIGH` / `COV_YAW_VARIANCE_HIGH` / `COV_POSITION_DEGENERATE` / `COV_ROTATION_DEGENERATE` | DEGRADED |
+| 12 | 与上一条完全相同的配准结果 | `REGISTRATION_EVIDENCE_DUPLICATE` | DEGRADED |
+| 13 | 序号倒退（配准器重启/乱序） | `REGISTRATION_SEQUENCE_REGRESSION` | DEGRADED |
+| 14 | 证据与实际使用的 TF 不是同一帧 | `EVIDENCE_TF_MISMATCH` | DEGRADED |
+| 15 | 合格帧数不足（滞回） | `REGISTRATION_ACQUIRING` | DEGRADED |
+| 16 | 全部通过 | `OK` | **GLOBAL_TRACKING** |
 
 ### 三个刻意的设计选择
 
@@ -218,6 +230,29 @@ string prior_map_id           # 先验点云的版本/文件校验和
 `verdict(now_s, last_correction_source_s_)` 传入当前使用的 map->odom 源时间戳，
 与证据里的 `tf_source_stamp` 比对。「这次配准很好」和「位姿来自哪一帧」
 必须是同一帧，否则证据证明的是另一次配准。
+
+两个时间戳都显式做有限性检查：`std::abs(NaN - x) > tol` 恒为 false，
+不先判 NaN 的话这个比较会**静默通过**，绑定检查形同虚设。
+
+**4. 内点比例必须自己算。**
+曾经优先相信消息里的 `inlier_ratio`：1000 个对应点里只有 1 个内点、
+却声称 `ratio=0.95`，照样能过。计数是事实，比例是可能填错的结论，
+所以按 `inliers / correspondences` 现算，消息值只用于交叉核对。
+
+**5. 同一条证据重发不得累加可信帧数。**
+这是证据链上最危险的一条：没查序号的话，把同一条合格结果连发三次，
+就等于"三次独立配准成功"，滞回被直接绕过。
+- 消息新增 `registration_sequence`，每次**尝试**递增（不论成败）；
+- 序号相同 → 判重放，不累加，也不重置计数（重置会让重发变成从头开始）；
+- 序号倒退 → 判重启/乱序，计数清零，必须重新累积；
+- 没有序号时退化为"采集时间完全没变即视为同一条"；
+- 过期、错图、TF 不匹配、序号倒退、换图之后，连续可信计数**立即清零**。
+
+**6. 协方差要整体校验，不能只比几个对角元。**
+旧写法只判断 x/y/z/yaw 四个方差是否超过上限，于是
+`var_x = var_y = var_z = -100` 因为"没有超过上限"而通过。
+现在检查：36 个元素全有限 → 6 个方差非负 → 对称 → 半正定 →
+单轴上限 → 平移/旋转子块最大特征值上限（强相关造成的组合退化）。
 
 ### 仍然阻塞的部分
 

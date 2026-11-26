@@ -68,10 +68,14 @@ def test_missing_evidence_is_degraded_not_tracking() -> None:
 def test_only_verified_evidence_reaches_tracking() -> None:
     """GLOBAL_TRACKING 只能在 evidence.verified 成立后出现。"""
     src = core_cpp()
+    assert src.count("report_.state = 2;") == 1, (
+        "TRACKING 只能有一个出口；多一个出口就多一条绕过证据的路径"
+    )
     idx = src.index("report_.state = 2;")
-    preceding = src[max(0, idx - 400) : idx]
-    assert "evidence.verified" in preceding, (
-        "state=2 必须紧跟在 evidence.verified 判定之后，不能有其它路径"
+    guard = src.rindex("if (!evidence.verified)", 0, idx)
+    between = src[guard:idx]
+    assert "return;" in between, (
+        "证据不成立的分支必须提前 return，否则会顺序落到 state=2"
     )
 
 
@@ -123,7 +127,12 @@ def test_unknown_covariance_is_rejected_not_treated_as_zero() -> None:
     gate = gate_cpp()
     assert "kCovarianceUnknown" in gate_hpp()
     assert "POSE_COVARIANCE_UNKNOWN" in gate
-    assert "if (!sample.has_covariance)" in gate
+    # 判据只有一份实现：Gate 必须调用数学库，而不是自己再写一套对角元比较。
+    # 曾经这里只比 x/y/z/yaw 四个对角元的上限，负方差与强相关退化都能通过。
+    assert "validateRosCovariance" in gate, (
+        "协方差判据必须复用 nvwa_registration_health，不能另写一套"
+    )
+    assert "fill(0.0)" not in gate, "无证据时不许把协方差填成 0（0 = 完美精度）"
 
 
 def test_prior_map_identity_is_enforced() -> None:
@@ -150,7 +159,12 @@ def test_covariance_ordering_trap_is_documented() -> None:
     text = MSG.read_text(encoding="utf-8")
     assert "rx, ry, rz, tx, ty, tz" in text, "必须写明 small_gicp 的切空间顺序"
     assert "轴序陷阱" in text
-    assert "analyzeDegeneracy" in text, "应指向已有的、已处理该顺序的实现"
+    assert "covarianceFromInformation" in text, (
+        "必须指向唯一实现了轴序重排的函数，不要让发布端自己再推一遍"
+    )
+    assert "residual_scale" in text, (
+        "必须写明 H^-1 需要乘上残差尺度 σ 才是米制不确定度"
+    )
 
 
 def test_degeneracy_module_still_declares_the_same_order() -> None:
@@ -165,3 +179,44 @@ def test_degeneracy_module_still_declares_the_same_order() -> None:
     )
     text = hpp.read_text(encoding="utf-8")
     assert "[rx, ry, rz, tx, ty, tz]" in text
+
+
+# ---- A53-F08：接口名必须在代码、文档、契约里完全一致 ----
+
+EVIDENCE_TOPIC = "/br/localization/registration_evidence"
+
+
+def test_evidence_topic_name_matches_between_code_and_docs() -> None:
+    """契约文档与实际订阅必须同名。
+
+    两侧话题名不一致时，本地单测全绿（各自测各自的常量），
+    一到 C 线联调就是"发了没人收"。这类错误只有靠交叉核对才能提前发现。
+    """
+    node_path = (
+        ROOT / "nvwa_br" / "nvwa_br_localization" / "nvwa_localization_watchdog"
+        / "src" / "watchdog_node.cpp"
+    )
+    src = node_path.read_text(encoding="utf-8")
+    assert f'"{EVIDENCE_TOPIC}"' in src, "Watchdog 的默认订阅名必须与契约一致"
+
+    for doc in (
+        ROOT / "docs" / "lidar" / "registration_evidence_contract.md",
+        ROOT / "docs" / "lidar" / "A_LINE_STATUS.md",
+    ):
+        text = doc.read_text(encoding="utf-8")
+        assert EVIDENCE_TOPIC in text, f"{doc.name} 里没有写正确的话题名"
+
+    stale = "/br/registration/evidence"
+    for path in (node_path, ROOT / "docs" / "lidar" / "registration_evidence_contract.md"):
+        assert stale not in path.read_text(encoding="utf-8"), (
+            f"{path.name} 里还留着旧话题名 {stale}"
+        )
+
+
+def test_message_declares_registration_sequence() -> None:
+    """防重放要靠序号，序号必须在协议里，不能靠时间戳猜。"""
+    text = (
+        ROOT / "nvwa_interfaces" / "msg" / "RegistrationEvidence.msg"
+    ).read_text(encoding="utf-8")
+    assert "uint64 registration_sequence" in text
+    assert "重放" in text or "重复" in text, "必须说明这个字段是干什么的"

@@ -30,6 +30,10 @@ python3 -m pytest tests/localization tests/layering -q
 echo "== 先验图登记 =="
 python3 scripts/check_prior_map.py --list
 
+# 厂商预编译库：SHA256 与记录比对，防止二进制被静默替换。
+echo "== Livox SDK 入库校验 =="
+python3 scripts/check_livox_sdk.py
+
 # 验收框架自检：只检查软件侧前置条件，不产生任何实车结论。
 echo "== 验收框架前置条件 =="
 python3 scripts/localization_acceptance.py --check

@@ -27,11 +27,25 @@
 //    两个来源缺一个就下结论，等于自己骗自己。
 // 2. 否则取**更坏**的那个状态（严重度：GLOBAL_TRACKING < DEGRADED < ODOM_ONLY
 //    < UNINITIALIZED < LOST）。
-// 3. 不确定性：任一来源是 NaN（UNKNOWN）就传播 NaN；否则取两者较大值。
-//    未知不能被"另一个来源看起来还行"给平均掉。
+// 3. 不确定性：**不跨语义混算**。
+//
+//    两个来源报的不是同一个量：
+//      适配器 -> 局部里程计自身漂移（Point-LIO 的界）
+//      Watchdog -> map->odom 这个全局配准变换有多准
+//    过去的规则是"任一 NaN 就传播 NaN，否则取 max"，后果是：
+//    `point_lio_adapter` 的局部不确定度恒为 NaN，于是**无论配准证据
+//    多好**，融合结果永远是 NaN，state 却是 GLOBAL_TRACKING ——
+//    精确任务永远做不了（A53-F07）。
+//
+//    现在按物理关系拆开并显式合成：
+//      全局位姿 = map->odom ∘ odom->base
+//      σ_total² ≈ σ_registration² + σ_odom²（两者独立近似）
+//    两个分量都有界才给总数；否则总数是 NaN，但两个分量照常发布，
+//    下游能看出"配准已经测出来了，缺的是局部里程计界"。
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace nvwa::localization
@@ -83,8 +97,21 @@ struct SourceHealth
 struct FusedHealth
 {
   std::uint8_t state = static_cast<std::uint8_t>(HealthState::kUninitialized);
-  float position_std_m = 0.0F;
-  float yaw_std_rad = 0.0F;
+
+  // 最终全局位姿不确定度。默认必须是 NaN 而不是 0：
+  // 0 的语义是"误差为零"，下游只把 (isfinite && <= 0.05) 当成可信，
+  // 一个默认的 0 会让"还没算"被当成"完美精度"放行。
+  float position_std_m = std::numeric_limits<float>::quiet_NaN();
+  float yaw_std_rad = std::numeric_limits<float>::quiet_NaN();
+
+  // 分解量：配准分量（GICP 测得）与里程计分量（Point-LIO 漂移界）。
+  float registration_position_std_m = std::numeric_limits<float>::quiet_NaN();
+  float registration_yaw_std_rad = std::numeric_limits<float>::quiet_NaN();
+  float odom_position_std_m = std::numeric_limits<float>::quiet_NaN();
+  float odom_yaw_std_rad = std::numeric_limits<float>::quiet_NaN();
+  // 两个分量都已知 -> position_std_m 是可信总数。
+  bool uncertainty_complete = false;
+
   bool odom_valid = false;
   bool global_pose_valid = false;
   std::string reason = "UNINITIALIZED";

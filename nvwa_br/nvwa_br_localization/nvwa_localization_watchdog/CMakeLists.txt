@@ -14,6 +14,9 @@ find_package(tf2_ros REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(nvwa_interfaces REQUIRED)
+# 协方差/退化的数学判据只有一份实现，放在 nvwa_registration_health。
+# Watchdog 只做时序与证据策略，不重复实现同一套矩阵分析。
+find_package(nvwa_registration_health REQUIRED)
 
 add_library(${PROJECT_NAME}_core
   src/watchdog_core.cpp
@@ -21,7 +24,9 @@ add_library(${PROJECT_NAME}_core
 target_include_directories(${PROJECT_NAME}_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
-target_link_libraries(${PROJECT_NAME}_core PUBLIC Eigen3::Eigen)
+target_link_libraries(${PROJECT_NAME}_core PUBLIC
+  Eigen3::Eigen
+  nvwa_registration_health::nvwa_registration_health)
 set_target_properties(${PROJECT_NAME}_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_executable(${PROJECT_NAME}_node src/watchdog_node.cpp)

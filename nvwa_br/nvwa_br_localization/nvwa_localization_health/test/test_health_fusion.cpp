@@ -137,34 +137,54 @@ TEST(HealthFusion, UnknownStateIsTreatedAsWorst)
   EXPECT_EQ(static_cast<int>(fusion.fuse(1.1).state), kLost);
 }
 
-TEST(HealthFusion, UnknownUncertaintyPropagates)
+TEST(HealthFusion, MissingComponentMakesTotalUnknownButComponentIsPublished)
 {
-  // 一条来源说"不知道误差多大"，另一条说"误差很小"——
-  // 不能因为后者看着还行就把未知平均掉。
+  // 局部里程计分量没测出来时，**总数**必须是未知——不许拿配准那一份充数。
+  //
+  // 但配准分量本身是真实测得的，必须照常发布：否则下游只看到一个
+  // 没有出处的 NaN，既不知道配准好不好，也不知道缺的是什么（A53-F07）。
   HealthFusion fusion;
   const float nan = std::numeric_limits<float>::quiet_NaN();
   fusion.onOdomHealth(kTracking, 1.0, nan, nan, true, true, "odom");
   fusion.onWatchdogHealth(kTracking, 1.0, kFinePos, kFineYaw, true, true, "watchdog");
   const FusedHealth out = fusion.fuse(1.1);
-  EXPECT_FALSE(std::isfinite(out.position_std_m)) << "未知不确定性必须传播为 NaN";
-  EXPECT_FALSE(std::isfinite(out.yaw_std_rad));
+
+  EXPECT_FALSE(std::isfinite(out.position_std_m)) << "缺一半分量时总数不能是数字";
+  EXPECT_FALSE(out.uncertainty_complete);
+  EXPECT_EQ(out.reason, "GLOBAL_UNCERTAINTY_INCOMPLETE");
+
+  // 已经测出来的那一半必须看得见。
+  EXPECT_NEAR(out.registration_position_std_m, kFinePos, 1e-6);
+  EXPECT_NEAR(out.registration_yaw_std_rad, kFineYaw, 1e-6);
+  EXPECT_FALSE(std::isfinite(out.odom_position_std_m)) << "缺的是里程计这一半";
 }
 
-TEST(HealthFusion, MeasuredUncertaintyTakesMax)
+TEST(HealthFusion, ComponentsAreComposedNotMaxed)
 {
+  // 全局位姿 = map->odom ∘ odom->base，两个分量各自独立，
+  // 合成用平方和开方；取 max 没有物理意义（那是两个不同坐标系的量）。
   HealthFusion fusion;
   fusion.onOdomHealth(kTracking, 1.0, 0.02F, 0.01F, true, true, "odom");
   fusion.onWatchdogHealth(kTracking, 1.0, 0.05F, 0.03F, true, true, "watchdog");
   const FusedHealth out = fusion.fuse(1.1);
-  EXPECT_NEAR(out.position_std_m, 0.05, 1e-6);
-  EXPECT_NEAR(out.yaw_std_rad, 0.03, 1e-6);
+  EXPECT_TRUE(out.uncertainty_complete);
+  EXPECT_NEAR(out.position_std_m, std::sqrt(0.05 * 0.05 + 0.02 * 0.02), 1e-6);
+  EXPECT_NEAR(out.yaw_std_rad, std::sqrt(0.03 * 0.03 + 0.01 * 0.01), 1e-6);
+  EXPECT_NEAR(out.registration_position_std_m, 0.05, 1e-6);
+  EXPECT_NEAR(out.odom_position_std_m, 0.02, 1e-6);
 }
 
 TEST(HealthFusion, ValidityIsConjunction)
 {
+  // 两个来源各自**自洽**（状态与有效位不矛盾），但只有一个说全局位姿有效。
+  // 合取语义：任一来源说无效，融合结果就不能声称有效。
+  //
+  // 注意不能再用 "state=TRACKING + global_pose_valid=false" 来构造这个场景：
+  // 那是自相矛盾的输入，现在会被判成 contradiction 并整体作废
+  // （见 TrackingWithoutGlobalValidIsContradiction）。
   HealthFusion fusion;
-  fusion.onOdomHealth(kTracking, 1.0, kFinePos, kFineYaw, true, true, "odom");
-  fusion.onWatchdogHealth(kTracking, 1.0, kFinePos, kFineYaw, true, false, "watchdog");
+  fusion.onOdomHealth(kDegraded, 1.0, kFinePos, kFineYaw, true, true, "odom");
+  fusion.onWatchdogHealth(kOdomOnly, 1.0, kFinePos, kFineYaw, true, false, "watchdog");
   const FusedHealth out = fusion.fuse(1.1);
   EXPECT_TRUE(out.odom_valid);
   EXPECT_FALSE(out.global_pose_valid) << "任一来源说全局位姿无效，就不能声称有效";
@@ -250,4 +270,42 @@ TEST(HealthFusionOdomOnly, UnknownUncertaintyStillPropagates)
   auto fusion = odomOnlyDeployment(kOdomOnly, nan);
   const FusedHealth out = fusion.fuse(1.1);
   EXPECT_FALSE(std::isfinite(out.position_std_m)) << "未测量的误差必须传播成 NaN";
+}
+
+// ---- A53-F07：非法输入与自相矛盾的状态 ----
+
+TEST(HealthFusion, NegativeStandardDeviationIsRejected)
+{
+  // 标准差只可能来自 sqrt，必然是 NaN 或 ≥0。负值说明上游搞错了，
+  // 或者这个数字是编的——两者都不能采信。
+  HealthFusion fusion;
+  fusion.onOdomHealth(kTracking, 1.0, -0.01F, kFineYaw, true, true, "odom");
+  fusion.onWatchdogHealth(kTracking, 1.0, kFinePos, kFineYaw, true, true, "watchdog");
+  const FusedHealth out = fusion.fuse(1.1);
+  EXPECT_EQ(out.reason, "ODOM_UNCERTAINTY_INVALID");
+  EXPECT_EQ(static_cast<int>(out.state), kUninitialized);
+  EXPECT_FALSE(std::isfinite(out.position_std_m));
+}
+
+TEST(HealthFusion, TrackingWithoutGlobalValidIsContradiction)
+{
+  // 自报 GLOBAL_TRACKING 却说全局位姿无效：来源内部就不一致，
+  // 它的 state 不能采信。
+  HealthFusion fusion;
+  fusion.onOdomHealth(kTracking, 1.0, kFinePos, kFineYaw, true, true, "odom");
+  fusion.onWatchdogHealth(kTracking, 1.0, kFinePos, kFineYaw, true, false, "watchdog");
+  const FusedHealth out = fusion.fuse(1.1);
+  EXPECT_STREQ(out.reason.c_str(), "WATCHDOG_STATE_VALIDITY_CONTRADICTION");
+  EXPECT_NE(static_cast<int>(out.state), kTracking);
+  EXPECT_FALSE(out.global_pose_valid);
+}
+
+TEST(HealthFusion, RegistrationComponentHiddenWhenGlobalInvalid)
+{
+  HealthFusion fusion;
+  fusion.onOdomHealth(kOdomOnly, 1.0, kFinePos, kFineYaw, true, false, "odom");
+  fusion.onWatchdogHealth(kOdomOnly, 1.0, kFinePos, kFineYaw, true, false, "watchdog");
+  const FusedHealth out = fusion.fuse(1.1);
+  EXPECT_FALSE(std::isfinite(out.registration_position_std_m)) << "没有全局位姿就没有配准分量";
+  EXPECT_FALSE(out.global_pose_valid);
 }

@@ -45,19 +45,45 @@ def test_producers_exist() -> None:
         assert path.is_file(), f"找不到生产者：{path}"
 
 
-def test_uncertainty_is_nan_not_zero() -> None:
+# 唯一允许的两种来源：
+#   1) NaN —— 未知（不可观测时的唯一正确表达）；
+#   2) WatchdogReport 里由**已校验**配准协方差折算出来的字段。
+# 任何字面量、任何"顺手给个默认值"都不允许。
+_ALLOWED_SOURCE = re.compile(
+    r"^(?:std::numeric_limits<float>::quiet_NaN\(\)"
+    r"|static_cast<float>\(r\.(?:position_std_m|yaw_std_rad)\))$"
+)
+
+
+def test_uncertainty_is_unknown_or_evidence_backed() -> None:
     problems = []
     for path in PRODUCERS:
         for field in FIELDS:
             values = _assignments(path, field)
             assert values, f"{path.name} 里没有给 {field} 赋值？路径可能变了"
             for value in values:
-                if not value.startswith("std::numeric_limits<float>::quiet_NaN()"):
+                if not _ALLOWED_SOURCE.match(value):
                     problems.append(f"{path.name}: {field} = {value}")
     assert not problems, (
-        "定位不确定性必须填 NaN（UNKNOWN），不能填 0 或任何具体数字——"
-        "下游会把具体数字当成测量结果：\n  " + "\n  ".join(problems)
+        "定位不确定性只能是 NaN（UNKNOWN）或由已校验证据折算出的真实值；"
+        "不允许编造数字——下游会把具体数字当成测量结果：\n  "
+        + "\n  ".join(problems)
     )
+
+
+def test_report_uncertainty_falls_back_to_unknown() -> None:
+    """证据不成立时，Watchdog 必须把不确定度打回 NaN。
+
+    只允许"验证通过 -> 真实值"是不够的：如果不可信分支不主动清空，
+    上一次的精度会一直挂在报告里，下游继续拿它做塔体认证。
+    """
+    src = (
+        REPO / "nvwa_br" / "nvwa_br_localization" / "nvwa_localization_watchdog"
+        / "src" / "watchdog_core.cpp"
+    ).read_text(encoding="utf-8")
+    idx = src.index("if (!evidence.verified)")
+    window = src[idx : idx + 900]
+    assert "quiet_NaN()" in window, "不可信分支必须把不确定度置为 UNKNOWN"
 
 
 def test_no_zero_literal_for_uncertainty() -> None:

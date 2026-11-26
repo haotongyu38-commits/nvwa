@@ -109,6 +109,16 @@
 | H15 | 先验点云来源无记录，仓库里只有与上游示例（实验室楼）md5 一致的 PCD | `OPEN` | `scripts/check_prior_map.py` + `field/prior_map_manifests/`；当前登记数为 0，赛场图仍缺 |
 | H16 | `TF 更新周期` 曾被当作 `GICP 计算耗时` 使用 | `FIXED` | 三量分列于 `/br/localization/gicp_timing`；计算耗时无证据时输出 `UNKNOWN` |
 | H17 | B 线 `T_BR_TR` 存在被误用为定位证据的风险（TR 会移动） | `FIXED` | 定位包禁止订阅视觉话题/发布 TF；见 `docs/lidar/A53_RELATIVE_POSE_BOUNDARY.md` |
+| H18 | 协方差只比 x/y/z/yaw 四个对角元的上限：负方差（`-100`）与强相关造成的组合退化都能通过（A53-F01） | `FIXED` | 数学判据统一进 `nvwa_registration_health::validateRosCovariance`：36 元素有限 → 方差非负 → 对称 → 半正定 → 单轴上限 → 平移/旋转子块最大特征值 |
+| H19 | 直接采信消息里的 `inlier_ratio`：1000 个对应点里 1 个内点、声称 0.95 也能过（A53-F02） | `FIXED` | 比例按 `inliers/correspondences` **现算**；消息值只用于交叉核对，偏差超限判 `INLIER_RATIO_MISMATCH`；另加内点数≤对应点数与绝对内点下限 |
+| H20 | 同一条证据重复发送即可累加连续可信帧数，重放绕过滞回（A53-F03） | `FIXED` | 契约新增 `registration_sequence`；重复不累加也不重置，序号倒退清空重来；过期/错图/TF 不匹配/换图后计数立即清零 |
+| H21 | NaN 时间戳可绕过 TF 绑定比较（`std::abs(NaN - x) > tol` 恒为 false） | `FIXED` | 比较前显式判有限性，缺失即 `EVIDENCE_TF_MISMATCH` |
+| H22 | `analyzeDegeneracy` 对特征值取绝对值，`diag(-100,100,…)` 被判"条件数 1、满秩、完全健康"（A53-F05） | `FIXED` | 负特征值超容差判 `H_NOT_PSD`；补非有限、明显非对称、有效秩、非法参数检查；旋转/平移块对角元分开给出 |
+| H23 | H→ROS 协方差换算既无实现也没说清 `H⁻¹` 需要乘残差尺度 σ（A53-F06） | `FIXED` | `covarianceFromInformation(H, σ)`：求逆 → `P Σ Pᵀ` 行列同时重排 → 换算结果复检；无 σ / 退化 H 一律 UNKNOWN，不加阻尼 |
+| H24 | 证据全部通过时 Watchdog 仍无条件发 NaN 不确定度；融合又"任一 NaN 即 NaN"，精确任务永远做不了（A53-F07） | `FIXED`（仍受局部界缺件约束） | 拆成配准分量 / 里程计分量 / 总数量；总数在缺分量时保持 NaN 且 `reason=GLOBAL_UNCERTAINTY_INCOMPLETE`，分量照常发布 |
+| H25 | 契约文档写 `/br/localization/registration_evidence`，代码订 `/br/registration/evidence`（A53-F08） | `FIXED` | 统一为 `/br/localization/registration_evidence`；加代码↔文档交叉核对守卫 |
+| H26 | 静止判定只读 `twist.linear.x`：纯横移、原地旋转都被误判静止（A53-F09） | `FIXED` | 线速度模长 + 角速度模长共同判定；非法速度不推出静止；里程计断流 `odom_timeout_s` 后撤销静止 |
+| H27 | 厂商预编译 `.so` 入库无来源/完整性记录，且 amd64 通过易被当成全平台支持（A53-F10） | `FIXED`（仅 amd64） | `docs/lidar/LIVOX_SDK_PROVENANCE.md` 记录来源/版本/MIT/大小/SHA256/ABI；`scripts/check_livox_sdk.py` 每次重算比对 |
 | H10 | 配准周期用累计平均，历史快速样本会掩盖近期性能退化 | `FIXED` | 滑动窗口 + P95 + 最大值 |
 | H11 | Watchdog 用接收时间当采集时间，旧 TF 刚被读到就算"新鲜" | `FIXED` | 源时间戳年龄与接收年龄分开记录 |
 

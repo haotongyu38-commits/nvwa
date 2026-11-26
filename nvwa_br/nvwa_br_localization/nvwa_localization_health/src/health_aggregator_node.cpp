@@ -89,6 +89,13 @@ private:
     health.state = fused.state;
     health.position_std_m = fused.position_std_m;
     health.yaw_std_rad = fused.yaw_std_rad;
+    // 分解量一并发布：下游能看出"配准已经测出来多少、缺的是哪一半"，
+    // 而不是只看到一个没有出处的 NaN。
+    health.registration_position_std_m = fused.registration_position_std_m;
+    health.registration_yaw_std_rad = fused.registration_yaw_std_rad;
+    health.odom_position_std_m = fused.odom_position_std_m;
+    health.odom_yaw_std_rad = fused.odom_yaw_std_rad;
+    health.uncertainty_complete = fused.uncertainty_complete;
     health.odom_valid = fused.odom_valid;
     health.global_pose_valid = fused.global_pose_valid;
     health.reason = fused.reason;

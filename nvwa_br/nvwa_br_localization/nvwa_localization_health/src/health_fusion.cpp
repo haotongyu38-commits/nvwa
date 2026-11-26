@@ -98,6 +98,11 @@ bool HealthFusion::usable(
       out.state = static_cast<std::uint8_t>(HealthState::kUninitialized);
       out.position_std_m = kNaN;   // UNKNOWN：不知道误差多大
       out.yaw_std_rad = kNaN;
+      out.registration_position_std_m = kNaN;
+      out.registration_yaw_std_rad = kNaN;
+      out.odom_position_std_m = kNaN;
+      out.odom_yaw_std_rad = kNaN;
+      out.uncertainty_complete = false;
       out.odom_valid = false;
       out.global_pose_valid = false;
       out.reason = std::move(reason);
@@ -114,6 +119,20 @@ bool HealthFusion::usable(
   }
   if (now_s - source.stamp_s > params_.source_timeout_s) {
     return unknown(std::string(tag) + "_HEALTH_STALE");
+  }
+  // 负标准差不是"很小"，是非法值。标准差只可能来自 sqrt，必然是 NaN 或 ≥0；
+  // 出现负值说明上游把方差和标准差搞混了，或者这个数字是编的。
+  if ((std::isfinite(source.position_std_m) && source.position_std_m < 0.0F) ||
+    (std::isfinite(source.yaw_std_rad) && source.yaw_std_rad < 0.0F))
+  {
+    return unknown(std::string(tag) + "_UNCERTAINTY_INVALID");
+  }
+  // 状态与自己报的有效位矛盾：自报 GLOBAL_TRACKING 却说全局位姿无效。
+  // 一条来源内部就自相矛盾时，它的 state 不能采信。
+  if (source.state == static_cast<int>(HealthState::kGlobalTracking) &&
+    !source.global_pose_valid)
+  {
+    return unknown(std::string(tag) + "_STATE_VALIDITY_CONTRADICTION");
   }
   return true;
 }
@@ -153,6 +172,14 @@ FusedHealth HealthFusion::fuse(double now_s) const
       out.state = static_cast<std::uint8_t>(HealthState::kOdomOnly);
       out.reason = "TRACKING_REQUIRES_PRIOR_MAP";
     }
+    // 纯里程计：没有全局配准分量，总数就只能是局部里程计那一份。
+    // 它当前也未标定（NaN），所以仍不许声称精确——这正是"还没测出来
+    // 就不放行精确任务"的含义。
+    out.registration_position_std_m = kNaN;
+    out.registration_yaw_std_rad = kNaN;
+    out.odom_position_std_m = odom_.odom_valid ? odom_.position_std_m : kNaN;
+    out.odom_yaw_std_rad = odom_.odom_valid ? odom_.yaw_std_rad : kNaN;
+    out.uncertainty_complete = false;
     out.position_std_m = odom_.position_std_m;   // NaN 照常传播（未知就是未知）
     out.yaw_std_rad = odom_.yaw_std_rad;
     out.odom_valid = odom_.odom_valid;
@@ -194,20 +221,50 @@ FusedHealth HealthFusion::fuse(double now_s) const
     known ? raw_state : static_cast<int>(HealthState::kLost));
   out.reason = worse.reason.empty() ? healthStateName(worse.state) : worse.reason;
 
-  // 不确定性：任一条是 NaN（UNKNOWN）就传播 NaN——未知不能被"另一条看着还行"
-  // 平均掉；两条都有测量值时取较大者（保守）。
-  const bool any_unknown =
-    !std::isfinite(odom_.position_std_m) || !std::isfinite(watchdog_.position_std_m);
-  out.position_std_m = any_unknown ?
-    kNaN : std::max(odom_.position_std_m, watchdog_.position_std_m);
-  const bool yaw_unknown =
-    !std::isfinite(odom_.yaw_std_rad) || !std::isfinite(watchdog_.yaw_std_rad);
-  out.yaw_std_rad = yaw_unknown ?
-    kNaN : std::max(odom_.yaw_std_rad, watchdog_.yaw_std_rad);
-
-  // 两个来源都说有效才算有效。
+  // 两个来源都说有效才算有效。必须在合成不确定度**之前**算好：
+  // 合成公式要用 global_pose_valid 决定"有没有全局位姿"。
   out.odom_valid = odom_.odom_valid && watchdog_.odom_valid;
   out.global_pose_valid = odom_.global_pose_valid && watchdog_.global_pose_valid;
+
+  // 不确定性：按物理关系分三个量，**不跨语义混算**。
+  //
+  // 适配器报的是"局部里程计自身漂多少"，Watchdog 报的是"map->odom 这个
+  // 全局变换有多准"。它们不是同一个量，取 max 没有物理意义；
+  // 而"任一 NaN 就传播 NaN"会让恒为 NaN 的局部量把已经测出来的全局量
+  // 永远抹掉（A53-F07）。
+  //
+  // 全局位姿 = map->odom ∘ odom->base
+  //   σ_total² ≈ σ_registration² + σ_odom²   （两者独立近似）
+  out.registration_position_std_m =
+    watchdog_.global_pose_valid ? watchdog_.position_std_m : kNaN;
+  out.registration_yaw_std_rad =
+    watchdog_.global_pose_valid ? watchdog_.yaw_std_rad : kNaN;
+  out.odom_position_std_m = odom_.odom_valid ? odom_.position_std_m : kNaN;
+  out.odom_yaw_std_rad = odom_.odom_valid ? odom_.yaw_std_rad : kNaN;
+
+  const bool complete =
+    std::isfinite(out.registration_position_std_m) &&
+    std::isfinite(out.odom_position_std_m) &&
+    std::isfinite(out.registration_yaw_std_rad) &&
+    std::isfinite(out.odom_yaw_std_rad);
+  out.uncertainty_complete = complete;
+
+  if (out.global_pose_valid && complete) {
+    out.position_std_m = std::sqrt(
+      out.registration_position_std_m * out.registration_position_std_m +
+      out.odom_position_std_m * out.odom_position_std_m);
+    out.yaw_std_rad = std::sqrt(
+      out.registration_yaw_std_rad * out.registration_yaw_std_rad +
+      out.odom_yaw_std_rad * out.odom_yaw_std_rad);
+  } else {
+    // 缺一半就是未知。绝不拿一个未测量的量去凑总数。
+    out.position_std_m = kNaN;
+    out.yaw_std_rad = kNaN;
+    if (out.global_pose_valid && !complete) {
+      out.reason = "GLOBAL_UNCERTAINTY_INCOMPLETE";
+    }
+  }
+
   return out;
 }
 

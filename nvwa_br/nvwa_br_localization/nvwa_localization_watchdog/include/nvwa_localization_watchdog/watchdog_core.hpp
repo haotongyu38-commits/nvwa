@@ -30,6 +30,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include <Eigen/Geometry>
@@ -52,8 +53,18 @@ struct WatchdogParams
   double max_correction_m = 0.5;
   /// 单次修正的偏航超过它判为突跳（度）。
   double max_correction_yaw_deg = 20.0;
-  /// 判"机器人静止"的速度阈值（m/s，来自里程计速度）。
+  /// 判"机器人静止"的线速度阈值（m/s，取速度**矢量的模长**）。
+  ///
+  /// 四舵轮可以纯横移，也可以原地旋转。只看 `linear.x` 会把
+  /// "vx=0、vy=1 m/s 的横移"和"wz=1 rad/s 的原地转"都判成静止，
+  /// 于是静止漂移检测会在车实际上正在动的时候误报（或反过来漏报）。
   double static_linear_eps = 0.02;
+  /// 判"机器人静止"的角速度阈值（rad/s，取模长）。约 2.9°/s。
+  double static_angular_eps = 0.05;
+  /// 里程计超过这么久没有新消息就撤销"静止"结论（秒）。
+  ///
+  /// 断流的里程计给出的最后一条"速度为 0"不能一直代表现在。
+  double odom_timeout_s = 0.5;
   /// 静止判定需要连续多少帧。
   int static_frames = 10;
   /// 静止期间累积修正量超过它判为漂移（米）。
@@ -116,6 +127,14 @@ struct WatchdogReport
   /// 配准证据门的判定（诊断用；只有 `evidence_verified` 能决定可信）。
   EvidenceStatus evidence_status = EvidenceStatus::kMissing;
   bool evidence_verified = false;
+  /// 由**已校验**的配准协方差得到的全局位姿不确定度。
+  ///
+  /// 证据成立并且协方差通过校验时是真实数值；否则是 NaN（= UNKNOWN）。
+  /// 绝不填 0——0 的语义是"完美精度"，下游会直接放行。
+  double position_std_m = std::numeric_limits<double>::quiet_NaN();
+  double yaw_std_rad = std::numeric_limits<double>::quiet_NaN();
+  /// 里程计是否断流（断流后不承认"静止"结论）。
+  bool odom_stale = true;
   /// 0=UNINITIALIZED 1=ODOM_ONLY 2=GLOBAL_TRACKING 3=DEGRADED 4=LOST
   std::uint8_t state = 0;
   const char * reason = "NO_DATA";
@@ -147,7 +166,13 @@ public:
   /// 设定期望的先验图身份。为空则任何证据都判 PRIOR_MAP_MISMATCH。
   void setPriorMapId(std::string map_id);
 
-  /// 收到一次里程计速度（用于判静止）。
+  /// 收到一次里程计速度（三轴线速度 + 三轴角速度，用于判静止）。
+  void onVelocity(
+    const Eigen::Vector3d & linear,
+    const Eigen::Vector3d & angular,
+    double now_s);
+
+  /// 兼容旧调用：只给纵向速度。
   void onVelocity(double linear_speed, double now_s);
 
   /// 周期调用，刷新陈旧与漂移判定。
@@ -170,6 +195,7 @@ private:
   WatchdogParams params_{};
   WatchdogReport report_{};
   RegistrationEvidenceGate evidence_{};
+  double last_velocity_receipt_s_ = std::numeric_limits<double>::quiet_NaN();
 
   bool has_last_correction_ = false;
   Eigen::Isometry3d last_correction_ = Eigen::Isometry3d::Identity();

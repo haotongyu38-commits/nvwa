@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
 
@@ -37,6 +38,10 @@ EvidenceSample goodEvidence(double tf_stamp_s, double source_stamp_s = -1.0)
 {
   const double source = source_stamp_s < 0.0 ? tf_stamp_s : source_stamp_s;
   EvidenceSample s;
+  // 每次调用代表一次**独立**的配准尝试，序号必须递增，
+  // 否则会被证据门正确地判成重放。
+  static std::uint64_t seq = 0;
+  s.sequence = ++seq;
   s.converged = true;
   s.iterations = 30;
   s.fitness_score = 0.02F;
@@ -46,11 +51,12 @@ EvidenceSample goodEvidence(double tf_stamp_s, double source_stamp_s = -1.0)
   s.inlier_ratio = 0.9F;
   s.source_points = 40000;
   s.target_points = 120000;
-  s.has_covariance = true;
   s.pose_covariance.fill(0.0);
   s.pose_covariance[0] = 1e-4;
   s.pose_covariance[7] = 1e-4;
   s.pose_covariance[14] = 1e-4;
+  s.pose_covariance[21] = 1e-5;
+  s.pose_covariance[28] = 1e-5;
   s.pose_covariance[35] = 1e-5;
   s.prior_map_id = kMapId;
   s.source_stamp_s = source;
@@ -146,7 +152,8 @@ TEST(Watchdog, DegenerateCovarianceBlocksTracking)
     core.onCorrection(at(0.02 * i, 0.0), 1.0 + 0.05 * i);
   }
   EXPECT_EQ(core.report().state, 3);
-  EXPECT_STREQ(core.report().reason, "POSITION_DEGENERATE");
+  // 原因码由数学库给出，比笼统的 POSITION_DEGENERATE 更能定位问题
+  EXPECT_STREQ(core.report().reason, "COV_POSITION_VARIANCE_HIGH");
 }
 
 TEST(Watchdog, StaleEvidenceBlocksTracking)
@@ -451,4 +458,114 @@ TEST(Watchdog, FastRegistrationStaysTracking)
   }
   EXPECT_EQ(core.report().state, 2);
   EXPECT_STREQ(core.report().reason, "OK");
+}
+
+// ---- A53-F07：证据成立时必须给出真实不确定度，而不是恒 NaN ----
+
+TEST(Watchdog, VerifiedEvidencePublishesRealUncertainty)
+{
+  auto core = coreWithMapId();
+  for (int i = 0; i < 10; ++i) {
+    correctWithEvidence(core, at(0.02 * i, 0.0), 1.0 + 0.05 * i);
+  }
+  const auto r = core.report();
+  ASSERT_EQ(r.state, 2) << r.reason;
+  ASSERT_TRUE(r.evidence_verified);
+  // 证据通过时必须给出真实数值：恒 NaN 会让下游永远无法做精确任务。
+  EXPECT_TRUE(std::isfinite(r.position_std_m)) << "证据成立时不确定度不能是 UNKNOWN";
+  EXPECT_TRUE(std::isfinite(r.yaw_std_rad));
+  EXPECT_NEAR(r.position_std_m, 0.01, 1e-9);
+  EXPECT_NEAR(r.yaw_std_rad, std::sqrt(1e-5), 1e-9);
+}
+
+TEST(Watchdog, RevokedEvidenceWithdrawsUncertainty)
+{
+  // 证据失效后不能留着上一次的精度值：那会让下游继续拿一份
+  // 已经失效的精度去做塔体认证。
+  auto core = coreWithMapId();
+  for (int i = 0; i < 10; ++i) {
+    correctWithEvidence(core, at(0.02 * i, 0.0), 1.0 + 0.05 * i);
+  }
+  ASSERT_TRUE(std::isfinite(core.report().position_std_m));
+
+  EvidenceSample bad = goodEvidence(2.0);
+  bad.converged = false;
+  core.onRegistrationEvidence(bad, 2.0);
+  core.onCorrection(at(0.3, 0.0), 2.0);
+  const auto r = core.report();
+  EXPECT_NE(r.state, 2);
+  EXPECT_TRUE(std::isnan(r.position_std_m)) << "不可信时必须回到 UNKNOWN，不许留旧值";
+  EXPECT_TRUE(std::isnan(r.yaw_std_rad));
+}
+
+// ---- A53-F09：四舵轮静止判定 ----
+
+namespace
+{
+// 只喂速度、不喂修正，观察静止判定本身。
+bool isStationaryAfter(WatchdogCore & core, const Eigen::Vector3d & linear,
+  const Eigen::Vector3d & angular, double t0, int frames)
+{
+  for (int i = 0; i < frames; ++i) {
+    core.onVelocity(linear, angular, t0 + 0.05 * i);
+  }
+  return core.report().stationary;
+}
+}  // namespace
+
+TEST(Watchdog, PureLateralMotionIsNotStationary)
+{
+  // 四舵轮可以纯横移：vx=0 但 vy=1 m/s，车明明在动。
+  auto core = coreWithMapId();
+  const bool stationary = isStationaryAfter(
+    core, Eigen::Vector3d(0.0, 1.0, 0.0), Eigen::Vector3d::Zero(), 1.0, 30);
+  EXPECT_FALSE(stationary) << "只看 linear.x 会把纯横移误判成静止";
+}
+
+TEST(Watchdog, PureRotationIsNotStationary)
+{
+  // 原地旋转：线速度为 0，但角速度 1 rad/s。
+  auto core = coreWithMapId();
+  const bool stationary = isStationaryAfter(
+    core, Eigen::Vector3d::Zero(), Eigen::Vector3d(0.0, 0.0, 1.0), 1.0, 30);
+  EXPECT_FALSE(stationary) << "只看线速度会把原地转误判成静止";
+}
+
+TEST(Watchdog, DiagonalMotionIsNotStationary)
+{
+  auto core = coreWithMapId();
+  const bool stationary = isStationaryAfter(
+    core, Eigen::Vector3d(0.3, 0.3, 0.0), Eigen::Vector3d::Zero(), 1.0, 30);
+  EXPECT_FALSE(stationary);
+}
+
+TEST(Watchdog, GenuinelyStillIsStationary)
+{
+  auto core = coreWithMapId();
+  const bool stationary = isStationaryAfter(
+    core, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), 1.0, 30);
+  EXPECT_TRUE(stationary);
+}
+
+TEST(Watchdog, OdomDropoutRevokesStationary)
+{
+  // 里程计断流后，最后一条"速度为 0"不能一直代表现在。
+  auto core = coreWithMapId();
+  ASSERT_TRUE(
+    isStationaryAfter(
+      core, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero(), 1.0, 30));
+
+  core.tick(1.0 + 0.05 * 29 + 5.0);   // 断流 5 秒
+  const auto r = core.report();
+  EXPECT_TRUE(r.odom_stale) << "必须能识别里程计断流";
+  EXPECT_FALSE(r.stationary) << "断流后不许继续声称静止";
+}
+
+TEST(Watchdog, NonFiniteVelocityIsNotStationary)
+{
+  auto core = coreWithMapId();
+  const bool stationary = isStationaryAfter(
+    core, Eigen::Vector3d(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0),
+    Eigen::Vector3d::Zero(), 1.0, 30);
+  EXPECT_FALSE(stationary) << "非法速度不能推出静止";
 }

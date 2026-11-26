@@ -20,7 +20,7 @@
 | A09 | 地形/台阶/坡道 | **未开始** | 上游 `terrain_analysis` 已入库可编译；NVWA 侧阈值（最大越阶高度、坡度）需机械组给数据 |
 | A10 | 多层平台拓扑规划 | **未开始** | 阻塞于 C02 |
 | A11 | 可选场地特征融合 | **完成（算法）** | `field_localization.hpp`（Gauss-Newton + Huber + 部分可观测性）在上游 main，测试通过；**按 V5.1 降为可选增强，不再阻塞导航** |
-| A12 | 定位导航回归测试 | **部分** | `scripts/test_all.sh`：colcon **1097** 用例（58 包）+ pytest **110** 用例，0 失败 0 error；**rosbag 回放未做**（无实车数据），故 A12 精度仍 UNKNOWN |
+| A12 | 定位导航回归测试 | **部分** | `scripts/test_all.sh`：colcon **1150** 用例（58 包）+ pytest **99** 用例，0 失败 0 error；**rosbag 回放未做**（无实车数据），故 A12 精度仍 UNKNOWN |
 | A53-01 | GICP 配准证据消费 | **消费侧完成／生产侧缺件** | 消息 `RegistrationEvidence` 已落地；证据门 13 条拒绝判据 + 21 用例；核心 29 用例。上游不发布 → 实测 `REGISTRATION_EVIDENCE_MISSING` |
 | A53-02 | 三量分离（周期／年龄／耗时） | **完成（外部侧）** | 新增 `/br/localization/gicp_timing`；计算耗时无证据时显式 `UNKNOWN`，不拿 TF 周期冒充 |
 | A53-03 | 场地先验来源管理 | **校验器完成，数据缺件** | `scripts/check_prior_map.py` + 登记表 + 10 用例；仓内**零份**已登记赛场图，示例图任何用途都拒绝 |
@@ -526,7 +526,7 @@ localization_health_aggregator:  require_global_localization: false
 A-05.1 落地后，默认配置下整条链是**关闭**的：
 
 ```
-watchdog: 没有收到 /br/registration/evidence
+watchdog: 没有收到 /br/localization/registration_evidence
   -> RegistrationEvidenceGate = MISSING
   -> state = 3 (DEGRADED), reason = REGISTRATION_EVIDENCE_MISSING
   -> global_pose_valid = (state == 2) = false
@@ -543,7 +543,7 @@ watchdog: 没有收到 /br/registration/evidence
 
 | 途径 | 做法 | 约束 |
 |---|---|---|
-| 接入配准证据 | 上游发 `RegistrationEvidence` 到 `/br/registration/evidence` | 消费侧已就绪；发布侧需 C 线，见契约文档 |
+| 接入配准证据 | 上游发 `RegistrationEvidence` 到 `/br/localization/registration_evidence` | 消费侧已就绪；发布侧需 C 线，见契约文档 |
 | 临时放行 | 设 `allow_degraded: true` | **违反验收表第 I 节第 5 条**，不得用于比赛 |
 
 **注意：已经没有"把开关打开"这条路了。** A53-01 删除了
@@ -686,3 +686,154 @@ TR 是**会动的**。车载 Tag 测的是"移动目标相对我的位姿"，
 | MID360 实际安装外参实测 | 机械组 | 现在用的是 URDF 默认值，未复核 |
 | 实车 rosbag + 独立真值 | 实车 | A53-05 全部场景 NOT_RUN；A12 精度仍 UNKNOWN |
 | 越阶高度 / 坡度阈值 | 机械组 | A09 未开始 |
+
+## V5.3 源码审计缺陷修复（A53-F01～F10）
+
+对 `55086ff` 做了一轮源码审计，确认 10 项真实缺陷。以下逐项说明根因、改法与回归测试。
+**全部 10 项已修复**，唯 F07 的"总数"仍受一个物理缺件约束（见该条）。
+
+### F01 协方差只比四个对角元 —— 负方差能通过
+
+**根因**：判据写成 `var_x > max_position_var_m2 || ...`。`-100` 确实"没超过上限"，
+于是三个轴的方差全填 `-100` 也能通过。此外只看 x/y/z/yaw，roll/pitch 与非对角
+强相关项完全没检查。
+
+**改法**：判据收敛到 `nvwa_registration_health::validateRosCovariance`，按
+36 元素有限 → 6 个方差非负 → 对称 → 半正定 → 单轴上限 → 平移/旋转子块最大特征值
+的顺序检查。证据门只调用它，不再自己写一套。
+
+**回归**：`test_covariance.cpp` 20 例（含负方差、部分 NaN、非对称、非半正定、
+强相关组合退化、roll/pitch 超限）；`test_registration_evidence_gate.cpp`
+的 `NegativeVarianceIsRejected` 等 8 例。
+
+### F02 采信消息自带的 inlier_ratio
+
+**根因**：比例直接读消息字段。1000 个对应点、1 个内点、声称 `ratio=0.95`，能过。
+
+**改法**：比例按 `inliers / correspondences` **现算**，消息值只用于交叉核对，
+偏差超 `max_ratio_inconsistency` 判 `INLIER_RATIO_MISMATCH`。另加：
+内点数不得大于对应点数（`INCONSISTENT_INLIER_COUNTS`）、绝对内点下限
+（`TOO_FEW_INLIERS`，"比例达标但只有 95 个内点"同样不可信）。
+
+### F03 同一条证据重发可累加可信帧数
+
+**根因**：每收到一条内容合格的采样就 `++consecutive_good_`，没查它是不是新的配准结果。
+连发三次同一条结果 = "三次独立配准成功"，滞回被直接绕过。
+
+**改法**：协议新增 `uint64 registration_sequence`（每次**尝试**递增，不论成败）。
+- 序号相同 → `REGISTRATION_EVIDENCE_DUPLICATE`，不累加、**也不重置**
+  （重置会让"重发三次"变成"三次都从头开始"，照样能骗过滞回）；
+- 序号倒退 → `REGISTRATION_SEQUENCE_REGRESSION`，计数清零，必须重新累积；
+- 没有序号时退化为"采集时间完全没变即视为同一条"；
+- 过期、错图、TF 不匹配、换图之后，连续可信计数立即清零。
+
+### F04 NaN 时间戳绕过 TF 绑定
+
+**根因**：`std::abs(tf_stamp - current) > tol` —— NaN 参与比较恒为 false，
+绑定检查被静默绕过。
+
+**改法**：两个时间戳都显式判有限性，缺失即 `EVIDENCE_TF_MISMATCH`。
+测试 `NaNTfStampCannotBypassBindingCheck` 直接钉住这一点。
+
+### F05 退化分析对特征值取绝对值
+
+**根因**：`std::abs(evals(i))`。`diag(-100,100,100,100,100,100)` 取绝对值后
+所有 |λ| 都是 100，条件数 1、满秩 —— 判为"完全健康"。而它根本不是合法的
+半正定信息矩阵。
+
+**改法**：负特征值超相对容差判 `H_NOT_PSD`；补明显非对称（`H_ASYMMETRIC`）、
+有效秩、非法参数（`BAD_DEGENERACY_PARAMS`）检查。同时把旋转/平移两块的
+对角元分开返回 —— 条件数把 rad² 与 m² 混算，不能当绝对标准。
+
+### F06 H→协方差换算
+
+**根因**：契约里只写"求逆后重排"，既没有实现，也没说清 `H⁻¹` 本身没有米制单位。
+
+**改法**：`covarianceFromInformation(H, residual_scale)`：
+1. 先做退化分析，H 退化直接 UNKNOWN（不用伪逆、不加阻尼凑数）；
+2. `Σ_gicp = σ² H⁻¹`，`σ` 必须显式给出，缺了就 `RESIDUAL_SCALE_UNKNOWN`；
+3. `Σ_ROS = P Σ_GICP Pᵀ`，**行列同时重排**，交叉项一并搬家；
+4. 换算结果再走一遍完整校验。
+
+测试用显式 `P Σ Pᵀ` 作参考逐元素比对，并验证"只搬行不搬列"会被判 `COV_ASYMMETRIC`。
+
+### F07 不确定度：三个量必须分开
+
+**根因（两层）**：
+1. `watchdog_node.cpp` 无条件填 NaN，证据通过也不给数；
+2. `health_fusion.cpp` 规则是"任一来源 NaN 即 NaN，否则取 max"。
+   而 `point_lio_adapter` 的局部不确定度恒为 NaN，于是**无论配准证据多好**，
+   融合结果永远是 NaN，state 却是 GLOBAL_TRACKING —— 精确任务永远做不了。
+   取 max 也不成立：两个来源报的不是同一个量。
+
+**改法**：按物理关系拆开。全局位姿 = `map->odom ∘ odom->base`，
+所以 `σ_total² ≈ σ_registration² + σ_odom²`。
+
+`LocalizationHealth` 新增 `registration_position_std_m/yaw_std_rad`、
+`odom_position_std_m/yaw_std_rad`、`uncertainty_complete`。
+两个分量都有界才给总数；否则总数保持 NaN，`reason=GLOBAL_UNCERTAINTY_INCOMPLETE`，
+**但分量照常发布** —— 下游能看出"配准已经测出来了，缺的是局部里程计界"。
+
+**仍然缺的**：`point_lio_adapter` 给不出 Point-LIO 的漂移上界（未标定），
+所以 `odom_*_std` 仍是 NaN、总数仍是 NaN、精确任务仍被拒。
+这是**有意为之**，符合"在尚未获得可信误差时，仍然拒绝需要精确全局位姿的任务"。
+补齐需要机械组/现场标定，不是软件侧能编的。
+
+顺带修掉：`FusedHealth` 的 `position_std_m` 默认值曾是 `0.0F`（语义 = 完美精度），
+改为 NaN；聚合器新增负标准差（`_UNCERTAINTY_INVALID`）与
+"状态说 TRACKING 但有效位说无效"（`_STATE_VALIDITY_CONTRADICTION`）两项检查。
+
+### F08 话题名不一致
+
+契约文档写 `/br/localization/registration_evidence`，代码订 `/br/registration/evidence`。
+两侧各自测各自的常量，本地全绿，一联调就是"发了没人收"。
+已统一为 `/br/localization/registration_evidence`，并加守卫测试交叉核对代码与两份文档。
+
+### F09 四舵轮静止判定只看 vx
+
+纯横移（vx=0, vy=1 m/s）和原地旋转（v=0, wz=1 rad/s）都会被判成静止，
+静止漂移检测于是在车真的在动时误报。
+
+改为线速度**模长** + 角速度**模长**共同判定；非法速度不推出静止；
+新增 `odom_timeout_s`，里程计断流后撤销静止结论（`report_.odom_stale`）。
+`nav_msgs/Odometry` 的 `twist.angular` 是旋转向量（Vector3），直接取模长即可。
+
+### F10 Livox SDK 入库可复现性
+
+补 `docs/lidar/LIVOX_SDK_PROVENANCE.md` 与 `scripts/check_livox_sdk.py`：
+
+| 项目 | 值 |
+|---|---|
+| 来源 | Livox ROS Driver 2 **v1.2.4**，SDK 头文件 **1.2.5** |
+| 许可证 | MIT（`LICENSE.txt`），允许再分发 |
+| 大小 | 1,210,128 字节 |
+| SHA256 | `514ff1c1…726673d9` |
+| 架构 | **仅 amd64** |
+| ABI | `LivoxLidarSdkInit/Start/Uninit`、`SetLivoxLidarPointCloudCallBack` 均导出且有声明 |
+
+脚本每次重算 SHA256 并比对版本宏，接进了 `scripts/check.sh`。
+
+**明确限制**：仓库只跟踪 `amd64`。`CMakeLists.txt` 的 `aarch64` 分支指向
+`lib/arm64/…`，该文件**不在版本控制里**，干净检出在 aarch64 上会链接失败。
+所以 amd64 编译通过不能推广成"所有平台都支持"。
+
+### 汇总
+
+| 编号 | 问题 | 状态 |
+|---|---|---|
+| A53-F01 | 协方差只比对角元，负方差可通过 | 已修复 |
+| A53-F02 | 采信消息 inlier_ratio | 已修复 |
+| A53-F03 | 证据重放可累加可信帧数 | 已修复 |
+| A53-F04 | NaN 时间戳绕过 TF 绑定 | 已修复 |
+| A53-F05 | 退化分析取特征值绝对值 | 已修复 |
+| A53-F06 | H→ROS 协方差换算缺失/说法不严 | 已修复 |
+| A53-F07 | 证据通过仍输出 NaN 不确定度 | 已修复，总数仍受局部界缺件约束 |
+| A53-F08 | 话题名代码与文档不一致 | 已修复 |
+| A53-F09 | 静止判定只读 vx | 已修复 |
+| A53-F10 | 预编译库来源与完整性无记录 | 已修复（仅 amd64） |
+
+验证：`colcon build` 58 包通过；`colcon test` **1150 用例 0 失败 0 error**；
+`pytest tests/localization tests/layering` 全过；`scripts/check.sh` 退出码 0。
+
+**这些仍然只是软件侧结论。** A53-01 生产端仍是 `BLOCKED`（C 线），
+赛场定位精度仍是 `UNKNOWN`，实车场景全部 `NOT_RUN`。

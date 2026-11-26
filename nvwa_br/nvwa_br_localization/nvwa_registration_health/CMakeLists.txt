@@ -10,7 +10,9 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(Eigen3 REQUIRED)
 
-add_library(${PROJECT_NAME} src/degeneracy.cpp)
+add_library(${PROJECT_NAME}
+  src/degeneracy.cpp
+  src/covariance.cpp)
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -28,6 +30,9 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_degeneracy test/test_degeneracy.cpp)
   target_link_libraries(test_degeneracy ${PROJECT_NAME})
+
+  ament_add_gtest(test_covariance test/test_covariance.cpp)
+  target_link_libraries(test_covariance ${PROJECT_NAME})
 endif()
 
 ament_export_include_directories(include)

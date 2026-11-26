@@ -42,6 +42,10 @@ void WatchdogCore::reset(const WatchdogParams & params)
   evidence_.setExpectedMapId(map_id);
   report_.evidence_status = EvidenceStatus::kMissing;
   report_.evidence_verified = false;
+  report_.position_std_m = std::numeric_limits<double>::quiet_NaN();
+  report_.yaw_std_rad = std::numeric_limits<double>::quiet_NaN();
+  report_.odom_stale = true;
+  last_velocity_receipt_s_ = std::numeric_limits<double>::quiet_NaN();
 }
 
 void WatchdogCore::reset()
@@ -187,16 +191,42 @@ void WatchdogCore::setPriorMapId(std::string map_id)
   evidence_.setExpectedMapId(std::move(map_id));
 }
 
+void WatchdogCore::onVelocity(double linear_speed, double now_s)
+{
+  // 兼容旧调用：只给纵向速度，横移与旋转按 0 处理。
+  // 真实节点必须用三轴版本——这里只是为了不破坏已有调用方与测试。
+  onVelocity(Eigen::Vector3d(linear_speed, 0.0, 0.0), Eigen::Vector3d::Zero(), now_s);
+}
+
 void WatchdogCore::onRegistrationEvidence(const EvidenceSample & sample, double receipt_s)
 {
   evidence_.onEvidence(sample, receipt_s);
 }
 
-void WatchdogCore::onVelocity(double linear_speed, double now_s)
+void WatchdogCore::onVelocity(
+  const Eigen::Vector3d & linear,
+  const Eigen::Vector3d & angular,
+  double now_s)
 {
-  if (!std::isfinite(linear_speed)) {
+  const bool finite =
+    linear.allFinite() && angular.allFinite() && std::isfinite(now_s);
+  if (!finite) {
+    // 非法速度不参与静止判定，也不更新"里程计还活着"的时间戳。
     static_frames_ = 0;
-  } else if (std::abs(linear_speed) < params_.static_linear_eps) {
+    report_.stationary = false;
+    refresh(now_s);
+    return;
+  }
+
+  last_velocity_receipt_s_ = now_s;
+
+  // 四舵轮可以纯横移，也可以原地旋转：只看 linear.x 会把这两种运动
+  // 都判成静止。用线速度**模长**与角速度**模长**一起判。
+  const double linear_speed = linear.norm();
+  const double angular_speed = angular.norm();
+  if (linear_speed < params_.static_linear_eps &&
+    angular_speed < params_.static_angular_eps)
+  {
     ++static_frames_;
   } else {
     static_frames_ = 0;
@@ -224,6 +254,18 @@ void WatchdogCore::tick(double now_s)
 
 void WatchdogCore::refresh(double now_s)
 {
+  // 里程计断流与"有没有 TF"无关，所以先算。
+  // 最后一条"速度为 0"不能一直代表现在：静止漂移检测依赖
+  // "车真的没动"这个前提，前提没了，结论也不许留着。
+  report_.odom_stale =
+    !std::isfinite(last_velocity_receipt_s_) ||
+    !std::isfinite(now_s) ||
+    (now_s - last_velocity_receipt_s_) > params_.odom_timeout_s;
+  if (report_.odom_stale) {
+    static_frames_ = 0;
+    report_.stationary = false;
+  }
+
   if (!has_last_correction_) {
     report_.state = 0;
     report_.reason = "NO_DATA";
@@ -281,10 +323,23 @@ void WatchdogCore::refresh(double now_s)
   report_.evidence_status = evidence.status;
   report_.evidence_verified = evidence.verified;
   if (!evidence.verified) {
+    // 不可信时不确定度必须是 UNKNOWN。留着上一次的数值会让下游
+    // 继续拿一份**已经失效**的精度去做塔体认证。
+    report_.position_std_m = std::numeric_limits<double>::quiet_NaN();
+    report_.yaw_std_rad = std::numeric_limits<double>::quiet_NaN();
     report_.state = 3;  // DEGRADED
     report_.reason = evidence.reason;
     return;
   }
+  // 证据成立：把**已校验**的协方差折算成全局位姿不确定度。
+  //
+  // 这是"配准本身有多确定"的局部近似，不是标定过的整车定位精度——
+  // 真实精度仍然要靠 A53-05 的实车轨迹评估给结论。这里能提供的是
+  // 一个不填 0、不填 NaN 的可用量级，让下游可以据此判断是否够做精确任务。
+  report_.position_std_m = std::max(
+    std::max(evidence.covariance.position_std[0], evidence.covariance.position_std[1]),
+    evidence.covariance.position_std[2]);
+  report_.yaw_std_rad = evidence.covariance.yaw_std_rad;
   report_.state = 2;  // GLOBAL_TRACKING
   report_.reason = "OK";
 }

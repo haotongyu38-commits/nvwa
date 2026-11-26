@@ -83,17 +83,26 @@ public:
     sub_odom_ = create_subscription<nav_msgs::msg::Odometry>(
       odom_topic_, rclcpp::SensorDataQoS(),
       [this](nav_msgs::msg::Odometry::ConstSharedPtr msg) {
-        core_.onVelocity(msg->twist.twist.linear.x, now().seconds());
+        // 四舵轮底盘需要用**完整**速度判静止：纯横移（vx=0, vy!=0）和
+        // 原地旋转（v=0, wz!=0）都不是静止。只看 linear.x 会把两者都判成静止。
+        //
+        // nav_msgs/Odometry 的 twist.angular 本身就是旋转向量（Vector3），
+        // 不是四元数，直接取模长即可，不需要再换算。
+        const auto & tw = msg->twist.twist;
+        const Eigen::Vector3d linear(tw.linear.x, tw.linear.y, tw.linear.z);
+        const Eigen::Vector3d angular(tw.angular.x, tw.angular.y, tw.angular.z);
+        core_.onVelocity(linear, angular, now().seconds());
       });
 
     // 配准证据：**唯一**能让健康状态达到 GLOBAL_TRACKING 的输入。
     // 没有任何人工开关可以替代——这一步不通，状态天花板就是 DEGRADED。
     const auto evidence_topic = declare_parameter<std::string>(
-      "registration_evidence_topic", "/br/registration/evidence");
+      "registration_evidence_topic", "/br/localization/registration_evidence");
     sub_evidence_ = create_subscription<nvwa_interfaces::msg::RegistrationEvidence>(
       evidence_topic, rclcpp::QoS(10),
       [this](nvwa_interfaces::msg::RegistrationEvidence::ConstSharedPtr msg) {
         EvidenceSample sample;
+        sample.sequence = msg->registration_sequence;
         sample.converged = msg->converged;
         sample.iterations = msg->iterations;
         sample.fitness_score = msg->fitness_score;
@@ -104,12 +113,12 @@ public:
         sample.source_points = msg->source_points;
         sample.target_points = msg->target_points;
         sample.prior_map_id = msg->prior_map_id;
-        bool any_finite = false;
+        // 原样搬运，**不做任何修补**：缺失/非法/退化的判定交给证据门
+        // 和 nvwa_registration_health。这里若"顺手"填个默认值，
+        // 就等于把 UNKNOWN 悄悄变成了一个看起来正常的精度。
         for (std::size_t i = 0; i < sample.pose_covariance.size(); ++i) {
           sample.pose_covariance[i] = msg->pose_covariance[i];
-          any_finite = any_finite || std::isfinite(msg->pose_covariance[i]);
         }
-        sample.has_covariance = any_finite;
         sample.source_stamp_s = secondsOf(msg->header.stamp);
         sample.tf_source_stamp_s = secondsOf(msg->tf_source_stamp);
         evidenceProcessingMs_ = std::isfinite(msg->processing_time_ms) ?
@@ -173,8 +182,13 @@ private:
     // 只把 `0 <= std <= 0.05` 当作可信——"未测量"会被当成"完美精度"放行，
     // 直接污染五色石放置与塔体认证的判定。
     // AGENTS.md：不可观测 -> UNKNOWN。未知误差必须表达成未知。
-    health.position_std_m = std::numeric_limits<float>::quiet_NaN();
-    health.yaw_std_rad = std::numeric_limits<float>::quiet_NaN();
+    //
+    // 但**有**可信协方差时必须把它传出去：过去这里无条件填 NaN，
+    // 结果即使证据全部通过，下游仍然拿不到任何精度信息，精确任务永远做不了。
+    // 现在的规则是：证据成立 -> 用已校验协方差折算出的真实不确定度；
+    //               证据不成立 -> NaN（未知），且 state 也不会是 TRACKING。
+    health.position_std_m = static_cast<float>(r.position_std_m);
+    health.yaw_std_rad = static_cast<float>(r.yaw_std_rad);
     health.reason = r.reason;
     health_pub_->publish(health);
 
