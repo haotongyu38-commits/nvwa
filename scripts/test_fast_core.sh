@@ -30,6 +30,7 @@ tests=(
   test_vision_frame_tracker
   test_latest_camera_frame_queue
   test_frame_age_gate
+  test_inference_latency
   test_tower_rules
   test_eight_tower_history
   test_repair_verification

@@ -5,6 +5,8 @@
 #include <diagnostic_msgs/msg/key_value.hpp>
 #include <nvwa_common/latest_camera_frame_queue.hpp>
 #include <nvwa_common/frame_age_gate.hpp>
+#include <nvwa_common/inference_latency.hpp>
+#include <set>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -25,6 +27,15 @@ public:
   TensorRTPoseNode():Node("br_tensorrt_pose") {
     const auto path=declare_parameter<std::string>("engine_path","");
     const auto topic=declare_parameter<std::string>("image_topic","/br/camera/color/image_raw");
+    const auto topics=declare_parameter<std::vector<std::string>>("image_topics",std::vector<std::string>{});
+    const auto frames=declare_parameter<std::vector<std::string>>("optical_frames",std::vector<std::string>{});
+    if(topics.size()!=frames.size()||topics.size()>16||
+       std::set<std::string>(topics.begin(),topics.end()).size()!=topics.size()||
+       std::set<std::string>(frames.begin(),frames.end()).size()!=frames.size())
+      throw std::invalid_argument("Explicit one-to-one camera topic/frame list required");
+    for(size_t i=0;i<topics.size();++i)
+      if(topics[i].rfind("/br/",0)!=0||frames[i].empty())
+        throw std::invalid_argument("Only local BR camera topics and explicit optical frames");
     threshold_=declare_parameter<double>("confidence",.55);
     iou_=declare_parameter<double>("nms_iou",.5);
     max_inference_age_s_=declare_parameter<double>("max_inference_age_s",.15);
@@ -40,9 +51,17 @@ public:
       "/br/diagnostics/cuboid_frame_status",10);
     stats_publisher_=create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
       "/br/diagnostics/cuboid_inference_stats",10);
-    subscriber_=create_subscription<Image>(
-      topic,rclcpp::SensorDataQoS().keep_last(1),
-      [this](Image::ConstSharedPtr image){enqueue(std::move(image));});
+    if(topics.empty()){
+      // Compatibility path for the existing multiplexed camera topic.
+      subscribers_.push_back(create_subscription<Image>(topic,rclcpp::SensorDataQoS().keep_last(1),
+        [this](Image::ConstSharedPtr image){enqueue(std::move(image));}));
+    }else for(size_t i=0;i<topics.size();++i){
+      subscribers_.push_back(create_subscription<Image>(topics[i],rclcpp::SensorDataQoS().keep_last(1),
+        [this,frame=frames[i]](Image::ConstSharedPtr image){
+          if(image&&image->header.frame_id==frame)enqueue(std::move(image));
+          else RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),3000,"Camera topic/frame mismatch");
+        }));
+    }
     stats_timer_=create_wall_timer(std::chrono::seconds(1),[this]{publishStats();});
     worker_=std::thread([this]{workerLoop();});
     RCLCPP_INFO(get_logger(),"TensorRT 10 Pose engine loaded, raw output = 31x%zu; per-camera latest-only worker ready",
@@ -66,10 +85,17 @@ private:
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
   }
+  int64_t ageLimitNs()const{return int64_t(std::llround(max_inference_age_s_*1e9));}
   void enqueue(Image::ConstSharedPtr image){
     if(!image)return;
     const auto camera_id=image->header.frame_id;
     const auto stamp_ns=int64_t(image->header.stamp.sec)*1000000000LL+image->header.stamp.nanosec;
+    // Do not let future acquisitions poison the latest-frame replay watermark.
+    const auto age=nvwa::classifyFrameAge(stamp_ns,now().nanoseconds(),ageLimitNs());
+    if(camera_id.empty()||image->header.stamp.nanosec>=1000000000u||age!=nvwa::FrameAgeState::Fresh){
+      RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),3000,"Rejected invalid or aged input before queue");
+      return;
+    }
     bool accepted=false;
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -139,11 +165,24 @@ private:
         publishFrameStatus(diagnostic_msgs::msg::DiagnosticStatus::ERROR,"INVALID_FRAME_TIMESTAMP",0);
       return;
     }
+    const auto inference_start=steadyNs();
     try{
       auto input=preprocess(*image,engine_->width,engine_->height);
       auto raw=engine_->infer(input.chw);
       const nvwa::PoseTensorView view{raw.data(),engine_->anchors,31,engine_->channels_first};
       auto boxes=nvwa::decodeYolo11Pose(view,input.info,float(threshold_),float(iou_),100);
+      const auto after=nvwa::classifyFrameAge(
+        int64_t(image->header.stamp.sec)*1000000000LL+image->header.stamp.nanosec,
+        now().nanoseconds(),ageLimitNs());
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        latency_[image->header.frame_id].record(inference_start,steadyNs());
+        if(after!=nvwa::FrameAgeState::Fresh)++expired_results_total_[image->header.frame_id];
+      }
+      if(after!=nvwa::FrameAgeState::Fresh){
+        publishFrameStatus(diagnostic_msgs::msg::DiagnosticStatus::WARN,"RESULT_EXPIRED",0);
+        return;
+      }
       uint32_t detection_index=0;
       for(const auto& b:boxes){
         Keypoints out;out.header=image->header;
@@ -181,7 +220,8 @@ private:
   }
   void publishStats(){
     std::map<std::string,nvwa::LatestCameraFrameQueue<Image::ConstSharedPtr>::Stats> snapshot;
-    std::map<std::string,uint64_t> detections,completed,stale_drops,future_drops;
+    std::map<std::string,uint64_t> detections,completed,stale_drops,future_drops,expired_results;
+    std::map<std::string,nvwa::InferenceLatency> latency;
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
       snapshot=frame_queue_.stats();
@@ -189,6 +229,7 @@ private:
       completed=inference_completed_total_;
       stale_drops=stale_age_drops_total_;
       future_drops=future_timestamp_drops_total_;
+      expired_results=expired_results_total_;latency=latency_;
     }
     const auto steady=steadyNs();
     diagnostic_msgs::msg::DiagnosticArray out;out.header.stamp=now();
@@ -216,6 +257,14 @@ private:
       add("stale_age_drops_total",std::to_string(stale_drops[item.first]));
       add("future_timestamp_drops_total",std::to_string(future_drops[item.first]));
       add("keypoint_detections_total",std::to_string(detections[item.first]));
+      add("expired_results_total",std::to_string(expired_results[item.first]));
+      const auto measured=latency[item.first].summary();
+      add("latency_samples",std::to_string(measured?measured->samples:0));
+      if(measured){
+        add("process_p50_ms",std::to_string(measured->p50_ms));
+        add("process_p95_ms",std::to_string(measured->p95_ms));
+        add("process_max_ms",std::to_string(measured->max_ms));
+      }
       add("input_fps",std::to_string(rate.input_fps));
       add("inference_fps",std::to_string(rate.inference_fps));
       out.status.push_back(std::move(s));
@@ -235,7 +284,9 @@ private:
   std::map<std::string,uint64_t> detection_count_total_,inference_completed_total_;
   std::map<std::string,uint64_t> stale_age_drops_total_,future_timestamp_drops_total_;
   std::map<std::string,RateBaseline> rate_baselines_;
-  rclcpp::Subscription<Image>::SharedPtr subscriber_;
+  std::map<std::string,uint64_t> expired_results_total_;
+  std::map<std::string,nvwa::InferenceLatency> latency_;
+  std::vector<rclcpp::Subscription<Image>::SharedPtr> subscribers_;
   rclcpp::Publisher<Keypoints>::SharedPtr publisher_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr frame_status_publisher_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr stats_publisher_;
