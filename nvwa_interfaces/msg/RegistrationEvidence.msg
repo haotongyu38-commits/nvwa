@@ -26,8 +26,19 @@ uint32 source_points              # 参与配准的源点云点数
 uint32 target_points              # 参与配准的目标（先验）点数
 
 # ---- 退化程度 ----
-# 6x6 位姿协方差，行优先，(x, y, z, roll, pitch, yaw)，单位 m^2 / rad^2。
-# 退化成 NaN 表示未知；不许用 0 表示未知。
+# 6x6 位姿协方差，行优先，**ROS 约定顺序**：(x, y, z, roll, pitch, yaw)，
+# 单位 m^2 / rad^2。下标 = 行*6 + 列，例如 yaw 方差在下标 35。
+#
+# !! 轴序陷阱 !!
+# small_gicp 的 RegistrationResult::H 是**信息矩阵**，它的切空间顺序是
+# [rx, ry, rz, tx, ty, tz]（旋转在前），与本节的顺序**相反**。
+# 直接把 H 当协方差填进来，会得到一个数值合理、但轴标错的矩阵——
+# 不报错、不崩溃、诊断全绿，只是判断的是错的方向。
+# 发布端必须先做：H 求逆 -> 按 [rx,ry,rz,tx,ty,tz] -> 重排成 [x,y,z,rx,ry,rz]。
+# `nvwa_registration_health` 的 analyzeDegeneracy() 已经处理了这个顺序，
+# 发布端应复用它，不要自己再推一遍。
+#
+# 退化成 NaN 表示未知；**不许用 0 表示未知**（0 = 完美精度，下游会直接放行）。
 float64[36] pose_covariance
 
 # ---- 先验图身份 ----

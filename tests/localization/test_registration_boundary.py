@@ -133,3 +133,35 @@ def test_prior_map_identity_is_enforced() -> None:
         "未配置先验图身份时必须判不匹配，不能默认放行"
     )
     assert "PRIOR_MAP_MISMATCH" in gate
+
+
+# ---- 轴序：数值合理但轴标错的矩阵，比没有更危险 ----
+
+MSG = ROOT / "nvwa_interfaces/msg/RegistrationEvidence.msg"
+
+
+def test_covariance_ordering_trap_is_documented() -> None:
+    """small_gicp 的 H 是 [rx,ry,rz,tx,ty,tz]，ROS 协方差是 (x,y,z,rx,ry,rz)。
+
+    直接把 H 当协方差填进去，不会报错、不会崩溃、诊断全绿，
+    只是判断的是错的方向。这种错误只能靠文档与评审挡住，靠测试挡不住，
+    所以必须确保发布端看得到这条警告。
+    """
+    text = MSG.read_text(encoding="utf-8")
+    assert "rx, ry, rz, tx, ty, tz" in text, "必须写明 small_gicp 的切空间顺序"
+    assert "轴序陷阱" in text
+    assert "analyzeDegeneracy" in text, "应指向已有的、已处理该顺序的实现"
+
+
+def test_degeneracy_module_still_declares_the_same_order() -> None:
+    """两处对 H 顺序的说法必须一致，否则迟早有一处是错的。"""
+    hpp = (
+        ROOT / "nvwa_br/nvwa_br_localization/nvwa_registration_health/"
+        "include/nvwa_registration_health/degeneracy.hpp"
+    )
+    assert hpp.is_file(), (
+        "nvwa_registration_health 消失了？它持有 H 轴序的唯一权威说明，"
+        "若已合并到别处，请同步更新 RegistrationEvidence.msg 的引用。"
+    )
+    text = hpp.read_text(encoding="utf-8")
+    assert "[rx, ry, rz, tx, ty, tz]" in text
