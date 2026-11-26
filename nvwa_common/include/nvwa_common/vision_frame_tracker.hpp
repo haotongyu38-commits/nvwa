@@ -46,7 +46,8 @@ public:
     auto& entry=entries_[key];
     auto& p=entry.progress;
     if(p.expected_known&&p.expected!=expected){
-      out.accepted=false;out.mismatch=true;out.progress=p;return out;
+      entry.overflow=true;refresh(p,true);
+      out.accepted=false;out.mismatch=true;out.progress=p;trim();return out;
     }
     // Keypoints may race ahead of the frame heartbeat. Validate every
     // previously observed index once the authoritative count becomes known.
@@ -63,11 +64,12 @@ public:
     if(key.first.empty()||key.second<=0){out.accepted=false;return out;}
     auto& entry=entries_[key];
     auto& p=entry.progress;
+    if(entry.overflow){out.accepted=false;out.mismatch=true;out.progress=p;trim();return out;}
     if(entry.indices.count(index)){
       out.accepted=false;out.duplicate=true;out.progress=p;return out;
     }
     if(index>=256||(p.expected_known&&(index>=p.expected||p.processed>=p.expected))){
-      entry.overflow=true;p.overflow=true;out.accepted=false;out.progress=p;return out;
+      entry.overflow=true;refresh(p,true);out.accepted=false;out.progress=p;trim();return out;
     }
     entry.indices.insert(index);++p.processed;
     if(valid)++p.valid;else ++p.rejected;
@@ -95,7 +97,13 @@ private:
     p.complete=p.expected_known&&p.processed==p.expected&&!p.overflow;
   }
   void trim() {
-    while(entries_.size()>capacity_)entries_.erase(entries_.begin());
+    // Key is (camera, stamp), so map order is not chronological across cameras.
+    while(entries_.size()>capacity_){
+      auto oldest=entries_.begin();
+      for(auto it=entries_.begin();it!=entries_.end();++it)
+        if(it->first.second<oldest->first.second)oldest=it;
+      entries_.erase(oldest);
+    }
   }
   std::size_t capacity_;
   std::map<VisionFrameKey,Entry> entries_;
