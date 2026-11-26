@@ -87,7 +87,7 @@ public:
     auto& blocklist=blocks_[*id];
     for(auto& track:blocklist){
       for(auto it=track.camera_observations.begin();it!=track.camera_observations.end();){
-        if(d.stamp_s-it->second.last_stamp>ttl_)it=track.camera_observations.erase(it);
+        if(d.stamp_s-it->second.last_stamp>ttl_s_)it=track.camera_observations.erase(it);
         else ++it;
       }
       recompute(track);
@@ -143,7 +143,7 @@ public:
     for(const auto& stored:it->second){
       BlockTrack t=stored;
       for(auto obs=t.camera_observations.begin();obs!=t.camera_observations.end();){
-        if(now<obs->second.last_stamp||now-obs->second.last_stamp>ttl_)
+        if(now<obs->second.last_stamp||now-obs->second.last_stamp>ttl_s_)
           obs=t.camera_observations.erase(obs);
         else ++obs;
       }
