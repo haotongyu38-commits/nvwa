@@ -29,7 +29,8 @@ public:
     engine_=std::make_unique<nvwa_trt::Engine>(path,4+names_.size(),true);
     check_=declare_parameter<bool>("check_model_only",false);
     if(check_){nvwa_trt::selfCheck(*engine_,declare_parameter<int>("model_check_runs",20));return;}
-    if(topic.rfind("/br/",0)!=0||output.rfind("/br/diagnostics/",0)!=0||frame_.empty())
+    const bool original_camera=topic=="/image_raw"||topic=="/image_rect"||topic=="/image_resized";
+    if((topic.rfind("/br/",0)!=0&&!original_camera)||output.rfind("/br/diagnostics/",0)!=0||frame_.empty())
       throw std::invalid_argument("Explicit local BR image, frame and diagnostic output required");
     pub_=create_publisher<Array>(output,1);
     sub_=create_subscription<Image>(topic,rclcpp::SensorDataQoS().keep_last(1),
