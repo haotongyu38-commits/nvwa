@@ -1,6 +1,9 @@
 #pragma once
 #include <nvwa_common/latest_camera_frame_queue.hpp>
 #include <condition_variable>
+#include <map>
+#include <stdexcept>
+#include <utility>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -15,8 +18,9 @@ public:
   using Selection=typename Queue::Selection;
   using Callback=std::function<void(const Selection&)>;
   explicit LatestCameraInferenceWorker(Callback callback,std::size_t max_cameras=16)
-      :queue_(max_cameras),callback_(std::move(callback)),thread_([this]{run();}){
+      :queue_(max_cameras),callback_(std::move(callback)){
     if(!callback_)throw std::invalid_argument("Inference callback is required");
+    thread_=std::thread([this]{run();});
   }
   ~LatestCameraInferenceWorker(){stop();}
   LatestCameraInferenceWorker(const LatestCameraInferenceWorker&)=delete;
