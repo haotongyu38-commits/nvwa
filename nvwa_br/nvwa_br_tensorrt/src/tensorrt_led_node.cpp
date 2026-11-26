@@ -32,7 +32,7 @@ public:
        !(nms_>0&&nms_<1)||!(ttl>0&&ttl<=1))
       throw std::invalid_argument("Invalid LED model/class manifest or thresholds");
     ttl_=int64_t(ttl*1e9);
-    engine_=std::make_unique<nvwa_trt::Engine>(path,4+names_.size(),true);
+    engine_=std::make_unique<nvwa_trt::Engine>(path,4+names_.size(),true,"led");
     check_=declare_parameter<bool>("check_model_only",false);
     if(check_){nvwa_trt::selfCheck(*engine_,declare_parameter<int>("model_check_runs",20));return;}
     const bool original_camera=topic=="/image_raw"||topic=="/image_rect"||topic=="/image_resized";
@@ -111,7 +111,9 @@ private:
      if(stamp<=last_[camera])return;last_[camera]=stamp;headers_[camera]=m.header;}
     try{
       const auto in=nvwa_trt::preprocess(m,engine_->width,engine_->height);
-      const auto raw=engine_->infer(in.chw);
+      const auto remaining_ns=ttl_-(now().nanoseconds()-stamp);
+      if(remaining_ns<=0){publish(camera,m.header,m.width,m.height,{},"EXPIRED_BEFORE_GPU_ADMISSION");return;}
+      const auto raw=engine_->infer(in.chw,remaining_ns/1000000LL);
       const auto d=nvwa::decodeLed(raw,engine_->anchors,names_.size(),engine_->channels_first,
         in.info.scale,in.info.pad_x,in.info.pad_y,m.width,m.height,confidence_,margin_,nms_);
       if(!fresh(stamp)){publish(camera,m.header,m.width,m.height,{},"RESULT_EXPIRED");return;}
