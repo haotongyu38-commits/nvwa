@@ -118,14 +118,15 @@ class InventoryConsensusTests(unittest.TestCase):
             [[-1, 100], [140, 100], [140, 140], [-1, 140]],
             [[100, 100], [140, 100], [140, float("nan")], [100, 140]],
         ]
-        for corners in bad_quads:
+        for i, corners in enumerate(bad_quads):
+            stamp = 1_000_000_000 + i * 50_000_000
             record = payload()["records"][0].copy()
             record["corners"] = corners
-            state = self.core.observe(payload(records=[record]),
-                                      1_005_000_000)
+            state = self.core.observe(payload(stamp=stamp, records=[record]),
+                                      stamp + 5_000_000)
             self.assertFalse(state.valid)
-        state = self.core.observe(payload(tag_id=163, stamp=1_100_000_000),
-                                  1_105_000_000)
+        state = self.core.observe(payload(tag_id=163, stamp=1_250_000_000),
+                                  1_255_000_000)
         self.assertEqual(state.reason, "INVENTORY_CAPACITY_EXCEEDED")
         self.assertFalse(state.valid)
 
