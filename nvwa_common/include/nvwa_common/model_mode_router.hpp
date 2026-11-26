@@ -4,10 +4,11 @@
 #include <string>
 
 namespace nvwa {
-enum class VisionMode {Idle,Survey,Build,Repair,Transfer,Mustika,Logo};
+enum class VisionMode {Idle,Survey,Build,Repair,Transfer,Mustika,Logo,All};
 enum class CameraRole {Head,Wrist};
 constexpr uint8_t PoseModel=1,SegModel=2,LedModel=4,LogoModel=8,MustikaModel=16;
 inline VisionMode parseVisionMode(const std::string& s){
+  if(s=="ALL")return VisionMode::All;
   if(s=="SURVEY")return VisionMode::Survey;
   if(s=="BUILD_TOWER")return VisionMode::Build;
   if(s=="REPAIR_TOWER")return VisionMode::Repair;
@@ -19,6 +20,7 @@ inline VisionMode parseVisionMode(const std::string& s){
 inline uint8_t modelsFor(VisionMode m,CameraRole camera){
   const bool head=camera==CameraRole::Head;
   switch(m){
+    case VisionMode::All:return PoseModel|SegModel|LedModel|LogoModel|MustikaModel;
     case VisionMode::Survey:return head?PoseModel:0;
     case VisionMode::Build:
     case VisionMode::Repair:return PoseModel|SegModel;

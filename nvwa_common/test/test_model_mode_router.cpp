@@ -5,6 +5,14 @@
 int main(){
   using namespace nvwa;
   const auto h=CameraRole::Head,w=CameraRole::Wrist;
+  assert(parseVisionMode("ALL")==VisionMode::All);
+  assert(modelsFor(VisionMode::All,h)==31&&modelsFor(VisionMode::All,w)==31);
+  ModelModeRouter all(10,50);
+  assert(all.setMode(VisionMode::All,100));
+  assert(all.route(VisionMode::All,h,101,101).models==31);
+  assert(all.route(VisionMode::All,w,101,101).models==31);
+  assert(!all.route(VisionMode::All,h,102,102).models);
+  assert(all.route(VisionMode::All,h,111,111).models==31);
   assert(parseVisionMode("BUILD_TOWER")==VisionMode::Build);
   assert(parseVisionMode("unknown")==VisionMode::Idle);
   assert(modelsFor(VisionMode::Survey,h)==PoseModel&&modelsFor(VisionMode::Survey,w)==0);
