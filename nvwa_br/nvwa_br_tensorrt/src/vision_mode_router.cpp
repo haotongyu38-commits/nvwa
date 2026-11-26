@@ -6,6 +6,7 @@
 #include <nvwa_common/model_mode_router.hpp>
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -91,11 +92,12 @@ private:
     for(size_t i=0;i<2;++i){
       Status s;s.name=std::string("vision_mode_router/")+roles_[i];s.hardware_id=frames_[i];
       const auto mask=nvwa::modelsFor(nvwa::parseVisionMode(mode_),static_cast<nvwa::CameraRole>(i));
-      const auto age=last_receive_steady_ns_[i]?steadyNs()-last_receive_steady_ns_[i]:INT64_MAX;
-      s.level=age<=500000000LL?Status::OK:Status::WARN;
-      s.message=age<=500000000LL?"ROUTING_POLICY_ACTIVE":"NO_RECENT_CAMERA_INPUT";
+      const auto age=last_receive_steady_ns_[i]?steadyNs()-last_receive_steady_ns_[i]:int64_t(-1);
+      const bool active=age>=0&&age<=500000000LL;
+      s.level=active?Status::OK:Status::WARN;
+      s.message=active?"ROUTING_POLICY_ACTIVE":"NO_RECENT_CAMERA_INPUT";
       add(s,"mode",mode_);add(s,"diagnostic_only","true");
-      add(s,"input_age_ms",age==INT64_MAX?"unknown":std::to_string(double(age)*1e-6));
+      add(s,"input_age_ms",age<0?"unknown":std::to_string(double(age)*1e-6));
       add(s,"input_total",std::to_string(received_[i]));
       for(size_t j=0;j<5;++j){
         add(s,std::string(models_[j])+"_selected",(mask&(1u<<j))?"true":"false");
