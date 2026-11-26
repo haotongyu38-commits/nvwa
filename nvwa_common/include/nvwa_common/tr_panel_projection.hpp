@@ -1,43 +1,88 @@
 #pragma once
-#include <opencv2/core.hpp>
-#include <opencv2/imgproc.hpp>
-#include <algorithm>
+#include <Eigen/Dense>
+#include <Eigen/LU>
 #include <array>
 #include <cmath>
 #include <string>
-#include <vector>
 
 namespace nvwa {
-using TagImageQuad=std::array<cv::Point2f,4>;
+using TagImageQuad=std::array<Eigen::Vector2d,4>;
 using PanelZoneLayout=std::array<TagImageQuad,4>;
 struct TrPanelProjection {
   bool valid=false;
   std::string reason="INVALID_INPUT";
   PanelZoneLayout image_zones{};
 };
+inline double panelCross(const Eigen::Vector2d& a,const Eigen::Vector2d& b){
+  return a.x()*b.y()-a.y()*b.x();
+}
+inline double panelArea(const TagImageQuad& q){
+  double a=0;
+  for(size_t i=0;i<4;++i)a+=panelCross(q[i],q[(i+1)%4]);
+  return .5*a;
+}
 inline bool panelConvexQuad(const TagImageQuad& q,double min_edge,
                             double min_area,int width,int height){
-  std::vector<cv::Point2f> p(q.begin(),q.end());
-  for(const auto& v:p)
-    if(!std::isfinite(v.x)||!std::isfinite(v.y))return false;
-  if(width>0&&height>0)for(const auto& v:p)
-    if(v.x<0||v.y<0||v.x>=width||v.y>=height)return false;
-  if(!cv::isContourConvex(p)||std::abs(cv::contourArea(p))<min_area)return false;
-  for(size_t i=0;i<4;++i)
-    if(cv::norm(p[(i+1)%4]-p[i])<min_edge)return false;
+  for(const auto& p:q){
+    if(!p.allFinite())return false;
+    if(width>0&&height>0&&(p.x()<0||p.y()<0||p.x()>=width||p.y()>=height))return false;
+  }
+  const double area=panelArea(q);
+  if(!std::isfinite(area)||std::abs(area)<min_area)return false;
+  const double sign=area>0?1.:-1.;
+  for(size_t i=0;i<4;++i){
+    const auto a=q[(i+1)%4]-q[i],b=q[(i+2)%4]-q[(i+1)%4];
+    if(a.norm()<min_edge||sign*panelCross(a,b)<1e-9)return false;
+  }
   return true;
 }
-inline bool panelPolygonsOverlap(const TagImageQuad& a,const TagImageQuad& b,
-                                 double tolerance_px2=.5){
-  std::vector<cv::Point2f> intersection;
-  const std::vector<cv::Point2f> pa(a.begin(),a.end()),pb(b.begin(),b.end());
-  const float area=cv::intersectConvexConvex(pa,pb,intersection,true);
-  return std::isfinite(area)&&area>tolerance_px2;
+inline bool panelPointInConvex(const Eigen::Vector2d& p,const TagImageQuad& q){
+  const double sign=panelArea(q)>0?1.:-1.;
+  for(size_t i=0;i<4;++i)
+    if(sign*panelCross(q[(i+1)%4]-q[i],p-q[i])< -1e-8)return false;
+  return true;
 }
+inline bool panelSegmentsIntersect(const Eigen::Vector2d& a,const Eigen::Vector2d& b,
+                                    const Eigen::Vector2d& c,const Eigen::Vector2d& d){
+  const auto ab=b-a,cd=d-c;
+  const double x1=panelCross(ab,c-a),x2=panelCross(ab,d-a);
+  const double x3=panelCross(cd,a-c),x4=panelCross(cd,b-c);
+  return x1*x2<=1e-12&&x3*x4<=1e-12;
+}
+inline bool panelPolygonsOverlap(const TagImageQuad& a,const TagImageQuad& b){
+  for(size_t i=0;i<4;++i)for(size_t j=0;j<4;++j)
+    if(panelSegmentsIntersect(a[i],a[(i+1)%4],b[j],b[(j+1)%4]))return true;
+  return panelPointInConvex(a[0],b)||panelPointInConvex(b[0],a);
+}
+inline bool solvePanelHomography(const TagImageQuad& src,const TagImageQuad& dst,
+                                 Eigen::Matrix3d& H){
+  Eigen::Matrix<double,8,8> A;
+  Eigen::Matrix<double,8,1> b;
+  for(int i=0;i<4;++i){
+    const double x=src[size_t(i)].x(),y=src[size_t(i)].y();
+    const double u=dst[size_t(i)].x(),v=dst[size_t(i)].y();
+    A.row(2*i)<<x,y,1,0,0,0,-u*x,-u*y;b[2*i]=u;
+    A.row(2*i+1)<<0,0,0,x,y,1,-v*x,-v*y;b[2*i+1]=v;
+  }
+  Eigen::FullPivLU<Eigen::Matrix<double,8,8>> lu(A);
+  if(lu.rank()<8)return false;
+  const Eigen::Matrix<double,8,1> h=lu.solve(b);
+  if(!h.allFinite())return false;
+  H<<h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7],1.;
+  return H.allFinite()&&std::abs(H.determinant())>1e-12;
+}
+inline bool projectPanelPoint(const Eigen::Matrix3d& H,const Eigen::Vector2d& p,
+                              Eigen::Vector2d& out){
+  const Eigen::Vector3d q=H*Eigen::Vector3d(p.x(),p.y(),1.);
+  if(!q.allFinite()||std::abs(q.z())<1e-9)return false;
+  out={q.x()/q.z(),q.y()/q.z()};
+  return out.allFinite();
+}
+// Layout points are measured metres in the fixed tag plane, origin at tag
+// centre. Native AprilTag corner order must be physically rotation-verified.
 inline TrPanelProjection projectTrPanelZones(
-    const TagImageQuad& fixed_tag_corners_px,
-    const PanelZoneLayout& zones_tag_m,double tag_edge_m,
-    int image_width,int image_height,bool corner_order_verified,
+    const TagImageQuad& fixed_tag_corners_px,const PanelZoneLayout& zones_tag_m,
+    double tag_edge_m,int image_width,int image_height,bool corner_order_verified,
     double min_tag_edge_px=8.,double min_tag_area_px=64.,
     double min_zone_edge_px=2.,double min_zone_area_px=16.){
   TrPanelProjection out;
@@ -54,23 +99,19 @@ inline TrPanelProjection projectTrPanelZones(
                       image_width,image_height)){
     out.reason="INVALID_FIXED_TAG_QUAD";return out;
   }
-  const float h=float(tag_edge_m*.5);
-  const std::array<cv::Point2f,4> tag_plane{{
-    {-h,h},{h,h},{h,-h},{-h,-h}}};
-  const cv::Mat H=cv::getPerspectiveTransform(tag_plane.data(),
-                                               fixed_tag_corners_px.data());
-  if(H.empty()||H.rows!=3||H.cols!=3||!cv::checkRange(H)||
-     std::abs(cv::determinant(H))<1e-12){
+  const double h=tag_edge_m*.5;
+  const TagImageQuad tag_plane{{{-h,h},{h,h},{h,-h},{-h,-h}}};
+  Eigen::Matrix3d H;
+  if(!solvePanelHomography(tag_plane,fixed_tag_corners_px,H)){
     out.reason="DEGENERATE_TAG_HOMOGRAPHY";return out;
   }
   for(size_t i=0;i<4;++i){
     if(!panelConvexQuad(zones_tag_m[i],1e-5,1e-7,0,0)){
       out.reason="INVALID_ZONE_LAYOUT";return out;
     }
-    std::vector<cv::Point2f> src(zones_tag_m[i].begin(),zones_tag_m[i].end()),dst;
-    cv::perspectiveTransform(src,dst,H);
-    if(dst.size()!=4){out.reason="ZONE_PROJECTION_FAILED";return out;}
-    std::copy(dst.begin(),dst.end(),out.image_zones[i].begin());
+    for(size_t k=0;k<4;++k)if(!projectPanelPoint(H,zones_tag_m[i][k],out.image_zones[i][k])){
+      out.reason="ZONE_PROJECTION_FAILED";return out;
+    }
     if(!panelConvexQuad(out.image_zones[i],min_zone_edge_px,min_zone_area_px,
                         image_width,image_height)){
       out.reason="ZONE_OUTSIDE_OR_DEGENERATE";return out;
