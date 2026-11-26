@@ -26,7 +26,7 @@ public:
     iou_=declare_parameter<double>("nms_iou",.5);
     if(path.empty()||!std::isfinite(confidence_)||confidence_<=0||confidence_>1||
        !std::isfinite(iou_)||iou_<=0||iou_>=1)throw std::invalid_argument("Invalid Mustika engine configuration");
-    engine_=std::make_unique<nvwa_trt::Engine>(path,5);
+    engine_=std::make_unique<nvwa_trt::Engine>(path,5,false,"mustika");
     check_only_=declare_parameter<bool>("check_model_only",false);
     if(check_only_){nvwa_trt::selfCheck(*engine_,declare_parameter<int>("model_check_runs",20));return;}
     std::vector<std::string> input_topics=topics,input_frames=frames;
@@ -82,7 +82,9 @@ private:
      last_[camera]=stamp;headers_[camera]=m.header;}
     try{
       const auto in=nvwa_trt::preprocess(m,engine_->width,engine_->height);
-      auto raw=engine_->infer(in.chw);
+      const auto remaining_ns=age_ns_-(now().nanoseconds()-stamp);
+      if(remaining_ns<=0){out.valid=false;out.reason="EXPIRED_BEFORE_GPU_ADMISSION";pub_->publish(out);return;}
+      auto raw=engine_->infer(in.chw,remaining_ns/1000000LL);
       const auto d=nvwa::decodeLogo({raw.data(),engine_->anchors,5,engine_->channels_first},
         in.info,m.width,m.height,confidence_,iou_);
       if(nvwa::classifyFrameAge(stamp,now().nanoseconds(),age_ns_)!=nvwa::FrameAgeState::Fresh){
