@@ -1,0 +1,57 @@
+# 雷达里程计精度测试配置
+#
+# 只改这个文件就能切换测试方法，不用改代码、不用重新编译。
+#
+#   method: linear    卷尺量一段直线，推车走完，比端点位移与真值
+#   method: loop      沿矩形推一圈回到起点，比闭环误差
+#   method: rotation  原地转 360°，比解卷绕后的累计航向
+#
+# 关键提醒：三种方法都要求你**手工提供真值**。
+# 真值没填不会报错，但结果里会写"未提供真值"——不会拿里程计自己的
+# 数字互相印证，那种"自证"没有任何意义。
+
+accuracy_test:
+  ros__parameters:
+    # ---- 选择测试方法 ----
+    method: "linear"                # linear | loop | rotation
+
+    # ---- 数据来源 ----
+    # /odometry 由 sensor_scan_generation 发布（odom -> base_footprint）。
+    # 想看 Point-LIO 直出的原始结果，可改成 /aft_mapped_to_init。
+    odom_topic: "/odometry"
+
+    # ---- 真值（必须人工量，不填则该列显示"未提供"）----
+    # 直线法：卷尺实际量出的距离（米）
+    ground_truth_length_m: 0.0
+    # 旋转法：真值角度（度）。转一整圈填 360.0，转半圈填 180.0。
+    ground_truth_yaw_deg: 360.0
+
+    # ---- 开始/结束方式 ----
+    # true  = 按回车开始，再按回车结束（人在终端前面时最直观）
+    # false = 收到里程计就开始，靠 auto_stop_on_still 自动停
+    # 两种方式都可以用 service 手动触发：
+    #   ros2 service call /accuracy_test/start std_srvs/srv/Trigger
+    #   ros2 service call /accuracy_test/stop  std_srvs/srv/Trigger
+    require_enter_key: true
+
+    # 静止超过 still_window_s 秒自动结束（避免忘了按回车）
+    auto_stop_on_still: true
+    still_eps_mps: 0.02             # 线速度阈值（m/s）
+    still_eps_rps: 0.02             # 角速度阈值（rad/s）
+    still_window_s: 1.5
+    # 至少动过这么多才允许自动停止，否则一开局就会被判"静止"
+    min_motion_to_stop_m: 0.5
+    min_rotation_to_stop_deg: 30.0
+
+    # ---- 打印 ----
+    print_period_s: 0.5
+    # 留空则只在终端打印；填路径则同时把原始轨迹存成 CSV，便于事后复核
+    output_csv: ""
+
+# Nav2 路径打印：把 /plan 翻译成"往哪走、走多远、转多少"
+plan_printer:
+  ros__parameters:
+    plan_topic: "/plan"
+    max_rows: 40                    # 最多打印多少段（会均匀抽稀）
+    min_interval_s: 2.0             # 两次打印的最小间隔，避免重规划刷屏
+    print_segments: true

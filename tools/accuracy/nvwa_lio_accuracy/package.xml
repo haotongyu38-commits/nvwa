@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_lio_accuracy</name>
+  <version>0.1.0</version>
+  <description>
+    雷达里程计精度测试（纯上位机观测，不控制任何执行机构）。
+    三种方法由 YAML 的 method 选择：linear（直线，卷尺真值）、
+    loop（矩形闭环）、rotation（原地 360°）。
+    另有一个 plan_printer，把 Nav2 的 /plan 翻成逐段位移表打印到终端。
+    只订阅话题，不发布控制量，接不接底盘都安全。
+  </description>
+  <maintainer email="team@example.invalid">NVWA</maintainer>
+  <license>Apache-2.0</license>
+
+  <depend>rclpy</depend>
+  <depend>nav_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>std_srvs</depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
