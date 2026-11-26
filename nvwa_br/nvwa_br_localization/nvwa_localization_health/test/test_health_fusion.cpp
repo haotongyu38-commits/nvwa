@@ -178,3 +178,76 @@ TEST(HealthFusion, ResetClearsSources)
 }
 
 }  // namespace
+
+// ---- 纯里程计模式（没有先验图 / 没有 small_gicp / 没有 map->odom）----
+//
+// 这一组守的是一个具体的误报：没有先验图时不会起 small_gicp，Watchdog 报
+// NO_DATA 且 odom_valid=false。若照常融合，"好用的里程计"会被判成无效、
+// 状态被拉到 UNINITIALIZED —— 系统把唯一可用的定位否掉了。
+
+namespace
+{
+HealthFusion odomOnlyDeployment(int odom_state, float pos_std = kFinePos, bool global_claim = true)
+{
+  nvwa::localization::FusionParams params;
+  params.require_global_localization = false;
+  HealthFusion fusion;
+  fusion.reset(params);
+  fusion.onOdomHealth(odom_state, 1.0, pos_std, kFineYaw, true, global_claim, "odom");
+  return fusion;
+}
+}  // namespace
+
+TEST(HealthFusionOdomOnly, AbsentWatchdogDoesNotPoisonOdom)
+{
+  // 只有里程计来源（Watchdog 根本没发），状态必须是 ODOM_ONLY 而不是 UNINITIALIZED。
+  auto fusion = odomOnlyDeployment(kOdomOnly);
+  const FusedHealth out = fusion.fuse(1.1);
+  EXPECT_EQ(static_cast<int>(out.state), kOdomOnly)
+    << "纯里程计模式下 Watchdog 缺位是预期，不是故障";
+  EXPECT_TRUE(out.odom_valid) << "里程计好用时不能被判成无效";
+  EXPECT_FALSE(out.global_pose_valid) << "纯里程计没有全局位姿";
+}
+
+TEST(HealthFusionOdomOnly, NeverReportsGlobalPose)
+{
+  // 即使里程计来源自称 GLOBAL_TRACKING，纯里程计部署也不放行：
+  // 没有先验图就没有全局定位，这是事实而不是配置问题。
+  auto fusion = odomOnlyDeployment(kTracking);
+  const FusedHealth out = fusion.fuse(1.1);
+  EXPECT_EQ(static_cast<int>(out.state), kOdomOnly) << "TRACKING 必须被降成 ODOM_ONLY";
+  EXPECT_EQ(out.reason, "TRACKING_REQUIRES_PRIOR_MAP");
+  EXPECT_FALSE(out.global_pose_valid);
+}
+
+TEST(HealthFusionOdomOnly, RealWatchdogFaultStillSurfaces)
+{
+  // 反过来：Watchdog 真的在报 LOST（说明重定位其实在跑且挂了），
+  // 不能因为"纯里程计模式"把它藏起来。
+  auto fusion = odomOnlyDeployment(kOdomOnly);
+  fusion.onWatchdogHealth(kLost, 1.0, kFinePos, kFineYaw, true, true, "MAP_ODOM_STALE");
+  const FusedHealth out = fusion.fuse(1.1);
+  EXPECT_EQ(static_cast<int>(out.state), kLost);
+  EXPECT_EQ(out.reason, "MAP_ODOM_STALE");
+  EXPECT_FALSE(out.odom_valid) << "全局定位已失效时不能继续声称里程计可用";
+}
+
+TEST(HealthFusionOdomOnly, MissingOdomIsStillUnknown)
+{
+  // 里程计来源是**必需**的：它才是纯里程计模式的唯一信息源。
+  nvwa::localization::FusionParams params;
+  params.require_global_localization = false;
+  HealthFusion fusion;
+  fusion.reset(params);
+  const FusedHealth out = fusion.fuse(1.1);
+  EXPECT_EQ(static_cast<int>(out.state), kUninitialized);
+  EXPECT_EQ(out.reason, "ODOM_HEALTH_MISSING");
+}
+
+TEST(HealthFusionOdomOnly, UnknownUncertaintyStillPropagates)
+{
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  auto fusion = odomOnlyDeployment(kOdomOnly, nan);
+  const FusedHealth out = fusion.fuse(1.1);
+  EXPECT_FALSE(std::isfinite(out.position_std_m)) << "未测量的误差必须传播成 NaN";
+}

@@ -133,6 +133,50 @@ FusedHealth HealthFusion::fuse(double now_s) const
   if (!usable(odom_, "ODOM", now_s, out)) {
     return out;
   }
+
+  // 纯里程计模式：Watchdog 缺位是**预期**，不是故障。
+  //
+  // 这一支存在的理由很具体：没有先验图时不会起 small_gicp，也就没有
+  // map->odom，Watchdog 会报 NO_DATA 且 odom_valid=false。若照常融合，
+  // 好用的里程计会被判成"无效"、状态被拉到 UNINITIALIZED——
+  // 里程计明明在正常工作，系统却说不知道在哪，等于把唯一可用的定位否掉了。
+  if (!params_.require_global_localization) {
+    out.state = static_cast<std::uint8_t>(
+      odom_.state >= static_cast<int>(HealthState::kUninitialized) &&
+      odom_.state <= static_cast<int>(HealthState::kLost) ?
+      odom_.state : static_cast<int>(HealthState::kLost));
+    out.reason = odom_.reason.empty() ? healthStateName(odom_.state) : odom_.reason;
+    // 纯里程计部署下 GLOBAL_TRACKING 是**自相矛盾**的：没有先验图就没有全局定位。
+    // 出现它只可能是模式配错（比如聚合器说 odom-only，适配器却跑 prior_gicp）。
+    // 与其透传一个"有全局位姿"的状态，不如老实降成 ODOM_ONLY。
+    if (out.state == static_cast<std::uint8_t>(HealthState::kGlobalTracking)) {
+      out.state = static_cast<std::uint8_t>(HealthState::kOdomOnly);
+      out.reason = "TRACKING_REQUIRES_PRIOR_MAP";
+    }
+    out.position_std_m = odom_.position_std_m;   // NaN 照常传播（未知就是未知）
+    out.yaw_std_rad = odom_.yaw_std_rad;
+    out.odom_valid = odom_.odom_valid;
+    // 纯里程计没有全局位姿。即使来源自称有，也不放行——
+    // 没有先验图就没有全局定位，这是事实，不是配置问题。
+    out.global_pose_valid = false;
+
+    // 唯一例外：重定位其实在跑而且报了真故障时，仍取更坏。
+    // 否则一次"模式写错"就能把正在失败的 GICP 悄悄藏起来。
+    FusedHealth probe;
+    if (usable(watchdog_, "WATCHDOG", now_s, probe) &&
+      (watchdog_.state == static_cast<int>(HealthState::kDegraded) ||
+      watchdog_.state == static_cast<int>(HealthState::kLost)) &&
+      severity(watchdog_.state) > severity(out.state))
+    {
+      out.state = static_cast<std::uint8_t>(watchdog_.state);
+      out.reason = watchdog_.reason.empty() ? healthStateName(watchdog_.state) : watchdog_.reason;
+      out.position_std_m = kNaN;
+      out.yaw_std_rad = kNaN;
+      out.odom_valid = false;
+    }
+    return out;
+  }
+
   if (!usable(watchdog_, "WATCHDOG", now_s, out)) {
     return out;
   }

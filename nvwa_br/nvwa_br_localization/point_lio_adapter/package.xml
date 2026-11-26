@@ -13,6 +13,17 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
 
   <depend>eigen</depend>
+  <!--
+    下面这些在 CMakeLists 里 find_package 了，就必须在这里声明。
+    否则 colcon 不知道要先构建 nvwa_interfaces —— 干净构建时
+    point_lio_adapter 会排在它前面，find_package(nvwa_interfaces) 直接失败。
+    本地能编只是因为 install 目录里早就装好这个包了（和 Livox SDK2 那份
+    .so 是同一类"本地碰巧能过、干净检出必挂"的问题）。
+  -->
+  <depend>rclcpp</depend>
+  <depend>nav_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nvwa_interfaces</depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
 

@@ -479,6 +479,43 @@ TF_UPDATE_PERIOD 只说明"配准跟不跟得上"，**不**说明配准是否算
 
 实车动力学（舵轮转向延迟、打滑、侧偏）仍然 UNKNOWN。
 
+## 纯里程计模式（没有先验图时的正确姿势）
+
+比赛现场来不及建图 -> 不起 `small_gicp` -> 没有 `map->odom` -> **落地就是纯里程计**。
+这条路径原本有个误报，已修：
+
+| 环节 | 原行为 | 现在 |
+|---|---|---|
+| Watchdog | 没有 `map->odom` -> `NO_DATA`，`odom_valid=false` | 不变（它本来就只该管全局） |
+| 聚合器 | 照常融合 -> 取更坏 -> **UNINITIALIZED**，`odom_valid=false` | `require_global_localization=false` 时 Watchdog 缺位算**预期** |
+| 结果 | 里程计好用，系统却说"啥也不知道、里程计无效" | `ODOM_ONLY`，`odom_valid=true`，`global_pose_valid=false` |
+
+**两条配置必须成对**：
+
+```yaml
+point_lio_adapter:      mode: odom_only
+localization_health_aggregator:  require_global_localization: false
+```
+
+不开后者的话，纯里程计会被判成 UNINITIALIZED——把唯一可用的定位否掉。
+
+融合规则（纯里程计分支）：
+
+1. 状态取里程计来源；正常就是 `ODOM_ONLY`；
+2. `odom_valid` 只由里程计来源决定（不再被 Watchdog 的 `has_tf` 拖死）；
+3. `global_pose_valid` **恒为 false**——没有先验图就没有全局位姿，来源自称有也不放行；
+4. 里程计来源自称 `GLOBAL_TRACKING` 时降成 `ODOM_ONLY`（reason
+   `TRACKING_REQUIRES_PRIOR_MAP`）：模式配错了，不能让"有全局位姿"漏出去；
+5. **例外**：Watchdog 确实在报 `DEGRADED`/`LOST` 时仍取更坏——那说明重定位
+   真在跑且出了问题，不能被"模式"掩盖。
+
+### 这对"发一个当前位置"意味着什么
+
+`/Odometry`（Point-LIO 原样转发）与 `zero` 归零位姿照常发布，不依赖全局定位。
+`global_pose_valid=false` 只影响**需要全局位姿**的消费者（任务编排、塔体认证、
+五色石放置），不影响里程计本身的发布与消费。这正是"纯跑里程计、只发当前位置"
+该有的语义。
+
 ## 操作后果：现在车不会自主移动（有意为之）
 
 A-05.1 落地后，默认配置下整条链是**关闭**的：
@@ -505,6 +542,10 @@ watchdog: registration_evidence_available = false
 
 注意现有 1068 个用例仍在全部通过——因为下游用例是**直接注入** `state=2` 的健康
 消息，不经过真实 Watchdog。所以"测试全绿"**不**代表闭环可用，这两件事要分开看。
+
+注意上面这段只针对**重定位模式**（`require_global_localization=true`）。
+纯里程计模式下状态是 `ODOM_ONLY`，同样到不了 `GLOBAL_TRACKING`，
+底层闸门一样不放行 Nav2 速度。
 
 `tests/localization/test_registration_boundary.py` 把这个边界钉在代码上：
 谁把 `registration_evidence_available` 默认改成 true、把 `REGISTRATION_UNVERIFIED`

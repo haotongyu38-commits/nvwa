@@ -53,6 +53,18 @@ struct FusionParams
   double source_timeout_s = 0.3;
   // 时间戳比 now 超前超过这个值时判为非法（时钟跳变 / 伪造）。
   double max_future_skew_s = 0.05;
+  // 是否要求"全局定位"参与健康判定。
+  //
+  // true（默认，重定位模式）：两条来源缺一不可——上面第 1 条规则。
+  // false（纯里程计模式）：没有先验图、没有 small_gicp、没有 map->odom，
+  //   Watchdog 的缺位是**预期**而不是故障。此时：
+  //     * 里程计来源独自决定状态（正常就是 ODOM_ONLY）；
+  //     * odom_valid 只由里程计来源决定（否则好用的里程计会被误报无效）；
+  //     * global_pose_valid **恒为 false**——纯里程计没有全局位姿，
+  //       无论来源自称什么都不放行；
+  //     * 唯一例外：Watchdog 确实在报 DEGRADED/LOST 时仍取更坏——
+  //       那说明重定位其实在跑而且出了问题，是真故障，不能被"模式"掩盖。
+  bool require_global_localization = true;
 };
 
 // 单条来源的一次观测。

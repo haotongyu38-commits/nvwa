@@ -27,6 +27,13 @@ public:
     FusionParams params;
     params.source_timeout_s = declare_parameter<double>("source_timeout_s", 0.3);
     params.max_future_skew_s = declare_parameter<double>("max_future_skew_s", 0.05);
+    // 是否要求全局定位参与判定。
+    //   重定位模式（有先验图 + small_gicp）-> true：两条来源缺一不可
+    //   纯里程计模式（没有先验图，没有 map->odom）-> false：
+    //     Watchdog 缺位算预期，里程计独自决定状态，global_pose_valid 恒 false
+    // 默认 true：不做任何配置时保持最严格的判定。
+    params.require_global_localization = declare_parameter<bool>(
+      "require_global_localization", true);
     const auto odom_topic = declare_parameter<std::string>(
       "odom_health_topic", "/br/localization/health_odom");
     const auto watchdog_topic = declare_parameter<std::string>(

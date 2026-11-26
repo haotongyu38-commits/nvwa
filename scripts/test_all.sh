@@ -20,10 +20,33 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 set +u
 source /opt/ros/humble/setup.sh
-if [[ -f "$ROOT/install/local_setup.bash" ]]; then
-  source "$ROOT/install/local_setup.bash"
-elif [[ -n "${NVWA_INSTALL_PREFIX:-}" ]]; then
+
+# 用哪个 install 前缀，必须**说得清**。
+#
+# 原来是无条件优先仓库内的 install/，于是即使调用方显式传了
+# NVWA_INSTALL_PREFIX=/tmp/im，也会被仓库里那份**旧的** install 顶掉——
+# 而且悄无声息。实测后果：nvwa_interfaces 加了 BlockArray 消息后，旧 install
+# 里没有对应符号，3 个测试二进制直接 symbol lookup error；但汇总看上去
+# 只是"3 个 error"，很容易被当成偶发。
+#
+# 现在的规则：显式传入的前缀优先；没传才用仓库内 install。两条路径都打印出来。
+if [[ -n "${NVWA_INSTALL_PREFIX:-}" ]]; then
+  if [[ ! -f "$NVWA_INSTALL_PREFIX/local_setup.bash" ]]; then
+    echo "错误：NVWA_INSTALL_PREFIX=$NVWA_INSTALL_PREFIX 下没有 local_setup.bash" >&2
+    echo "      先构建：colcon build --install-base $NVWA_INSTALL_PREFIX" >&2
+    exit 2
+  fi
+  if [[ -f "$ROOT/install/local_setup.bash" ]]; then
+    echo "注意：仓库内存在 install/（会被忽略），使用 NVWA_INSTALL_PREFIX=$NVWA_INSTALL_PREFIX" >&2
+  fi
   source "$NVWA_INSTALL_PREFIX/local_setup.bash"
+  echo "== install 前缀：$NVWA_INSTALL_PREFIX =="
+elif [[ -f "$ROOT/install/local_setup.bash" ]]; then
+  source "$ROOT/install/local_setup.bash"
+  echo "== install 前缀：$ROOT/install =="
+else
+  echo "错误：既没有 NVWA_INSTALL_PREFIX，也没有 $ROOT/install/local_setup.bash" >&2
+  exit 2
 fi
 set -u
 cd "$ROOT" || exit 2

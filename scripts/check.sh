@@ -11,3 +11,9 @@ PYTHONPATH="python${PYTHONPATH:+:$PYTHONPATH}" python3 -m unittest discover -s t
 echo "== 场地先验校验 =="
 python3 field/generators/gen_field_prior.py --check
 python3 field/generators/validate_field.py
+
+# 依赖声明：CMakeLists 里 find_package 了工作区内的包，package.xml 就必须声明。
+# 不声明的话 colcon 排不出正确顺序，**干净构建会失败**（本地能过只是因为
+# install 目录里早就有那个包了）。见脚本头部说明。
+echo "== 依赖声明校验 =="
+python3 scripts/check_package_deps.py
