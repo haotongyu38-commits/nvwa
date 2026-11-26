@@ -2,7 +2,7 @@
 
 > **C++17 · ROS 2 Humble · BR NVIDIA TensorRT FP16 · TR Intel OpenVINO**
 
-本仓库使用一套公共算法源码、两台独立机器人小电脑。**BR（建筑机器人）**是 NVIDIA GPU 机器，安装 MID360、RGB-D（可选择 Azure Kinect + D455 或单 RGB-D + 多 USB）并负责 MEIC LOGO PnP、八塔、导航和修复；**TR（运输机器人）**是 Intel 小电脑，使用 OpenVINO 做本地视觉辅助，遥控器始终优先。V3 规则审计指出比赛期间 TR 与 BR 不得数据通信，因此本项目不在两车间启动 DDS bridge。
+本仓库使用一套公共算法源码、两台独立机器人小电脑。**BR（建筑机器人）**是 NVIDIA GPU 机器，安装 MID360、RGB-D（可选择 Azure Kinect + D455 或单 RGB-D + 多 USB）并负责 MEIC LOGO PnP、八塔、导航和修复；**TR（运输机器人）**是 Intel 小电脑，使用 OpenVINO 做本地视觉辅助，遥控器始终优先。两车之间不建立无线/网络数据链路或 DDS bridge。2026-11-15 官方规则问答允许 BR 将 TR 的灯光变化及二维码作为可感知环境变化；本项目仅做被动光学状态观察，不传任务、目标塔、动作或优先级指令，BR 始终自主决策。见 docs/V6_VISUAL_COORDINATION_TASK.md。
 
 ## 1. 当前实现范围（务必先读）
 
@@ -36,6 +36,7 @@ nvwa/
 │   ├── nvwa_br_verifier/             # 官方规则校验与多帧一致
 │   ├── nvwa_br_monitor/              # 已建塔参考、变化事件
 │   ├── nvwa_br_meic_logo/            # BR 观察 TR 上的 MEIC LOGO
+│   ├── nvwa_br_tr_observer/          # BR 被动读取 TR 可见库存/灯态（不发指令）
 │   ├── nvwa_br_mission/              # Nav2 所有权、驻停、修塔监督
 │   ├── nvwa_br_usart/                # 唯一主串口，SendData/ReceiveData 映射
 │   ├── nvwa_br_serial/               # 历史串口包，不得与 usart 同时占设备
@@ -181,6 +182,7 @@ ros2 topic list | grep -E '^/br/|^/tr/'
 - [修塔电控 + 视觉确认](docs/REPAIR_CONTROLLER_VISUAL_HANDSHAKE.md)
 - [ReceiveData 字段与接口](docs/CONTROLLER_RECEIVEDATA_MAPPING.md)
 - [BR/TR 部署](docs/DEPLOY_BR_TR.md)
+- [V6 TR/BR 视觉协同任务书](docs/V6_VISUAL_COORDINATION_TASK.md)
 - [V5.0 完成度审计](docs/V5_GAP_AUDIT_20261124.md)
 - [视觉运行手册](docs/BR_VISION_CHAIN_RUNBOOK.md)
 - [全部设计说明](docs/ARCHITECTURE.md)
