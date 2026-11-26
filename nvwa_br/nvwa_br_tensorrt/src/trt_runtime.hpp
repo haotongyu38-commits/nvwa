@@ -159,7 +159,7 @@ struct Engine {
 inline void selfCheck(Engine& e,int runs){
   if(runs<1||runs>200)throw std::invalid_argument("model_check_runs must be 1..200");
   std::vector<float> input(size_t(3)*e.width*e.height,114.f/255.f);
-  auto run=[&]{auto y=e.infer(input);if(y.size()!=e.channels*e.anchors||
+  auto run=[&]{auto y=e.infer(input,-1);if(y.size()!=e.channels*e.anchors||
       !std::all_of(y.begin(),y.end(),[](float v){return std::isfinite(v);}))throw std::runtime_error("Nonfinite model output");};
   for(int i=0;i<3;++i)run();
   std::vector<double> ms;
