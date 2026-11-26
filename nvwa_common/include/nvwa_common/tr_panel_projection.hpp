@@ -44,10 +44,19 @@ inline bool panelPointInConvex(const Eigen::Vector2d& p,const TagImageQuad& q){
 }
 inline bool panelSegmentsIntersect(const Eigen::Vector2d& a,const Eigen::Vector2d& b,
                                     const Eigen::Vector2d& c,const Eigen::Vector2d& d){
+  constexpr double eps=1e-9;
   const auto ab=b-a,cd=d-c;
   const double x1=panelCross(ab,c-a),x2=panelCross(ab,d-a);
   const double x3=panelCross(cd,a-c),x4=panelCross(cd,b-c);
-  return x1*x2<=1e-12&&x3*x4<=1e-12;
+  auto on=[](const Eigen::Vector2d& p,const Eigen::Vector2d& q,const Eigen::Vector2d& r){
+    constexpr double e=1e-9;
+    return r.x()>=std::min(p.x(),q.x())-e&&r.x()<=std::max(p.x(),q.x())+e&&
+           r.y()>=std::min(p.y(),q.y())-e&&r.y()<=std::max(p.y(),q.y())+e;
+  };
+  if(((x1>eps&&x2< -eps)||(x1< -eps&&x2>eps))&&
+     ((x3>eps&&x4< -eps)||(x3< -eps&&x4>eps)))return true;
+  return (std::abs(x1)<=eps&&on(a,b,c))||(std::abs(x2)<=eps&&on(a,b,d))||
+         (std::abs(x3)<=eps&&on(c,d,a))||(std::abs(x4)<=eps&&on(c,d,b));
 }
 inline bool panelPolygonsOverlap(const TagImageQuad& a,const TagImageQuad& b){
   for(size_t i=0;i<4;++i)for(size_t j=0;j<4;++j)
