@@ -168,7 +168,7 @@ inline void selfCheck(Engine& e,int runs){
     ms.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
   }
   std::sort(ms.begin(),ms.end());
-  std::cout<<"MODEL_CHECK_PASS TensorRT input="<<e.width<<"x"<<e.height<<" channels="<<e.channels
+  std::cout<<"MODEL_CHECK_PASS model="<<e.model_name<<" TensorRT input="<<e.width<<"x"<<e.height<<" channels="<<e.channels
            <<" anchors="<<e.anchors<<" runs="<<runs<<" p50_ms="<<ms[(ms.size()-1)/2]
            <<" p95_ms="<<ms[size_t(std::ceil(.95*ms.size()))-1]<<" max_ms="<<ms.back()
            <<" gpu_wait_last_ms="<<e.last_gpu_wait_ms.load()
