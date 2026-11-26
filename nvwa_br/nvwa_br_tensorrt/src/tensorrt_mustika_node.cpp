@@ -65,6 +65,10 @@ public:
     });
   }
 private:
+  bool fresh(int64_t stamp)const{
+    const auto n=now().nanoseconds();
+    return stamp>0&&n>=stamp&&n-stamp<age_ns_;
+  }
   void publishInvalid(const std::string& camera,const std_msgs::msg::Header& h,const std::string& reason){
     Detection out;out.header=h;if(out.header.frame_id.empty())out.header.frame_id=camera;
     out.image_width=0;out.image_height=0;out.valid=false;out.reason=reason;
