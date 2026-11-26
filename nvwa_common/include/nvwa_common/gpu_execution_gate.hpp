@@ -29,8 +29,9 @@ public:
     fd_=::open(path_.c_str(),O_CREAT|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0660);
     if(fd_<0)throw std::runtime_error(std::string("GPU_LOCK_OPEN: ")+std::strerror(errno));
     struct stat st{};
-    if(::fstat(fd_,&st)!=0||!S_ISREG(st.st_mode)){
-      const int error=errno;
+    const int stat_result=::fstat(fd_,&st);
+    if(stat_result!=0||!S_ISREG(st.st_mode)){
+      const int error=stat_result!=0?errno:0;
       ::close(fd_);fd_=-1;
       throw std::runtime_error(std::string("GPU_LOCK_FILE_INVALID: ")+
         (error?std::strerror(error):"not a regular file"));
