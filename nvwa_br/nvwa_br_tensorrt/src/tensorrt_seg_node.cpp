@@ -141,7 +141,9 @@ private:
      if(s<=last_[camera])return;last_[camera]=s;headers_[camera]=m.header;}
     try{
       const auto in=nvwa_trt::preprocess(m,engine_->width,engine_->height);
-      const auto raw=engine_->infer(in.chw);
+      const auto remaining_ns=age_-(now().nanoseconds()-s);
+      if(remaining_ns<=0){publish(camera,m.header,0,0,{"EXPIRED_BEFORE_GPU_ADMISSION",{}});return;}
+      const auto raw=engine_->infer(in.chw,remaining_ns/1000000LL);
       auto result=engine_->decode(raw,in.info,m.width,m.height,conf_,iou_);
       if(!fresh(s)){publish(camera,m.header,0,0,{"RESULT_EXPIRED",{}});return;}
       publish(camera,m.header,m.width,m.height,result);
