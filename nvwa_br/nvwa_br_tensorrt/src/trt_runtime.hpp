@@ -4,9 +4,11 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <nvwa_common/yolo_pose_decode.hpp>
+#include <nvwa_common/gpu_execution_gate.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/core.hpp>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <array>
 #include <cmath>
@@ -46,12 +48,23 @@ struct Engine {
   size_t anchors=0,channels=0;
   bool channels_first=false;
   cudaStream_t stream=nullptr;
-  ~Engine(){if(stream)cudaStreamDestroy(stream);}
-  explicit Engine(const std::string& path,size_t channel_count=31,bool multiclass_detect=false):channels(channel_count) {
+  cudaEvent_t gpu_start_event=nullptr,gpu_end_event=nullptr;
+  std::string model_name="unknown";
+  size_t gpu_free_before_bytes=0,gpu_free_after_bytes=0,gpu_total_bytes=0;
+  std::atomic<double> last_gpu_wait_ms{0},last_gpu_stream_ms{0},last_gpu_lock_ms{0};
+  std::atomic<uint64_t> gpu_inference_count{0};
+  ~Engine(){
+    if(gpu_start_event)cudaEventDestroy(gpu_start_event);
+    if(gpu_end_event)cudaEventDestroy(gpu_end_event);
+    if(stream)cudaStreamDestroy(stream);
+  }
+  explicit Engine(const std::string& path,size_t channel_count=31,bool multiclass_detect=false,
+      const std::string& model="unknown"):channels(channel_count),model_name(model) {
     if(multiclass_detect ? (channels<6||channels>20) : (channels!=31&&channels!=5))
       throw std::invalid_argument("Unsupported raw tensor channel count");
     std::ifstream file(path,std::ios::binary|std::ios::ate);
     if(!file)throw std::runtime_error("Cannot open TensorRT engine: "+path);
+    checkCuda(cudaMemGetInfo(&gpu_free_before_bytes,&gpu_total_bytes),"GPU memory before engine load");
     auto length=file.tellg();
     if(length<=0||length>std::streamoff(1ULL<<30))throw std::runtime_error("Empty or oversized engine");
     std::vector<char> serialized(static_cast<size_t>(length));
@@ -106,23 +119,40 @@ struct Engine {
        !context->setTensorAddress(output_name.c_str(),output->pointer))
       throw std::runtime_error("setTensorAddress failed");
     checkCuda(cudaStreamCreate(&stream),"cudaStreamCreate");
+    checkCuda(cudaEventCreate(&gpu_start_event),"cudaEventCreate start");
+    checkCuda(cudaEventCreate(&gpu_end_event),"cudaEventCreate end");
+    size_t total_after=0;
+    checkCuda(cudaMemGetInfo(&gpu_free_after_bytes,&total_after),"GPU memory after engine load");
+    if(total_after)gpu_total_bytes=total_after;
+    std::cerr<<"NVWA_GPU_MEMORY model="<<model_name<<" total_bytes="<<gpu_total_bytes
+      <<" free_before_bytes="<<gpu_free_before_bytes<<" free_after_bytes="<<gpu_free_after_bytes
+      <<" load_delta_bytes="<<(gpu_free_before_bytes>gpu_free_after_bytes?
+        gpu_free_before_bytes-gpu_free_after_bytes:0)<<"\n";
   }
-  std::vector<float> infer(const std::vector<float>& chw) {
+  std::vector<float> infer(const std::vector<float>& chw,int64_t gpu_wait_budget_ms=1000) {
     if(chw.size()!=size_t(3)*height*width)throw std::runtime_error("input size mismatch");
     std::vector<float> values(channels*anchors);
-    // A failed enqueue/copy may leave earlier asynchronous work outstanding.
-    // Drain before caller-owned input or local output storage is destroyed.
+    nvwa::GpuExecutionGuard admission(gpu_wait_budget_ms);
+    last_gpu_wait_ms.store(double(admission.waitNs())*1e-6);
     try{
+      checkCuda(cudaEventRecord(gpu_start_event,stream),"GPU event start");
       checkCuda(cudaMemcpyAsync(input->pointer,chw.data(),input->bytes,
                    cudaMemcpyHostToDevice,stream),"copy H2D");
       if(!context->enqueueV3(stream))throw std::runtime_error("enqueueV3 failed");
       checkCuda(cudaMemcpyAsync(values.data(),output->pointer,output->bytes,
                    cudaMemcpyDeviceToHost,stream),"copy D2H");
+      checkCuda(cudaEventRecord(gpu_end_event,stream),"GPU event end");
+      checkCuda(cudaEventSynchronize(gpu_end_event),"GPU event synchronize");
+      float elapsed_ms=0;
+      checkCuda(cudaEventElapsedTime(&elapsed_ms,gpu_start_event,gpu_end_event),"GPU event elapsed");
+      last_gpu_stream_ms.store(elapsed_ms);
       checkCuda(cudaStreamSynchronize(stream),"sync");
-    }catch(...){
-      cudaStreamSynchronize(stream);
-      throw;
-    }
+    }catch(...){cudaStreamSynchronize(stream);throw;}
+    last_gpu_lock_ms.store(double(admission.holdNs())*1e-6);
+    const auto count=gpu_inference_count.fetch_add(1)+1;
+    if(count%100==0)std::cerr<<"NVWA_GPU_INFERENCE model="<<model_name<<" count="<<count
+      <<" wait_ms="<<last_gpu_wait_ms.load()<<" stream_ms="<<last_gpu_stream_ms.load()
+      <<" lock_hold_ms="<<last_gpu_lock_ms.load()<<"\n";
     return values;
   }
 };
@@ -140,7 +170,12 @@ inline void selfCheck(Engine& e,int runs){
   std::sort(ms.begin(),ms.end());
   std::cout<<"MODEL_CHECK_PASS TensorRT input="<<e.width<<"x"<<e.height<<" channels="<<e.channels
            <<" anchors="<<e.anchors<<" runs="<<runs<<" p50_ms="<<ms[(ms.size()-1)/2]
-           <<" p95_ms="<<ms[size_t(std::ceil(.95*ms.size()))-1]<<" max_ms="<<ms.back()<<"\n";
+           <<" p95_ms="<<ms[size_t(std::ceil(.95*ms.size()))-1]<<" max_ms="<<ms.back()
+           <<" gpu_wait_last_ms="<<e.last_gpu_wait_ms.load()
+           <<" gpu_stream_last_ms="<<e.last_gpu_stream_ms.load()
+           <<" gpu_lock_hold_last_ms="<<e.last_gpu_lock_ms.load()
+           <<" gpu_free_after_load_bytes="<<e.gpu_free_after_bytes
+           <<" gpu_total_bytes="<<e.gpu_total_bytes<<"\n";
 }
 struct Letterboxed {
   std::vector<float> chw;
