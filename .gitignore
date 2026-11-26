@@ -9,6 +9,18 @@ CMakeCache.txt
 CMakeFiles/
 compile_commands.json
 
+# 例外：Livox SDK2 的预编译共享库必须入库。
+#
+# `livox_ros_driver2/CMakeLists.txt` 硬编码链接
+#   ${PROJECT_SOURCE_DIR}/Livox-SDK2/lib/amd64/liblivox_lidar_sdk_shared.so
+# 而上面的全局 `*.so` 让这份文件永远进不了仓库 —— 干净检出必然链接失败。
+# 这是"本地能编、CI 必挂"的典型：本机 install/ 里早有旧产物，看不出问题。
+#
+# 它只有 1.2 MB，是厂商发布的预编译件（不是我们的构建产物），入库比在 CI 里
+# 现场 clone 上游再编译更可靠（省一次网络依赖）。arm64 版本不入库，
+# 需要时用 scripts/setup_livox_sdk.sh 生成。
+!nvwa_br/nvwa_br_localization/livox_ros_driver2/Livox-SDK2/lib/amd64/liblivox_lidar_sdk_shared.so
+
 # python
 __pycache__/
 *.py[cod]
