@@ -73,6 +73,7 @@ class Observer(Node):
         message.data = json.dumps(dict(diagnostic_only=True, camera_id=self.args.camera,
                                        frame_id=self.args.frame, stamp_ns=stamp,
                                        reason=reason, records=list(records),
+                                       image_width=self.args.width, image_height=self.args.height,
                                        duplicates=list(duplicates)), allow_nan=False)
         self.pub.publish(message)
         self.live = bool(records)
@@ -155,7 +156,9 @@ def main():
     p.add_argument('--ttl-ms', type=int, default=300)
     args = p.parse_args(remove_ros_args(args=sys.argv)[1:])
     if (not args.camera.isascii() or not args.camera.isidentifier() or not args.frame
-            or not args.info.startswith('/br/') or not args.detections.startswith('/br/')
+            or not (args.info.startswith('/br/') or args.info in
+                    ('/camera_info', '/camera_info_rect', '/camera_info_resized'))
+            or not (args.detections.startswith('/br/') or args.detections == '/tag_detections')
             or not args.output.startswith('/br/diagnostics/')
             or min(args.ids) < 0 or min(args.width, args.height) < 3 or args.ttl_ms <= 0):
         p.error('explicit local BR topics, optical frame, allowed IDs and valid sizes required')
