@@ -147,6 +147,9 @@ private:
       auto result=engine_->decode(raw,in.info,m.width,m.height,conf_,iou_);
       if(!fresh(s)){publish(camera,m.header,0,0,{"RESULT_EXPIRED",{}});return;}
       publish(camera,m.header,m.width,m.height,result);
+    }catch(const nvwa::GpuAdmissionTimeout& e){
+      publish(camera,m.header,0,0,{"GPU_ADMISSION_TIMEOUT",{}});
+      RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"%s",e.what());
     }catch(const std::exception& e){
       publish(camera,m.header,0,0,{"SEG_INFERENCE_OR_DECODE_ERROR",{}});
       RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,"%s",e.what());
