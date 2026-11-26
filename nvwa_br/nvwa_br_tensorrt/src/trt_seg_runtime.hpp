@@ -20,6 +20,10 @@ class SegEngine {
   std::unique_ptr<nvinfer1::IExecutionContext> context_;
   std::unique_ptr<GpuBuffer> in_,det_,proto_;
   std::unique_ptr<Stream> stream_;
+  cudaEvent_t gpu_start_event_=nullptr,gpu_end_event_=nullptr;
+  size_t gpu_free_before_bytes_=0,gpu_free_after_bytes_=0,gpu_total_bytes_=0;
+  double last_gpu_wait_ms_=0,last_gpu_stream_ms_=0,last_gpu_lock_ms_=0;
+  uint64_t gpu_inference_count_=0;
   size_t classes_,masks_,anchors_=0,channels_=0;
   bool channels_first_=false;
   int pw_=0,ph_=0;
@@ -33,6 +37,7 @@ public:
        classes<1||classes>128||masks<1||masks>64)
       throw std::invalid_argument("Explicit Seg tensor manifest required");
     channels_=4+classes+masks;
+    checkCuda(cudaMemGetInfo(&gpu_free_before_bytes_,&gpu_total_bytes_),"Seg GPU memory before load");
     std::ifstream f(path,std::ios::binary|std::ios::ate);
     if(!f)throw std::runtime_error("Cannot open Seg engine");
     auto len=f.tellg();
@@ -88,19 +93,45 @@ public:
        !context_->setTensorAddress(prototype_name.c_str(),proto_->pointer))
       throw std::runtime_error("Seg tensor address setup failed");
     stream_=std::make_unique<Stream>();
+    checkCuda(cudaEventCreate(&gpu_start_event_),"Seg event create start");
+    checkCuda(cudaEventCreate(&gpu_end_event_),"Seg event create end");
+    size_t total_after=0;
+    checkCuda(cudaMemGetInfo(&gpu_free_after_bytes_,&total_after),"Seg GPU memory after load");
+    if(total_after)gpu_total_bytes_=total_after;
+    std::cerr<<"NVWA_GPU_MEMORY model=seg total_bytes="<<gpu_total_bytes_
+      <<" free_before_bytes="<<gpu_free_before_bytes_<<" free_after_bytes="<<gpu_free_after_bytes_
+      <<" load_delta_bytes="<<(gpu_free_before_bytes_>gpu_free_after_bytes_?
+        gpu_free_before_bytes_-gpu_free_after_bytes_:0)<<"\n";
+  }
+  ~SegEngine(){
+    if(gpu_start_event_)cudaEventDestroy(gpu_start_event_);
+    if(gpu_end_event_)cudaEventDestroy(gpu_end_event_);
   }
   struct Output{std::vector<float> detections,prototypes;};
-  Output infer(const std::vector<float>& chw){
+  Output infer(const std::vector<float>& chw,int64_t gpu_wait_budget_ms=1000){
     if(chw.size()!=size_t(3)*height*width)throw std::runtime_error("Seg input length mismatch");
     Output o{std::vector<float>(channels_*anchors_),std::vector<float>(masks_*size_t(pw_)*ph_)};
     const auto stream=stream_->value;
+    nvwa::GpuExecutionGuard admission(gpu_wait_budget_ms);
+    last_gpu_wait_ms_=double(admission.waitNs())*1e-6;
     try{
+      checkCuda(cudaEventRecord(gpu_start_event_,stream),"Seg event start");
       checkCuda(cudaMemcpyAsync(in_->pointer,chw.data(),in_->bytes,cudaMemcpyHostToDevice,stream),"Seg H2D");
       if(!context_->enqueueV3(stream))throw std::runtime_error("Seg enqueue failed");
       checkCuda(cudaMemcpyAsync(o.detections.data(),det_->pointer,det_->bytes,cudaMemcpyDeviceToHost,stream),"Seg detections D2H");
       checkCuda(cudaMemcpyAsync(o.prototypes.data(),proto_->pointer,proto_->bytes,cudaMemcpyDeviceToHost,stream),"Seg prototypes D2H");
+      checkCuda(cudaEventRecord(gpu_end_event_,stream),"Seg event end");
+      checkCuda(cudaEventSynchronize(gpu_end_event_),"Seg event synchronize");
+      float elapsed_ms=0;
+      checkCuda(cudaEventElapsedTime(&elapsed_ms,gpu_start_event_,gpu_end_event_),"Seg event elapsed");
+      last_gpu_stream_ms_=elapsed_ms;
       checkCuda(cudaStreamSynchronize(stream),"Seg sync");
     }catch(...){cudaStreamSynchronize(stream);throw;}
+    last_gpu_lock_ms_=double(admission.holdNs())*1e-6;
+    ++gpu_inference_count_;
+    if(gpu_inference_count_%100==0)std::cerr<<"NVWA_GPU_INFERENCE model=seg count="<<gpu_inference_count_
+      <<" wait_ms="<<last_gpu_wait_ms_<<" stream_ms="<<last_gpu_stream_ms_
+      <<" lock_hold_ms="<<last_gpu_lock_ms_<<"\n";
     return o;
   }
   nvwa::SegFrame decode(const Output& o,nvwa::LetterboxTransform lb,int iw,int ih,float conf=.5f,float iou=.5f)const{
