@@ -11,3 +11,5 @@ Reference future package layout:
 - bridge/{velocity_arbiter,operation_actions}
 
 **MEIC LOGO IPPE PnP (BR only):** `nvwa_br_meic_logo` consumes BR-side camera observations of the MEIC LOGO mounted on TR. Never run this algorithm on TR.
+
+**TR passive visual observation (BR only):** `nvwa_br_tr_observer` decodes a stable inventory-only AprilTag label from the existing BR AprilTag stream. It is advisory, has no physical-inventory authority, and publishes no task or actuator command. Four-zone LED HSV observation and fixed-tag relative pose remain separate acceptance-gated tasks. See `../docs/V6_VISUAL_COORDINATION_TASK.md`.
