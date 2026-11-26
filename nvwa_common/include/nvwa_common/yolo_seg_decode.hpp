@@ -97,4 +97,15 @@ inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& pr
   if(!out.instances.empty())out.reason="SEG_CANDIDATES";
   return out;
 }
+// Safe owning-buffer entry point for runtime callers. Reject truncated buffers
+// before constructing a view; the low-level view requires caller-owned length.
+inline SegFrame decodeSegBuffer(const std::vector<float>& raw,size_t anchors,
+    size_t classes,size_t masks,bool channels_first,const std::vector<float>& proto,
+    int pw,int ph,int nw,int nh,int iw,int ih,LetterboxTransform lb,
+    float conf=.5f,float iou=.5f){
+  if(!anchors||anchors>100000||classes<1||classes>128||masks<1||masks>64||
+     raw.size()!=anchors*(4+classes+masks))return {};
+  return decodeSeg({raw.data(),anchors,4+classes+masks,channels_first},proto,
+    classes,masks,pw,ph,nw,nh,iw,ih,lb,conf,iou);
+}
 } // namespace nvwa
