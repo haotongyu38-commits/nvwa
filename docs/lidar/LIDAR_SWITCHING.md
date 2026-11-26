@@ -10,8 +10,9 @@
 | 新增 | `nvwa_lidar_bringup/scripts/lidar_profile.py` | profile 解析（launch 与命令行共用） |
 | 新增 | `nvwa_lidar_bringup/scripts/lidar_netcheck.py` | 开跑前的网络自检 |
 | 新增 | `nvwa_lidar_bringup/launch/lidar_driver.launch.py` | 按 profile 启动驱动 |
-| 修改 | `nvwa_lidar_bringup/CMakeLists.txt` | **仅追加 3 行 install**，原有条目未动 |
-| 新增 | `tests/layering/test_lidar_profiles.py` | 13 项守卫 |
+| 修改 | `nvwa_lidar_bringup/CMakeLists.txt` | 追加 install 规则（profile 脚本 + Livox SDK 运行时库），原有条目未动 |
+| 修改 | `nvwa_lidar_bringup/launch/lidar_driver.launch.py` | 启动时前置 `LD_LIBRARY_PATH` 指向本包 `lib` |
+| 新增 | `tests/layering/test_lidar_profiles.py` | 15 项守卫 |
 | 新增 | 本文件 | 留痕与操作说明 |
 
 **没有修改**：`livox_ros_driver2`（vendored）、`point_lio`、`br_lidar_odometry.launch.py`、

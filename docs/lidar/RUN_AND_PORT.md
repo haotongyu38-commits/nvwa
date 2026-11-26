@@ -246,6 +246,58 @@ ls /usr/local/lib/cmake/small_gicp/
 
 不装的话 `small_gicp_relocalization` 直接构建失败。
 
+## 第 4.5 步：Livox SDK 运行时库（干净机器必踩）
+
+**症状**：驱动一启动就崩，`exit code -6`（SIGABRT）：
+
+```
+terminate called after throwing an instance of 'class_loader::LibraryLoadException'
+  what():  Could not load library dlopen error: liblivox_lidar_sdk_shared.so:
+           cannot open shared object file: No such file or directory
+[ros2run]: Aborted
+```
+
+**根因**：vendored 的 `livox_ros_driver2/CMakeLists.txt` 用**绝对路径**链接
+`Livox-SDK2/lib/amd64/liblivox_lidar_sdk_shared.so`，但**从不 install 它**。
+colcon 编得出二进制，运行时 class_loader dlopen 组件库时找不到这个依赖。
+
+**为什么开发机看不出来**：只要 `/usr/local/lib` 里碰巧有一份同名库
+（以前装过 Livox SDK），`ldd` 就能解析，本地怎么跑都正常。干净的机器必崩。
+
+**已修**：由 `nvwa_lidar_bringup` 自己装一份到 `<prefix>/lib`，
+并由 `lidar_driver.launch.py` 把它前置进 `LD_LIBRARY_PATH`：
+
+```
+[NVWA] LD_LIBRARY_PATH 前置 /home/oy/nvwa/install/nvwa_lidar_bringup/lib
+```
+
+所以**用本仓库的 launch 启动就不会有问题**。
+
+**如果绕过 launch 直接 `ros2 run`**，需要自己加：
+
+```bash
+export LD_LIBRARY_PATH=$HOME/nvwa/install/nvwa_lidar_bringup/lib:$LD_LIBRARY_PATH
+```
+
+**应急办法**（不想拉代码时）：把库拷到系统路径
+
+```bash
+sudo cp ~/nvwa/nvwa_br/nvwa_br_localization/livox_ros_driver2/Livox-SDK2/lib/amd64/liblivox_lidar_sdk_shared.so /usr/local/lib/
+sudo ldconfig
+```
+
+> 这条只是临时绕过，治不了本——换机器、重新克隆又会犯。
+
+**验证库能解析**：
+
+```bash
+ldd ~/nvwa/install/livox_ros_driver2/lib/liblivox_ros_driver2.so | grep livox_lidar_sdk
+```
+
+正常应指向 `.../nvwa_lidar_bringup/lib/liblivox_lidar_sdk_shared.so`。
+
+---
+
 ## 第 5 步：这些仓库自带，**不要另外装**
 
 免得装错版本冲突：

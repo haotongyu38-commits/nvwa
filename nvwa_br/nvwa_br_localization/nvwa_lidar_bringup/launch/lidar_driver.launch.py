@@ -33,6 +33,7 @@ from launch.actions import (
     ExecuteProcess,
     LogInfo,
     OpaqueFunction,
+    SetEnvironmentVariable,
 )
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -73,6 +74,19 @@ def _build(context):
     if dry_run:
         actions.append(LogInfo(msg="[NVWA] dry_run=true：只做解析，不启动驱动"))
         return actions
+
+    # Livox SDK2 的 .so 由本包装到 <prefix>/lib（见 CMakeLists.txt 的说明）。
+    # 驱动节点是 class_loader 组件，运行时才 dlopen 这个库；干净机器上
+    # LD_LIBRARY_PATH 里没有它就会：
+    #   Could not load library dlopen error: liblivox_lidar_sdk_shared.so
+    # 这里显式前置，不依赖 ament 生成的环境钩子，装到哪都能找到。
+    prefix = get_package_prefix("nvwa_lidar_bringup")
+    sdk_lib_dir = os.path.join(prefix, "lib")
+    inherited = os.environ.get("LD_LIBRARY_PATH", "")
+    actions.append(SetEnvironmentVariable(
+        "LD_LIBRARY_PATH",
+        sdk_lib_dir + (":" + inherited if inherited else "")))
+    actions.append(LogInfo(msg=f"[NVWA] LD_LIBRARY_PATH 前置 {sdk_lib_dir}"))
 
     if preflight:
         # 可执行装在 install 前缀的 lib/<包名>/ 下，不是 share 下

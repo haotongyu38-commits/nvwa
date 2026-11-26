@@ -125,3 +125,42 @@ def test_lidar_dir_has_guidance():
     text = guidance.read_text(encoding="utf-8")
     assert "host_net_info" in text and "lidar_configs" in text, (
         "说明里要指出需要改的两处 IP，否则换雷达时还是会改错")
+
+
+def test_livox_sdk_library_is_shipped():
+    """vendored 驱动链接了 SDK .so 却不安装它，必须由 nvwa_lidar_bringup 补。
+
+    缺了它的症状是干净机器上一启动就崩：
+        class_loader::LibraryLoadException
+        Could not load library dlopen error: liblivox_lidar_sdk_shared.so:
+        cannot open shared object file: No such file or directory
+        [ros2run]: Aborted
+
+    致命之处在于**开发机看不出问题**：只要 /usr/local/lib 里碰巧有一份同名库，
+    ldd 就能解析，本地怎么测都正常。所以用静态检查锁住这两处。
+    """
+    cmake = (BRINGUP / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "liblivox_lidar_sdk_shared.so" in cmake, (
+        "CMakeLists.txt 没有把 Livox SDK 运行时库装进 install，"
+        "干净机器上会 dlopen 失败")
+    assert "install(FILES" in cmake, "缺少安装 SDK 库的 install 规则"
+
+    launch = (BRINGUP / "launch" / "lidar_driver.launch.py").read_text(
+        encoding="utf-8")
+    assert "LD_LIBRARY_PATH" in launch, (
+        "launch 没有把包的 lib 目录加进 LD_LIBRARY_PATH，"
+        "驱动运行时找不到 SDK 库")
+
+
+def test_livox_sdk_library_exists_for_this_arch():
+    """仓库里当前架构的那份 .so 必须真实存在，否则 install 规则会落空。"""
+    import platform
+
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
+    so_path = (ROOT / "nvwa_br" / "nvwa_br_localization" / "livox_ros_driver2"
+               / "Livox-SDK2" / "lib" / arch / "liblivox_lidar_sdk_shared.so")
+    assert so_path.is_file(), (
+        f"当前架构 ({machine}) 需要的 {so_path.name} 不在仓库里：{so_path}\n"
+        f"arm64 机器请先运行 scripts/setup_livox_sdk.sh")
+    assert so_path.stat().st_size > 100_000, "SDK 库文件小得不像话，可能是占位文件"
