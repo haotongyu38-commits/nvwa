@@ -8,10 +8,17 @@ runtime. Use the operator's already working original process.
 
 A changing screen tag is an observed label, not permanent identity. The
 LED model directly predicts visible color classes. No ID/color-to-task or
-motion mapping is implemented: the official Q&A described in the taskbook
-does not separately authorize arbitrary dynamic codes conveying instructions.
-C must independently review legality and determine tasks with physical evidence.
-No TR DDS bridge or CSV payload forwarding.
+motion mapping is implemented. The V6 taskbook defines a provisional inventory-
+only label (red count, blue count, top count) with total capacity <=3; it carries
+no target tower, task opcode, action or mission priority. The official Q&A
+supports treating visible QR/light changes as environmental observations, but
+does not separately spell out this structured inventory code. Written organizer
+clarification remains pending before any C-line behavior relies on it. Until
+then, it is diagnostic/advisory only. C must independently review legality and
+determine tasks with physical evidence. No TR DDS bridge or CSV payload forwarding.
+
+See docs/V6_VISUAL_COORDINATION_TASK.md for the three-layer protocol, ID map,
+consensus gates, ROS boundary and hardware acceptance plan.
 
 ## Software regression
 
