@@ -47,8 +47,9 @@ struct Engine {
   bool channels_first=false;
   cudaStream_t stream=nullptr;
   ~Engine(){if(stream)cudaStreamDestroy(stream);}
-  explicit Engine(const std::string& path,size_t channel_count=31):channels(channel_count) {
-    if(channels!=31&&channels!=5)throw std::invalid_argument("Unsupported raw tensor channel count");
+  explicit Engine(const std::string& path,size_t channel_count=31,bool multiclass_detect=false):channels(channel_count) {
+    if(multiclass_detect ? (channels<6||channels>20) : (channels!=31&&channels!=5))
+      throw std::invalid_argument("Unsupported raw tensor channel count");
     std::ifstream file(path,std::ios::binary|std::ios::ate);
     if(!file)throw std::runtime_error("Cannot open TensorRT engine: "+path);
     auto length=file.tellg();
