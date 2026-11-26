@@ -1,0 +1,52 @@
+#include <nvwa_common/pose_seg_association.hpp>
+#include <cassert>
+#include <iostream>
+using namespace nvwa;
+int main(){
+  // Image 20x16, padded to 20x20, prototype 5x5; two classes and two masks.
+  std::vector<float> raw={10,10,12,12,.9f,.1f,1,0};
+  std::vector<float> proto(50,-1.f);
+  std::fill(proto.begin(),proto.begin()+25,1.f);
+  auto run=[&](const std::vector<float>& d,const std::vector<float>& p){
+    return decodeSeg({d.data(),1,8,false},p,2,2,5,5,20,20,20,16,{1,0,2});
+  };
+  auto s=run(raw,proto);
+  assert(s.reason=="SEG_CANDIDATES"&&s.instances.size()==1);
+  const auto& inst=s.instances[0];
+  assert(inst.box.class_id==0&&inst.box.x1==4&&inst.box.y1==2);
+  assert(inst.mask[8*20+10]==1&&inst.mask[0]==0);
+  assert(std::count(inst.mask.begin(),inst.mask.end(),uint8_t(1))==144);
+  auto negative=raw;negative[6]=0;negative[7]=1;
+  assert(run(negative,proto).reason=="INSUFFICIENT_MASK");
+  auto bad=proto;bad[0]=std::numeric_limits<float>::quiet_NaN();
+  assert(run(raw,bad).reason=="INVALID_PROTOTYPES");
+  assert(run(raw,std::vector<float>(25)).reason=="INVALID_LAYOUT");
+  auto clipped=raw;clipped[0]=2;
+  assert(run(clipped,proto).reason=="CLIPPED_INSTANCE");
+  auto duplicate=raw;duplicate.insert(duplicate.end(),raw.begin(),raw.end());
+  auto d=decodeSeg({duplicate.data(),2,8,false},proto,2,2,5,5,20,20,20,16,{1,0,2});
+  assert(d.instances.size()==1);
+  std::vector<float> cf;
+  for(size_t c=0;c<8;++c)for(size_t a=0;a<2;++a)cf.push_back(duplicate[a*8+c]);
+  assert(decodeSeg({cf.data(),2,8,true},proto,2,2,5,5,20,20,20,16,{1,0,2}).instances.size()==1);
+  PixelAcquisition frame{"wrist",100,20,16,"rectified-v1"};
+  auto pose=inst.box;pose.class_id=1; // explicit mapping, not numeric equality.
+  assert(associatePoseSeg(frame,frame,{pose},s.instances,{1,0}).pairs.size()==1);
+  assert(associatePoseSeg(frame,frame,{pose},s.instances,{0,1}).reason=="CLASS_CONFLICT");
+  assert(associatePoseSeg(frame,frame,{pose},s.instances,{-1,-1}).pairs.empty());
+  assert(associatePoseSeg(frame,frame,{pose,pose},s.instances,{1,0}).pairs.empty());
+  auto other=frame;other.camera="head";
+  assert(associatePoseSeg(frame,other,{pose},s.instances,{1,0}).reason=="ACQUISITION_MISMATCH");
+  other=frame;other.stamp_ns++;
+  assert(associatePoseSeg(frame,other,{pose},s.instances,{1,0}).pairs.empty());
+  other=frame;other.pixel_grid="raw";
+  assert(associatePoseSeg(frame,other,{pose},s.instances,{1,0}).pairs.empty());
+  std::vector<float> depth(320,1.f);
+  auto md=selectMaskDepth(frame,frame,inst.mask,depth);
+  assert(md.reason=="MASK_DEPTH_CANDIDATE"&&md.interior==100&&md.valid==100);
+  assert(std::isnan(md.meters[2*20+4])&&md.meters[8*20+10]==1.f);
+  std::fill(depth.begin(),depth.end(),0.f);
+  assert(selectMaskDepth(frame,frame,inst.mask,depth).reason=="INSUFFICIENT_MASK_DEPTH");
+  assert(selectMaskDepth(frame,other,inst.mask,depth).reason=="INVALID_INPUT");
+  std::cout<<"PASS Seg decoder, explicit association and mask-depth erosion\n";
+}
