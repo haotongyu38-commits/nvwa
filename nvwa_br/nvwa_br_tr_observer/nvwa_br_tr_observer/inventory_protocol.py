@@ -127,6 +127,8 @@ class InventoryConsensus:
         self.waiting_stamp_ns = 0
 
     def reject(self, reason: str, stamp_ns: int = 0) -> InventoryState:
+        # Invalidation retires any pending acquisition without trusting a future stamp.
+        self.last_stamp_ns = max(self.last_stamp_ns, self.waiting_stamp_ns)
         if _is_int(stamp_ns) and self.last_stamp_ns < stamp_ns <= MAX_ROS_STAMP_NS:
             self.last_stamp_ns = stamp_ns
         self._clear()

@@ -10,7 +10,7 @@ from rclpy.node import Node
 from rclpy.utilities import remove_ros_args
 from diagnostic_msgs.msg import DiagnosticArray
 from std_msgs.msg import String
-from panel_observation import associate
+from panel_observation import associate, PanelConsensus
 
 
 def unpack_led(msg):
@@ -40,11 +40,15 @@ class PanelNode(Node):
     def __init__(self, args):
         super().__init__("br_panel_diagnostic")
         self.ttl = args.ttl_ms * 10**6
+        self.consensus = PanelConsensus(ttl_ns=self.ttl, min_frames=args.min_frames,
+                                        min_span_ns=args.min_span_ms * 10**6,
+                                        max_gap_ns=args.max_gap_ms * 10**6)
         self.tags, self.leds = OrderedDict(), OrderedDict()
         self.latest = {"tag": 0, "led": 0}
         self.last_output = 0
         self.barrier = 0
         self.live = False
+        self.last_reason = "NO_DATA"
         self.last_label = None
         self.last_led = None
         self.pub = self.create_publisher(String, args.output, 1)
@@ -56,6 +60,7 @@ class PanelNode(Node):
         msg = String()
         msg.data = json.dumps(result, allow_nan=False)
         self.pub.publish(msg)
+        self.last_reason = result.get("reason", "")
         self.live = result.get("valid", False)
         if self.live:
             self.last_output = result["stamp_ns"]
@@ -64,7 +69,7 @@ class PanelNode(Node):
         self.tags.clear()
         self.leds.clear()
         self.barrier = max(self.barrier, stamp, self.last_output)
-        self.emit(dict(diagnostic_only=True, valid=False, reason=reason))
+        self.emit(self.consensus.reset(reason))
 
     def tag_cb(self, msg):
         try:
@@ -124,14 +129,19 @@ class PanelNode(Node):
         if stamp in self.tags and stamp in self.leds:
             result = associate(self.tags.pop(stamp), self.leds.pop(stamp), now, self.ttl)
             if result["valid"]:
-                self.emit(result)
+                self.emit(self.consensus.observe(result, now))
+                # Even unconfirmed pairs are consumed exactly once.
+                self.barrier = max(self.barrier, stamp)
             else:
                 self.invalidate(result["reason"], stamp)
 
     def tick(self):
         now = self.get_clock().now().nanoseconds
-        if self.live and not 0 <= now-self.last_output < self.ttl:
-            self.invalidate("PAIR_EXPIRED", self.last_output)
+        state = self.consensus.current(now)
+        if state["reason"] in ("CLOCK_REVERSED", "PAIR_EXPIRED") and state["reason"] != self.last_reason:
+            self.invalidate(state["reason"], self.consensus.last_stamp)
+        elif self.live and not state["valid"]:
+            self.invalidate(state["reason"], self.last_output)
         for cache in (self.tags, self.leds):
             for stamp in list(cache):
                 if not 0 <= now-stamp < self.ttl:
@@ -143,12 +153,18 @@ def main():
     for name in ("tag", "led", "output"):
         p.add_argument("--"+name, required=True)
     p.add_argument("--ttl-ms", type=int, default=300)
+    p.add_argument("--min-frames", type=int, default=3)
+    p.add_argument("--min-span-ms", type=int, default=100)
+    p.add_argument("--max-gap-ms", type=int, default=180)
     p.add_argument("--verified-same-pixel-grid", action="store_true",
                    help="only after verifying both producers use the exact same image stage")
     args = p.parse_args(remove_ros_args(args=sys.argv)[1:])
     if (not args.verified_same_pixel_grid or not 0 < args.ttl_ms <= 1000
             or not all(x.startswith("/br/diagnostics/") for x in (args.tag,args.led,args.output))
-            or len({args.tag,args.led,args.output}) != 3):
+            or len({args.tag,args.led,args.output}) != 3
+            or not 2 <= args.min_frames <= 255
+            or not 0 < args.min_span_ms < args.ttl_ms
+            or not 0 < args.max_gap_ms < args.ttl_ms):
         p.error("verified same pixel grid, distinct local diagnostic topics and valid TTL required")
     rclpy.init()
     node = PanelNode(args)

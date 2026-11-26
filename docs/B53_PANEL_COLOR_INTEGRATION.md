@@ -91,7 +91,11 @@ python3 scripts/br_panel_diagnostic.py --tag /br/diagnostics/panel_tag \
 Run commands in separate sourced terminals. Last flag requires actual same-pixel
 verification; do not use for cross-camera pairing. Same acquisition only,
 single tag and single enclosing LED bbox, stale/ambiguous/conflicting inputs
-rejected. Output is diagnostic JSON; valid means pixel candidate only.
+rejected. Output is diagnostic JSON; valid means only a stable pixel-label candidate
+(default 3 distinct pairs across at least 100 ms, maximum gap 180 ms,
+TTL 300 ms). ID/color/source changes, negative frames, replays and expiry reset
+evidence. It never verifies physical inventory, screen freshness, identity or OFF.
+The raw dynamic tag is not restricted to the proposed inventory dictionary.
 No physical identity, measured pose, material or grasp verification implied.
 Native detector and LED producer must use acquisition stamps. Consumer must
 check TTL independently; producer watchdog may be delayed during GPU inference.

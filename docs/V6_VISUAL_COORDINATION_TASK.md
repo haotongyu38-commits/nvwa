@@ -28,7 +28,22 @@ gripper/placement evidence before changing physical inventory or acting.
 
 ## 2. Three independent visual layers
 
-### Layer A — fixed identity and geometry
+Operator priority (2026-11-26): keep the supplied AprilTag project unchanged;
+the screen's dynamic tag is an observed target/label ID, not a robot identity.
+The generic raw tag + YOLO ring-color diagnostic remains available independently
+of the proposed inventory dictionary. Do not require a fixed tag or four-zone
+hardware for the initial single-ring detector. Fixed tags/Logo are optional
+geometric references, and the inventory dictionary is a provisional experiment,
+not a replacement for the operator's target-label use case. Task semantics
+remain unassigned until the organizer and C-line review.
+
+YOLO11 Detect is the primary LED color detector. Train the initial single-ring
+model with one bounding box around the visible ring, independent of the displayed
+tag ID. HSV is an optional offline baseline, not a requirement or substitute for
+the trained model. Four-zone hardware and per-zone YOLO boxes are an optional
+extension; do not use a whole-ring class to claim four independent zones.
+
+### Layer A — optional fixed geometry reference
 
 - One or more large, matte, rigidly mounted fixed AprilTags identify the TR
   reference and support relative pose.
@@ -79,9 +94,10 @@ Keep the display tag large (one code occupies most of the screen), with quiet
 zone, matte/non-glare cover, stable brightness and no animation while being
 read. Never use the dynamic tag as the sole geometric reference.
 
-### Layer C — four-zone RGB status panel
+### Layer C — YOLO single-ring primary; optional four-zone RGB status panel
 
-Use four physically separated, baffled, diffused zones; no high-rate flashing:
+For the optional four-zone hardware only, use physically separated, baffled,
+diffused zones; no high-rate flashing:
 
 | Zone | Meaning | Stable indication |
 |---|---|---|
@@ -164,7 +180,7 @@ these measurements exist.
 - VC-01: protocol/rule boundary and taskbook — DONE.
 - VC-02: inventory ID encode/decode, capacity validation and temporal consensus — HOST UNIT PASS; CI confirmed.
 - VC-03: typed ROS inventory observer node and diagnostic health — IMPLEMENTED; ROS/Humble package build and runtime smoke test pending.
-- VC-04: white LED classification and four-zone semantic/temporal combiner — CORE IMPLEMENTED; host geometry CI pending. ROI projection, exposure/visibility checks and ROS image wiring remain TODO.
+- VC-04: YOLO single-ring raw color + dynamic tag same-frame consensus — CPU reference tested; ROS integration pending. Optional four-zone geometry and HSV baseline remain experimental; per-zone YOLO binding, independent exposure/visibility and hardware measurements remain TODO.
 - VC-05: fixed-tag relative pose with native corner convention and measured
   tag-to-base extrinsic — BLOCKED on calibration/physical rotation tests.
 - VC-06: MEIC Logo fine alignment fusion, independent of inventory — TODO.
@@ -192,8 +208,8 @@ The inventory decoder must pass:
 This is an advisory state-observation feature, not robot-to-robot control.
 Current BR AprilTag observer consumes native AprilTag detections and publishes
 diagnostic JSON; it does not expose native hamming/margin. Existing LED
-classifier is a YOLO color-candidate detector, not the planned four-zone HSV
-observer. Existing LedObserver provides a CPU temporal color classifier but
+classifier is a YOLO color-candidate detector, with optional four-zone
+geometry/HSV baseline not required for the initial single-ring deployment. Existing LedObserver provides a CPU temporal color classifier but
 does not yet have four-zone ROS acquisition wiring. Existing IPPE geometry is
 synthetic-only and native corner convention is unverified. No TR hardware,
 screen, light bar or actual camera test is claimed.

@@ -22,6 +22,7 @@ jobs:
         run: |
           for f in scripts/*.sh; do bash -n "$f"; done
           python3 scripts/test_vision_metrics.py
+          python3 scripts/panel_observation.py
           python3 -m py_compile scripts/*.py
 
   geometry:
