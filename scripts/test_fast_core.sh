@@ -22,6 +22,7 @@ tests=(
   test_material_recipe
   test_logo_decode
   test_yolo_led_decode
+  test_pose_seg
   test_acquisition_cache
   test_depth_wait_budget
   test_fair_camera_scheduler
