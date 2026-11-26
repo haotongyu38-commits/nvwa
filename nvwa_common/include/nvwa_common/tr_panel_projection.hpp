@@ -1,6 +1,8 @@
 #pragma once
 #include <Eigen/Dense>
 #include <Eigen/LU>
+#include <algorithm>
+#include <cstddef>
 #include <array>
 #include <cmath>
 #include <string>
