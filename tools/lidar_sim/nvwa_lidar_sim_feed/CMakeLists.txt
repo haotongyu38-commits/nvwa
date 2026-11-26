@@ -13,5 +13,4 @@ add_executable(lidar_sim_feed src/lidar_sim_feed.cpp)
 ament_target_dependencies(lidar_sim_feed rclcpp sensor_msgs livox_ros_driver2)
 
 install(TARGETS lidar_sim_feed DESTINATION lib/${PROJECT_NAME})
-install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch)
 ament_package()
