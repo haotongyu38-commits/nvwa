@@ -156,8 +156,75 @@ string prior_map_id           # 先验点云的版本/文件校验和
 
 该限制属于系统能力边界，不得通过修改阈值、增加代理指标或调整状态名称绕过。
 
-**代码落点**：`WatchdogParams::registration_evidence_available`（默认 `false`）。
-未接入配准证据时，监视器天花板是 `DEGRADED` + `REGISTRATION_UNVERIFIED`，
+**代码落点**：`RegistrationEvidenceGate`（见第七节）。
+未接入配准证据时，监视器天花板是 `DEGRADED` + `REGISTRATION_EVIDENCE_MISSING`，
 `GLOBAL_TRACKING` **不可达**。
 
 同一段结论已原样写入 `docs/acceptance/acceptance_matrix.md` 第 I 节。
+
+## 七、A53-01 落地情况（本轮实现）
+
+本节替换了此前"等消息类型到了再消费"的等待状态。
+
+### 消息已落地
+
+`nvwa_interfaces/msg/RegistrationEvidence.msg` —— 字段与第二节一致。
+**这是新增消息文件，不改动任何既有消息**，因此不会影响 B/C 线的现有接口。
+
+### 消费侧已实现
+
+`nvwa_localization_watchdog`：
+
+| 文件 | 作用 |
+|---|---|
+| `include/.../registration_evidence_gate.hpp` | 证据门声明与策略参数 |
+| `src/registration_evidence_gate.cpp` | 逐项拒绝逻辑 |
+| `src/watchdog_core.cpp` | 状态次第改为由证据门驱动 |
+| `src/watchdog_node.cpp` | 订阅 `/br/registration/evidence`，参数 `prior_map_id` |
+| `test/test_registration_evidence_gate.cpp` | 21 用例 |
+| `test/test_watchdog_core.cpp` | 29 用例（含证据路径） |
+
+### 拒绝顺序与原因码
+
+| 顺序 | 判据 | reason | 状态 |
+|---|---|---|---|
+| 1 | 从未收到证据 | `REGISTRATION_EVIDENCE_MISSING` | DEGRADED |
+| 2 | 采集时间非法 / 超前 | `REGISTRATION_EVIDENCE_TIMESTAMP_INVALID` | DEGRADED |
+| 3 | 证据过期（按**采集时间**） | `REGISTRATION_EVIDENCE_STALE` | DEGRADED |
+| 4 | 先验图身份不符或未配置 | `PRIOR_MAP_MISMATCH` | DEGRADED |
+| 5 | 未收敛 | `REGISTRATION_NOT_CONVERGED` | DEGRADED |
+| 6 | 对应点太少 | `TOO_FEW_CORRESPONDENCES` | DEGRADED |
+| 7 | 有效点比例过低 | `LOW_INLIER_RATIO` | DEGRADED |
+| 8 | 协方差缺失或为 NaN | `POSE_COVARIANCE_UNKNOWN` | DEGRADED |
+| 9 | 平移方向退化 | `POSITION_DEGENERATE` | DEGRADED |
+| 10 | 偏航退化 | `YAW_DEGENERATE` | DEGRADED |
+| 11 | 证据与实际使用的 TF 不是同一帧 | `EVIDENCE_TF_MISMATCH` | DEGRADED |
+| 12 | 合格帧数不足（滞回） | `REGISTRATION_ACQUIRING` | DEGRADED |
+| 13 | 全部通过 | `OK` | **GLOBAL_TRACKING** |
+
+### 三个刻意的设计选择
+
+**1. 删掉了人工开关。**
+此前有一个 `WatchdogParams::registration_evidence_available` 布尔量，
+置 true 就能放行 TRACKING。那等于凭"我说它可信"认证可信，
+和"没发现异常"一样不构成证据。第六节第 5 条与任务书都禁止这种绕法，
+所以该参数**已删除**，唯一途径是真采样。
+
+**2. 未知协方差必须拒绝，不能当成 0。**
+协方差矩阵全 NaN 时无法证明任何方向未退化。填 0 的语义是"完美精度"，
+下游会直接放行。因此 `has_covariance == false` 判 `POSE_COVARIANCE_UNKNOWN`。
+
+**3. 证据必须绑定到实际使用的 TF。**
+`verdict(now_s, last_correction_source_s_)` 传入当前使用的 map->odom 源时间戳，
+与证据里的 `tf_source_stamp` 比对。「这次配准很好」和「位姿来自哪一帧」
+必须是同一帧，否则证据证明的是另一次配准。
+
+### 仍然阻塞的部分
+
+**上游不发布这条消息。** `small_gicp_relocalization` 是 vendored 源码，
+按 AGENTS.md 不得擅改；发布实现归 C 线（第五节责任划分）。
+在 C 交付之前，这个节点会一直报 `REGISTRATION_EVIDENCE_MISSING`，
+状态上限 DEGRADED —— 这是设计意图，不是缺陷。
+
+也就是说：**消费侧已经就绪并经过测试，生产侧仍然缺件。**
+真实的 A06 配准耗时、真实阈值标定，都要等 C 上线后才可能产生。

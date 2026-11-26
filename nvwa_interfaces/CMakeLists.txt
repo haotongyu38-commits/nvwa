@@ -67,6 +67,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/MustikaTask.msg"
   "msg/NavigationOutcome.msg"
   "msg/NavigationTarget.msg"
+  "msg/RegistrationEvidence.msg"
   "msg/RelativeTargetPose.msg"
   "msg/ServoVelocity.msg"
   "msg/SlotRecord.msg"

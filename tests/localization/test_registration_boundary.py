@@ -1,16 +1,18 @@
-"""守 A-05 能力边界在代码里的落点。
+"""守 A53-01 能力边界在代码里的落点。
 
 `docs/acceptance/acceptance_matrix.md` 第 I 节规定：
 没有 RegistrationEvidence 时，不得声明 GLOBAL_TRACKING 代表定位可信。
-这里把这个规定**钉在代码上**，防止有人为了"让车动起来"悄悄绕过去。
+这里把规定**钉在代码上**，防止有人为了"让车动起来"悄悄绕过去。
 
-被守的四条：
-  1. `registration_evidence_available` 默认必须是 false；
-  2. 无证据时必须给出 DEGRADED + REGISTRATION_UNVERIFIED；
-  3. `identity_frames` 不得再参与状态判定（诊断量就是诊断量）；
-  4. `global_pose_valid` 必须严格等于 `state == 2`，不能放宽成 `>= 2`。
+被守的五条：
+  1. 不存在任何人工开关能替代证据（曾经的 `registration_evidence_available`
+     是个 bool，凭"我说它可信"就放行——那和"没发现异常"一样不构成证据）；
+  2. 证据缺失时必须落 DEGRADED，不能是 TRACKING；
+  3. `identity_frames` 不得参与状态判定（诊断量就是诊断量）；
+  4. `global_pose_valid` 必须严格等于 `state == 2`，不能放宽成 `>= 2`；
+  5. 证据必须绑定到实际使用的 TF，且未知协方差不能填 0。
 
-第 4 条是整条链的关键：`global_pose_valid` 为 false 时，
+第 4 条是整条链的闸门：`global_pose_valid` 为 false 时，
 mission / tower_clearance / usart 全部拒绝，底盘速度闸门也会拒发。
 把它放宽成 `>= 2` 等于一次性绕过所有下游保护。
 """
@@ -20,44 +22,56 @@ from __future__ import annotations
 import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-WATCHDOG_SRC = ROOT / "nvwa_br/nvwa_br_localization/nvwa_localization_watchdog/src"
-CORE_HPP = (
-    ROOT
-    / "nvwa_br/nvwa_br_localization/nvwa_localization_watchdog/include"
-    / "nvwa_localization_watchdog/watchdog_core.hpp"
-)
+PKG = ROOT / "nvwa_br/nvwa_br_localization/nvwa_localization_watchdog"
+SRC = PKG / "src"
+INC = PKG / "include/nvwa_localization_watchdog"
 
 
 def core_cpp() -> str:
-    return (WATCHDOG_SRC / "watchdog_core.cpp").read_text(encoding="utf-8")
+    return (SRC / "watchdog_core.cpp").read_text(encoding="utf-8")
 
 
 def node_cpp() -> str:
-    return (WATCHDOG_SRC / "watchdog_node.cpp").read_text(encoding="utf-8")
+    return (SRC / "watchdog_node.cpp").read_text(encoding="utf-8")
 
 
-def test_evidence_flag_defaults_to_false() -> None:
-    """默认必须没有证据。改成 true 等于无条件放行 GLOBAL_TRACKING。"""
-    hpp = CORE_HPP.read_text(encoding="utf-8")
-    assert "bool registration_evidence_available = false;" in hpp, (
-        "WatchdogParams::registration_evidence_available 默认必须是 false"
+def core_hpp() -> str:
+    return (INC / "watchdog_core.hpp").read_text(encoding="utf-8")
+
+
+def gate_hpp() -> str:
+    return (INC / "registration_evidence_gate.hpp").read_text(encoding="utf-8")
+
+
+def gate_cpp() -> str:
+    return (SRC / "registration_evidence_gate.cpp").read_text(encoding="utf-8")
+
+
+def test_no_manual_switch_can_grant_trust() -> None:
+    """人工布尔开关不得成为可信依据。"""
+    assert "registration_evidence_available" not in core_hpp(), (
+        "不得重新引入人手开关：凭人工标志放行等于没有证据"
     )
-    # 节点声明处也必须是 false
-    node = node_cpp()
-    assert 'declare_parameter<bool>(\n      "registration_evidence_available", false)' in node or (
-        '"registration_evidence_available", false' in node
-    ), "节点参数默认值必须是 false"
+    assert "registration_evidence_available" not in node_cpp()
 
 
-def test_unverified_is_degraded_not_tracking() -> None:
-    """没有证据时必须落到 DEGRADED + REGISTRATION_UNVERIFIED。"""
+def test_missing_evidence_is_degraded_not_tracking() -> None:
+    """证据缺失时必须落到 DEGRADED。"""
     src = core_cpp()
-    assert "REGISTRATION_UNVERIFIED" in src
-    # 找到那一分支，确认 state 是 3（DEGRADED）而不是 2
-    idx = src.index("REGISTRATION_UNVERIFIED")
-    window = src[max(0, idx - 400) : idx]
-    assert "report_.state = 3;" in window, (
-        "REGISTRATION_UNVERIFIED 必须对应 DEGRADED(3)，不能是 TRACKING(2)"
+    assert "evidence_.verdict(" in src, "状态必须由证据门判定驱动"
+    idx = src.index("evidence_.verdict(")
+    window = src[idx : idx + 700]
+    assert "report_.state = 3;" in window, "证据不成立时必须 DEGRADED(3)"
+    assert "if (!evidence.verified)" in window
+
+
+def test_only_verified_evidence_reaches_tracking() -> None:
+    """GLOBAL_TRACKING 只能在 evidence.verified 成立后出现。"""
+    src = core_cpp()
+    idx = src.index("report_.state = 2;")
+    preceding = src[max(0, idx - 400) : idx]
+    assert "evidence.verified" in preceding, (
+        "state=2 必须紧跟在 evidence.verified 判定之后，不能有其它路径"
     )
 
 
@@ -70,7 +84,6 @@ def test_identity_frames_is_not_a_state_decision() -> None:
     assert "identity_frames_ >= params_.identity_correction_frames" not in src, (
         "identity_frames 不得再参与状态分支"
     )
-    # 但仍然要作为诊断量累计
     assert "report_.identity_frames" in src, "identity_frames 必须保留为诊断量"
 
 
@@ -88,6 +101,35 @@ def test_tf_age_uses_source_stamp_not_receipt() -> None:
     """旧 TF 不会因为刚被读到就变新鲜。"""
     src = core_cpp()
     assert "report_.tf_age_s = std::max(0.0, now_s - last_correction_source_s_);" in src
-    assert "report_.tf_receipt_age_s = std::max(0.0, now_s - last_correction_receipt_s_);" in src
-    # 陈旧判定必须用源时间戳
+    assert (
+        "report_.tf_receipt_age_s = std::max(0.0, now_s - last_correction_receipt_s_);" in src
+    )
     assert "report_.tf_stale = report_.tf_age_s > params_.tf_timeout_s;" in src
+
+
+def test_evidence_must_bind_to_the_tf_in_use() -> None:
+    """证据与位姿必须同源：说"这次配准很好"而位姿来自另一帧，等于没验证。"""
+    src = core_cpp()
+    assert "evidence_.verdict(now_s, last_correction_source_s_)" in src, (
+        "判定时必须把当前实际使用的 TF 源时间戳传进去做绑定校验"
+    )
+    gate = gate_cpp()
+    assert "EVIDENCE_TF_MISMATCH" in gate
+    assert "kTfMismatch" in gate_hpp()
+
+
+def test_unknown_covariance_is_rejected_not_treated_as_zero() -> None:
+    """拿不到协方差就不能证明未退化；填 0 会被当成"完美精度"。"""
+    gate = gate_cpp()
+    assert "kCovarianceUnknown" in gate_hpp()
+    assert "POSE_COVARIANCE_UNKNOWN" in gate
+    assert "if (!sample.has_covariance)" in gate
+
+
+def test_prior_map_identity_is_enforced() -> None:
+    """不知道用的是哪张先验图，就无法证明位姿对得上真实场地。"""
+    gate = gate_cpp()
+    assert "expected_map_id_.empty()" in gate, (
+        "未配置先验图身份时必须判不匹配，不能默认放行"
+    )
+    assert "PRIOR_MAP_MISMATCH" in gate

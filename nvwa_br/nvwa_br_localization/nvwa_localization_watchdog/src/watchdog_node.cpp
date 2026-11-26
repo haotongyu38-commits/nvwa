@@ -2,6 +2,8 @@
 //
 // 直接从 TF 读 map->odom，从 /Odometry 读速度；发布 LocalizationHealth 与诊断。
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <string>
@@ -9,6 +11,7 @@
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nvwa_interfaces/msg/localization_health.hpp>
+#include <nvwa_interfaces/msg/registration_evidence.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
@@ -19,6 +22,14 @@ namespace nvwa
 {
 namespace watchdog
 {
+
+namespace
+{
+double secondsOf(const builtin_interfaces::msg::Time & stamp)
+{
+  return static_cast<double>(stamp.sec) + static_cast<double>(stamp.nanosec) * 1e-9;
+}
+}  // namespace
 
 class WatchdogNode : public rclcpp::Node
 {
@@ -49,13 +60,11 @@ public:
     params.min_period_samples = static_cast<int>(
       declare_parameter<int>("min_period_samples", 10));
     params.period_window = static_cast<int>(declare_parameter<int>("period_window", 30));
-    // 配准证据（inlier / 协方差 / 退化程度）只在配准器内部。
-    // 没有它就不许声明 GLOBAL_TRACKING 代表定位可信——天花板是 DEGRADED。
-    // 打开它的唯一途径是接入 RegistrationEvidence，见
-    // docs/lidar/registration_evidence_contract.md。
-    params.registration_evidence_available = declare_parameter<bool>(
-      "registration_evidence_available", false);
     core_.reset(params);
+
+    // 期望的先验图身份。为空表示"未配置"——此时任何配准证据都判
+    // PRIOR_MAP_MISMATCH，因为不知道用的是哪张图，就无法证明位姿对得上真实场地。
+    core_.setPriorMapId(declare_parameter<std::string>("prior_map_id", ""));
 
     tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
@@ -64,11 +73,48 @@ public:
       "/br/localization/wd_health", 10);
     diag_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
       "/br/localization/watchdog", 10);
+    // A53-02：把三个**语义不同**的时间量分开，别混成一个"耗时"。
+    //   tf_update_period  = 外部观测到的 map->odom 发布节奏
+    //   tf_age            = 位姿本身有多旧（按源时间戳）
+    //   registration_processing_time = GICP 内部计算耗时（外部**算不出来**）
+    timing_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
+      "/br/localization/gicp_timing", 10);
 
     sub_odom_ = create_subscription<nav_msgs::msg::Odometry>(
       odom_topic_, rclcpp::SensorDataQoS(),
       [this](nav_msgs::msg::Odometry::ConstSharedPtr msg) {
         core_.onVelocity(msg->twist.twist.linear.x, now().seconds());
+      });
+
+    // 配准证据：**唯一**能让健康状态达到 GLOBAL_TRACKING 的输入。
+    // 没有任何人工开关可以替代——这一步不通，状态天花板就是 DEGRADED。
+    const auto evidence_topic = declare_parameter<std::string>(
+      "registration_evidence_topic", "/br/registration/evidence");
+    sub_evidence_ = create_subscription<nvwa_interfaces::msg::RegistrationEvidence>(
+      evidence_topic, rclcpp::QoS(10),
+      [this](nvwa_interfaces::msg::RegistrationEvidence::ConstSharedPtr msg) {
+        EvidenceSample sample;
+        sample.converged = msg->converged;
+        sample.iterations = msg->iterations;
+        sample.fitness_score = msg->fitness_score;
+        sample.processing_time_ms = msg->processing_time_ms;
+        sample.correspondences = msg->correspondences;
+        sample.inliers = msg->inliers;
+        sample.inlier_ratio = msg->inlier_ratio;
+        sample.source_points = msg->source_points;
+        sample.target_points = msg->target_points;
+        sample.prior_map_id = msg->prior_map_id;
+        bool any_finite = false;
+        for (std::size_t i = 0; i < sample.pose_covariance.size(); ++i) {
+          sample.pose_covariance[i] = msg->pose_covariance[i];
+          any_finite = any_finite || std::isfinite(msg->pose_covariance[i]);
+        }
+        sample.has_covariance = any_finite;
+        sample.source_stamp_s = secondsOf(msg->header.stamp);
+        sample.tf_source_stamp_s = secondsOf(msg->tf_source_stamp);
+        evidenceProcessingMs_ = std::isfinite(msg->processing_time_ms) ?
+          static_cast<double>(msg->processing_time_ms) : std::numeric_limits<double>::quiet_NaN();
+        core_.onRegistrationEvidence(sample, now().seconds());
       });
 
     timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]() {poll();});
@@ -156,8 +202,63 @@ private:
     kv("updates", static_cast<double>(r.updates));
     kv("jump_count", static_cast<double>(r.jump_count));
     kv("stationary", r.stationary ? 1.0 : 0.0);
+    kv("consecutive_bad", static_cast<double>(r.consecutive_bad));
+    kv("identity_frames", static_cast<double>(r.identity_frames));
     array.status.push_back(status);
     diag_pub_->publish(array);
+
+    publishTiming(health.header.stamp, r);
+  }
+
+  // 计时诊断：**只报外部能观测到的量**。
+  //
+  // TF 更新周期不等于 GICP 计算耗时——中间还有线程调度、队列、发布抖动。
+  // 把两者混成一个数会让人误以为"周期短 = 配准快"，进而把减少点数带来的
+  // 耗时下降当成精度提高。计算耗时必须由配准器自己上报（RegistrationEvidence
+  // 的 processing_time_ms），外部一律标 UNKNOWN。
+  void publishTiming(const builtin_interfaces::msg::Time & stamp, const WatchdogReport & r)
+  {
+    diagnostic_msgs::msg::DiagnosticArray array;
+    array.header.stamp = stamp;
+    array.header.frame_id = map_frame_;
+    diagnostic_msgs::msg::DiagnosticStatus status;
+    status.name = "nvwa_localization_watchdog/gicp_timing";
+    status.hardware_id = odom_frame_;
+    status.level = diagnostic_msgs::msg::DiagnosticStatus::OK;
+    status.message = "TF_UPDATE_PERIOD observed; REGISTRATION_PROCESSING_TIME unavailable";
+
+    auto kv_num = [&status](const std::string & key, double value) {
+        diagnostic_msgs::msg::KeyValue item;
+        item.key = key;
+        item.value = std::to_string(value);
+        status.values.push_back(item);
+      };
+    auto kv_text = [&status](const std::string & key, const std::string & value) {
+        diagnostic_msgs::msg::KeyValue item;
+        item.key = key;
+        item.value = value;
+        status.values.push_back(item);
+      };
+
+    kv_num("tf_update_period_mean_s", r.mean_period_s);
+    kv_num("tf_update_period_p95_s", r.p95_period_s);
+    kv_num("tf_update_period_max_s", r.max_period_s);
+    kv_num("tf_update_period_samples", static_cast<double>(r.period_samples));
+    kv_num("tf_source_age_s", r.tf_age_s);
+    kv_num("tf_receipt_age_s", r.tf_receipt_age_s);
+
+    // 计算耗时：没有证据就是 UNKNOWN，不能拿 TF 周期冒充。
+    if (core_.report().evidence_verified && std::isfinite(evidenceProcessingMs_)) {
+      kv_num("registration_processing_time_ms", evidenceProcessingMs_);
+    } else {
+      kv_text("registration_processing_time_ms", "UNKNOWN");
+    }
+    kv_text("registration_processing_time_source", "upstream registration evidence only");
+    kv_text("evidence_status", evidenceStatusName(core_.report().evidence_status));
+    kv_num("evidence_verified", core_.report().evidence_verified ? 1.0 : 0.0);
+
+    array.status.push_back(status);
+    timing_pub_->publish(array);
   }
 
   std::string map_frame_, odom_frame_, odom_topic_;
@@ -167,7 +268,10 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   rclcpp::Publisher<nvwa_interfaces::msg::LocalizationHealth>::SharedPtr health_pub_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diag_pub_;
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr timing_pub_;
+  double evidenceProcessingMs_ = std::numeric_limits<double>::quiet_NaN();
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sub_odom_;
+  rclcpp::Subscription<nvwa_interfaces::msg::RegistrationEvidence>::SharedPtr sub_evidence_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 

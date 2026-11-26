@@ -20,7 +20,12 @@
 | A09 | 地形/台阶/坡道 | **未开始** | 上游 `terrain_analysis` 已入库可编译；NVWA 侧阈值（最大越阶高度、坡度）需机械组给数据 |
 | A10 | 多层平台拓扑规划 | **未开始** | 阻塞于 C02 |
 | A11 | 可选场地特征融合 | **完成（算法）** | `field_localization.hpp`（Gauss-Newton + Huber + 部分可观测性）在上游 main，测试通过；**按 V5.1 降为可选增强，不再阻塞导航** |
-| A12 | 定位导航回归测试 | **部分** | `scripts/test_all.sh`：colcon **1061** 用例（58 包）+ pytest **62 通过 / 1 跳过**，0 失败；**rosbag 回放未做**（无实车数据） |
+| A12 | 定位导航回归测试 | **部分** | `scripts/test_all.sh`：colcon **1097** 用例（58 包）+ pytest **110** 用例，0 失败 0 error；**rosbag 回放未做**（无实车数据），故 A12 精度仍 UNKNOWN |
+| A53-01 | GICP 配准证据消费 | **消费侧完成／生产侧缺件** | 消息 `RegistrationEvidence` 已落地；证据门 13 条拒绝判据 + 21 用例；核心 29 用例。上游不发布 → 实测 `REGISTRATION_EVIDENCE_MISSING` |
+| A53-02 | 三量分离（周期／年龄／耗时） | **完成（外部侧）** | 新增 `/br/localization/gicp_timing`；计算耗时无证据时显式 `UNKNOWN`，不拿 TF 周期冒充 |
+| A53-03 | 场地先验来源管理 | **校验器完成，数据缺件** | `scripts/check_prior_map.py` + 登记表 + 10 用例；仓内**零份**已登记赛场图，示例图任何用途都拒绝 |
+| A53-04 | 相对位姿边界 | **完成** | `T_BR_TR` 只能当交接诊断；定位包禁止订阅视觉话题、禁止发 TF（5 条静态守卫） |
+| A53-05 | 真机验收框架 | **框架完成，场景 NOT_RUN** | 12 场景矩阵 + ATE/RPE/偏航评测（16 用例）；实际状态：已评测 0、可执行 2、不具备条件 10，结论 `INCOMPLETE` |
 
 ## A00：分支已推送
 
@@ -414,7 +419,7 @@ Watchdog 的全局漂移判定发到 `/br/localization/wd_health`，而 12 个�
 - 输出更新周期统计（均值/抖动）作诊断量。
 
 **代码侧已按裁决修改**（A-05.1）：`identity_frames` 不再决定 `ODOM_ONLY`，
-降为纯诊断量；没有配准证据时健康状态天花板是 `DEGRADED` + `REGISTRATION_UNVERIFIED`，
+降为纯诊断量；没有配准证据时健康状态天花板是 `DEGRADED` + `REGISTRATION_EVIDENCE_MISSING`，
 `GLOBAL_TRACKING` **不可达**（默认参数下）。
 
 **仍缺（需要上游暴露，不是 A 线能自己补的）**：真实配准状态、inlier 数、
@@ -521,8 +526,9 @@ localization_health_aggregator:  require_global_localization: false
 A-05.1 落地后，默认配置下整条链是**关闭**的：
 
 ```
-watchdog: registration_evidence_available = false
-  -> state = 3 (DEGRADED), reason = REGISTRATION_UNVERIFIED
+watchdog: 没有收到 /br/registration/evidence
+  -> RegistrationEvidenceGate = MISSING
+  -> state = 3 (DEGRADED), reason = REGISTRATION_EVIDENCE_MISSING
   -> global_pose_valid = (state == 2) = false
   -> 聚合器 global_pose_valid = odom && watchdog = false
   -> tower_clearance / material_task / mustika_shadow / usart 全部拒绝
@@ -537,8 +543,12 @@ watchdog: registration_evidence_available = false
 
 | 途径 | 做法 | 约束 |
 |---|---|---|
-| 接入配准证据 | 上游发 `RegistrationEvidence`，把 `registration_evidence_available` 置 true | 需 C 线推动，见契约文档 |
+| 接入配准证据 | 上游发 `RegistrationEvidence` 到 `/br/registration/evidence` | 消费侧已就绪；发布侧需 C 线，见契约文档 |
 | 临时放行 | 设 `allow_degraded: true` | **违反验收表第 I 节第 5 条**，不得用于比赛 |
+
+**注意：已经没有"把开关打开"这条路了。** A53-01 删除了
+`registration_evidence_available` 这个人工布尔量——凭"我说它可信"认证可信，
+和"没发现异常"一样不构成证据。现在唯一途径是**真实采样连续合格**。
 
 注意现有 1068 个用例仍在全部通过——因为下游用例是**直接注入** `state=2` 的健康
 消息，不经过真实 Watchdog。所以"测试全绿"**不**代表闭环可用，这两件事要分开看。
@@ -548,8 +558,8 @@ watchdog: registration_evidence_available = false
 底层闸门一样不放行 Nav2 速度。
 
 `tests/localization/test_registration_boundary.py` 把这个边界钉在代码上：
-谁把 `registration_evidence_available` 默认改成 true、把 `REGISTRATION_UNVERIFIED`
-改成 TRACKING、或者把 `global_pose_valid` 放宽成 `>= 2`，都会立刻红。
+谁重新引入人工开关、谁把证据缺失判成 TRACKING、谁把 `identity_frames`
+接回状态分支、谁把 `global_pose_valid` 放宽成 `>= 2`，都会立刻红。
 
 ## 下一步
 
@@ -559,3 +569,120 @@ A 线能推进的项已基本做完，剩下都卡在**外部输入**：
 2. **A09**：等机械组给越阶高度/坡度阈值；
 3. **A12**：等实车 rosbag（现在只有合成数据，不能证明导航质量）；
 4. **A08 实车**：配置链路已通，但"能规划"≠"导得好"，需实车验证。
+
+## V5.3 A53 落地情况（本轮）
+
+任务书 V5.3 给 A 线追加了 A53-00～05。逐项结果：
+
+| 编号 | 事项 | 状态 | 说明 |
+|---|---|---|---|
+| A53-00 | 核对现状与 CI | **完成** | 分支 `A`，HEAD 与 `origin/A` 一致；两种定位模式、开机归零、健康聚合、速度所有权全部保留，门限未降 |
+| A53-01 | GICP 配准证据消费 | **消费侧完成，生产侧缺件** | 消息已落地、证据门 21 用例、核心 29 用例；上游仍不发布，状态实测为 `REGISTRATION_EVIDENCE_MISSING` |
+| A53-02 | 调度与性能三量分离 | **完成（外部侧）** | 新增 `/br/localization/gicp_timing`：TF 周期 / TF 年龄 / 计算耗时分开；计算耗时无证据时显式 `UNKNOWN` |
+| A53-03 | 场地先验来源管理 | **完成校验器，数据缺件** | `scripts/check_prior_map.py` + 登记表；**仓内零份已登记赛场图**，示例图任何用途都拒绝 |
+| A53-04 | 相对位姿边界 | **完成** | 定位包不得订阅视觉话题、不得发 TF；5 条静态守卫 |
+| A53-05 | 真机验收框架 | **框架完成，场景全部 NOT_RUN** | 12 个场景矩阵 + ATE/RPE/偏航评测（16 用例）；无实车 → 10 项 NOT_RUN、2 项 READY，结论 `INCOMPLETE` |
+
+### A53-01：证据门做了什么
+
+新增 `RegistrationEvidenceGate`（纯逻辑，不依赖 rclcpp），13 条判据按序拒绝：
+
+`MISSING` → `TIMESTAMP_INVALID` → `STALE` → `PRIOR_MAP_MISMATCH` →
+`NOT_CONVERGED` → `TOO_FEW_CORRESPONDENCES` → `LOW_INLIER_RATIO` →
+`POSE_COVARIANCE_UNKNOWN` → `POSITION_DEGENERATE` → `YAW_DEGENERATE` →
+`EVIDENCE_TF_MISMATCH` → `ACQUIRING` → 只有全过才 `GLOBAL_TRACKING`。
+
+三个刻意的选择：
+
+1. **删掉人工开关**。原来的 `registration_evidence_available` 布尔量凭人手置 true 就放行，
+   那和"没发现异常"一样不构成证据。已删除，唯一途径是真采样。
+2. **未知协方差必须拒绝**。全 NaN 无法证明任何方向未退化；填 0 的语义是"完美精度"，
+   下游会直接放行。
+3. **证据必须绑定到实际使用的 TF**。`verdict(now, last_correction_source_s_)`
+   比对证据里的 `tf_source_stamp`——「这次配准很好」和「位姿来自哪一帧」
+   必须是同一帧，否则证明的是另一次配准。
+
+### A53-02：三个时间量不能混成一个
+
+`TF 更新周期` ≠ `GICP 计算耗时`。中间还有线程调度、队列、发布抖动。
+把两者混成一个数，会让人误以为"周期短 = 配准快"，进而把减少点数带来的
+耗时下降当成精度提高。
+
+`/br/localization/gicp_timing` 现在分列：
+
+| 量 | 来源 | 无数据时 |
+|---|---|---|
+| `tf_update_period_mean/p95/max_s` | 外部观测 TF 时间戳 | 正常输出 |
+| `tf_source_age_s` / `tf_receipt_age_s` | 外部观测 | 正常输出 |
+| `registration_processing_time_ms` | **只来自上游证据** | 字符串 `UNKNOWN` |
+
+也就是说：**227.3 ms 那个数字是 TF 更新周期的外部观测，不是 GICP 内部耗时。**
+它是真实测出来的，但不能用来证明"配准够快"。A06 的真实计算耗时仍是 UNKNOWN。
+
+### A53-03：为什么先验图要登记
+
+图错了，GICP 依然会收敛得很好，依然会给出漂亮的 inlier / 协方差 / fitness ——
+只是位姿对的不是真实场地。下游没有任何指标会报警。
+
+仓库里 `data/prior_maps/pcd/reality/*.pcd` 与上游 pb2025 示例（实验室楼）
+md5 一致。它是别人的实验室，不是赛场。
+
+`scripts/check_prior_map.py` 的规则：
+
+| source_class | competition | lab | offline |
+|---|---|---|---|
+| `field_survey`（赛场实测） | 允许 | 允许 | 允许 |
+| `lab_scan`（实验室） | **拒绝** | 允许 | 允许 |
+| `synthetic`（合成） | **拒绝** | 允许 | 允许 |
+| `upstream_sample`（上游示例） | **拒绝** | **拒绝** | **拒绝** |
+
+当前 `field/prior_map_manifests/` **为空**，即没有任何可用的赛场图。
+`--purpose competition` 对任何现有文件都会拒绝——这是正确行为，
+不是待办事项被忘了。
+
+### A53-04：T_BR_TR 不是定位证据
+
+TR 是**会动的**。车载 Tag 测的是"移动目标相对我的位姿"，
+和"我在场地里的绝对位置"是两件不同的事。混用会让车因为"有个很精确的
+相对位姿"而认为自己有全局位姿；一旦 TR 移动，map->odom 跟着漂，
+而系统认为这就是配准结果。
+
+最要命的是它**看起来更准**（近距离 20 mm 级，比 GICP 好得多），越准越容易被误用。
+
+守卫（`tests/localization/test_relative_pose_boundary.py`）：
+
+- 定位包源码不得出现 `RelativeTargetPose` / `/br/vision/` / `apriltag` 等；
+- 定位包不得发布任何 TF；
+- 监视器只允许订阅 `Odometry` 与 `RegistrationEvidence`；
+- 聚合器只允许发布 `LocalizationHealth` 与 `DiagnosticArray`。
+
+详见 `docs/lidar/A53_RELATIVE_POSE_BOUNDARY.md`。
+
+### A53-05：验收框架
+
+`scripts/localization_acceptance.py`：12 个场景矩阵 + 轨迹指标评测。
+
+指标部分是真的能跑的：ATE（含 Umeyama 刚性对齐）、RPE、偏航误差（±π 环绕），
+16 个用例覆盖"恒定偏移必须被对齐消掉""真噪声必须被算出来"
+"偏航在 ±π 附近不能出现 2π 假误差""时间倒退必须被拒绝"。
+
+场景部分是诚实的：实车场景在没上实车前一律 `NOT_RUN`，报告结论 `INCOMPLETE`。
+**没有任何一条路径会把"依赖具备"写成"通过"**——这是本仓库吃过一次的亏：
+1068 个测试全绿，但下游是直接注入 `state=2` 的健康消息，真实 Watchdog 没参与。
+
+现在的实际状态：
+
+```
+场景共 12 项：已评测 0，可执行未评测 2，不具备条件 10；结论 INCOMPLETE
+```
+
+### A53 之后仍然缺的东西
+
+| 缺件 | 谁给 | 影响 |
+|---|---|---|
+| 上游发布 `RegistrationEvidence` | C 线 | A53-01 生产侧不通，状态上限 DEGRADED |
+| 赛场先验点云 + 来源登记 | 现场采集 | A53-03 只能用实验室图；A04/A10 仍 UNKNOWN |
+| 2D costmap / keepout / 多层拓扑 | 现场采集 | 无法做场地约束导航 |
+| MID360 实际安装外参实测 | 机械组 | 现在用的是 URDF 默认值，未复核 |
+| 实车 rosbag + 独立真值 | 实车 | A53-05 全部场景 NOT_RUN；A12 精度仍 UNKNOWN |
+| 越阶高度 / 坡度阈值 | 机械组 | A09 未开始 |

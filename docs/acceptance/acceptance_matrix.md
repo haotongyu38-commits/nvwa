@@ -102,7 +102,13 @@
 | H06 | 底盘速度闸门未检查定位健康状态时效，定位节点崩溃后最后一条 `GLOBAL_TRACKING` 会一直放行 | `FIXED` | `LOCALIZATION_STALE` / `_UNKNOWN` / `_TIMESTAMP_INVALID`，见 `docs/lidar/VELOCITY_INTERFACES.md` |
 | H07 | 幅值守恒抓不到"同模长、不同方向"的历史速度重放 | `FIXED` | 旋转偏移连续性 `TRANSFORM_INCONSISTENT` |
 | H08 | 定位健康有两条通路，Watchdog 的全局漂移判定到不了消费者 | `FIXED` | `nvwa_localization_health` 聚合器独占权威出口 |
-| H09 | `identity_frames` 曾直接判定 `ODOM_ONLY`，把不可判定的指标当结论 | `FIXED` | 降为诊断量；无配准证据时天花板 = `DEGRADED` + `REGISTRATION_UNVERIFIED` |
+| H09 | `identity_frames` 曾直接判定 `ODOM_ONLY`，把不可判定的指标当结论 | `FIXED` | 降为诊断量；无配准证据时天花板 = `DEGRADED` + `REGISTRATION_EVIDENCE_MISSING` |
+| H12 | 曾用人工布尔量 `registration_evidence_available` 开启"可信"，凭人手置 true 就放行 | `FIXED` | 开关**已删除**；唯一途径是 `RegistrationEvidence` 连续合格采样（`RegistrationEvidenceGate`） |
+| H13 | 证据与位姿可能不同源：一句"这次配准很好"证明不了"位姿来自那一帧" | `FIXED` | `verdict(now, last_correction_source_s_)` 比对 `tf_source_stamp`，不符判 `EVIDENCE_TF_MISMATCH` |
+| H14 | 拿不到协方差时可能被填 0（语义 = 完美精度），从而"证明"未退化 | `FIXED` | 缺失/NaN 一律判 `POSE_COVARIANCE_UNKNOWN`，不得当作"没有退化" |
+| H15 | 先验点云来源无记录，仓库里只有与上游示例（实验室楼）md5 一致的 PCD | `OPEN` | `scripts/check_prior_map.py` + `field/prior_map_manifests/`；当前登记数为 0，赛场图仍缺 |
+| H16 | `TF 更新周期` 曾被当作 `GICP 计算耗时` 使用 | `FIXED` | 三量分列于 `/br/localization/gicp_timing`；计算耗时无证据时输出 `UNKNOWN` |
+| H17 | B 线 `T_BR_TR` 存在被误用为定位证据的风险（TR 会移动） | `FIXED` | 定位包禁止订阅视觉话题/发布 TF；见 `docs/lidar/A53_RELATIVE_POSE_BOUNDARY.md` |
 | H10 | 配准周期用累计平均，历史快速样本会掩盖近期性能退化 | `FIXED` | 滑动窗口 + P95 + 最大值 |
 | H11 | Watchdog 用接收时间当采集时间，旧 TF 刚被读到就算"新鲜" | `FIXED` | 源时间戳年龄与接收年龄分开记录 |
 
@@ -146,6 +152,20 @@
 该限制属于系统能力边界，不得通过修改阈值、增加代理指标或调整状态名称绕过。
 
 **代码落点**：`WatchdogParams::registration_evidence_available`（默认 `false`）——
-未接入配准证据时，监视器天花板是 `DEGRADED` + `REGISTRATION_UNVERIFIED`，
+未接入配准证据时，监视器天花板是 `DEGRADED` + `REGISTRATION_EVIDENCE_MISSING`，
 `GLOBAL_TRACKING` 不可达。接口契约见
 `docs/lidar/registration_evidence_contract.md`。
+
+## J. V5.3 A53 追加任务的验收口径
+
+| 编号 | 验收证据 | 当前状态 |
+|---|---|---|
+| A53-01 | `test_registration_evidence_gate` 21 用例 + `test_watchdog_core` 29 用例；证据缺失时 `reason=REGISTRATION_EVIDENCE_MISSING` | `UNIT_PASS`，生产侧 `BLOCKED`（上游不发布消息） |
+| A53-02 | `/br/localization/gicp_timing` 三量分列；无证据时 `registration_processing_time_ms=UNKNOWN` | `IMPLEMENTED`；真实计算耗时 `UNKNOWN` |
+| A53-03 | `test_prior_map` 10 用例；`check_prior_map.py` 对示例图在所有用途下拒绝 | `UNIT_PASS`；赛场图 `UNKNOWN`（登记数 0） |
+| A53-04 | `test_relative_pose_boundary` 5 条静态守卫 | `UNIT_PASS` |
+| A53-05 | `test_acceptance_metrics` 16 用例；报告结论 `INCOMPLETE`，10 项 `NOT_RUN` | `IMPLEMENTED`；`HARDWARE_PASS` / `FIELD_PASS` 全未取得 |
+
+**证据分级说明**：以上 `UNIT_PASS` 只表示单元测试通过。
+没有任何一项达到 `REPLAY_PASS`（需要 rosbag）、`HARDWARE_PASS`（需要实车）
+或 `FIELD_PASS`（需要赛场）。合成测试只能证明代码路径通，不能证明定位可信。

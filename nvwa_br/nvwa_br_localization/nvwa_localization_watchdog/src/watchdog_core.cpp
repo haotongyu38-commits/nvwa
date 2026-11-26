@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
+#include <utility>
 
 namespace nvwa
 {
@@ -34,6 +36,12 @@ void WatchdogCore::reset(const WatchdogParams & params)
   period_window_.fill(0.0);
   period_count_ = 0;
   period_head_ = 0;
+  // 证据门跟着一起清：控制权切换后必须重新拿到新证据，不能沿用旧的。
+  const std::string map_id = evidence_.expectedMapId();
+  evidence_.reset();
+  evidence_.setExpectedMapId(map_id);
+  report_.evidence_status = EvidenceStatus::kMissing;
+  report_.evidence_verified = false;
 }
 
 void WatchdogCore::reset()
@@ -174,6 +182,16 @@ void WatchdogCore::onCorrection(const Eigen::Isometry3d & map_to_odom, double no
   onCorrection(map_to_odom, now_s, now_s);
 }
 
+void WatchdogCore::setPriorMapId(std::string map_id)
+{
+  evidence_.setExpectedMapId(std::move(map_id));
+}
+
+void WatchdogCore::onRegistrationEvidence(const EvidenceSample & sample, double receipt_s)
+{
+  evidence_.onEvidence(sample, receipt_s);
+}
+
 void WatchdogCore::onVelocity(double linear_speed, double now_s)
 {
   if (!std::isfinite(linear_speed)) {
@@ -254,12 +272,17 @@ void WatchdogCore::refresh(double now_s)
     report_.reason = "REGISTRATION_SLOW";
     return;
   }
-  // 没有配准证据：所有外围指标都"没发现异常"，但配准是否成功**不可判定**。
-  // 因此天花板就是 DEGRADED —— 宁可暂时不让高风险任务跑，
-  // 也不能把"没发现异常"当成"定位可信"。
-  if (!params_.registration_evidence_available) {
+  // 配准证据：外围指标全绿只说明"没发现异常"，不说明"配准成功"。
+  // 只有真实证据（收敛 + 有效对应点 + 未退化 + 先验图匹配 + 绑定同一 TF）
+  // 才允许声明 GLOBAL_TRACKING。
+  //
+  // 这里**没有**任何人工开关：`verified` 只能由连续合格的真实采样产生。
+  const EvidenceVerdict evidence = evidence_.verdict(now_s, last_correction_source_s_);
+  report_.evidence_status = evidence.status;
+  report_.evidence_verified = evidence.verified;
+  if (!evidence.verified) {
     report_.state = 3;  // DEGRADED
-    report_.reason = "REGISTRATION_UNVERIFIED";
+    report_.reason = evidence.reason;
     return;
   }
   report_.state = 2;  // GLOBAL_TRACKING

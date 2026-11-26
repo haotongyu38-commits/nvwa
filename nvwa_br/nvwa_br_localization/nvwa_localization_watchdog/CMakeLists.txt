@@ -15,7 +15,9 @@ find_package(nav_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(nvwa_interfaces REQUIRED)
 
-add_library(${PROJECT_NAME}_core src/watchdog_core.cpp)
+add_library(${PROJECT_NAME}_core
+  src/watchdog_core.cpp
+  src/registration_evidence_gate.cpp)
 target_include_directories(${PROJECT_NAME}_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -37,6 +39,9 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_watchdog_core test/test_watchdog_core.cpp)
   target_link_libraries(test_watchdog_core ${PROJECT_NAME}_core)
+
+  ament_add_gtest(test_registration_evidence_gate test/test_registration_evidence_gate.cpp)
+  target_link_libraries(test_registration_evidence_gate ${PROJECT_NAME}_core)
 endif()
 
 ament_export_include_directories(include)

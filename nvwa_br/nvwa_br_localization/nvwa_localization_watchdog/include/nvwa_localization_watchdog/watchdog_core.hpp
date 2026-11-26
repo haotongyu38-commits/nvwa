@@ -21,8 +21,8 @@
 //
 // 因此：
 //   * `identity_frames`（连续为单位阵）**只是诊断量**，不参与状态判定；
-//   * 没有 `registration_evidence_available` 时，**天花板是 DEGRADED**
-//     （reason `REGISTRATION_UNVERIFIED`），永不放行 GLOBAL_TRACKING。
+//   * 只有 `RegistrationEvidenceGate` 判为 `verified` 时才允许 GLOBAL_TRACKING；
+//     没有证据 = MISSING = 天花板 DEGRADED。**没有任何人工开关可替代它。**
 //
 // 详见 docs/lidar/registration_evidence_contract.md。
 #ifndef NVWA_LOCALIZATION_WATCHDOG__WATCHDOG_CORE_HPP_
@@ -30,8 +30,11 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 
 #include <Eigen/Geometry>
+
+#include "nvwa_localization_watchdog/registration_evidence_gate.hpp"
 
 namespace nvwa
 {
@@ -81,12 +84,6 @@ struct WatchdogParams
   /// 必须是**滑动窗口**而不是从启动以来累计的平均：否则前面 100 次快速更新会把
   /// 后面 10 次明显变慢的样本稀释掉，性能退化被历史数据掩盖。
   int period_window = 30;
-  /// 是否已经拿到真实的配准证据（inlier / 协方差 / 退化程度）。
-  ///
-  /// 默认 false：没有证据就不许声明 GLOBAL_TRACKING 代表定位可信。
-  /// 打开它的唯一途径是接入 RegistrationEvidence 接口，
-  /// 见 docs/lidar/registration_evidence_contract.md。
-  bool registration_evidence_available = false;
 };
 
 /// 监视器输出。`state` 直接映射到 nvwa_interfaces/LocalizationHealth.state。
@@ -116,6 +113,9 @@ struct WatchdogReport
   double p95_period_s = 0.0;
   double max_period_s = 0.0;
   int period_samples = 0;
+  /// 配准证据门的判定（诊断用；只有 `evidence_verified` 能决定可信）。
+  EvidenceStatus evidence_status = EvidenceStatus::kMissing;
+  bool evidence_verified = false;
   /// 0=UNINITIALIZED 1=ODOM_ONLY 2=GLOBAL_TRACKING 3=DEGRADED 4=LOST
   std::uint8_t state = 0;
   const char * reason = "NO_DATA";
@@ -137,6 +137,15 @@ public:
 
   /// 离线回放/单测用：源时间戳与接收时间相同。
   void onCorrection(const Eigen::Isometry3d & map_to_odom, double now_s);
+
+  /// 收到一次真实配准证据（converged / inlier / 协方差 / 先验图版本）。
+  ///
+  /// 这是**唯一**能让健康状态达到 GLOBAL_TRACKING 的途径。
+  /// 没有任何人工开关可以替代它：不知道配准是否成功，就不许声称定位可信。
+  void onRegistrationEvidence(const EvidenceSample & sample, double receipt_s);
+
+  /// 设定期望的先验图身份。为空则任何证据都判 PRIOR_MAP_MISMATCH。
+  void setPriorMapId(std::string map_id);
 
   /// 收到一次里程计速度（用于判静止）。
   void onVelocity(double linear_speed, double now_s);
@@ -160,6 +169,7 @@ private:
 
   WatchdogParams params_{};
   WatchdogReport report_{};
+  RegistrationEvidenceGate evidence_{};
 
   bool has_last_correction_ = false;
   Eigen::Isometry3d last_correction_ = Eigen::Isometry3d::Identity();
