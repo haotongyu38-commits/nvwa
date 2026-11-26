@@ -59,6 +59,15 @@ ID 121 means 1/1/1. IDs in 100..163 whose decoded total exceeds 3 are
 reserved-invalid and MUST be rejected. Values are counts claimed by the
 display, not object identities and not proof of physical stock.
 
+A fresh camera timestamp only proves that a new image was captured; it does
+not prove that the serial display updated. A frozen screen can continue showing
+a perfectly decodable old tag. Protocol v1 has no freshness heartbeat, so
+display_freshness_verified is always false. A stable label may be used only as
+a weak supply hint; it must not commit a mission, mutate physical inventory or
+replace observation of the actual items at transfer. Do not call the label
+"fresh inventory" until an independently measured and rule-approved liveness
+mechanism exists.
+
 Only this inventory tuple is encoded. No target tower index, desired tower
 color, task opcode, action, mission priority, remote stop/start, acknowledgement
 or handshake field. The BR may use a stable claim to anticipate a possible
