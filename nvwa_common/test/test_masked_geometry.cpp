@@ -38,7 +38,7 @@ int main(){
   // Hide all foreground occlusions by excluding them from segmentation.
   // Independent raw depth must still contradict the proposed CAD surface.
   auto blocked=depth;auto hidden=mask;
-  for(size_t i=0;i<mask.size();++i)if(mask[i]&&i%3==0){blocked.meters[i]=.4f;hidden[i]=0;}
+  for(size_t i=0;i<mask.size();++i)if(mask[i]&&i%depth.width<320){blocked.meters[i]=.4f;hidden[i]=0;}
   result=recheckMaskedGeometry(f,f,hidden,blocked,K,p,.35);
   assert(result.reason=="RAW_SURFACE_UNSUPPORTED");
   std::cout<<"PASS masked geometry, missing plane, mismatched stamp and unmasked occlusion\n";
