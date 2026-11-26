@@ -16,7 +16,7 @@ public:
     const auto input=declare_parameter<std::string>("input_tensor","");
     const auto detection=declare_parameter<std::string>("detection_tensor","");
     const auto prototype=declare_parameter<std::string>("prototype_tensor","");
-    names_=declare_parameter<std::vector<std::string>>("class_names",{});
+    names_=declare_parameter<std::vector<std::string>>("class_names",std::vector<std::string>{});
     const int masks=declare_parameter<int>("mask_coefficients",0);
     grid_=declare_parameter<std::string>("pixel_grid","");
     frame_=declare_parameter<std::string>("optical_frame","");
