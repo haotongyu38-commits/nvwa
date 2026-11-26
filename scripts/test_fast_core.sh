@@ -32,6 +32,7 @@ tests=(
   test_latest_camera_frame_queue
   test_frame_age_gate
   test_inference_latency
+  test_model_mode_router
   test_tower_rules
   test_eight_tower_history
   test_repair_verification
