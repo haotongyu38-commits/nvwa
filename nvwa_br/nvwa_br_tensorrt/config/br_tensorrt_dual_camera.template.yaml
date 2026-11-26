@@ -13,7 +13,7 @@ br_vision_mode_router:
 
 br_tensorrt_pose:
   ros__parameters:
-    engine_path: models/br/tower_pose/best.engine
+    engine_path: /absolute/path/to/models/br/tower_pose/best.engine
     image_topics:
       - /br/vision_input/head/pose
       - /br/vision_input/wrist/pose

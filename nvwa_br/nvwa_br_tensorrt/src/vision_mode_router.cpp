@@ -9,6 +9,10 @@
 #include <cmath>
 #include <map>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 using Image=sensor_msgs::msg::Image;
 using Diag=diagnostic_msgs::msg::DiagnosticArray;
@@ -64,6 +68,7 @@ private:
   static bool validMode(const std::string& s){return s=="IDLE"||nvwa::parseVisionMode(s)!=nvwa::VisionMode::Idle;}
   void receive(size_t i,const Image& m){
     ++received_[i];
+    last_receive_steady_ns_[i]=steadyNs();
     if(m.header.frame_id!=frames_[i]||m.header.stamp.sec<0||
        m.header.stamp.nanosec>=1000000000u){
       ++drops_[i]["WRONG_FRAME_OR_STAMP"];return;
@@ -77,6 +82,7 @@ private:
       pubs_[i][j]->publish(m);++forwarded_[i][j];
     }
   }
+  static int64_t steadyNs(){return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
   static void add(Status& s,const std::string& key,const std::string& value){
     diagnostic_msgs::msg::KeyValue kv;kv.key=key;kv.value=value;s.values.push_back(std::move(kv));
   }
@@ -85,8 +91,11 @@ private:
     for(size_t i=0;i<2;++i){
       Status s;s.name=std::string("vision_mode_router/")+roles_[i];s.hardware_id=frames_[i];
       const auto mask=nvwa::modelsFor(nvwa::parseVisionMode(mode_),static_cast<nvwa::CameraRole>(i));
-      s.level=Status::OK;s.message="CONFIGURED_POLICY_ONLY";
+      const auto age=last_receive_steady_ns_[i]?steadyNs()-last_receive_steady_ns_[i]:INT64_MAX;
+      s.level=age<=500000000LL?Status::OK:Status::WARN;
+      s.message=age<=500000000LL?"ROUTING_POLICY_ACTIVE":"NO_RECENT_CAMERA_INPUT";
       add(s,"mode",mode_);add(s,"diagnostic_only","true");
+      add(s,"input_age_ms",age==INT64_MAX?"unknown":std::to_string(double(age)*1e-6));
       add(s,"input_total",std::to_string(received_[i]));
       for(size_t j=0;j<5;++j){
         add(s,std::string(models_[j])+"_selected",(mask&(1u<<j))?"true":"false");
@@ -103,6 +112,7 @@ private:
   std::string mode_;
   std::unique_ptr<nvwa::ModelModeRouter> policy_;
   std::array<uint64_t,2> received_{};
+  std::array<int64_t,2> last_receive_steady_ns_{};
   std::array<std::array<uint64_t,5>,2> forwarded_{};
   std::array<std::map<std::string,uint64_t>,2> drops_;
   std::array<rclcpp::Subscription<Image>::SharedPtr,2> subs_;
