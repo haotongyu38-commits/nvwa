@@ -110,12 +110,19 @@ struct Engine {
   std::vector<float> infer(const std::vector<float>& chw) {
     if(chw.size()!=size_t(3)*height*width)throw std::runtime_error("input size mismatch");
     std::vector<float> values(channels*anchors);
-    checkCuda(cudaMemcpyAsync(input->pointer,chw.data(),input->bytes,
-                 cudaMemcpyHostToDevice,stream),"copy H2D");
-    if(!context->enqueueV3(stream))throw std::runtime_error("enqueueV3 failed");
-    checkCuda(cudaMemcpyAsync(values.data(),output->pointer,output->bytes,
-                 cudaMemcpyDeviceToHost,stream),"copy D2H");
-    checkCuda(cudaStreamSynchronize(stream),"sync");
+    // A failed enqueue/copy may leave earlier asynchronous work outstanding.
+    // Drain before caller-owned input or local output storage is destroyed.
+    try{
+      checkCuda(cudaMemcpyAsync(input->pointer,chw.data(),input->bytes,
+                   cudaMemcpyHostToDevice,stream),"copy H2D");
+      if(!context->enqueueV3(stream))throw std::runtime_error("enqueueV3 failed");
+      checkCuda(cudaMemcpyAsync(values.data(),output->pointer,output->bytes,
+                   cudaMemcpyDeviceToHost,stream),"copy D2H");
+      checkCuda(cudaStreamSynchronize(stream),"sync");
+    }catch(...){
+      cudaStreamSynchronize(stream);
+      throw;
+    }
     return values;
   }
 };
