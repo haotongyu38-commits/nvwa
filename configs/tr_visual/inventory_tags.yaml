@@ -1,0 +1,114 @@
+# Inventory-only visual label manifest. No task, target or motion commands.
+protocol_version: 1
+tag_family: tag36h11
+base_id: 100
+id_formula: "100 + 16*R + 4*B + T"
+tr_item_capacity: 3
+fields:
+  R: reported_red_base_middle_count
+  B: reported_blue_base_middle_count
+  T: reported_top_piece_count
+valid_labels:
+  - id: 100
+    R: 0
+    B: 0
+    T: 0
+    total: 0
+  - id: 101
+    R: 0
+    B: 0
+    T: 1
+    total: 1
+  - id: 102
+    R: 0
+    B: 0
+    T: 2
+    total: 2
+  - id: 103
+    R: 0
+    B: 0
+    T: 3
+    total: 3
+  - id: 104
+    R: 0
+    B: 1
+    T: 0
+    total: 1
+  - id: 105
+    R: 0
+    B: 1
+    T: 1
+    total: 2
+  - id: 106
+    R: 0
+    B: 1
+    T: 2
+    total: 3
+  - id: 108
+    R: 0
+    B: 2
+    T: 0
+    total: 2
+  - id: 109
+    R: 0
+    B: 2
+    T: 1
+    total: 3
+  - id: 112
+    R: 0
+    B: 3
+    T: 0
+    total: 3
+  - id: 116
+    R: 1
+    B: 0
+    T: 0
+    total: 1
+  - id: 117
+    R: 1
+    B: 0
+    T: 1
+    total: 2
+  - id: 118
+    R: 1
+    B: 0
+    T: 2
+    total: 3
+  - id: 120
+    R: 1
+    B: 1
+    T: 0
+    total: 2
+  - id: 121
+    R: 1
+    B: 1
+    T: 1
+    total: 3
+  - id: 124
+    R: 1
+    B: 2
+    T: 0
+    total: 3
+  - id: 132
+    R: 2
+    B: 0
+    T: 0
+    total: 2
+  - id: 133
+    R: 2
+    B: 0
+    T: 1
+    total: 3
+  - id: 136
+    R: 2
+    B: 1
+    T: 0
+    total: 3
+  - id: 148
+    R: 3
+    B: 0
+    T: 0
+    total: 3
+reserved_id_range: [100, 163]
+invalid_rule: "Reject any decoded tuple where R+B+T > 3."
+authority: "Advisory visual claim only; BR must verify every physical item independently."
