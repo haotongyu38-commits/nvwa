@@ -103,6 +103,7 @@ public:
       [this](nvwa_interfaces::msg::RegistrationEvidence::ConstSharedPtr msg) {
         EvidenceSample sample;
         sample.sequence = msg->registration_sequence;
+        sample.epoch = msg->registration_epoch;
         sample.converged = msg->converged;
         sample.iterations = msg->iterations;
         sample.fitness_score = msg->fitness_score;

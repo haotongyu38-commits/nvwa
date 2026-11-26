@@ -13,14 +13,26 @@
 // 数值看着完全合理——只是它描述的是另一个姿态。没有任何运行期检查能发现
 // 这种错误，所以只能靠这里唯一的实现 + 反例测试守住。
 //
-// H⁻¹ 是什么、不是什么
-// --------------------
-//   Σ ≈ σ²·H⁻¹ 只在**局部线性化 + 残差独立同分布 + 该噪声尺度 σ 已知**
-//   的前提下才是位姿协方差的近似。H⁻¹ 本身**没有米制单位**，
-//   直接当米制的定位精度是错的。
+// H⁻¹ 是什么、不是什么（源码依据见 docs/lidar/F06_H_SEMANTICS.md）
+// ---------------------------------------------------------------
+//   已核对 small_gicp 源码（/usr/local/include/small_gicp）：
+//     * 扰动是**右扰动** T <- T·exp(delta)（optimizer.hpp:53），
+//       所以 delta、以及由它得到的协方差，都在 **source/局部系**，不在 map 系；
+//     * 残差 q - T·p，权重是 (Sigma_t + T Sigma_s T^T)^-1（gicp_factor.hpp:58-70），
+//       **没有**再除以标量残差尺度。
 //
-//   所以：`covarianceFromInformation()` 必须显式传入残差尺度 σ；
-//   不给 σ 就返回 UNKNOWN（全 NaN），绝不猜、绝不填零、绝不加阻尼凑一个数。
+//   由此：加权最小二乘的估计协方差就是 (J^T Omega J)^-1 = H^-1，
+//   前提是 Sigma 确实是真实噪声协方差。此时再乘 sigma^2 是**重复计入**
+//   同一份噪声 —— 所以对原版 GICP 因子，自洽的取值是 sigma = 1.0。
+//   传其它 sigma 等于断言"实际残差协方差是 sigma^2·Omega^-1"，
+//   那是一个必须由真实数据支撑的建模判断，不能默认。
+//
+//   另外 H 是逐点累加、随内点数线性增长，所以 H^-1 的绝对值会随点数变"小"，
+//   那只是样本变多，不是精度提升。它适合做**相对**判据（退化方向、块间比例），
+//   不适合直接宣称绝对定位精度。
+//
+//   因此 `covarianceFromInformation()` 仍强制显式传入 residual_scale；
+//   不给就返回 UNKNOWN（全 NaN），绝不猜、绝不填零、绝不加阻尼凑一个数。
 #ifndef NVWA_REGISTRATION_HEALTH__COVARIANCE_HPP_
 #define NVWA_REGISTRATION_HEALTH__COVARIANCE_HPP_
 
@@ -68,7 +80,11 @@ struct CovarianceParams
   double max_asymmetry_ratio = 1e-6;
   /// 负特征值容差，相对于 max|λ|。
   double max_negative_ratio = 1e-9;
-  /// 平移方向方差上限（m²）。超过说明该方向基本没有约束。
+  /// 单轴平移方差上限（m²）。
+  ///
+  /// 注意：协方差在**局部系**，对角元随车体朝向变化，所以这条**不是**
+  /// 旋转不变的物理界限，只能作辅助提示。真正有原则的是下面的
+  /// `max_translation_eigenvalue_m2`（特征值旋转不变）。
   double max_position_var_m2 = 0.01;
   /// 偏航方差上限（rad²）。
   double max_yaw_var_rad2 = 0.003;
@@ -76,6 +92,7 @@ struct CovarianceParams
   double max_roll_var_rad2 = 0.0076;
   double max_pitch_var_rad2 = 0.0076;
   /// 平移 3×3 子块最大特征值上限（m²）：任意方向的组合退化也要挡。
+  /// 特征值旋转不变，因此这是与朝向无关的主判据。
   double max_translation_eigenvalue_m2 = 0.02;
   /// 旋转 3×3 子块最大特征值上限（rad²）。
   double max_rotation_eigenvalue_rad2 = 0.02;

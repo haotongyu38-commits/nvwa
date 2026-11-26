@@ -67,10 +67,19 @@ struct EvidencePolicy
 /// 一次配准证据采样。所有"拿不到"的量都用 NaN 表达，不许填 0。
 struct EvidenceSample
 {
-  /// 配准**尝试**序号，由配准器每次尝试递增。0 表示对方没有提供。
+  /// 配准**尝试**序号，由配准器每次尝试递增（成功与否都占号）。
+  /// 0 表示对方没有提供。
   ///
   /// 这是防重放的关键：没有它就无法区分"三次独立配准"与"同一条结果发了三次"。
   std::uint64_t sequence = 0;
+
+  /// 配准器**会话身份**：每次启动换一个新值，进程生命周期内不变。
+  /// 0 表示对方没有提供。
+  ///
+  /// 序号单独用不够：进程重启后序号会从头计，消费端只比大小的话，
+  /// 重启后的 seq=1 要么被判"倒退"、要么（若旧证据还没过期）
+  /// 让上一进程的证据被误认成当前证据。epoch 把这两个生命周期分开。
+  std::uint64_t epoch = 0;
 
   bool converged = false;
   std::uint16_t iterations = 0;
@@ -111,6 +120,7 @@ enum class EvidenceStatus : std::uint8_t
   kCovarianceUnknown,       ///< 协方差缺失/非法/退化（数学库判定）
   kDuplicateEvidence,       ///< 与上一条完全相同的配准结果（重放）
   kSequenceRegression,      ///< 序号倒退：配准器重启或消息乱序
+  kEpochChanged,            ///< 配准器会话变了：必须重新累积可信
   kTfMismatch,              ///< 证据与当前使用的 TF 不是同一帧
   kAcquiring,               ///< 本次合格但还没连续够帧数
   kValid,                   ///< 证据成立
@@ -179,6 +189,10 @@ private:
   // ---- 防重放状态 ----
   bool has_sequence_ = false;
   std::uint64_t last_sequence_ = 0;
+  bool has_epoch_ = false;
+  std::uint64_t last_epoch_ = 0;
+  /// 最近一次收到的采样是否触发了会话切换（供 verdict 使用）
+  bool last_epoch_changed_ = false;
   /// 最近一次被接受为"新证据"的采集时间，用于在没有序号时识别冻结结果。
   bool has_accepted_stamp_ = false;
   double last_accepted_source_stamp_ = 0.0;

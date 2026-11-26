@@ -210,6 +210,7 @@ string prior_map_id           # 先验点云的版本/文件校验和
 | 11 | 协方差非法/退化（数学库具体原因） | `COV_NOT_FINITE` / `COV_NEGATIVE_VARIANCE` / `COV_ASYMMETRIC` / `COV_NOT_PSD` / `COV_POSITION_VARIANCE_HIGH` / `COV_TILT_VARIANCE_HIGH` / `COV_YAW_VARIANCE_HIGH` / `COV_POSITION_DEGENERATE` / `COV_ROTATION_DEGENERATE` | DEGRADED |
 | 12 | 与上一条完全相同的配准结果 | `REGISTRATION_EVIDENCE_DUPLICATE` | DEGRADED |
 | 13 | 序号倒退（配准器重启/乱序） | `REGISTRATION_SEQUENCE_REGRESSION` | DEGRADED |
+| 13b | 配准器会话变了（epoch 变化） | `REGISTRATION_EPOCH_CHANGED` | DEGRADED |
 | 14 | 证据与实际使用的 TF 不是同一帧 | `EVIDENCE_TF_MISMATCH` | DEGRADED |
 | 15 | 合格帧数不足（滞回） | `REGISTRATION_ACQUIRING` | DEGRADED |
 | 16 | 全部通过 | `OK` | **GLOBAL_TRACKING** |
@@ -238,6 +239,17 @@ string prior_map_id           # 先验点云的版本/文件校验和
 曾经优先相信消息里的 `inlier_ratio`：1000 个对应点里只有 1 个内点、
 却声称 `ratio=0.95`，照样能过。计数是事实，比例是可能填错的结论，
 所以按 `inliers / correspondences` 现算，消息值只用于交叉核对。
+
+**4b. `registration_sequence` 与 `registration_epoch` 的关系。**
+
+- `registration_sequence` = **配准尝试**序号，每次尝试递增（成功、失败、丢弃都占号）。
+  它**不是**成功次数：失败不占号的话，"连续失败"在消费端看起来和
+  "什么都没发生"一样，会被错当成一次长间隔的成功。
+- `registration_epoch` = **会话身份**，每次配准器启动换一个新值，进程内不变。
+- 两者缺一不可：只比序号大小，重启后的 `seq=1` 会被判"倒退"；
+  而如果旧证据还没过期，上一个进程的证据可能被误认成当前证据。
+- 判据：epoch 变化 → `REGISTRATION_EPOCH_CHANGED`，计数清零、序号重新起算
+  （新会话的第一个序号不论多小都合法）；epoch 相同 → 序号必须严格递增。
 
 **5. 同一条证据重发不得累加可信帧数。**
 这是证据链上最危险的一条：没查序号的话，把同一条合格结果连发三次，

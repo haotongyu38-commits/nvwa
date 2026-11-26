@@ -535,3 +535,69 @@ TEST(EvidenceGate, StatusNamesAreStable)
     nvwa::watchdog::evidenceStatusName(EvidenceStatus::kTfMismatch),
     "EVIDENCE_TF_MISMATCH");
 }
+
+// ---- registration_epoch：重启隔离 ----
+
+TEST(EvidenceGate, EpochChangeResetsAccumulatedEvidence)
+{
+  // 配准器重启：序号从头计，但 epoch 变了，旧会话累积的连续可信不能继承。
+  auto gate = gateWithMap();
+  EvidenceSample first = goodEvidence();
+  first.epoch = 1000;
+  for (int i = 0; i < gate.policy().good_frames_to_verify; ++i) {
+    EvidenceSample s = goodEvidence();
+    s.epoch = 1000;
+    gate.onEvidence(s, kTfStamp + 0.01 * i);
+  }
+  ASSERT_TRUE(gate.verdict(kTfStamp + 0.05, kTfStamp).verified);
+
+  EvidenceSample restarted = goodEvidence();
+  restarted.epoch = 2000;      // 新会话
+  restarted.sequence = 1;      // 序号从头开始
+  gate.onEvidence(restarted, kTfStamp + 0.06);
+  const auto v = gate.verdict(kTfStamp + 0.07, kTfStamp);
+  EXPECT_FALSE(v.verified) << "换会话后必须重新累积";
+  EXPECT_EQ(v.status, EvidenceStatus::kEpochChanged);
+  EXPECT_STREQ(v.reason, "REGISTRATION_EPOCH_CHANGED");
+}
+
+TEST(EvidenceGate, NewEpochSequenceIsNotTreatedAsRegression)
+{
+  // 新会话的序号从 1 开始是**合法**的，不能因为比旧序号小就判倒退。
+  auto gate = gateWithMap();
+  for (int i = 0; i < 5; ++i) {
+    EvidenceSample s = goodEvidence();
+    s.epoch = 1000;
+    s.sequence = 100 + static_cast<std::uint64_t>(i);
+    gate.onEvidence(s, kTfStamp);
+  }
+  EvidenceSample fresh = goodEvidence();
+  fresh.epoch = 2000;
+  fresh.sequence = 1;
+  gate.onEvidence(fresh, kTfStamp + 0.02);
+  EXPECT_NE(
+    gate.verdict(kTfStamp + 0.05, kTfStamp).status,
+    EvidenceStatus::kSequenceRegression);
+}
+
+TEST(EvidenceGate, SameEpochSequenceMustStillIncrease)
+{
+  // 会话不变时，序号必须严格递增；相同即重放。
+  auto gate = gateWithMap();
+  EvidenceSample s = goodEvidence();
+  s.epoch = 7;
+  s.sequence = 42;
+  gate.onEvidence(s, kTfStamp);
+  gate.onEvidence(s, kTfStamp + 0.01);
+  const auto v = gate.verdict(kTfStamp + 0.05, kTfStamp);
+  EXPECT_EQ(v.status, EvidenceStatus::kDuplicateEvidence);
+  EXPECT_EQ(v.consecutive_good, 1);
+}
+
+TEST(EvidenceGate, MissingEpochFallsBackToSequenceOnly)
+{
+  // 发布端没提供 epoch（0）时退化为只按序号判重，不影响原有行为。
+  auto gate = gateWithMap();
+  verify(gate);
+  EXPECT_TRUE(gate.verdict(kTfStamp + 0.05, kTfStamp).verified);
+}

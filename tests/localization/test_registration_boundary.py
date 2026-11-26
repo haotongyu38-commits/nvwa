@@ -213,6 +213,18 @@ def test_evidence_topic_name_matches_between_code_and_docs() -> None:
         )
 
 
+def test_message_declares_registration_epoch() -> None:
+    """重启隔离要靠会话身份：序号单独用不够（重启后序号会复用）。"""
+    text = (
+        ROOT / "nvwa_interfaces" / "msg" / "RegistrationEvidence.msg"
+    ).read_text(encoding="utf-8")
+    assert "uint64 registration_epoch" in text
+    gate = gate_hpp()
+    assert "kEpochChanged" in gate, "门里必须能识别会话切换"
+    assert "REGISTRATION_EPOCH_CHANGED" in gate_cpp() or (
+        "REGISTRATION_EPOCH_CHANGED" in gate_hpp())
+
+
 def test_message_declares_registration_sequence() -> None:
     """防重放要靠序号，序号必须在协议里，不能靠时间戳猜。"""
     text = (

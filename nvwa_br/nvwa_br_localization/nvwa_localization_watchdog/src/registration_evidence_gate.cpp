@@ -24,6 +24,7 @@ const char * evidenceStatusName(EvidenceStatus status)
     case EvidenceStatus::kCovarianceUnknown: return "POSE_COVARIANCE_UNKNOWN";
     case EvidenceStatus::kDuplicateEvidence: return "REGISTRATION_EVIDENCE_DUPLICATE";
     case EvidenceStatus::kSequenceRegression: return "REGISTRATION_SEQUENCE_REGRESSION";
+    case EvidenceStatus::kEpochChanged: return "REGISTRATION_EPOCH_CHANGED";
     case EvidenceStatus::kTfMismatch: return "EVIDENCE_TF_MISMATCH";
     case EvidenceStatus::kAcquiring: return "REGISTRATION_ACQUIRING";
     case EvidenceStatus::kValid: return "OK";
@@ -47,6 +48,9 @@ void RegistrationEvidenceGate::reset(const EvidencePolicy & policy)
   consecutive_not_converged_ = 0;
   has_sequence_ = false;
   last_sequence_ = 0;
+  has_epoch_ = false;
+  last_epoch_ = 0;
+  last_epoch_changed_ = false;
   has_accepted_stamp_ = false;
   last_accepted_source_stamp_ = 0.0;
   last_was_duplicate_ = false;
@@ -141,6 +145,27 @@ void RegistrationEvidenceGate::onEvidence(const EvidenceSample & sample, double 
   if (!std::isfinite(receipt_s) || !std::isfinite(sample.source_stamp_s)) {
     // 非法采样不写入：写进去会污染"新鲜度"与连续计数。
     return;
+  }
+
+  // ---- 会话身份：重启隔离 ----
+  //
+  // 序号单独用不够。进程重启后序号从头计，消费端只比大小的话，
+  // 重启后的 seq=1 要么被判"倒退"，要么——如果上一进程的证据还没过期——
+  // 让上一进程的证据被当成当前证据。epoch 把两个生命周期明确分开。
+  bool epoch_changed = false;
+  if (sample.epoch != 0) {
+    if (has_epoch_ && sample.epoch != last_epoch_) {
+      epoch_changed = true;
+    }
+    has_epoch_ = true;
+    last_epoch_ = sample.epoch;
+  }
+  last_epoch_changed_ = epoch_changed;
+  if (epoch_changed) {
+    clearCounters();
+    consecutive_not_converged_ = 0;
+    // 新会话的序号从任何值开始都合法，不能按"倒退"处理。
+    has_sequence_ = false;
   }
 
   // ---- 防重放 ----
@@ -248,6 +273,14 @@ EvidenceVerdict RegistrationEvidenceGate::verdict(
     out.status = content.status;
     out.reason = content.reason;
     clearCounters();
+    return out;
+  }
+
+  if (last_epoch_changed_) {
+    // 会话切换后，这条新证据本身可能合格，但"连续可信"已经被清空，
+    // 不能凭它直接恢复可信等级。显式报出来，避免被误读成普通 ACQUIRING。
+    out.status = EvidenceStatus::kEpochChanged;
+    out.reason = evidenceStatusName(out.status);
     return out;
   }
 
