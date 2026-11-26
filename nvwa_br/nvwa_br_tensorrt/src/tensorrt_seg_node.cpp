@@ -44,7 +44,7 @@ public:
       if(runs<1||runs>200)throw std::invalid_argument("Invalid check run count");
       std::vector<float> chw(size_t(3)*engine_->width*engine_->height,114.f/255.f);
       for(int i=0;i<runs;++i){
-        auto o=engine_->infer(chw);
+        auto o=engine_->infer(chw,-1);
         auto finite=[](const auto& v){return std::all_of(v.begin(),v.end(),[](float f){return std::isfinite(f);});};
         if(!finite(o.detections)||!finite(o.prototypes))throw std::runtime_error("Nonfinite Seg output");
       }
