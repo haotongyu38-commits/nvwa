@@ -66,7 +66,8 @@ public:
   }
 private:
   void publishInvalid(const std::string& camera,const std_msgs::msg::Header& h,const std::string& reason){
-    Detection out;out.header=h;out.image_width=0;out.image_height=0;out.valid=false;out.reason=reason;
+    Detection out;out.header=h;if(out.header.frame_id.empty())out.header.frame_id=camera;
+    out.image_width=0;out.image_height=0;out.valid=false;out.reason=reason;
     pub_->publish(out);
   }
   void process(const std::string& camera,int64_t queued_stamp,const Image& m){
