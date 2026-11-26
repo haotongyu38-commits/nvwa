@@ -1,7 +1,7 @@
 # Architecture V6 — NVWA
 ## Hardware
 TR: single computer, RC manual, optionally one USB/industrial RGB camera for independent driver assistance. The MEIC LOGO marker is mounted on TR but **pose estimation runs solely on BR**. No TR-side Logo PnP.
-BR: separate computer, Azure Kinect main RGB-D camera, RealSense D455 secondary RGB-D camera, Livox MID360. Optional second LiDAR only if needed. No TR↔BR data link.
+BR: separate computer, Azure Kinect main RGB-D camera, RealSense D455 secondary RGB-D camera, Livox MID360. Optional second LiDAR only if needed. No radio/network/DDS link between TR and BR; BR may passively observe visible TR light/QR state as an environmental cue, without commands or task authority.
 ## Perception
 YOLO11-Pose 3 classes red350/blue350/top200 and 8 ordered image corners -> candidate PnP -> depth ROI -> RANSAC planes -> pairwise intersections as real 3D edges -> edge/triple-plane corners -> associate YOLO corners to CAD model and observed geometry -> robust SE(3) optimization with uncertainty. Never invent occluded points as measurements. Ball: detect+known sphere radius/depth point fitting. BR MEIC LOGO: calibrated corners and planar IPPE pose from BR camera observing TR marker, not image center alone.
 ## Tracking and tower state
