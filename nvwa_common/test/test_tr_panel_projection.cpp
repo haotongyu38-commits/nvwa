@@ -28,7 +28,7 @@ int main(){
   auto overlap=zones;overlap[1]=overlap[0];
   assert(projectTrPanelZones(tag,overlap,.12,640,480,true).reason=="LED_ZONES_OVERLAP");
   auto outside=zones;
-  for(auto& p:outside[0])p.x=1.0;
+  for(auto& p:outside[0])p.x()=1.0;
   assert(projectTrPanelZones(tag,outside,.12,640,480,true).reason=="ZONE_OUTSIDE_OR_DEGENERATE");
   assert(!projectTrPanelZones(tag,zones,0,640,480,true).valid);
   std::cout<<"PASS fixed-tag homography, zone projection, overlap, crop and corner-order gates\n";
