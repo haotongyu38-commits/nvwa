@@ -12,12 +12,12 @@ namespace nvwa {
 
 // Diagnostic only. No colour has task/actuation semantics.
 // Pixel input is RGB from an externally verified, associated LED ROI.
-enum class LedColor { Unknown, Off, Red, Yellow, Green, Cyan, Blue, Magenta };
+enum class LedColor { Unknown, Off, Red, Yellow, Green, Cyan, Blue, Magenta, White };
 enum class LedReason { Stable, Unconfirmed, InvalidRoi, Unassociated, Ambiguous,
                        InvalidStamp, Duplicate, Expired };
 struct LedPixel { uint8_t r, g, b; };
 struct LedConfig {
-  int dark_max=35, bright_min=110, saturation_percent=55;
+  int dark_max=35, bright_min=110, saturation_percent=55;\n  int white_max_saturation_percent=20;
   double min_color_fraction=.30, min_dominance=.90, min_dark_fraction=.95;
   std::size_t min_pixels=32;
   int min_frames=3;
@@ -46,7 +46,7 @@ class LedObserver {
 public:
   explicit LedObserver(LedConfig cfg={}) : cfg_(cfg) {
     if(cfg_.dark_max<0 || cfg_.bright_min>255 || cfg_.dark_max>=cfg_.bright_min ||
-       cfg_.saturation_percent<1 || cfg_.saturation_percent>100 ||
+       cfg_.saturation_percent<1 || cfg_.saturation_percent>100 ||\n       cfg_.white_max_saturation_percent<1 || cfg_.white_max_saturation_percent>100 ||
        !(cfg_.min_color_fraction>0 && cfg_.min_color_fraction<=1) ||
        !(cfg_.min_dominance>.5 && cfg_.min_dominance<=1) ||
        !(cfg_.min_dark_fraction>.5 && cfg_.min_dark_fraction<=1) ||
@@ -107,12 +107,16 @@ private:
 
   LedColor classify(const std::vector<LedPixel>& pixels, LedObservation& o) const {
     std::array<std::size_t,6> bins{};
-    std::size_t dark=0, colored=0;
+    std::size_t dark=0, colored=0, white=0;
     for(const auto& p:pixels) {
       const int r=p.r,g=p.g,b=p.b;
       const int hi=std::max({r,g,b}),lo=std::min({r,g,b}),delta=hi-lo;
       if(hi<=cfg_.dark_max) {++dark; continue;}
-      if(hi<cfg_.bright_min || 100*delta<cfg_.saturation_percent*hi || delta==0) continue;
+      if(hi<cfg_.bright_min)continue;
+      // Bright, low-saturation pixels are a distinct white LED class.
+      if(lo>=cfg_.bright_min &&
+         100*delta<=cfg_.white_max_saturation_percent*hi) {++white;continue;}
+      if(100*delta<cfg_.saturation_percent*hi || delta==0) continue;
       // Hue sector, centered on R/Y/G/C/B/M. Wrap red at 360 degrees.
       double h=hi==r?60.0*(g-b)/delta:
                hi==g?120.0+60.0*(b-r)/delta:240.0+60.0*(r-g)/delta;
@@ -122,11 +126,14 @@ private:
     }
     const double n=static_cast<double>(pixels.size());
     const auto winner=std::max_element(bins.begin(),bins.end());
-    o.color_fraction=colored/n;
-    o.dominance=colored?static_cast<double>(*winner)/colored:0;
-    if(dark/n>=cfg_.min_dark_fraction && colored==0) return LedColor::Off;
+    const std::size_t active=colored+white;
+    const std::size_t dominant=std::max(white,*winner);
+    o.color_fraction=active/n;
+    o.dominance=active?static_cast<double>(dominant)/active:0;
+    if(dark/n>=cfg_.min_dark_fraction && active==0) return LedColor::Off;
     if(o.color_fraction<cfg_.min_color_fraction || o.dominance<cfg_.min_dominance)
       return LedColor::Unknown;
+    if(white>*winner)return LedColor::White;
     return static_cast<LedColor>(static_cast<int>(LedColor::Red)+
                                 static_cast<int>(winner-bins.begin()));
   }
