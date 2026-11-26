@@ -93,6 +93,9 @@ private:
         out.valid=d.valid;out.reason=d.reason;out.confidence=d.box.score;
         out.x1=d.box.x1;out.y1=d.box.y1;out.x2=d.box.x2;out.y2=d.box.y2;
       }
+    }catch(const nvwa::GpuAdmissionTimeout& e){
+      out.valid=false;out.reason="GPU_ADMISSION_TIMEOUT";
+      RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"%s",e.what());
     }catch(const std::exception& e){
       out.valid=false;out.reason="INFERENCE_ERROR";
       RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,"%s",e.what());
