@@ -48,7 +48,7 @@ public:
         auto finite=[](const auto& v){return std::all_of(v.begin(),v.end(),[](float f){return std::isfinite(f);});};
         if(!finite(o.detections)||!finite(o.prototypes))throw std::runtime_error("Nonfinite Seg output");
       }
-      RCLCPP_INFO(get_logger(),"SEG_BINDING_SMOKE_PASS: both raw outputs finite; no accuracy claim");
+      RCLCPP_INFO(get_logger(),"SEG_BINDING_SMOKE_PASS model=seg: both raw outputs finite; no accuracy claim");
       return;
     }
     if(output.rfind("/br/diagnostics/",0)!=0||grid_.empty())
