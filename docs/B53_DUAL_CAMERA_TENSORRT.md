@@ -43,3 +43,18 @@ For BUILD_TOWER, enable Seg as well as Pose. For TRANSFER enable Pose, Seg, LED 
 - This host regression was compiled and run with `-Wall -Wextra -Werror -pthread` in the isolated environment. It does not compile ROS/TensorRT nodes.
 - The latest GitHub Actions runs for this branch still terminate with zero job steps. No CI pass is claimed. ROS Humble/TensorRT 10.13 compilation and GPU execution remain to be verified on BR hardware.
 - No model FPS, VRAM, latency, precision or competition accuracy is claimed until measured with the actual engines and both cameras.
+
+
+## B53-09 cross-process GPU admission and benchmark
+
+All five BR TensorRT runtimes (Pose, Seg, LED, Logo and Mustika) now acquire the same host-local `flock` gate around H2D, TensorRT enqueue and D2H. The default lock is `/tmp/nvwa_gpu0.inference.lock`; override it consistently for every process with `NVWA_GPU_LOCK_PATH`. The kernel releases the lock if a process exits while holding it. This serializes inference across ROS processes; it does not unload engines or reduce the VRAM reserved by models that are already launched.
+
+Each frame's remaining freshness budget is used as the maximum GPU-lock wait. A frame that expires before admission is dropped instead of waiting indefinitely. Generic YOLO runtimes and Seg report load-time free-memory snapshots; they also emit per-100-inference lock-wait, CUDA-stream and lock-hold measurements. Pose exposes the latest GPU fields in its diagnostics.
+
+Run the cross-process lock regression through `scripts/test_fast_core.sh`. On BR, use the all-engine binding/resource smoke test:
+
+```bash
+bash scripts/benchmark_br_tensorrt_stack.sh /absolute/path/to/br_vision_stack.yaml
+```
+
+It loads all five configured engines together, runs finite-output binding smoke checks through the shared gate, and samples `nvidia-smi` at 200 ms intervals. It reports peak sampled VRAM usage. It does not claim model accuracy, competition FPS or sustained thermal stability. The lock provides mutual exclusion, not strict FIFO fairness; use the measured per-model wait times to decide whether a future central priority scheduler is warranted.
