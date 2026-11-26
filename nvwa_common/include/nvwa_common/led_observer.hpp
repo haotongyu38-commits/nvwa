@@ -17,7 +17,8 @@ enum class LedReason { Stable, Unconfirmed, InvalidRoi, Unassociated, Ambiguous,
                        InvalidStamp, Duplicate, Expired };
 struct LedPixel { uint8_t r, g, b; };
 struct LedConfig {
-  int dark_max=35, bright_min=110, saturation_percent=55;\n  int white_max_saturation_percent=20;
+  int dark_max=35, bright_min=110, saturation_percent=55;
+  int white_max_saturation_percent=20;
   double min_color_fraction=.30, min_dominance=.90, min_dark_fraction=.95;
   std::size_t min_pixels=32;
   int min_frames=3;
@@ -46,7 +47,8 @@ class LedObserver {
 public:
   explicit LedObserver(LedConfig cfg={}) : cfg_(cfg) {
     if(cfg_.dark_max<0 || cfg_.bright_min>255 || cfg_.dark_max>=cfg_.bright_min ||
-       cfg_.saturation_percent<1 || cfg_.saturation_percent>100 ||\n       cfg_.white_max_saturation_percent<1 || cfg_.white_max_saturation_percent>100 ||
+       cfg_.saturation_percent<1 || cfg_.saturation_percent>100 ||
+       cfg_.white_max_saturation_percent<1 || cfg_.white_max_saturation_percent>100 ||
        !(cfg_.min_color_fraction>0 && cfg_.min_color_fraction<=1) ||
        !(cfg_.min_dominance>.5 && cfg_.min_dominance<=1) ||
        !(cfg_.min_dark_fraction>.5 && cfg_.min_dark_fraction<=1) ||
