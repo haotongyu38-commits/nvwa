@@ -153,9 +153,9 @@ these measurements exist.
 ## 6. Work breakdown
 
 - VC-01: protocol/rule boundary and taskbook — DONE.
-- VC-02: inventory ID encode/decode, capacity validation and temporal consensus — IN PROGRESS.
-- VC-03: typed ROS inventory observer node and diagnostic health — IN PROGRESS.
-- VC-04: four-zone LED layout, ROI projection and HSV temporal consensus — TODO.
+- VC-02: inventory ID encode/decode, capacity validation and temporal consensus — HOST UNIT PASS; CI confirmed.
+- VC-03: typed ROS inventory observer node and diagnostic health — IMPLEMENTED; ROS/Humble package build and runtime smoke test pending.
+- VC-04: white LED classification and four-zone semantic/temporal combiner — CORE IMPLEMENTED; host geometry CI pending. ROI projection, exposure/visibility checks and ROS image wiring remain TODO.
 - VC-05: fixed-tag relative pose with native corner convention and measured
   tag-to-base extrinsic — BLOCKED on calibration/physical rotation tests.
 - VC-06: MEIC Logo fine alignment fusion, independent of inventory — TODO.
