@@ -80,6 +80,7 @@ class TrInventoryObserver(Node):
             ("valid", str(state.valid).lower()),
             ("advisory_only", "true"),
             ("physical_inventory_verified", "false"),
+            ("display_freshness_verified", "false"),
             ("confirmations", str(state.confirmations)),
             ("tag_id", str(state.tag_id)),
             ("camera_id", msg.camera_id),
