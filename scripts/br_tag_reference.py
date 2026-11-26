@@ -38,6 +38,14 @@ def load_detector(source, config_path, engine, model_path, logger):
     cls = type("ReferenceInference", (), {
         name: original.__dict__[name] for name in methods
     })
+    # Preserve the original record formatter and add native decoder quality.
+    # Do not infer hamming from detector confidence or OBB geometry.
+    def record_with_hamming(detection, *args, **kwargs):
+        record = original._record_from_detection(detection, *args, **kwargs)
+        value = getattr(detection, "hamming", None)
+        record["hamming"] = int(value) if value is not None else None
+        return record
+    cls._record_from_detection = staticmethod(record_with_hamming)
     detector = cls()
     detector.get_logger = lambda: logger
     with open(config_path, encoding="utf-8") as stream:
@@ -59,7 +67,7 @@ def load_detector(source, config_path, engine, model_path, logger):
     return detector
 
 
-def filter_records(records, width, height, family):
+def filter_records(records, width, height, family, max_hamming=0, min_margin=0.):
     """Keep decoded, ordered native corners; never promote OBB-only output."""
     accepted = {}
     duplicates = set()
@@ -70,6 +78,10 @@ def filter_records(records, width, height, family):
             tag_id = rec["id"]
             points = np.asarray(rec["tag_corners"], dtype=np.float32)
             margin = float(rec["decision_margin"])
+            hamming = rec.get("hamming")
+            if (not isinstance(hamming, int) or isinstance(hamming, bool)
+                    or not 0 <= hamming <= max_hamming or margin < min_margin):
+                continue
             if (not isinstance(tag_id, int) or tag_id < 0 or points.shape != (4, 2)
                     or not np.isfinite(points).all() or not math.isfinite(margin)):
                 continue
@@ -85,7 +97,7 @@ def filter_records(records, width, height, family):
         accepted[tag_id] = {"family": family, "id": tag_id,
                             "tag_corners": points.tolist(), "decision_margin": margin,
                             "localizer": str(rec.get("localizer", "")),
-                            "hamming": None}  # old source does not expose hamming
+                            "hamming": hamming}
     for tag_id in duplicates:
         accepted.pop(tag_id, None)
     return list(accepted.values()), sorted(duplicates)
@@ -157,7 +169,8 @@ class ReferenceNode(Node):
                 records, ms = self.future.result()
                 now = self.get_clock().now().nanoseconds
                 if generation == self.generation and 0 <= now - stamp < ttl:
-                    accepted, dup = filter_records(records, msg.width, msg.height, self.family)
+                    accepted, dup = filter_records(records, msg.width, msg.height, self.family,
+                                                   self.args.max_hamming, self.args.min_margin)
                     reason = "DECODED_DIAGNOSTIC" if accepted else "NO_UNIQUE_DECODE"
                     self.emit(stamp, self.args.frame, accepted, reason, dup, ms)
                 elif generation == self.generation:
@@ -196,9 +209,12 @@ def main():
     p.add_argument("--model")
     p.add_argument("--output", default="/br/diagnostics/tag_reference")
     p.add_argument("--ttl-ms", type=int, default=300)
+    p.add_argument("--max-hamming", type=int, default=0)
+    p.add_argument("--min-margin", type=float, default=0.)
     args = p.parse_args(remove_ros_args(args=sys.argv)[1:])
-    if args.ttl_ms <= 0 or not args.output.startswith("/br/diagnostics/"):
-        p.error("positive TTL and diagnostic namespace required")
+    if (args.ttl_ms <= 0 or args.max_hamming < 0 or not math.isfinite(args.min_margin)
+            or args.min_margin < 0 or not args.output.startswith("/br/diagnostics/")):
+        p.error("positive TTL, valid decoder quality limits and diagnostic namespace required")
     rclpy.init()
     node = None
     try:
