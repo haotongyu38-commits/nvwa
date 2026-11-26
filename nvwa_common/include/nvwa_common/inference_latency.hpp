@@ -10,7 +10,7 @@ namespace nvwa {
 // Bounded rolling window of measured steady-clock wall times. Not GPU kernel time.
 struct LatencySummary {
   std::size_t samples=0;
-  double p50_ms=0,p95_ms=0,max_ms=0;
+  double p50_ms=0,p95_ms=0,p99_ms=0,max_ms=0;
 };
 class InferenceLatency {
 public:
@@ -26,7 +26,8 @@ public:
     auto sorted=samples_;
     std::sort(sorted.begin(),sorted.begin()+size_);
     return LatencySummary{size_,sorted[(size_-1)/2],
-      sorted[std::size_t(std::ceil(.95*size_))-1],sorted[size_-1]};
+      sorted[std::size_t(std::ceil(.95*size_))-1],
+      sorted[std::size_t(std::ceil(.99*size_))-1],sorted[size_-1]};
   }
 private:
   std::array<double,128> samples_{};

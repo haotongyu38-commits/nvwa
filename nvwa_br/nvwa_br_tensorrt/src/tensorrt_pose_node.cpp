@@ -205,6 +205,9 @@ private:
         std::lock_guard<std::mutex> lock(queue_mutex_);
         detection_count_total_[image->header.frame_id]+=boxes.size();
         ++inference_completed_total_[image->header.frame_id];
+        // Host publication call completion, not DDS arrival or downstream fusion.
+        capture_to_publish_[image->header.frame_id].record(
+          int64_t(image->header.stamp.sec)*1000000000LL+image->header.stamp.nanosec,now().nanoseconds());
       }
       publishFrameStatus(boxes.empty()?diagnostic_msgs::msg::DiagnosticStatus::WARN:
         diagnostic_msgs::msg::DiagnosticStatus::OK,
@@ -221,7 +224,7 @@ private:
   void publishStats(){
     std::map<std::string,nvwa::LatestCameraFrameQueue<Image::ConstSharedPtr>::Stats> snapshot;
     std::map<std::string,uint64_t> detections,completed,stale_drops,future_drops,expired_results;
-    std::map<std::string,nvwa::InferenceLatency> latency;
+    std::map<std::string,nvwa::InferenceLatency> latency,capture;
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
       snapshot=frame_queue_.stats();
@@ -229,7 +232,7 @@ private:
       completed=inference_completed_total_;
       stale_drops=stale_age_drops_total_;
       future_drops=future_timestamp_drops_total_;
-      expired_results=expired_results_total_;latency=latency_;
+      expired_results=expired_results_total_;latency=latency_;capture=capture_to_publish_;
     }
     const auto steady=steadyNs();
     diagnostic_msgs::msg::DiagnosticArray out;out.header.stamp=now();
@@ -263,7 +266,15 @@ private:
       if(measured){
         add("process_p50_ms",std::to_string(measured->p50_ms));
         add("process_p95_ms",std::to_string(measured->p95_ms));
+        add("process_p99_ms",std::to_string(measured->p99_ms));
         add("process_max_ms",std::to_string(measured->max_ms));
+      }
+      const auto e2e=capture[item.first].summary();
+      add("capture_to_publish_samples",std::to_string(e2e?e2e->samples:0));
+      if(e2e){
+        add("capture_to_publish_p50_ms",std::to_string(e2e->p50_ms));
+        add("capture_to_publish_p95_ms",std::to_string(e2e->p95_ms));
+        add("capture_to_publish_p99_ms",std::to_string(e2e->p99_ms));
       }
       add("input_fps",std::to_string(rate.input_fps));
       add("inference_fps",std::to_string(rate.inference_fps));
@@ -285,7 +296,7 @@ private:
   std::map<std::string,uint64_t> stale_age_drops_total_,future_timestamp_drops_total_;
   std::map<std::string,RateBaseline> rate_baselines_;
   std::map<std::string,uint64_t> expired_results_total_;
-  std::map<std::string,nvwa::InferenceLatency> latency_;
+  std::map<std::string,nvwa::InferenceLatency> latency_,capture_to_publish_;
   std::vector<rclcpp::Subscription<Image>::SharedPtr> subscribers_;
   rclcpp::Publisher<Keypoints>::SharedPtr publisher_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr frame_status_publisher_;
