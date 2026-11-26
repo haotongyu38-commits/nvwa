@@ -215,6 +215,13 @@ private:
       publishFrameStatus(boxes.empty()?diagnostic_msgs::msg::DiagnosticStatus::WARN:
         diagnostic_msgs::msg::DiagnosticStatus::OK,
         boxes.empty()?"NO_DETECTIONS":"DETECTIONS_READY",static_cast<uint32_t>(boxes.size()));
+    }catch(const nvwa::GpuAdmissionTimeout& e){
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        ++inference_completed_total_[image->header.frame_id];
+      }
+      publishFrameStatus(diagnostic_msgs::msg::DiagnosticStatus::WARN,"GPU_ADMISSION_TIMEOUT",0);
+      RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"GPU admission deadline: %s",e.what());
     }catch(const std::exception& e){
       {
         std::lock_guard<std::mutex> lock(queue_mutex_);
