@@ -3,6 +3,10 @@
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
 #include <set>
+#include <map>
+#include <mutex>
+#include <nvwa_common/frame_age_gate.hpp>
+#include <nvwa_common/latest_camera_inference_worker.hpp>
 
 using Image=sensor_msgs::msg::Image;
 using Array=diagnostic_msgs::msg::DiagnosticArray;
@@ -21,6 +25,8 @@ public:
     grid_=declare_parameter<std::string>("pixel_grid","");
     frame_=declare_parameter<std::string>("optical_frame","");
     const auto topic=declare_parameter<std::string>("image_topic","");
+    const auto topics=declare_parameter<std::vector<std::string>>("image_topics",{});
+    const auto frames=declare_parameter<std::vector<std::string>>("optical_frames",{});
     const auto output=declare_parameter<std::string>("output_topic","/br/diagnostics/seg_frame");
     conf_=declare_parameter<double>("confidence",.5);
     iou_=declare_parameter<double>("nms_iou",.5);
@@ -44,13 +50,42 @@ public:
       RCLCPP_INFO(get_logger(),"SEG_BINDING_SMOKE_PASS: both raw outputs finite; no accuracy claim");
       return;
     }
-    if(topic.rfind("/br/",0)!=0||output.rfind("/br/diagnostics/",0)!=0||frame_.empty()||grid_.empty())
-      throw std::invalid_argument("Explicit local BR camera and verified grid required");
+    if(output.rfind("/br/diagnostics/",0)!=0||grid_.empty())
+      throw std::invalid_argument("Explicit diagnostic output and verified grid required");
+    std::vector<std::string> input_topics=topics,input_frames=frames;
+    if(input_topics.empty()){
+      if(topic.rfind("/br/",0)!=0||frame_.empty())
+        throw std::invalid_argument("Legacy single-camera input requires explicit BR topic/frame");
+      input_topics.push_back(topic);input_frames.push_back(frame_);
+    }
+    if(input_topics.size()!=input_frames.size()||input_topics.size()>16||
+       std::set<std::string>(input_topics.begin(),input_topics.end()).size()!=input_topics.size()||
+       std::set<std::string>(input_frames.begin(),input_frames.end()).size()!=input_frames.size())
+      throw std::invalid_argument("Seg camera topic/frame mapping must be unique and one-to-one");
+    for(size_t i=0;i<input_topics.size();++i)
+      if(input_topics[i].rfind("/br/",0)!=0||input_frames[i].empty())
+        throw std::invalid_argument("Seg accepts only explicit local BR camera topics and frames");
     pub_=create_publisher<Array>(output,1);
-    sub_=create_subscription<Image>(topic,rclcpp::SensorDataQoS().keep_last(1),
-      [this](Image::ConstSharedPtr msg){process(*msg);});
+    worker_=std::make_unique<nvwa::LatestCameraInferenceWorker<Image::ConstSharedPtr>>(
+      [this](const auto& item){process(item.camera_id,item.stamp_ns,*item.payload);});
+    const auto qos=rclcpp::SensorDataQoS().keep_last(1);
+    for(size_t i=0;i<input_topics.size();++i){
+      subscribers_.push_back(create_subscription<Image>(input_topics[i],qos,
+        [this,expected=input_frames[i]](Image::ConstSharedPtr msg){
+          if(!msg||msg->header.frame_id!=expected){++invalid_inputs_;return;}
+          const auto stamp=int64_t(msg->header.stamp.sec)*1000000000LL+msg->header.stamp.nanosec;
+          if(nvwa::classifyFrameAge(stamp,now().nanoseconds(),age_)!=nvwa::FrameAgeState::Fresh){
+            ++invalid_inputs_;return;
+          }
+          if(!worker_->push(expected,stamp,std::move(msg)))++queue_rejections_;
+        }));
+    }
     timer_=create_wall_timer(std::chrono::milliseconds(20),[this]{
-      if(live_&&!fresh(last_))publish(header_,0,0,{"EXPIRED",{}});
+      std::vector<std::pair<std::string,std_msgs::msg::Header>> expired;
+      {std::lock_guard<std::mutex> lock(state_mutex_);
+       for(const auto& item:last_)if(live_[item.first]&&!fresh(item.second)){
+         live_[item.first]=false;expired.emplace_back(item.first,headers_[item.first]);}}
+      for(const auto& item:expired)publish(item.first,item.second,0,0,{"EXPIRED",{}});
     });
   }
   bool checkOnly()const{return check_;}
@@ -73,9 +108,9 @@ private:
     }
     return out;
   }
-  void publish(const std_msgs::msg::Header& h,int w,int height,const nvwa::SegFrame& result){
+  void publish(const std::string& camera,const std_msgs::msg::Header& h,int w,int height,const nvwa::SegFrame& result){
     Array out;out.header=h;
-    Status summary;summary.name="seg/frame";summary.hardware_id=frame_;
+    Status summary;summary.name="seg/frame";summary.hardware_id=camera;
     summary.level=result.instances.empty()?Status::WARN:Status::OK;summary.message=result.reason;
     add(summary,"diagnostic_only","true");add(summary,"pixel_grid",grid_);
     add(summary,"width",std::to_string(w));add(summary,"height",std::to_string(height));
@@ -84,7 +119,7 @@ private:
     size_t bytes=0;
     for(size_t i=0;i<result.instances.size();++i){
       const auto& inst=result.instances[i];const auto& b=inst.box;
-      Status s;s.name="seg/instance/"+std::to_string(i);s.hardware_id=frame_;s.level=Status::OK;
+      Status s;s.name="seg/instance/"+std::to_string(i);s.hardware_id=camera;s.level=Status::OK;
       s.message="MASK_CANDIDATE";
       add(s,"class_id",std::to_string(b.class_id));add(s,"class_name",names_.at(size_t(b.class_id)));
       add(s,"confidence",std::to_string(b.score));add(s,"x1",std::to_string(b.x1));add(s,"y1",std::to_string(b.y1));
@@ -93,34 +128,42 @@ private:
       if(bytes>1048576)throw std::runtime_error("Frame serialization budget exceeded");
       add(s,"mask_runs",rle);out.status.push_back(std::move(s));
     }
-    live_=!result.instances.empty();pub_->publish(out);
+    {std::lock_guard<std::mutex> lock(state_mutex_);live_[camera]=!result.instances.empty();}
+    pub_->publish(out);
   }
-  void process(const Image& m){
+  void process(const std::string& camera,int64_t stamp,const Image& m){
     const int64_t s=int64_t(m.header.stamp.sec)*1000000000LL+m.header.stamp.nanosec;
-    if(m.header.frame_id!=frame_||s<=last_||!fresh(s)){
-      publish(m.header,0,0,{"WRONG_FRAME_OR_STAMP",{}});return;
+    if(m.header.frame_id!=camera||s!=stamp||!fresh(s)){
+      publish(camera,m.header,0,0,{"WRONG_FRAME_OR_STAMP",{}});return;
     }
-    last_=s;header_=m.header;
+    {std::lock_guard<std::mutex> lock(state_mutex_);
+     if(s<=last_[camera])return;last_[camera]=s;headers_[camera]=m.header;}
     try{
       const auto in=nvwa_trt::preprocess(m,engine_->width,engine_->height);
       const auto raw=engine_->infer(in.chw);
       auto result=engine_->decode(raw,in.info,m.width,m.height,conf_,iou_);
-      if(!fresh(s)){publish(m.header,0,0,{"RESULT_EXPIRED",{}});return;}
-      publish(m.header,m.width,m.height,result);
+      if(!fresh(s)){publish(camera,m.header,0,0,{"RESULT_EXPIRED",{}});return;}
+      publish(camera,m.header,m.width,m.height,result);
     }catch(const std::exception& e){
-      publish(m.header,0,0,{"SEG_INFERENCE_OR_DECODE_ERROR",{}});
+      publish(camera,m.header,0,0,{"SEG_INFERENCE_OR_DECODE_ERROR",{}});
       RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,"%s",e.what());
     }
   }
   std::vector<std::string> names_;
   std::string frame_,grid_;
-  bool live_=false,check_=false;
-  int64_t last_=0,age_=0;
+  bool check_=false;
+  int64_t age_=0;
+  std::mutex state_mutex_;
+  std::map<std::string,int64_t> last_;
+  std::map<std::string,bool> live_;
+  std::map<std::string,std_msgs::msg::Header> headers_;
+  uint64_t invalid_inputs_=0,queue_rejections_=0;
   double conf_,iou_;
   std_msgs::msg::Header header_;
   std::unique_ptr<nvwa_trt::SegEngine> engine_;
   rclcpp::Publisher<Array>::SharedPtr pub_;
-  rclcpp::Subscription<Image>::SharedPtr sub_;
+  std::vector<rclcpp::Subscription<Image>::SharedPtr> subscribers_;
+  std::unique_ptr<nvwa::LatestCameraInferenceWorker<Image::ConstSharedPtr>> worker_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 int main(int argc,char** argv){
