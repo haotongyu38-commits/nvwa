@@ -184,6 +184,7 @@ ros2 topic list | grep -E '^/br/|^/tr/'
 - [BR/TR 部署](docs/DEPLOY_BR_TR.md)
 - [V6 TR/BR 视觉协同任务书](docs/V6_VISUAL_COORDINATION_TASK.md)
 - [V6 组委会规则确认问题草稿](docs/V6_RULE_CLARIFICATION_DRAFT.md)
+- [B53 双相机 TensorRT 模型路由](docs/B53_DUAL_CAMERA_TENSORRT.md)
 - [TR 动态库存 Tag 清单](configs/tr_visual/inventory_tags.yaml)
 - [四区灯带实测布局模板](configs/tr_visual/led_layout.template.yaml)
 - [V5.0 完成度审计](docs/V5_GAP_AUDIT_20261124.md)

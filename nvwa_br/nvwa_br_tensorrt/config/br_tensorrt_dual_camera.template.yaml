@@ -1,0 +1,89 @@
+# COPY this template to a private/local params YAML and fill every REPLACE value.
+# Camera topics/frames match configs/cameras/br_dual_rgbd.yaml.
+# Never guess Seg tensor names, class order, mask count, LED class order or pixel grid.
+br_vision_mode_router:
+  ros__parameters:
+    head_image_topic: /br/head/color/image_raw
+    wrist_image_topic: /br/wrist/color/image_raw
+    head_optical_frame: azure_color_optical_frame
+    wrist_optical_frame: d455_color_optical_frame
+    mode: SURVEY
+    max_fps_per_camera: 15.0
+    max_input_age_s: 0.15
+
+br_tensorrt_pose:
+  ros__parameters:
+    engine_path: models/br/tower_pose/best.engine
+    image_topics:
+      - /br/vision_input/head/pose
+      - /br/vision_input/wrist/pose
+    optical_frames:
+      - azure_color_optical_frame
+      - d455_color_optical_frame
+    confidence: 0.55
+    nms_iou: 0.5
+    max_inference_age_s: 0.15
+
+br_tensorrt_seg:
+  ros__parameters:
+    engine_path: ""
+    input_tensor: ""
+    detection_tensor: ""
+    prototype_tensor: ""
+    class_names: []
+    mask_coefficients: 0
+    pixel_grid: ""
+    image_topics:
+      - /br/vision_input/head/seg
+      - /br/vision_input/wrist/seg
+    optical_frames:
+      - azure_color_optical_frame
+      - d455_color_optical_frame
+    output_topic: /br/diagnostics/seg_frame
+    confidence: 0.5
+    nms_iou: 0.5
+    max_age_s: 0.3
+
+br_tensorrt_led:
+  ros__parameters:
+    engine_path: ""
+    class_names: []
+    image_topics:
+      - /br/vision_input/head/led
+      - /br/vision_input/wrist/led
+    optical_frames:
+      - azure_color_optical_frame
+      - d455_color_optical_frame
+    output_topic: /br/diagnostics/led_candidates
+    confidence: 0.75
+    color_margin: 0.15
+    nms_iou: 0.5
+    ttl_s: 0.3
+
+br_tensorrt_logo:
+  ros__parameters:
+    engine_path: ""
+    image_topics:
+      - /br/vision_input/head/logo
+      - /br/vision_input/wrist/logo
+    optical_frames:
+      - azure_color_optical_frame
+      - d455_color_optical_frame
+    output_topic: /br/vision/meic_logo_detection
+    confidence: 0.8
+    nms_iou: 0.5
+    max_inference_age_s: 0.15
+
+br_tensorrt_mustika:
+  ros__parameters:
+    engine_path: ""
+    image_topics:
+      - /br/vision_input/head/mustika
+      - /br/vision_input/wrist/mustika
+    optical_frames:
+      - azure_color_optical_frame
+      - d455_color_optical_frame
+    output_topic: /br/vision/mustika_detection
+    confidence: 0.8
+    nms_iou: 0.5
+    max_inference_age_s: 0.15
