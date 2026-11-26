@@ -1,0 +1,85 @@
+# 雷达切换配置（NVWA 自有，未改动 vendored livox_ros_driver2）
+#
+# 为什么需要这个文件
+# ------------------
+# 换一台雷达有两个坑，都是"改了没反应"或"起来了但没数据"的类型：
+#
+#   1. frame_id 必须与 URDF 里的 link 一致。上游 msg_MID360_launch.py 硬编码
+#      `frame_id = 'livox_frame'`，而本仓库的 URDF 只有 `${prefix}mid360`
+#      （即 front_mid360）。直接跑上游 launch，cloud 的 frame 对不上，
+#      TF 链断，RViz 里看不见、point_lio 也可能拿不到正确的传感器位姿。
+#
+#   2. 配置 JSON 里的 host / lidar IP 必须与实际网络一致。IP 不对的表现是
+#      驱动"启动正常但一帧点云都没有"，很容易被误判成驱动坏了。
+#
+# 所以这里把"一套雷达"的完整参数集中成一个 profile，切换只改一个名字。
+#
+# 用法
+# ----
+#   ros2 launch nvwa_lidar_bringup lidar_driver.launch.py profile:=mid360
+#   ros2 launch nvwa_lidar_bringup lidar_driver.launch.py profile:=mid360_b
+#
+# 加一台新雷达 = 在下面复制一段改成你的参数，并在 config/lidar/ 放一份 JSON。
+# 详细说明与改动留痕见 docs/lidar/LIDAR_SWITCHING.md。
+
+default_profile: "mid360"
+
+profiles:
+
+  # ---- 前向 MID360（默认，赛场配置）----
+  mid360:
+    description: "MID360 前向（front_mid360）"
+    # 可以直接引用 vendored 包里的配置，不必复制
+    config_json: "pkg://livox_ros_driver2/config/MID360_config.json"
+    # 必须与 URDF link 一致；本仓库 URDF 里是 ${prefix}mid360 = front_mid360
+    frame_id: "front_mid360"
+    host_ip: "192.168.1.50"
+    lidar_ip: "192.168.1.185"
+    xfer_format: 4          # 4 = kAllMsg：CustomMsg 发 livox/lidar，
+                            #     PointCloud2 发 livox/lidar/pointcloud，两者不冲突
+    publish_freq: 10.0
+    lid_topic: "livox/lidar"
+    imu_topic: "livox/imu"
+
+  # ---- 第二台 MID360（示例：占位，请填你自己的 IP）----
+  # 两台 MID360 的唯一区别就是 lidar IP / host IP，以及必需的 frame_id。
+  # 步骤：
+  #   1. 把 MID360_config.json 复制到本包的 config/lidar/ 下，改名
+  #   2. 改里面的 cmd_data_ip（本机）与 lidar_configs[0].ip（雷达）
+  #   3. 下面填同样的 IP，frame_id 用你在 URDF/xacro 里给的 link 名
+  mid360_b:
+    description: "第二台 MID360（示例占位，需按实际填写）"
+    config_json: "lidar/MID360_b_config.json"
+    frame_id: "front_mid360"     # 若没有独立的第二雷达 link，仍用这个
+    host_ip: "192.168.1.50"      # ← 改成实际本机网卡 IP
+    lidar_ip: "192.168.1.185"    # ← 改成实际雷达 IP
+    xfer_format: 4
+    publish_freq: 10.0
+    lid_topic: "livox/lidar"
+    imu_topic: "livox/imu"
+
+  # ---- HAP ----
+  # 注意：本仓库 URDF 里**没有** HAP 的 link，所以 frame_id 只能借用现有的，
+  # 或者你补一个 link。借用会让传感器位姿在 TF 上是个近似，别当成精确外参。
+  hap:
+    description: "HAP（URDF 无对应 link，frame_id 为借用）"
+    config_json: "pkg://livox_ros_driver2/config/HAP_config.json"
+    frame_id: "front_mid360"
+    host_ip: "192.168.1.5"
+    lidar_ip: "192.168.1.100"
+    xfer_format: 4
+    publish_freq: 10.0
+    lid_topic: "livox/lidar"
+    imu_topic: "livox/imu"
+
+  # ---- HAP + MID360 同时接 ----
+  mixed:
+    description: "HAP + MID360 双雷达（同一份配置里两组参数）"
+    config_json: "pkg://livox_ros_driver2/config/mixed_HAP_MID360_config.json"
+    frame_id: "front_mid360"
+    host_ip: "192.168.1.5"
+    lidar_ip: "192.168.1.100"    # 主雷达；另一台 192.168.1.12
+    xfer_format: 4
+    publish_freq: 10.0
+    lid_topic: "livox/lidar"
+    imu_topic: "livox/imu"
