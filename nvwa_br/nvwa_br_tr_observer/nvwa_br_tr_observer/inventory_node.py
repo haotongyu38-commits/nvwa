@@ -65,6 +65,7 @@ class TrInventoryObserver(Node):
         msg.valid = state.valid
         msg.advisory_only = True
         msg.physical_inventory_verified = False
+        msg.display_freshness_verified = False
         msg.reason = state.reason
         self.pub.publish(msg)
 
