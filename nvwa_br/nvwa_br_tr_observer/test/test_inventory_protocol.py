@@ -130,6 +130,42 @@ class InventoryConsensusTests(unittest.TestCase):
         self.assertEqual(state.reason, "INVENTORY_CAPACITY_EXCEEDED")
         self.assertFalse(state.valid)
 
+    def test_waiting_then_final_same_stamp(self):
+        for stamp in (1_000_000_000, 1_050_000_000, 1_100_000_000):
+            waiting = self.feed(stamp, reason="WAITING_EXACT_CAMERA_INFO", records=[])
+            self.assertFalse(waiting.valid)
+            self.assertEqual(waiting.reason, "WAITING_EXACT_CAMERA_INFO")
+            final = self.feed(stamp)
+        self.assertTrue(final.valid)
+        self.assertEqual(final.confirmations, 3)
+        self.assertFalse(self.feed(stamp).valid)
+
+    def test_waiting_timeout_and_missing_final(self):
+        self.feed(1_000_000_000)
+        self.feed(1_050_000_000, reason="WAITING_EXACT_CAMERA_INFO", records=[])
+        self.feed(1_100_000_000, reason="WAITING_EXACT_CAMERA_INFO", records=[])
+        self.assertEqual(self.feed(1_100_000_000).confirmations, 1)
+        self.feed(1_150_000_000, reason="WAITING_EXACT_CAMERA_INFO", records=[])
+        self.assertEqual(self.core.current(1_450_000_000).reason, "CAMERA_INFO_TIMEOUT")
+        self.assertFalse(self.feed(1_150_000_000).valid)
+
+    def test_future_stamp_does_not_poison_stream(self):
+        self.feed(1_000_000_000)
+        future = self.core.observe(payload(stamp=9_000_000_000), 1_010_000_000)
+        self.assertFalse(future.valid)
+        self.assertEqual(future.stamp_ns, 0)
+        self.assertEqual(self.feed(1_050_000_000).confirmations, 1)
+        self.feed(1_100_000_000)
+        self.assertTrue(self.feed(1_150_000_000).valid)
+
+    def test_huge_integer_geometry_and_stamp(self):
+        record = payload()["records"][0].copy()
+        record["corners"] = [[10**400, 100], [140, 100], [140, 140], [100, 140]]
+        state = self.core.observe(payload(records=[record]), 1_005_000_000)
+        self.assertEqual(state.reason, "INVALID_OR_TOO_SMALL_QUAD")
+        self.assertEqual(self.core.observe(payload(stamp=10**400), 1_005_000_000).reason,
+                         "INVALID_STAMP")
+
     def test_replay_and_clock_reversal_fail_closed(self):
         self.feed(1_000_000_000)
         state = self.feed(1_000_000_000)

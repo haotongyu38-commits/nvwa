@@ -1,4 +1,5 @@
 """Read-only TR inventory label protocol. No command or actuator semantics."""
+import math
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
@@ -7,6 +8,7 @@ TAG_FAMILY = "tag36h11"
 INVENTORY_ID_BASE = 100
 INVENTORY_ID_LAST = 163
 TR_ITEM_CAPACITY = 3
+MAX_ROS_STAMP_NS = 2_147_483_647_999_999_999
 
 
 def decode_inventory_id(tag_id: int) -> Tuple[int, int, int]:
@@ -48,10 +50,8 @@ def _valid_quad(corners: Any, width: int, height: int,
         if (isinstance(x, bool) or isinstance(y, bool)
                 or not isinstance(x, (int, float)) or not isinstance(y, (int, float))):
             return False
-        if not (float("-inf") < float(x) < float("inf")
-                and float("-inf") < float(y) < float("inf")):
-            return False
-        if x < 1 or y < 1 or x >= width - 1 or y >= height - 1:
+        # Bound before float conversion: huge JSON integers cannot overflow.
+        if not (1 <= x < width - 1 and 1 <= y < height - 1):
             return False
         points.append((float(x), float(y)))
     crosses = []
@@ -97,10 +97,12 @@ class InventoryConsensus:
                  min_frames: int = 3, min_span_ms: int = 100,
                  max_gap_ms: int = 180, min_edge_px: float = 12.,
                  min_area_px: float = 144.):
-        if (not camera_id or not frame_id or width < 3 or height < 3
+        if (not camera_id or not frame_id or not 3 <= width <= 8192
+                or not 3 <= height <= 8192
                 or tag_family != TAG_FAMILY or ttl_ms <= 0 or min_frames < 2
                 or min_span_ms <= 0 or max_gap_ms <= 0 or max_gap_ms >= ttl_ms
-                or min_span_ms >= ttl_ms or min_edge_px <= 0 or min_area_px <= 0):
+                or min_span_ms >= ttl_ms or not math.isfinite(min_edge_px)
+                or not math.isfinite(min_area_px) or min_edge_px <= 0 or min_area_px <= 0):
             raise ValueError("INVALID_INVENTORY_OBSERVER_CONFIG")
         self.camera_id, self.frame_id = camera_id, frame_id
         self.width, self.height, self.tag_family = width, height, tag_family
@@ -110,6 +112,7 @@ class InventoryConsensus:
         self.max_gap_ns = max_gap_ms * 1_000_000
         self.min_edge_px, self.min_area_px = min_edge_px, min_area_px
         self.last_stamp_ns = 0
+        self.waiting_stamp_ns = 0
         self.last_seen_ns = 0
         self.pending_key: Optional[Tuple[str, str, str, int]] = None
         self.pending_count = 0
@@ -121,13 +124,14 @@ class InventoryConsensus:
         self.pending_count = 0
         self.first_stamp_ns = 0
         self.last_seen_ns = 0
+        self.waiting_stamp_ns = 0
 
     def reject(self, reason: str, stamp_ns: int = 0) -> InventoryState:
-        if _is_int(stamp_ns) and stamp_ns > self.last_stamp_ns:
+        if _is_int(stamp_ns) and self.last_stamp_ns < stamp_ns <= MAX_ROS_STAMP_NS:
             self.last_stamp_ns = stamp_ns
         self._clear()
         self.state = InventoryState(
-            stamp_ns=stamp_ns if _is_int(stamp_ns) and stamp_ns > 0 else 0,
+            stamp_ns=stamp_ns if _is_int(stamp_ns) and 0 < stamp_ns <= MAX_ROS_STAMP_NS else 0,
             camera_id=self.camera_id, frame_id=self.frame_id,
             tag_family=self.tag_family, reason=reason)
         return self.state
@@ -136,13 +140,15 @@ class InventoryConsensus:
         if not _is_int(now_ns) or now_ns <= 0 or not isinstance(payload, dict):
             return self.reject("INVALID_CLOCK_OR_PAYLOAD")
         stamp = payload.get("stamp_ns")
-        if not _is_int(stamp) or stamp <= 0:
+        if not _is_int(stamp) or not 0 < stamp <= MAX_ROS_STAMP_NS:
             return self.reject("INVALID_STAMP")
-        if stamp <= self.last_stamp_ns:
-            return self.reject("REPLAY_OR_CLOCK_RESET", stamp)
-        if now_ns < stamp or now_ns - stamp >= self.ttl_ns:
+        if now_ns < stamp:
+            # A malformed future frame must not advance the replay barrier.
+            return self.reject("STALE_OR_FUTURE_FRAME")
+        if stamp <= self.last_stamp_ns or stamp < self.waiting_stamp_ns:
+            return self.reject("REPLAY_OR_CLOCK_RESET", max(stamp, self.waiting_stamp_ns))
+        if now_ns - stamp >= self.ttl_ns:
             return self.reject("STALE_OR_FUTURE_FRAME", stamp)
-        self.last_stamp_ns = stamp
         if payload.get("diagnostic_only") is not True:
             return self.reject("NOT_DIAGNOSTIC_SOURCE", stamp)
         if payload.get("camera_id") != self.camera_id:
@@ -151,6 +157,20 @@ class InventoryConsensus:
             return self.reject("WRONG_OPTICAL_FRAME", stamp)
         if payload.get("image_width") != self.width or payload.get("image_height") != self.height:
             return self.reject("IMAGE_GRID_MISMATCH", stamp)
+        if payload.get("reason") == "WAITING_EXACT_CAMERA_INFO":
+            # A provisional status is not a completed acquisition. Do not
+            # count it or reject the eventual final record at this stamp.
+            if self.waiting_stamp_ns and self.waiting_stamp_ns != stamp:
+                self._clear()  # previous acquisition never completed
+            self.waiting_stamp_ns = stamp
+            self.state = InventoryState(stamp_ns=stamp, camera_id=self.camera_id,
+                                        frame_id=self.frame_id, tag_family=self.tag_family,
+                                        reason="WAITING_EXACT_CAMERA_INFO")
+            return self.state
+        if self.waiting_stamp_ns and stamp != self.waiting_stamp_ns:
+            self._clear()
+        self.waiting_stamp_ns = 0
+        self.last_stamp_ns = stamp
         if payload.get("reason") != "NATIVE_PIXEL_DIAGNOSTIC":
             return self.reject("NO_UNIQUE_TAG", stamp)
         if payload.get("duplicates") != []:
@@ -194,8 +214,10 @@ class InventoryConsensus:
     def current(self, now_ns: int) -> InventoryState:
         if not _is_int(now_ns) or now_ns <= 0:
             return self.reject("INVALID_CLOCK")
-        if self.last_stamp_ns and now_ns < self.last_stamp_ns:
+        if max(self.last_stamp_ns, self.waiting_stamp_ns) > now_ns:
             return self.reject("CLOCK_REVERSED")
-        if self.last_seen_ns and now_ns - self.last_seen_ns >= self.ttl_ns:
+        if self.waiting_stamp_ns and now_ns - self.waiting_stamp_ns >= self.ttl_ns:
+            return self.reject("CAMERA_INFO_TIMEOUT", self.waiting_stamp_ns)
+        if not self.waiting_stamp_ns and self.last_seen_ns and now_ns - self.last_seen_ns >= self.ttl_ns:
             return self.reject("EXPIRED", self.last_seen_ns)
         return self.state
