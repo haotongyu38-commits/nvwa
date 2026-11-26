@@ -12,4 +12,5 @@ uint8 confirmations
 bool valid
 bool advisory_only
 bool physical_inventory_verified
+bool display_freshness_verified
 string reason
