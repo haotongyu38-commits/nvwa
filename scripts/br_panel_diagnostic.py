@@ -85,6 +85,11 @@ class PanelNode(Node):
         if type(stamp) is not int or stamp <= 0 or not 0 <= now-stamp < self.ttl:
             self.invalidate("INVALID_OR_EXPIRED_INPUT", max(self.latest.values()))
             return
+        # The tag observer may publish a transient waiting status before the
+        # exact CameraInfo arrives, then a definitive record at the same stamp.
+        # Waiting is not a second independent observation or a negative decode.
+        if source == "tag" and obs.get("reason") == "WAITING_EXACT_CAMERA_INFO":
+            return
         if stamp <= self.latest[source]:
             self.invalidate("REPEATED_OR_REORDERED_INPUT", max(self.latest.values()))
             return
