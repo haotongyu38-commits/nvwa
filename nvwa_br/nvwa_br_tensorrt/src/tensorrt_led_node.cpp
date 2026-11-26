@@ -134,8 +134,8 @@ private:
   std::unique_ptr<nvwa_trt::Engine> engine_;
   rclcpp::Publisher<Array>::SharedPtr pub_;
   std::vector<rclcpp::Subscription<Image>::SharedPtr> subscribers_;
-  std::unique_ptr<nvwa::LatestCameraInferenceWorker<Image::ConstSharedPtr>> worker_;
   rclcpp::TimerBase::SharedPtr timer_;
+  std::unique_ptr<nvwa::LatestCameraInferenceWorker<Image::ConstSharedPtr>> worker_;
 };
 int main(int argc,char** argv){
   rclcpp::init(argc,argv);

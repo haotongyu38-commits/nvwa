@@ -3,6 +3,7 @@
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
 #include <set>
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <nvwa_common/frame_age_gate.hpp>
@@ -159,12 +160,11 @@ private:
   std::map<std::string,std_msgs::msg::Header> headers_;
   uint64_t invalid_inputs_=0,queue_rejections_=0;
   double conf_,iou_;
-  std_msgs::msg::Header header_;
   std::unique_ptr<nvwa_trt::SegEngine> engine_;
   rclcpp::Publisher<Array>::SharedPtr pub_;
   std::vector<rclcpp::Subscription<Image>::SharedPtr> subscribers_;
-  std::unique_ptr<nvwa::LatestCameraInferenceWorker<Image::ConstSharedPtr>> worker_;
   rclcpp::TimerBase::SharedPtr timer_;
+  std::unique_ptr<nvwa::LatestCameraInferenceWorker<Image::ConstSharedPtr>> worker_;
 };
 int main(int argc,char** argv){
   rclcpp::init(argc,argv);

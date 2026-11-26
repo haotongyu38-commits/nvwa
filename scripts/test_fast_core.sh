@@ -30,6 +30,7 @@ tests=(
   test_vision_frame_tracker
   test_vision_frame_faults
   test_latest_camera_frame_queue
+  test_latest_camera_inference_worker
   test_frame_age_gate
   test_inference_latency
   test_model_mode_router
