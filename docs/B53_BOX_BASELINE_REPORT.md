@@ -55,3 +55,53 @@ done
 6. 同一实拍集统计每类 P/R/AP、OKS、逐点误差、对称感知 PCK（明确尺度和合法置换，双色单独语义方向）、mask IoU/Dice/边界、位置及抖动；错误案例保留原图、GT、模型输出、拒绝原因。报告采样数和 P50/P95/P99，区分推理与端到端、缺失/拒绝率。机械精度门限待实测容差制定。
 
 决策：暂不追加训练，不改网络结构，不放宽几何门限。实际 PT/TRT 对比和真实留出集缺失，是否重训 UNKNOWN；需要采集或提供独立实拍留出集。完成这些证据之前，Box Pose+Seg 不具备真实验收 PASS，统一 YAML 和外围模块继续冻结。
+
+
+## 现场相机直测（不新增测试工具）
+
+使用现有 ROS2 节点，不需要编写/安装额外测试程序。先启动相机驱动，并确认实际 RGB topic 正在发布。仓库相机配置默认：
+- wrist D455：`/br/wrist/color/image_raw`，frame 应核对为 `d455_color_optical_frame`
+- head Azure Kinect：`/br/head/color/image_raw`，frame 应核对为 `azure_color_optical_frame`
+
+在 BR 机器：
+```bash
+cd /data/workspace/nvwa
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+
+# 确认相机 topic 和频率
+ros2 topic list | grep -E '^/br/(head|wrist)/color/image_raw$'
+ros2 topic hz /br/wrist/color/image_raw
+
+# 确认 TensorRT Pose 节点已编译
+ros2 pkg executables nvwa_br_tensorrt | grep br_tensorrt_pose
+
+# 找到真实 Pose engine；只读列出，不自动选取
+find models /data/workspace/nvwa_update/r9/runs -type f -name '*.engine' -print 2>/dev/null
+```
+
+如果可执行文件不存在，且当前没有其他训练/编译任务占用机器，再执行 `bash scripts/build.sh br`；这会启用 TensorRT 10 构建。不要使用 CPU 构建结果冒充 BR GPU 节点。
+
+先只测 D455 wrist（将 ENGINE 改为实际 Pose engine 的绝对路径）：
+```bash
+ENGINE=/absolute/path/to/pose.engine
+ros2 launch nvwa_br_tensorrt br_tensorrt_pose.launch.xml \
+  engine_path:="$ENGINE" image_topic:=/br/wrist/color/image_raw
+```
+
+另开终端观察真实输出：
+```bash
+source /opt/ros/humble/setup.bash
+source /data/workspace/nvwa/install/setup.bash
+ros2 topic echo /br/vision/cuboid_keypoints
+ros2 topic echo /br/diagnostics/cuboid_frame_status
+ros2 topic echo /br/diagnostics/cuboid_inference_stats
+```
+
+先拍摄静止的单个红色塔基、蓝色塔基、塔顶；再测试斜视、相邻同色块、遮挡和运动。检查 `CuboidKeypoints` 的 `class_id`、`confidence`、8 个 `keypoints` 和各自置信度；诊断状态必须是新鲜帧且没有过期/推理错误。记录终端输出并保留原始相机图像。然后停止节点，换 head Azure topic 单独测试：
+```bash
+ros2 launch nvwa_br_tensorrt br_tensorrt_pose.launch.xml \
+  engine_path:="$ENGINE" image_topic:=/br/head/color/image_raw
+```
+
+不要同时启动两个 Pose 节点，不要启动 ALL。Pose 实拍确认后再按真实 Seg manifest 填齐 tensor 名、类别顺序、mask 系数和 pixel_grid，单独启动 Seg；未核对这些参数前不启动 Seg，也不把空配置或模拟 Mask 当验收。当前 Pose launch 的 confidence=0.55、NMS IoU=0.5；首轮保持不变，不在固定留出场景上调阈值。此步骤为现场操作指引，尚未在机器人上执行，不能标记为真实相机 PASS。
