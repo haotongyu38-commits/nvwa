@@ -41,7 +41,7 @@ tests=(
 failed=0
 for name in "${tests[@]}";do
   echo "=== $name ==="
-  if "$CXX" -std=c++17 -O0 -g0 -UNDEBUG -I"$ROOT/nvwa_common/include" \
+  if "$CXX" -std=c++17 -O0 -g0 -pthread -UNDEBUG -I"$ROOT/nvwa_common/include" \
        "$ROOT/nvwa_common/test/$name.cpp" -o "$TMP/$name" && timeout 30s "$TMP/$name";then
     echo "PASS $name"
   else
