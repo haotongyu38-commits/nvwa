@@ -10,6 +10,9 @@ int main(){
   auto run=[&](const std::vector<float>& d,const std::vector<float>& p){
     return decodeSeg({d.data(),1,8,false},p,2,2,5,5,20,20,20,16,{1,0,2});
   };
+  assert(decodeSegBuffer(raw,1,2,2,false,proto,5,5,20,20,20,16,{1,0,2}).reason=="SEG_CANDIDATES");
+  auto truncated=raw;truncated.pop_back();
+  assert(decodeSegBuffer(truncated,1,2,2,false,proto,5,5,20,20,20,16,{1,0,2}).reason=="INVALID_LAYOUT");
   auto s=run(raw,proto);
   assert(s.reason=="SEG_CANDIDATES"&&s.instances.size()==1);
   const auto& inst=s.instances[0];
