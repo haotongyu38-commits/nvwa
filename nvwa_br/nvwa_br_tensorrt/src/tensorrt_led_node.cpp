@@ -118,6 +118,9 @@ private:
         in.info.scale,in.info.pad_x,in.info.pad_y,m.width,m.height,confidence_,margin_,nms_);
       if(!fresh(stamp)){publish(camera,m.header,m.width,m.height,{},"RESULT_EXPIRED");return;}
       publish(camera,m.header,m.width,m.height,d.valid?d.boxes:std::vector<nvwa::LedBox>{},d.reason);
+    }catch(const nvwa::GpuAdmissionTimeout& e){
+      publish(camera,m.header,m.width,m.height,{},"GPU_ADMISSION_TIMEOUT");
+      RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"%s",e.what());
     }catch(const std::exception& e){
       publish(camera,m.header,m.width,m.height,{},"INFERENCE_ERROR");
       RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,"%s",e.what());
