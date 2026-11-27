@@ -477,7 +477,9 @@ private:
         for(size_t i=0;i<4;++i)if(face.corner_supported[i]){
           auto q=project(face.corners[i]);
           if(!q||q->x<3||q->y<3||q->x>=display.cols-3||q->y>=display.rows-3)continue;
-          cv::drawMarker(display,*q,outline_color,cv::MARKER_CROSS,7,1,cv::LINE_AA);
+          // Restore prominent corner markers without thickening any text.
+          cv::drawMarker(display,*q,black,cv::MARKER_CROSS,12,4,cv::LINE_AA);
+          cv::drawMarker(display,*q,outline_color,cv::MARKER_CROSS,10,2,cv::LINE_AA);
           ++outline_corners;
         }
       }
@@ -618,9 +620,11 @@ private:
           if(p.class_id==2){
             if(!has){++unresolved;continue;}
             if(rejected[size_t(match)]){++size_rejected_pose;continue;}
-            if(!oriented(size_t(match)))continue; // counted as unresolved instance in terminal
           }
-          // Pose points remain visible on accepted candidates for comparison.
+          // Show associated, non-size-rejected top points even when direction
+          // is unknown; hollow markers indicate unconfirmed top direction.
+          // This is display only: all task gates and unresolved counts stay.
+          const bool uncertain_top=p.class_id==2&&!oriented(size_t(match));
           // No raw box outlines in the lower, geometry-only panel.
           const cv::Scalar col=p.class_id==0?cv::Scalar(65,65,255):
             p.class_id==1?cv::Scalar(255,255,0):cv::Scalar(0,240,255);
@@ -628,7 +632,9 @@ private:
             if(!std::isfinite(k.x)||!std::isfinite(k.y)||!std::isfinite(k.confidence)||
                k.x<0||k.y<0||k.x>=im.width||k.y>=im.height)continue;
             const cv::Point at(int(std::lround(k.x*r.sx)),int(std::lround(k.y*r.sy)));
-            cv::circle(r.base,at,2,col,k.confidence>=.5f?-1:1,cv::LINE_AA);
+            const bool solid=k.confidence>=.5f&&!uncertain_top;
+            cv::circle(r.base,at,4,cv::Scalar(15,15,15),solid?-1:3,cv::LINE_AA);
+            cv::circle(r.base,at,3,col,solid?-1:1,cv::LINE_AA);
           }
         }
         add(task.status[0],"unresolved_top",std::to_string(unresolved));
@@ -797,7 +803,8 @@ private:
               // Keep confidence visible: solid = high, hollow = low.
               const bool high=k.confidence>=.5f;
               const cv::Point p(px(k.x),py(k.y));
-              cv::circle(display,p,2,color,high?-1:1,cv::LINE_AA);
+              cv::circle(display,p,4,ink,high?-1:3,cv::LINE_AA);
+              cv::circle(display,p,3,color,high?-1:1,cv::LINE_AA);
               if(high||verbose_kp){
                 const auto kp=std::to_string(i)+(verbose_kp?cv::format(":%.2f",k.confidence):"");
                 cv::putText(display,kp,p+cv::Point(3,-3),cv::FONT_HERSHEY_SIMPLEX,.32,color,1,cv::LINE_AA);
