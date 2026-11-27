@@ -27,12 +27,13 @@ accuracy_test:
     ground_truth_yaw_deg: 360.0
 
     # ---- 开始/结束方式 ----
-    # true  = 按回车开始，再按回车结束（人在终端前面时最直观）
-    # false = 收到里程计就开始，靠 auto_stop_on_still 自动停
+    # false = 收到里程计就自动开始，静止后自动结束并出报告（推荐，全自动）
+    # true  = 按回车开始，再按回车结束（必须是真终端；ros2 launch 下
+    #         stdin 通常不是终端，程序会自动降级成 false 并提示你）
     # 两种方式都可以用 service 手动触发：
     #   ros2 service call /accuracy_test/start std_srvs/srv/Trigger
     #   ros2 service call /accuracy_test/stop  std_srvs/srv/Trigger
-    require_enter_key: true
+    require_enter_key: false
 
     # 静止超过 still_window_s 秒自动结束（避免忘了按回车）
     auto_stop_on_still: true

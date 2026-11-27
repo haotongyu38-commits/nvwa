@@ -209,3 +209,27 @@ def test_odometry_view_rviz_is_wired():
     assert "lidar_odometry.rviz" in text, "launch 没有引用 RViz 配置"
     assert "br_lidar_odometry.launch.py" in text, (
         "launch 没有包含真正的里程计启动文件")
+
+
+def test_rviz_pointclouds_are_colored():
+    """点云必须按强度彩虹着色。
+
+    单色点云看不出远近层次，也看不出远处稀疏点——调里程计时等于闭眼。
+    这条曾经被反馈过"点云都是一个颜色"，所以钉死在这里。
+    """
+    rviz = BRINGUP / "rviz" / "lidar_odometry.rviz"
+    data = yaml.safe_load(rviz.read_text(encoding="utf-8"))
+    clouds = [
+        display for display in data["Visualization Manager"]["Displays"]
+        if display.get("Class") == "rviz_default_plugins/PointCloud2"
+    ]
+    assert clouds, "RViz 配置里一个 PointCloud2 都没有"
+
+    for cloud in clouds:
+        name = cloud.get("Name", "<unnamed>")
+        assert cloud.get("Color Transformer") == "Intensity", (
+            f"点云显示项 {name} 没用 Intensity 着色，会是单色的")
+        assert cloud.get("Use rainbow") is True, (
+            f"点云显示项 {name} 没开彩虹（Use rainbow），看不出强度层次")
+        assert cloud.get("Autocompute Intensity Bounds") is True, (
+            f"点云显示项 {name} 没自动算强度范围，颜色会被压成一片")

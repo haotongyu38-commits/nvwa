@@ -137,23 +137,63 @@ ros2 topic hz /aft_mapped_to_init
 
 ## 5. 测精度
 
+### 方式 A（推荐）：用你自己写的 `odom_accuracy_test`
+
+这个包在你 11-23 的基线提交里就有，且与 `ros_ws123/src/odom_accuracy_test`
+**逐文件一致**（只差 `__pycache__`）——没有丢，也没有被谁改写。
+
+它**不需要按回车**：收到第一帧里程计就锁定起点，Ctrl-C 时出报告。
+
+**终端命令行版**：
+
 ```bash
-ros2 launch nvwa_lio_accuracy accuracy_test.launch.py method:=linear
+ros2 run odom_accuracy_test odom_accuracy_test --topic /odometry --distance 2.0
 ```
 
-改 `tools/accuracy/nvwa_lio_accuracy/config/accuracy_test.yaml` 切方法：
+**大屏仪表盘版**（可视化，你记得的那个）：
 
-| 方法 | 怎么做 | 真值填哪 |
+```bash
+ros2 run odom_accuracy_test odom_accuracy_ui --topic /odometry
+```
+
+仪表盘需要这些依赖，没装会直接报 ImportError：
+
+```bash
+sudo apt install python3-matplotlib python3-tk fonts-noto-cjk
+```
+
+> 注意默认话题是 `/red_standard_robot1/odometry`，我们的是 `/odometry`，
+> **一定要加 `--topic /odometry`**，否则什么都收不到。
+
+| 方法 | 怎么做 | 参数 |
 |---|---|---|
-| `linear` | 卷尺量 5 m，直推到终点 | `ground_truth_length_m: 5.0` |
-| `loop` | 3×2 m 矩形推一圈回起点 | 不用填 |
-| `rotation` | 原地转一整圈 | `ground_truth_yaw_deg: 360.0` |
+| 直线 | 卷尺量 2 m 直推 | `--distance 2.0` |
+| 旋转 | 原地转一圈 | `--angle 360` |
 
-**先按回车再推车。** 反了的话位移会偏短，工具会打 `⚠` 警告。
+### 方式 B：`nvwa_lio_accuracy`（多两种模式）
 
-> 仓库里另有一个 `odom_accuracy_test`（你 11-23 基线提交的），也能测直线/旋转，
-> 还带 matplotlib 面板。但它**默认话题是 `/red_standard_robot1/odometry`**，
-> 直接用看不到我们的数据，要加 `--topic /odometry`。
+```bash
+ros2 launch nvwa_lio_accuracy accuracy_test.launch.py method:=linear ground_truth_length_m:=5.0
+```
+
+**现在也是全自动的**：收到里程计即开始，静止 1.5 s 后自动结束出报告，
+不需要按回车（之前按回车没反应是个 bug，已修，见下）。
+
+| 方法 | 怎么做 | 真值 |
+|---|---|---|
+| `linear` | 卷尺量 5 m，直推到终点 | `ground_truth_length_m:=5.0` |
+| `loop` | 3×2 m 矩形推一圈回起点 | 不用填（比闭环误差） |
+| `rotation` | 原地转一整圈 | `ground_truth_yaw_deg:=360.0` |
+
+方式 B 比 A 多的只有：闭环（`loop`）模式，以及 `mode:=plan` 打印 Nav2 路径。
+
+> **回车 bug 说明**：旧版 `require_enter_key` 默认 `true`，且键盘线程
+> 把 `select()` 的返回值丢掉就直接 `sys.stdin.readline()`。`ros2 launch`
+> 给子进程的 stdin 不一定是可交互终端，`select` 判不可读时代码仍然去阻塞
+> `readline()`，表现就是"按回车毫无反应"。现在：默认 `false`（自动模式），
+> 且检测到 stdin 不是终端时会明确提示并自动降级。要手动控制用
+> `ros2 service call /accuracy_test/stop std_srvs/srv/Trigger`。
+
 
 ## 6. 建图
 

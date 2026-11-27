@@ -85,7 +85,14 @@ class AccuracyTest(Node):
         self.declare_parameter("min_rotation_to_stop_deg", 30.0)
         self.declare_parameter("print_period_s", 0.5)
         self.declare_parameter("odom_timeout_s", 2.0)
-        self.declare_parameter("require_enter_key", True)
+        # 默认**不**依赖回车。
+        #
+        # 之前的默认值是 True，实测在 `ros2 launch` 下按回车毫无反应：
+        # launch 给子进程的 stdin 未必是可交互终端，select() 判定不可读时
+        # 代码仍然去阻塞 readline()，看起来就是"卡住没反应"。
+        # 现在的默认行为：收到里程计即开始记录，静止后自动结束并出报告，
+        # 全程不需要任何按键（需要手动控制时用 service 或改成 true）。
+        self.declare_parameter("require_enter_key", False)
         self.declare_parameter("output_csv", "")
 
         self.method = str(self.get_parameter("method").value).strip()
@@ -130,6 +137,15 @@ class AccuracyTest(Node):
         self.create_service(Trigger, "accuracy_test/report", self._srv_report)
 
         self.create_timer(self.print_period_s, self._on_timer)
+        # 只有真终端上才起键盘线程。launch 下 stdin 常常不是 tty，
+        # 那时读键盘永远不会被触发，起线程只会浪费一个阻塞的线程。
+        if self.require_enter and not sys.stdin.isatty():
+            print("⚠ require_enter_key=true 但当前 stdin 不是终端，"
+                  "已自动改为「收到里程计即开始」。\n"
+                  "  要用回车控制，请直接在终端里 ros2 run，"
+                  "或用 service: ros2 service call /accuracy_test/start "
+                  "std_srvs/srv/Trigger", flush=True)
+            self.require_enter = False
         if self.require_enter:
             threading.Thread(target=self._keyboard_loop, daemon=True).start()
 
@@ -157,18 +173,24 @@ class AccuracyTest(Node):
         if self.require_enter:
             print(" 按 [回车] 开始（也可用 service 触发）", flush=True)
         else:
-            print(" require_enter_key=false：收到里程计即开始", flush=True)
+            print(" 自动模式：收到里程计即开始记录，静止 "
+                  f"{self.still_window_s:.1f}s 后自动结束并出报告。", flush=True)
+            print(" 想手动控制：ros2 service call /accuracy_test/stop "
+                  "std_srvs/srv/Trigger", flush=True)
         print(bar + "\n", flush=True)
 
     def _keyboard_loop(self) -> None:
         while rclpy.ok():
             try:
-                select.select([sys.stdin], [], [], 0.2)
-                if not sys.stdin.readline():
-                    continue
+                ready, _, _ = select.select([sys.stdin], [], [], 0.2)
             except (OSError, ValueError):
-                # 没有可交互终端（例如被 launch 重定向）时静默退出，
-                # 用 service 触发即可，不要因为读不到键盘就崩。
+                # 没有可交互终端时安静退出，别因为读不到键盘就崩
+                return
+            if not ready:
+                continue
+            line = sys.stdin.readline()
+            if not line:
+                # EOF：stdin 被关掉了，继续循环只会空转占 CPU
                 return
             with self._lock:
                 if self.running:
@@ -238,6 +260,17 @@ class AccuracyTest(Node):
         self.finished = True
         self._print_result(why)
         return "stopped"
+
+    def print_final_report(self) -> None:
+        """退出时兜底出报告：直接 Ctrl-C 也不该白跑一趟。"""
+        with self._lock:
+            if self.finished:
+                return  # 已经出过报告
+            if self.track.count < 2:
+                return  # 压根没数据，别刷屏
+            self.running = False
+            self.finished = True
+            self._print_result("程序退出")
 
     def _report_lines(self) -> list[str]:
         return format_report(
@@ -355,6 +388,11 @@ def main() -> None:
         pass
     finally:
         if node is not None:
+            # 直接 Ctrl-C 结束也要把结果打出来，否则这一趟白推了
+            try:
+                node.print_final_report()
+            except Exception:  # noqa: BLE001 - 退出路径不能因为打印失败而抛栈
+                pass
             node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
