@@ -18,7 +18,7 @@ from diagnostic_msgs.msg import DiagnosticArray
 HEADER = struct.Struct("<QQIIII")
 CAPACITY = 640 * 720 * 3
 SIZE = HEADER.size + CAPACITY
-WINDOW = "B53 TensorRT | shared-memory preview"
+from b53_debug_panel import WINDOW, TaskPanel, compose
 
 
 class Mailbox:
@@ -138,6 +138,8 @@ def main():
     path = sys.argv[1]
     rclpy.init(args=[])
     stats = Stats()
+    task_panel = TaskPanel(stats)
+    console_stats = os.getenv("B53_CONSOLE_STATS", "0") == "1"
     executor = SingleThreadedExecutor()
     executor.add_node(stats)
     def spin_until_shutdown():
@@ -149,11 +151,12 @@ def main():
     spin.start()
     reader = LatestReader(path)
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW, 960, 540)
+    cv2.resizeWindow(WINDOW, 1120, 720)
     cached = np.zeros((360, 640, 3), np.uint8)
     stamp = 0
     seen_visible = False
-    last_height = 360
+    sidebar = task_panel.render({}, 0., 0., float("inf"), True)
+    next_panel = 0.
     was_stale = None
     rx_fps = draw_fps = 0.
     drawn = last_received = 0
@@ -169,9 +172,7 @@ def main():
             frame, received, source_skipped, gui_skipped = reader.take()
             if frame is not None:
                 cached, stamp = frame
-                if cached.shape[0] != last_height:
-                    last_height = cached.shape[0]
-                    cv2.resizeWindow(WINDOW, 800, min(900, int(800 * last_height / cached.shape[1])))
+                # The right panel is composed locally, outside SHM.
             age_ms = (time.monotonic_ns() - stamp) / 1e6 if stamp else float("inf")
             stale = age_ms > 500
             report = begin - last >= 1.
@@ -183,7 +184,7 @@ def main():
                     s = dict(stats.values) if begin - stats.received_at <= 3. else {}
                 draw_p95 = float(np.percentile(draw_costs, 95)) if draw_costs else 0.
                 event_p95 = float(np.percentile(event_costs, 95)) if event_costs else 0.
-                print("IPC={} Pose={} Seg={} Render={} GUI_RX={:.1f} GUI_DRAW={:.1f} FPS | PreviewAge={:.1f}ms | DrawP95={:.1f}ms EventP95={:.1f}ms | Drop={} RenderDrop={} SHMBusy={} SHM_skip={} GUI_skip={} MaskRLE_skip={} RenderErr={} | Pre={}ms PoseWall={}ms SegWall={}ms SegDecode={}ms Pair={}ms Geo={}ms GeoDone={} GeoSkip={} GeoExp={} GeoErr={}".format(
+                if console_stats: print("IPC={} Pose={} Seg={} Render={} GUI_RX={:.1f} GUI_DRAW={:.1f} FPS | PreviewAge={:.1f}ms | DrawP95={:.1f}ms EventP95={:.1f}ms | Drop={} RenderDrop={} SHMBusy={} SHM_skip={} GUI_skip={} MaskRLE_skip={} RenderErr={} | Pre={}ms PoseWall={}ms SegWall={}ms SegDecode={}ms Pair={}ms Geo={}ms GeoDone={} GeoSkip={} GeoExp={} GeoErr={}".format(
                     s.get("intra_process_fps", "?"), s.get("pose_completed_fps", "?"),
                     s.get("seg_completed_fps", "?"), s.get("render_fps", "?"), rx_fps, draw_fps, age_ms,
                     draw_p95, event_p95, s.get("overwritten_pending_frames_total", "?"),
@@ -198,7 +199,13 @@ def main():
                 last, last_received, drawn = begin, received, 0
                 draw_costs.clear()
                 event_costs.clear()
-            if frame is not None or stale != was_stale or report:
+            panel_due = begin >= next_panel or stale != was_stale
+            if panel_due:
+                next_panel = begin + .2
+                with stats.lock:
+                    current_stats = dict(stats.values) if begin - stats.received_at <= 3. else {}
+                sidebar = task_panel.render(current_stats, rx_fps, draw_fps, age_ms, stale)
+            if frame is not None or stale != was_stale or report or panel_due:
                 draw_begin = time.monotonic()
                 panel = cached.copy()
                 h, w = panel.shape[:2]
@@ -208,7 +215,7 @@ def main():
                         "SHM | RX %.1f DRAW %.1f FPS | age %.0f ms" % (rx_fps, draw_fps, age_ms))
                 cv2.putText(panel, line, (5, h-7), cv2.FONT_HERSHEY_SIMPLEX, .43,
                             (0,100,255) if stale else (255,255,255), 1)
-                cv2.imshow(WINDOW, panel)
+                cv2.imshow(WINDOW, compose(panel, sidebar))
                 draw_costs.append((time.monotonic()-draw_begin)*1000.)
                 if frame is not None:
                     drawn += 1

@@ -1,5 +1,7 @@
 """Lightweight display of C++ composed same-frame preview. No raw image or mask subscriptions."""
 import time
+import os
+from b53_debug_panel import WINDOW, TaskPanel, compose
 import threading
 import cv2
 import numpy as np
@@ -9,7 +11,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from diagnostic_msgs.msg import DiagnosticArray
 
-WINDOW = "B53 TensorRT | C++ exact-frame overlay"
+from rclpy.executors import ExternalShutdownException
 
 
 class Viewer(Node):
@@ -20,6 +22,7 @@ class Viewer(Node):
         self.arrival = 0.0
         self.count = 0
         self.stats = {}
+        self.stats_arrival = 0.
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(Image, "/br/vision/debug/rendered", self.on_image, qos)
         self.create_subscription(DiagnosticArray, "/br/diagnostics/box_pipeline_stats", self.on_stats, qos)
@@ -37,39 +40,56 @@ class Viewer(Node):
         if msg.status:
             with self.lock:
                 self.stats = {v.key: v.value for v in msg.status[0].values}
+                self.stats_arrival = time.monotonic()
 
 
 def main():
     cv2.setNumThreads(1)
     rclpy.init()
     node = Viewer()
+    task_panel = TaskPanel(node)
+    console_stats = os.getenv("B53_CONSOLE_STATS", "0") == "1"
     executor = rclpy.executors.SingleThreadedExecutor()
     executor.add_node(node)
-    spin = threading.Thread(target=executor.spin, daemon=True)
+    def spin_until_shutdown():
+        try:
+            executor.spin()
+        except ExternalShutdownException:
+            pass
+    spin = threading.Thread(target=spin_until_shutdown, daemon=True)
     spin.start()
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW, 960, 570)
+    cv2.resizeWindow(WINDOW, 1120, 720)
     visible = False
     last = time.monotonic()
     last_count = 0
     rx = 0.0
     cached = None
     cached_msg = None
+    sidebar = task_panel.render({}, 0., 0., float("inf"), True)
+    next_panel = 0.
+    last_stale = None
+    drawn = 0
+    draw_fps = 0.
     print("[B53] C++ preview viewer ready; Q/Esc or Ctrl+C to exit.", flush=True)
     try:
         while rclpy.ok():
             begin = time.monotonic()
             with node.lock:
-                msg, arrival, count, stats = node.image, node.arrival, node.count, dict(node.stats)
+                msg, arrival, count = node.image, node.arrival, node.count
+                stats = dict(node.stats) if begin-node.stats_arrival<=3. else {}
             if begin - last >= 1.0:
                 rx = (count - last_count) / (begin - last)
+                draw_fps = drawn/(begin-last)
+                drawn = 0
                 last, last_count = begin, count
-                print("IPC={} Pose={} Seg={} Render={} GUI_RX={:.1f} FPS | Drop={} RenderDrop={} RenderErr={}".format(
+                if console_stats: print("IPC={} Pose={} Seg={} Render={} GUI_RX={:.1f} FPS | Drop={} RenderDrop={} RenderErr={}".format(
                     stats.get("intra_process_fps", "?"), stats.get("pose_completed_fps", "?"),
                     stats.get("seg_completed_fps", "?"), stats.get("render_fps", "?"), rx,
                     stats.get("overwritten_pending_frames_total", "?"),
                     stats.get("render_dropped_total", "?"), stats.get("render_errors_total", "?")), flush=True)
-            if msg is not None and msg is not cached_msg:
+            new_frame = msg is not None and msg is not cached_msg
+            if new_frame:
                 cached = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, :msg.width*3].reshape(msg.height, msg.width, 3).copy()
                 cached_msg = msg
             panel = cached.copy() if cached is not None else np.zeros((360, 640, 3), np.uint8)
@@ -84,7 +104,13 @@ def main():
                         break
                 except cv2.error:
                     break
-            cv2.imshow(WINDOW, panel)
+            if begin >= next_panel or stale != last_stale:
+                next_panel = begin+.2
+                sidebar = task_panel.render(stats,rx,draw_fps,(begin-arrival)*1000 if msg else float("inf"),stale)
+            cv2.imshow(WINDOW, compose(panel,sidebar))
+            if new_frame:
+                drawn += 1
+            last_stale = stale
             if cv2.waitKey(1) & 255 in (27, ord("q")):
                 break
             try:
