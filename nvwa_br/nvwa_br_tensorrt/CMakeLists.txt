@@ -18,8 +18,22 @@ install(TARGETS br_vision_mode_router DESTINATION lib/${PROJECT_NAME})
 option(NVWA_BUILD_TENSORRT "Build TensorRT 10 GPU inference executable" OFF)
 if(NVWA_BUILD_TENSORRT)
   find_package(CUDAToolkit REQUIRED)
-  find_path(TENSORRT_INCLUDE_DIR NvInfer.h REQUIRED)
-  find_library(TENSORRT_LIBRARY nvinfer REQUIRED)
+  set(TENSORRT_ROOT "" CACHE PATH "TensorRT installation prefix")
+  find_path(TENSORRT_INCLUDE_DIR NvInfer.h
+    HINTS
+      ${TENSORRT_ROOT}/include
+      /usr/local/TensorRT-10.13.2.6/include
+      /usr/local/include
+      /usr/include
+    REQUIRED)
+  find_library(TENSORRT_LIBRARY nvinfer
+    HINTS
+      ${TENSORRT_ROOT}/lib
+      ${TENSORRT_ROOT}/lib64
+      /usr/local/TensorRT-10.13.2.6/lib
+      /usr/local/lib
+      /usr/local/lib64
+    REQUIRED)
   add_executable(br_tensorrt_box_pipeline src/tensorrt_box_pipeline_node.cpp)
   target_include_directories(br_tensorrt_box_pipeline PRIVATE ${TENSORRT_INCLUDE_DIR})
   ament_target_dependencies(br_tensorrt_box_pipeline rclcpp sensor_msgs diagnostic_msgs nvwa_interfaces nvwa_common)
