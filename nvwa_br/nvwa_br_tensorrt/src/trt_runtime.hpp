@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <cstdint>
@@ -22,6 +23,12 @@
 #include <vector>
 
 namespace nvwa_trt {
+// B53 launcher explicitly sets this to 0 by default. Other launchers
+// retain their existing telemetry behavior when the variable is unset.
+inline bool periodicGpuConsoleEnabled(){
+  const char* flag=std::getenv("B53_CONSOLE_STATS");
+  return !flag||std::string(flag)=="1";
+}
 class Logger final : public nvinfer1::ILogger {
   void log(Severity s,const char* msg) noexcept override {
     if(s<=Severity::kWARNING) std::cerr<<"[TensorRT] "<<msg<<"\n";
@@ -152,7 +159,7 @@ struct Engine {
     }catch(...){cudaStreamSynchronize(stream);throw;}
     last_gpu_lock_ms.store(double(admission.holdNs())*1e-6);
     const auto count=gpu_inference_count.fetch_add(1)+1;
-    if(count%100==0)std::cerr<<"NVWA_GPU_INFERENCE model="<<model_name<<" count="<<count
+    if(count%100==0&&periodicGpuConsoleEnabled())std::cerr<<"NVWA_GPU_INFERENCE model="<<model_name<<" count="<<count
       <<" wait_ms="<<last_gpu_wait_ms.load()<<" stream_ms="<<last_gpu_stream_ms.load()
       <<" lock_hold_ms="<<last_gpu_lock_ms.load()<<"\n";
     return values;

@@ -131,7 +131,7 @@ public:
     }catch(...){cudaStreamSynchronize(stream);throw;}
     last_gpu_lock_ms_=double(admission.holdNs())*1e-6;
     ++gpu_inference_count_;
-    if(gpu_inference_count_%100==0)std::cerr<<"NVWA_GPU_INFERENCE model=seg count="<<gpu_inference_count_
+    if(gpu_inference_count_%100==0&&periodicGpuConsoleEnabled())std::cerr<<"NVWA_GPU_INFERENCE model=seg count="<<gpu_inference_count_
       <<" wait_ms="<<last_gpu_wait_ms_<<" stream_ms="<<last_gpu_stream_ms_
       <<" lock_hold_ms="<<last_gpu_lock_ms_<<"\n";
     return o;

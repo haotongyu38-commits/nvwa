@@ -79,7 +79,9 @@ public:
     stats_pub_=create_publisher<Array>("/br/diagnostics/box_pipeline_stats",1);
     if(publish_debug)debug_pub_=create_publisher<Image>(debug_topic,rclcpp::SensorDataQoS().keep_last(1));
     const auto preview_path=declare_parameter<std::string>("preview_shm_path","");
-    if(render) {
+    const char* show_debug=std::getenv("B53_SHOW_DEBUG");
+    preview_output_enabled_=!show_debug||std::string(show_debug)!="0";
+    if(render&&preview_output_enabled_) {
       if(!preview_path.empty())preview_shm_=std::make_unique<nvwa_trt::PreviewShm>(preview_path);
       else preview_pub_=create_publisher<Image>("/br/vision/debug/rendered",rclcpp::SensorDataQoS().keep_last(1));
     }
@@ -826,6 +828,9 @@ private:
             }
             if(queued)geometry_cv_.notify_one();
           }
+          // Keep the geometry task publisher alive in headless operation;
+          // skip snapshot composition and full-frame transport.
+          if(!preview_output_enabled_){++render_completed_;continue;}
           GeometrySnapshot snap;
           {
             std::lock_guard<std::mutex> lock(geometry_mutex_);
@@ -848,6 +853,7 @@ private:
           cv::Mat combined;cv::vconcat(display,panel,combined);display=std::move(combined);
         }
         if(!fresh(job->stamp_ns)){++render_dropped_;continue;}
+        if(!preview_output_enabled_){++render_completed_;continue;}
         if(preview_shm_) {
           if(!display.isContinuous())display=display.clone();
           if(!preview_shm_->write(display.data,display.cols,display.rows,display.cols*3)) {
@@ -1083,6 +1089,7 @@ private:
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_;
   bool render_enabled_=false,depth_preview_=false,level_assumed_=false,split_assumed_=false;
+  bool preview_output_enabled_=true;
   rclcpp::Publisher<Array>::SharedPtr task_pub_;
   int64_t next_task_ns_=0;
   std::mutex depth_mutex_;

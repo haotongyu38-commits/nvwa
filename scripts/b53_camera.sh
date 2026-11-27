@@ -14,11 +14,21 @@ pose="${POSE_ENGINE:-$base/r9_pose_v1_5_ft/weights/best.engine}"
 seg="${SEG_ENGINE:-$base/r9_seg_v1_5_ft/weights/best.engine}"
 export B53_MODE="${B53_MODE:-box}"
 export B53_VIEW="${B53_VIEW:-rendered}"
+# UI and periodic console telemetry are independent. Keep errors visible.
+export B53_SHOW_DEBUG="${B53_SHOW_DEBUG:-1}"
+export B53_CONSOLE_STATS="${B53_CONSOLE_STATS:-0}"
+for option in "$B53_SHOW_DEBUG" "$B53_CONSOLE_STATS"; do
+  [[ "$option" == 0 || "$option" == 1 ]] || { echo "B53_SHOW_DEBUG and B53_CONSOLE_STATS must be 0 or 1" >&2; exit 2; }
+done
 export B53_PREVIEW_TRANSPORT="${B53_PREVIEW_TRANSPORT:-shm}"
 [[ "$B53_PREVIEW_TRANSPORT" == shm || "$B53_PREVIEW_TRANSPORT" == dds ]] || { echo "B53_PREVIEW_TRANSPORT must be shm or dds"; exit 2; }
 [[ "$B53_VIEW" == rendered || "$B53_VIEW" == legacy ]] || { echo "B53_VIEW must be rendered or legacy"; exit 2; }
 render_preview=0
-if [[ "$B53_MODE" == box && "$B53_VIEW" == rendered ]]; then render_preview=1; fi
+# Geometry is currently fed by the internal render worker. Headless RGB-D
+# still needs it, even though no image output or viewer is requested.
+if [[ "$B53_MODE" == box ]] && { [[ "$B53_SHOW_DEBUG" == 1 && "$B53_VIEW" == rendered ]] || [[ "${B53_ENABLE_DEPTH:-0}" == 1 && "$B53_SHOW_DEBUG" == 0 ]]; }; then
+  render_preview=1
+fi
 export B53_TRANSPORT="${B53_TRANSPORT:-ipc}"
 [[ "$B53_TRANSPORT" == ipc || "$B53_TRANSPORT" == dds ]] || { echo "B53_TRANSPORT must be ipc or dds"; exit 2; }
 [[ "$B53_MODE" == box || "$B53_MODE" == camera ]] || { echo "B53_MODE must be box or camera"; exit 2; }
@@ -74,7 +84,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ "$render_preview" == 1 && "$B53_PREVIEW_TRANSPORT" == shm ]]; then
+if [[ "$render_preview" == 1 && "$B53_SHOW_DEBUG" == 1 && "$B53_PREVIEW_TRANSPORT" == shm ]]; then
   preview_dir="$(mktemp -d /dev/shm/nvwa-b53.XXXXXXXX)"
   preview_path="$preview_dir/frame"
   echo "[B53] Display transport: shared memory ($preview_path)"
@@ -85,6 +95,7 @@ echo "[B53] ROS_DOMAIN_ID=$ROS_DOMAIN_ID"
 echo "[B53] Pose engine: $pose"
 echo "[B53] Seg engine:  $seg"
 echo "[B53] Depth enabled: ${B53_ENABLE_DEPTH:-0}"
+echo "[B53] Debug window: $B53_SHOW_DEBUG | Console telemetry: $B53_CONSOLE_STATS"
 
 if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
   # Check component registration before starting the hardware.
@@ -145,7 +156,9 @@ if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
 fi
 # One raw-image subscription in the viewer, no duplicated full-resolution debug topic.
 # Exit and clean up if the camera, inference process, or GUI exits.
-if [[ "$render_preview" == 1 ]]; then
+if [[ "$B53_SHOW_DEBUG" == 0 ]]; then
+  echo "[B53] Headless mode; no viewer or SHM mailbox. Ctrl+C to stop."
+elif [[ "$render_preview" == 1 ]]; then
   if [[ -n "$preview_path" ]]; then
     start viewer python3 -u scripts/b53_shm_view.py "$preview_path"
   else
