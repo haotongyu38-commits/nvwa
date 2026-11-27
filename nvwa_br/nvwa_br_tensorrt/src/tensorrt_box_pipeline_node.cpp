@@ -351,52 +351,95 @@ private:
         cv::resize(raw,display,cv::Size(w,h),0,0,cv::INTER_AREA);
         if(im.encoding=="rgb8")cv::cvtColor(display,display,cv::COLOR_RGB2BGR);
         const bool valid=fresh(job->stamp_ns);
-        if(valid&&job->seg_ok) {
-          // Same-color debug masks need only one blend. Overlaps receive
-          // the same opacity as a single mask; inference masks are unchanged.
-          cv::Mat combined,mask;
-          for(const auto& inst:job->seg_frame.instances) {
-            if(inst.mask.size()!=size_t(im.width)*im.height)continue;
+        // Debug visualization only: never change class IDs, scores, or ROS outputs.
+        const auto classColor=[](int id)->cv::Scalar {
+          switch(id) {
+            case 0:return {65,65,255};   // red base: bright coral
+            case 1:return {255,255,0};  // blue base: cyan, visible on blue material
+            case 2:return {0,240,255};  // tower top: yellow
+            default:return {220,220,220};
+          }
+        };
+        const cv::Scalar ink(15,15,15);
+        if(valid&&job->seg_ok&&!job->seg_frame.instances.empty()) {
+          // Decode returns score-ordered masks. Paint low scores first so
+          // the highest score owns overlapping preview pixels. Blend once.
+          cv::Mat tint=display.clone(),mask;
+          for(auto it=job->seg_frame.instances.rbegin();it!=job->seg_frame.instances.rend();++it) {
+            if(it->mask.size()!=size_t(im.width)*im.height)continue;
             cv::Mat full(int(im.height),int(im.width),CV_8UC1,
-              const_cast<uint8_t*>(inst.mask.data()));
+              const_cast<uint8_t*>(it->mask.data()));
             cv::resize(full,mask,display.size(),0,0,cv::INTER_NEAREST);
-            if(combined.empty())mask.copyTo(combined);
-            else cv::bitwise_or(combined,mask,combined);
+            tint.setTo(classColor(it->box.class_id),mask);
           }
-          if(!combined.empty()) {
-            cv::Mat tint(display.size(),display.type(),cv::Scalar(50,180,50)),blend;
-            cv::addWeighted(display,.65,tint,.35,0.,blend);
-            blend.copyTo(display,combined);
-          }
+          cv::addWeighted(display,.76,tint,.24,0.,display);
         }
+        size_t conflict_pairs=0,edge_boxes=0;
         if(valid&&job->pose_ok) {
           static const char* names[]={"block350_red","block350_blue","top200"};
           auto px=[&](float x){return int(std::lround(std::clamp(double(x)*sx,0.,double(w-1))));};
           auto py=[&](float y){return int(std::lround(std::clamp(double(y)*sy,0.,double(h-1))));};
-          for(const auto& box:job->pose_boxes) {
-            if(!std::isfinite(box.x1)||!std::isfinite(box.x2)||!std::isfinite(box.y1)||!std::isfinite(box.y2))continue;
-            const cv::Scalar yellow(0,220,255);
-            cv::rectangle(display,cv::Point(px(box.x1),py(box.y1)),cv::Point(px(box.x2),py(box.y2)),yellow,1);
+          const auto& boxes=job->pose_boxes;
+          std::vector<bool> conflict(boxes.size(),false);
+          std::vector<unsigned> label_row(boxes.size(),0);
+          const auto boxValid=[](const nvwa::PoseBox& b) {
+            return std::isfinite(b.x1)&&std::isfinite(b.x2)&&std::isfinite(b.y1)&&
+              std::isfinite(b.y2)&&b.x2>b.x1&&b.y2>b.y1;
+          };
+          for(size_t i=0;i<boxes.size();++i) {
+            if(!boxValid(boxes[i]))continue;
+            for(size_t j=0;j<i;++j) {
+              if(!boxValid(boxes[j])||boxes[i].class_id==boxes[j].class_id)continue;
+              if(nvwa::bboxIoU(boxes[i],boxes[j])>=.5f) {
+                conflict[i]=conflict[j]=true;
+                label_row[i]=std::max(label_row[i],label_row[j]+1);
+                ++conflict_pairs;
+              }
+            }
+          }
+          for(size_t bi=0;bi<boxes.size();++bi) {
+            const auto& box=boxes[bi];
+            if(!boxValid(box)||box.x2<=0||box.y2<=0||box.x1>=im.width||box.y1>=im.height)continue;
+            const bool edge=box.x1<0||box.y1<0||box.x2>im.width||box.y2>im.height;
+            if(edge)++edge_boxes;
+            const auto color=classColor(box.class_id);
+            const cv::Point a(px(box.x1),py(box.y1)),b(px(box.x2),py(box.y2));
+            cv::rectangle(display,a,b,ink,4);
+            cv::rectangle(display,a,b,color,2);
             const auto name=box.class_id>=0&&box.class_id<3?names[box.class_id]:"unknown";
-            cv::putText(display,std::string(name)+cv::format(" %.2f",box.score),
-              cv::Point(px(box.x1),std::max(12,py(box.y1)-3)),cv::FONT_HERSHEY_SIMPLEX,.38,yellow,1);
+            bool seg_support=false;
+            if(job->seg_ok)for(const auto& inst:job->seg_frame.instances) {
+              if(inst.box.class_id==box.class_id&&boxValid(inst.box)&&
+                 nvwa::bboxIoU(box,inst.box)>=.5f){seg_support=true;break;}
+            }
+            const std::string tag=std::string(name)+cv::format(" %.2f",box.score)+
+              (conflict[bi]?" !X":"")+(edge?" EDGE":"")+(seg_support?" S+":" S-");
+            int baseline=0;
+            const auto text_size=cv::getTextSize(tag,cv::FONT_HERSHEY_SIMPLEX,.4,1,&baseline);
+            const cv::Point label_pos(std::clamp(a.x,0,std::max(0,w-text_size.width-2)),
+              std::clamp(std::max(32,a.y-4)+int(label_row[bi])*14,0,std::max(0,h-5)));
+            cv::putText(display,tag,label_pos,cv::FONT_HERSHEY_SIMPLEX,.4,ink,3);
+            cv::putText(display,tag,label_pos,cv::FONT_HERSHEY_SIMPLEX,.4,color,1);
             for(size_t i=0;i<box.keypoints.size();++i) {
               const auto& k=box.keypoints[i];
               if(!std::isfinite(k.x)||!std::isfinite(k.y)||!std::isfinite(k.confidence)||
                  k.x<0||k.y<0||k.x>=im.width||k.y>=im.height)continue;
+              // Keep confidence visible: solid = high, hollow = low.
               const bool high=k.confidence>=.5f;
-              const cv::Scalar color=high?cv::Scalar(0,255,0):cv::Scalar(0,120,255);
               const cv::Point p(px(k.x),py(k.y));
+              cv::circle(display,p,high?4:3,ink,high?-1:3);
               cv::circle(display,p,high?3:2,color,high?-1:1);
-              cv::putText(display,std::to_string(i)+cv::format(":%.2f",k.confidence),
-                p+cv::Point(3,-3),cv::FONT_HERSHEY_SIMPLEX,.32,color,1);
+              const auto kp=std::to_string(i)+cv::format(":%.2f",k.confidence);
+              cv::putText(display,kp,p+cv::Point(4,-3),cv::FONT_HERSHEY_SIMPLEX,.32,ink,3);
+              cv::putText(display,kp,p+cv::Point(4,-3),cv::FONT_HERSHEY_SIMPLEX,.32,color,1);
             }
           }
         }
-        cv::rectangle(display,cv::Point(0,0),cv::Point(w-1,18),cv::Scalar(20,20,20),-1);
+        cv::rectangle(display,cv::Point(0,0),cv::Point(w-1,18),ink,-1);
         const std::string label=valid?
           "Pose "+(job->pose_ok?std::to_string(job->pose_boxes.size()):"INVALID")+
-          " | Seg "+(job->seg_ok?std::to_string(job->seg_frame.instances.size())+" "+job->seg_frame.reason:"INVALID"):
+          " | Seg "+(job->seg_ok?std::to_string(job->seg_frame.instances.size())+" "+job->seg_frame.reason:"INVALID")+
+          " | X "+std::to_string(conflict_pairs)+" E "+std::to_string(edge_boxes):
           "STALE FRAME";
         cv::putText(display,label,cv::Point(5,13),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
         if(!fresh(job->stamp_ns)){++render_dropped_;continue;}
