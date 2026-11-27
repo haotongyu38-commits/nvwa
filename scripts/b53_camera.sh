@@ -13,6 +13,8 @@ base=/data/workspace/nvwa_update/r9/runs
 pose="${POSE_ENGINE:-$base/r9_pose_v1_5_ft/weights/best.engine}"
 seg="${SEG_ENGINE:-$base/r9_seg_v1_5_ft/weights/best.engine}"
 export B53_MODE="${B53_MODE:-box}"
+export B53_TRANSPORT="${B53_TRANSPORT:-ipc}"
+[[ "$B53_TRANSPORT" == ipc || "$B53_TRANSPORT" == dds ]] || { echo "B53_TRANSPORT must be ipc or dds"; exit 2; }
 [[ "$B53_MODE" == box || "$B53_MODE" == camera ]] || { echo "B53_MODE must be box or camera"; exit 2; }
 ros2 pkg prefix realsense2_camera >/dev/null
 if [[ "$B53_MODE" == box ]]; then
@@ -69,7 +71,21 @@ echo "[B53] Pose engine: $pose"
 echo "[B53] Seg engine:  $seg"
 echo "[B53] Depth enabled: ${B53_ENABLE_DEPTH:-0}"
 
-start camera ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
+if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
+  # Check component registration before starting the hardware.
+  types="$(ros2 component types)"
+  if [[ "$types" != *"realsense2_camera::RealSenseNodeFactory"* || "$types" != *"BoxPipeline"* ]]; then
+    echo "[B53] Required component missing. Rebuild the TensorRT package or use B53_TRANSPORT=dds." >&2
+    exit 1
+  fi
+  echo "[B53] Transport: intra-process, shared C++ container"
+  start composed ros2 launch nvwa_br_tensorrt b53_composed.launch.py \
+    pose_engine_path:="$pose" seg_engine_path:="$seg" \
+    enable_depth:="${B53_ENABLE_DEPTH:-0}" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}"
+else
+  echo "[B53] Transport: separate ROS processes"
+  start camera ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
+fi
 # Keep automatic exposure, but request constant frame rate where supported.
 # This service call is bounded and does not change system configuration.
 if [[ "${B53_FIXED_CAMERA_FPS:-1}" == 1 ]]; then
@@ -79,7 +95,7 @@ if [[ "${B53_FIXED_CAMERA_FPS:-1}" == 1 ]]; then
     echo "[B53] Camera option unavailable or service timed out; continuing"
   fi
 fi
-if [[ "$B53_MODE" == box ]]; then
+if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == dds ]]; then
 start inference ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p image_topic:=/br/wrist/color/image_raw \
   -p debug_image_topic:=/br/vision/debug/image \
@@ -92,6 +108,22 @@ start inference ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p publish_debug_image:=false
 fi
 
+# Fail explicitly if a component constructor failed and the container stayed alive.
+if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
+  ready=0
+  for ((i=0;i<12;i++)); do
+    components="$(timeout 3s ros2 component list /b53_container 2>/dev/null || true)"
+    if [[ "$components" == *"/br/wrist"* && "$components" == *"/br_tensorrt_box_pipeline"* ]]; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$ready" != 1 ]]; then
+    echo "[B53] Component load failed; inspect the container log. B53_TRANSPORT=dds is the comparison mode." >&2
+    exit 1
+  fi
+fi
 # One raw-image subscription in the viewer, no duplicated full-resolution debug topic.
 # Exit and clean up if the camera, inference process, or GUI exits.
 start viewer python3 -u scripts/b53_view.py

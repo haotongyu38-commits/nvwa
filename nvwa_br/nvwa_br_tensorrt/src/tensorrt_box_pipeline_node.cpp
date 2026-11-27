@@ -33,7 +33,7 @@ class BoxPipeline final:public rclcpp::Node {
     std::chrono::steady_clock::time_point dispatched;
   };
 public:
-  BoxPipeline():Node("br_tensorrt_box_pipeline") {
+  explicit BoxPipeline(const rclcpp::NodeOptions& options=rclcpp::NodeOptions()):Node("br_tensorrt_box_pipeline",options) {
     const auto image_topic=declare_parameter<std::string>("image_topic","/br/wrist/color/image_raw");
     const auto debug_topic=declare_parameter<std::string>("debug_image_topic","/br/vision/debug/image");
     const auto pose_path=declare_parameter<std::string>("pose_engine_path","");
@@ -67,7 +67,10 @@ public:
     image_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     rclcpp::SubscriptionOptions opts;opts.callback_group=image_group_;
     image_sub_=create_subscription<Image>(image_topic,rclcpp::SensorDataQoS().keep_last(1),
-      [this](Image::ConstSharedPtr msg){onImage(std::move(msg));},opts);
+      [this](Image::ConstSharedPtr msg,const rclcpp::MessageInfo& info){
+        if(info.get_rmw_message_info().from_intra_process)++intra_received_;
+        onImage(std::move(msg));
+      },opts);
     stats_timer_=create_wall_timer(std::chrono::seconds(1),[this]{publishStats();});
 
     dispatcher_=std::thread([this]{dispatchLoop();});
@@ -405,8 +408,11 @@ private:
   void publishStats() {
     const auto now_steady=steadyNs();
     const auto received=received_.load();
+    const auto intra=intra_received_.load();
     const auto elapsed=last_stats_ns_?double(now_steady-last_stats_ns_)*1e-9:0.;
     const auto input_rate=elapsed>0?double(received-last_received_)/elapsed:0.;
+    const auto intra_rate=elapsed>0?double(intra-last_intra_)/elapsed:0.;
+    last_intra_=intra;
     const auto paired=paired_frames_.load();
     const auto pose_done=pose_completed_.load();
     const auto seg_done=seg_completed_.load();
@@ -420,6 +426,7 @@ private:
     s.level=Status::OK;s.message="PAIRED_POSE_SEG_PIPELINE";
     auto put=[&](const std::string& k,const auto& v){add(s,k,std::to_string(v));};
     put("camera_input_fps",input_rate);put("paired_dispatch_fps",paired_rate);
+    put("intra_process_fps",intra_rate);put("intra_process_frames_total",intra);
     put("pose_completed_fps",pose_rate);put("seg_completed_fps",seg_rate);
     put("input_frames_total",received);put("paired_frames_total",paired);
     put("overwritten_pending_frames_total",overwritten_.load());
@@ -468,14 +475,14 @@ private:
   std::shared_ptr<Job> pose_job_,seg_job_;
   uint64_t sequence_=0;
   std::thread dispatcher_,pose_worker_,seg_worker_;
-  std::atomic<uint64_t> received_{0},overwritten_{0},invalid_frames_{0};
+  std::atomic<uint64_t> received_{0},overwritten_{0},invalid_frames_{0},intra_received_{0};
   std::atomic<uint64_t> expired_before_dispatch_{0},preprocess_errors_{0};
   std::atomic<uint64_t> paired_frames_{0},pose_completed_{0},seg_completed_{0};
   std::atomic<uint64_t> pose_expired_{0},seg_expired_{0},pose_errors_{0},seg_errors_{0};
   std::atomic<double> preprocess_ms_{0},pose_gpu_ms_{0},pose_decode_ms_{0},pose_wall_ms_{0};
   std::atomic<double> seg_gpu_ms_{0},seg_decode_ms_{0},seg_wall_ms_{0},pipeline_ms_{0};
   int64_t last_stats_ns_=0;
-  uint64_t last_received_=0,last_paired_=0,last_pose_completed_=0,last_seg_completed_=0;
+  uint64_t last_received_=0,last_paired_=0,last_pose_completed_=0,last_seg_completed_=0,last_intra_=0;
   rclcpp::CallbackGroup::SharedPtr image_group_;
   rclcpp::Subscription<Image>::SharedPtr image_sub_;
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
@@ -484,6 +491,10 @@ private:
   rclcpp::TimerBase::SharedPtr stats_timer_;
 };
 
+#ifdef B53_COMPONENT_BUILD
+#include <rclcpp_components/register_node_macro.hpp>
+RCLCPP_COMPONENTS_REGISTER_NODE(BoxPipeline)
+#else
 int main(int argc,char** argv) {
   rclcpp::init(argc,argv);
   try {
@@ -497,3 +508,4 @@ int main(int argc,char** argv) {
   }
   rclcpp::shutdown();return 0;
 }
+#endif
