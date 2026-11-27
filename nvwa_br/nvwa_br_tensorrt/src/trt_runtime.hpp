@@ -129,10 +129,11 @@ struct Engine {
       <<" load_delta_bytes="<<(gpu_free_before_bytes>gpu_free_after_bytes?
         gpu_free_before_bytes-gpu_free_after_bytes:0)<<"\n";
   }
-  std::vector<float> infer(const std::vector<float>& chw,int64_t gpu_wait_budget_ms=1000) {
+  std::vector<float> infer(const std::vector<float>& chw,int64_t gpu_wait_budget_ms=1000,
+      const std::string& gpu_lock_path={}) {
     if(chw.size()!=size_t(3)*height*width)throw std::runtime_error("input size mismatch");
     std::vector<float> values(channels*anchors);
-    nvwa::GpuExecutionGuard admission(gpu_wait_budget_ms);
+    nvwa::GpuExecutionGuard admission(gpu_wait_budget_ms,gpu_lock_path);
     last_gpu_wait_ms.store(double(admission.waitNs())*1e-6);
     try{
       checkCuda(cudaEventRecord(gpu_start_event,stream),"GPU event start");
@@ -202,10 +203,22 @@ inline Letterboxed preprocess(const sensor_msgs::msg::Image& m,int netW,int netH
   out.info={scale,float(left),float(top)};
   const int plane=netW*netH;
   out.chw.resize(3*size_t(plane));
-  for(int y=0;y<netH;++y)for(int x=0;x<netW;++x){
-    auto p=letterboxed.at<cv::Vec3b>(y,x);
-    for(int c=0;c<3;++c)out.chw[size_t(c)*plane+y*netW+x]=p[c]/255.f;
-  }
+  // Split the independent rows across OpenCV's CPU parallel backend. The
+  // former per-pixel Mat::at loop serialized all 2.7M channel writes.
+  constexpr float inv255=1.0f/255.0f;
+  cv::parallel_for_(cv::Range(0,netH),[&](const cv::Range& rows){
+    for(int y=rows.start;y<rows.end;++y){
+      const auto* src=letterboxed.ptr<cv::Vec3b>(y);
+      float* r=out.chw.data()+size_t(y)*netW;
+      float* g=out.chw.data()+size_t(plane)+size_t(y)*netW;
+      float* b=out.chw.data()+size_t(2)*plane+size_t(y)*netW;
+      for(int x=0;x<netW;++x){
+        r[x]=src[x][0]*inv255;
+        g[x]=src[x][1]*inv255;
+        b[x]=src[x][2]*inv255;
+      }
+    }
+  });
   return out;
 }
 }
