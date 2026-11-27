@@ -44,6 +44,7 @@ def setup(context):
             "max_frame_age_s": 0.25,
             "preprocess_threads": int(get("preprocess_threads")),
             "publish_debug_image": False,
+            "render_preview": get("render_preview") == "1",
         }],
         extra_arguments=[{"use_intra_process_comms": True}],
     )
@@ -64,5 +65,6 @@ def generate_launch_description():
         DeclareLaunchArgument("seg_engine_path"),
         DeclareLaunchArgument("enable_depth", default_value="0"),
         DeclareLaunchArgument("preprocess_threads", default_value="4"),
+        DeclareLaunchArgument("render_preview", default_value="1"),
         OpaqueFunction(function=setup),
     ])

@@ -30,6 +30,9 @@ class BoxPipeline final:public rclcpp::Node {
     Image::ConstSharedPtr image;
     std::shared_ptr<Letterboxed> input;
     int64_t stamp_ns=0;
+    std::vector<nvwa::PoseBox> pose_boxes;
+    nvwa::SegFrame seg_frame;
+    bool pose_ok=false,seg_ok=false;
     std::chrono::steady_clock::time_point dispatched;
   };
 public:
@@ -53,6 +56,7 @@ public:
     if(pre_threads<1||pre_threads>16)throw std::invalid_argument("preprocess_threads must be 1..16");
     cv::setNumThreads(pre_threads);
     const bool publish_debug=declare_parameter<bool>("publish_debug_image",true);
+    const bool render=declare_parameter<bool>("render_preview",false);
     pose_engine_=std::make_unique<Engine>(pose_path,31,false,"pose");
     seg_engine_=std::make_unique<nvwa_trt::SegEngine>(
       seg_path,"images","output0","output1",3,32);
@@ -64,6 +68,7 @@ public:
     seg_pub_=create_publisher<Array>("/br/diagnostics/seg_frame",1);
     stats_pub_=create_publisher<Array>("/br/diagnostics/box_pipeline_stats",1);
     if(publish_debug)debug_pub_=create_publisher<Image>(debug_topic,rclcpp::SensorDataQoS().keep_last(1));
+    if(render)preview_pub_=create_publisher<Image>("/br/vision/debug/rendered",rclcpp::SensorDataQoS().keep_last(1));
     image_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     rclcpp::SubscriptionOptions opts;opts.callback_group=image_group_;
     image_sub_=create_subscription<Image>(image_topic,rclcpp::SensorDataQoS().keep_last(1),
@@ -76,6 +81,7 @@ public:
     dispatcher_=std::thread([this]{dispatchLoop();});
     pose_worker_=std::thread([this]{poseLoop();});
     seg_worker_=std::thread([this]{segLoop();});
+    if(render)render_worker_=std::thread([this]{renderLoop();});
     RCLCPP_INFO(get_logger(),
       "Box pipeline ready: one image subscription, shared preprocessing, paired Pose+Seg workers, separate TensorRT contexts/streams");
   }
@@ -88,9 +94,11 @@ public:
     dispatch_cv_.notify_all();
     pose_cv_.notify_all();
     seg_cv_.notify_all();
+    render_cv_.notify_all();
     if(dispatcher_.joinable())dispatcher_.join();
     if(pose_worker_.joinable())pose_worker_.join();
     if(seg_worker_.joinable())seg_worker_.join();
+    if(render_worker_.joinable())render_worker_.join();
   }
 
 private:
@@ -272,7 +280,7 @@ private:
       {
         std::lock_guard<std::mutex> lock(mutex_);
         pose_busy_=false;
-        if(!seg_busy_)pipeline_ms_=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-job->dispatched).count();
+        if(!seg_busy_)finishPair(job);
       }
       dispatch_cv_.notify_one();
     }
@@ -298,12 +306,98 @@ private:
       {
         std::lock_guard<std::mutex> lock(mutex_);
         seg_busy_=false;
-        if(!pose_busy_)pipeline_ms_=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-job->dispatched).count();
+        if(!pose_busy_)finishPair(job);
       }
       dispatch_cv_.notify_one();
     }
   }
-  void runPose(const Job& job) {
+  // Called under mutex_ only when both inference workers finished this job.
+  void finishPair(const std::shared_ptr<Job>& job) {
+    pipeline_ms_=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-job->dispatched).count();
+    if(preview_pub_&&!stopping_) {
+      if(render_pending_)++render_dropped_;
+      render_pending_=job;
+      render_cv_.notify_one();
+    }
+  }
+  void renderLoop() {
+    for(;;) {
+      std::shared_ptr<Job> job;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        render_cv_.wait(lock,[this]{return stopping_||render_pending_;});
+        if(stopping_)return;
+        job=std::move(render_pending_);
+      }
+      try {
+        if(!fresh(job->stamp_ns)) {++render_dropped_;continue;}
+        const auto& im=*job->image;
+        if(!im.width||!im.height||im.width>4096||im.height>4096||
+           im.step<size_t(im.width)*3||im.data.size()<size_t(im.step)*im.height||
+           (im.encoding!="rgb8"&&im.encoding!="bgr8"))continue;
+        const int w=640,h=std::max(1,int(std::lround(double(im.height)*w/im.width)));
+        const double sx=double(w)/im.width,sy=double(h)/im.height;
+        cv::Mat raw(int(im.height),int(im.width),CV_8UC3,
+          const_cast<uint8_t*>(im.data.data()),im.step);
+        cv::Mat display;
+        cv::resize(raw,display,cv::Size(w,h),0,0,cv::INTER_AREA);
+        if(im.encoding=="rgb8")cv::cvtColor(display,display,cv::COLOR_RGB2BGR);
+        const bool valid=fresh(job->stamp_ns);
+        if(valid&&job->seg_ok) {
+          for(const auto& inst:job->seg_frame.instances) {
+            if(inst.mask.size()!=size_t(im.width)*im.height)continue;
+            cv::Mat full(int(im.height),int(im.width),CV_8UC1,
+              const_cast<uint8_t*>(inst.mask.data()));
+            cv::Mat mask,tint(display.size(),display.type(),cv::Scalar(50,180,50)),blend;
+            cv::resize(full,mask,display.size(),0,0,cv::INTER_NEAREST);
+            cv::addWeighted(display,.65,tint,.35,0.,blend);
+            blend.copyTo(display,mask);
+          }
+        }
+        if(valid&&job->pose_ok) {
+          static const char* names[]={"block350_red","block350_blue","top200"};
+          auto px=[&](float x){return int(std::lround(std::clamp(double(x)*sx,0.,double(w-1))));};
+          auto py=[&](float y){return int(std::lround(std::clamp(double(y)*sy,0.,double(h-1))));};
+          for(const auto& box:job->pose_boxes) {
+            if(!std::isfinite(box.x1)||!std::isfinite(box.x2)||!std::isfinite(box.y1)||!std::isfinite(box.y2))continue;
+            const cv::Scalar yellow(0,220,255);
+            cv::rectangle(display,cv::Point(px(box.x1),py(box.y1)),cv::Point(px(box.x2),py(box.y2)),yellow,1);
+            const auto name=box.class_id>=0&&box.class_id<3?names[box.class_id]:"unknown";
+            cv::putText(display,std::string(name)+cv::format(" %.2f",box.score),
+              cv::Point(px(box.x1),std::max(12,py(box.y1)-3)),cv::FONT_HERSHEY_SIMPLEX,.38,yellow,1);
+            for(size_t i=0;i<box.keypoints.size();++i) {
+              const auto& k=box.keypoints[i];
+              if(!std::isfinite(k.x)||!std::isfinite(k.y)||!std::isfinite(k.confidence)||
+                 k.x<0||k.y<0||k.x>=im.width||k.y>=im.height)continue;
+              const bool high=k.confidence>=.5f;
+              const cv::Scalar color=high?cv::Scalar(0,255,0):cv::Scalar(0,120,255);
+              const cv::Point p(px(k.x),py(k.y));
+              cv::circle(display,p,high?3:2,color,high?-1:1);
+              cv::putText(display,std::to_string(i)+cv::format(":%.2f",k.confidence),
+                p+cv::Point(3,-3),cv::FONT_HERSHEY_SIMPLEX,.32,color,1);
+            }
+          }
+        }
+        cv::rectangle(display,cv::Point(0,0),cv::Point(w-1,18),cv::Scalar(20,20,20),-1);
+        const std::string label=valid?
+          "Pose "+(job->pose_ok?std::to_string(job->pose_boxes.size()):"INVALID")+
+          " | Seg "+(job->seg_ok?std::to_string(job->seg_frame.instances.size())+" "+job->seg_frame.reason:"INVALID"):
+          "STALE FRAME";
+        cv::putText(display,label,cv::Point(5,13),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
+        if(!fresh(job->stamp_ns)){++render_dropped_;continue;}
+        auto out=std::make_unique<Image>();
+        out->header=im.header;out->height=display.rows;out->width=display.cols;
+        out->encoding="bgr8";out->is_bigendian=false;out->step=display.cols*3;
+        out->data.assign(display.datastart,display.dataend);
+        preview_pub_->publish(std::move(out));
+        ++render_completed_;
+      }catch(const std::exception& e){
+        ++render_errors_;
+        RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"Preview: %s",e.what());
+      }
+    }
+  }
+  void runPose(Job& job) {
     const auto& image=*job.image;
     const auto begin=std::chrono::steady_clock::now();
     try {
@@ -318,7 +412,7 @@ private:
       pose_gpu_ms_=pose_engine_->last_gpu_stream_ms.load();
       const auto decode_begin=std::chrono::steady_clock::now();
       const nvwa::PoseTensorView view{raw.data(),pose_engine_->anchors,31,pose_engine_->channels_first};
-      const auto boxes=nvwa::decodeYolo11Pose(view,job.input->info,
+      auto boxes=nvwa::decodeYolo11Pose(view,job.input->info,
         float(pose_conf_),float(iou_),100);
       pose_decode_ms_=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-decode_begin).count();
@@ -349,6 +443,7 @@ private:
       publishPoseStatus(image,boxes.empty()?Status::WARN:Status::OK,
         boxes.empty()?"NO_DETECTIONS":"DETECTIONS_READY",
         static_cast<uint32_t>(boxes.size()),job.sequence);
+      if(preview_pub_){job.pose_boxes=std::move(boxes);job.pose_ok=true;}
     } catch(const nvwa::GpuAdmissionTimeout&) {
       ++pose_errors_;
       publishPoseStatus(image,Status::WARN,"GPU_ADMISSION_TIMEOUT",0,job.sequence);
@@ -360,7 +455,7 @@ private:
     pose_wall_ms_=std::chrono::duration<double,std::milli>(
       std::chrono::steady_clock::now()-begin).count();
   }
-  void runSeg(const Job& job) {
+  void runSeg(Job& job) {
     const auto& image=*job.image;
     const auto begin=std::chrono::steady_clock::now();
     try {
@@ -374,7 +469,7 @@ private:
         "/tmp/nvwa_gpu0.seg.inference.lock");
       seg_gpu_ms_=seg_engine_->lastGpuStreamMs();
       const auto decode_begin=std::chrono::steady_clock::now();
-      const auto result=seg_engine_->decode(raw,job.input->info,
+      auto result=seg_engine_->decode(raw,job.input->info,
         int(image.width),int(image.height),float(seg_conf_),float(iou_));
       seg_decode_ms_=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-decode_begin).count();
@@ -384,6 +479,7 @@ private:
         return;
       }
       publishSeg(job,result);
+      if(preview_pub_){job.seg_frame=std::move(result);job.seg_ok=true;}
       ++seg_completed_;
     } catch(const nvwa::GpuAdmissionTimeout&) {
       ++seg_errors_;
@@ -428,6 +524,10 @@ private:
     put("camera_input_fps",input_rate);put("paired_dispatch_fps",paired_rate);
     put("intra_process_fps",intra_rate);put("intra_process_frames_total",intra);
     put("pose_completed_fps",pose_rate);put("seg_completed_fps",seg_rate);
+    const auto rendered=render_completed_.load();
+    put("render_fps",elapsed>0?double(rendered-last_rendered_)/elapsed:0.);
+    last_rendered_=rendered;
+    put("render_dropped_total",render_dropped_.load());put("render_errors_total",render_errors_.load());
     put("input_frames_total",received);put("paired_frames_total",paired);
     put("overwritten_pending_frames_total",overwritten_.load());
     put("invalid_frames_total",invalid_frames_.load());
@@ -469,12 +569,14 @@ private:
   std::mutex mutex_;
   std::mutex metrics_mutex_;
   nvwa::InferenceLatency preprocess_latency_,pose_wall_latency_,seg_wall_latency_;
-  std::condition_variable dispatch_cv_,pose_cv_,seg_cv_;
+  std::condition_variable dispatch_cv_,pose_cv_,seg_cv_,render_cv_;
   bool stopping_=false,pose_busy_=false,seg_busy_=false;
   Image::ConstSharedPtr pending_;
-  std::shared_ptr<Job> pose_job_,seg_job_;
+  std::shared_ptr<Job> pose_job_,seg_job_,render_pending_;
   uint64_t sequence_=0;
-  std::thread dispatcher_,pose_worker_,seg_worker_;
+  std::thread dispatcher_,pose_worker_,seg_worker_,render_worker_;
+  std::atomic<uint64_t> render_completed_{0},render_dropped_{0},render_errors_{0};
+  uint64_t last_rendered_=0;
   std::atomic<uint64_t> received_{0},overwritten_{0},invalid_frames_{0},intra_received_{0};
   std::atomic<uint64_t> expired_before_dispatch_{0},preprocess_errors_{0};
   std::atomic<uint64_t> paired_frames_{0},pose_completed_{0},seg_completed_{0};
@@ -487,7 +589,7 @@ private:
   rclcpp::Subscription<Image>::SharedPtr image_sub_;
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
-  rclcpp::Publisher<Image>::SharedPtr debug_pub_;
+  rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_;
   rclcpp::TimerBase::SharedPtr stats_timer_;
 };
 

@@ -13,6 +13,10 @@ base=/data/workspace/nvwa_update/r9/runs
 pose="${POSE_ENGINE:-$base/r9_pose_v1_5_ft/weights/best.engine}"
 seg="${SEG_ENGINE:-$base/r9_seg_v1_5_ft/weights/best.engine}"
 export B53_MODE="${B53_MODE:-box}"
+export B53_VIEW="${B53_VIEW:-rendered}"
+[[ "$B53_VIEW" == rendered || "$B53_VIEW" == legacy ]] || { echo "B53_VIEW must be rendered or legacy"; exit 2; }
+render_preview=0
+if [[ "$B53_MODE" == box && "$B53_VIEW" == rendered ]]; then render_preview=1; fi
 export B53_TRANSPORT="${B53_TRANSPORT:-ipc}"
 [[ "$B53_TRANSPORT" == ipc || "$B53_TRANSPORT" == dds ]] || { echo "B53_TRANSPORT must be ipc or dds"; exit 2; }
 [[ "$B53_MODE" == box || "$B53_MODE" == camera ]] || { echo "B53_MODE must be box or camera"; exit 2; }
@@ -81,7 +85,7 @@ if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
   echo "[B53] Transport: intra-process, shared C++ container"
   start composed ros2 launch nvwa_br_tensorrt b53_composed.launch.py \
     pose_engine_path:="$pose" seg_engine_path:="$seg" \
-    enable_depth:="${B53_ENABLE_DEPTH:-0}" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}"
+    enable_depth:="${B53_ENABLE_DEPTH:-0}" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}" render_preview:="$render_preview"
 else
   echo "[B53] Transport: separate ROS processes"
   start camera ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
@@ -105,7 +109,8 @@ start inference ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p seg_confidence:=0.5 \
   -p max_frame_age_s:=0.25 \
   -p preprocess_threads:=${B53_PREPROCESS_THREADS:-4} \
-  -p publish_debug_image:=false
+  -p publish_debug_image:=false \
+  -p render_preview:=$([[ "$render_preview" == 1 ]] && echo true || echo false)
 fi
 
 # Fail explicitly if a component constructor failed and the container stayed alive.
@@ -126,7 +131,11 @@ if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
 fi
 # One raw-image subscription in the viewer, no duplicated full-resolution debug topic.
 # Exit and clean up if the camera, inference process, or GUI exits.
-start viewer python3 -u scripts/b53_view.py
+if [[ "$render_preview" == 1 ]]; then
+  start viewer python3 -u scripts/b53_render_view.py
+else
+  start viewer python3 -u scripts/b53_view.py
+fi
 # Report the original exit before the EXIT trap stops the other children.
 # Bash 5.1 (Ubuntu 22.04) supports wait -n -p.
 ended=""
