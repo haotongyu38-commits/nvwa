@@ -244,9 +244,10 @@ class View(Node):
             f"Dispatch {float(stats.get('paired_dispatch_fps', 0)):.1f} FPS | "
             f"Pose {float(stats.get('pose_completed_fps', 0)):.1f} FPS | "
             f"Seg {float(stats.get('seg_completed_fps', 0)):.1f} FPS | "
-            f"Pre {float(stats.get('preprocess_ms', 0)):.1f}ms | "
-            f"Pose GPU {float(stats.get('pose_gpu_ms', 0)):.1f}ms | "
-            f"Seg GPU {float(stats.get('seg_gpu_ms', 0)):.1f}ms"
+            f"PreP95 {float(stats.get('preprocess_p95_ms', 0)):.1f}ms | "
+            f"PoseP95 {float(stats.get('pose_wall_p95_ms', 0)):.1f}ms | "
+            f"SegP95 {float(stats.get('seg_wall_p95_ms', 0)):.1f}ms | "
+            f"GPU {float(stats.get('pose_gpu_ms', 0)):.1f}/{float(stats.get('seg_gpu_ms', 0)):.1f}ms"
         )
         cv2.putText(canvas, result_line[:95], (650, 327),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1)
