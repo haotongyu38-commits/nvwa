@@ -75,12 +75,60 @@ class Stats(Node):
         super().__init__("b53_shm_view")
         self.lock = threading.Lock()
         self.values = {}
+        self.received_at = 0.
         self.create_subscription(DiagnosticArray, "/br/diagnostics/box_pipeline_stats",
                                  self.receive, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
     def receive(self, msg):
         if msg.status:
             with self.lock:
                 self.values = {v.key: v.value for v in msg.status[0].values}
+                self.received_at = time.monotonic()
+
+
+class LatestReader:
+    """Independent mailbox reader; HighGUI never holds its lock or the SHM lock."""
+    def __init__(self, path):
+        self.mailbox = Mailbox(path)
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.latest = None
+        self.received = self.source_skipped = self.gui_skipped = 0
+        self.error = None
+        self.thread = threading.Thread(target=self.run, name="b53-shm-reader")
+
+    def start(self):
+        self.thread.start()
+
+    def run(self):
+        try:
+            while not self.stop.is_set():
+                begin = time.monotonic()
+                frame = self.mailbox.read()
+                if frame is not None:
+                    pixels, stamp, lost = frame
+                    with self.lock:
+                        self.received += 1
+                        self.source_skipped += lost
+                        if self.latest is not None:
+                            self.gui_skipped += 1
+                        self.latest = (pixels, stamp)
+                self.stop.wait(max(0., 1./120. - (time.monotonic()-begin)))
+        except Exception as exc:
+            with self.lock:
+                self.error = exc
+        finally:
+            self.mailbox.close()
+
+    def take(self):
+        with self.lock:
+            if self.error is not None:
+                raise RuntimeError("SHM reader failed") from self.error
+            frame, self.latest = self.latest, None
+            return frame, self.received, self.source_skipped, self.gui_skipped
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
 
 
 def main():
@@ -94,64 +142,84 @@ def main():
     executor.add_node(stats)
     spin = threading.Thread(target=executor.spin, daemon=True)
     spin.start()
-    mailbox = Mailbox(path)
+    reader = LatestReader(path)
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW, 960, 540)
     cached = np.zeros((360, 640, 3), np.uint8)
     stamp = 0
     seen_visible = False
     was_stale = None
-    fps = 0.
-    count = skipped = 0
+    rx_fps = draw_fps = 0.
+    drawn = last_received = 0
     last = time.monotonic()
+    next_window_check = last
+    draw_costs = []
+    event_costs = []
     print("[B53] Shared-memory display ready. Q/Esc or Ctrl+C to exit.", flush=True)
+    reader.start()
     try:
         while rclpy.ok():
             begin = time.monotonic()
-            frame = mailbox.read()
+            frame, received, source_skipped, gui_skipped = reader.take()
             if frame is not None:
-                cached, stamp, lost = frame
-                skipped += lost
-                count += 1
+                cached, stamp = frame
             age_ms = (time.monotonic_ns() - stamp) / 1e6 if stamp else float("inf")
             stale = age_ms > 500
             report = begin - last >= 1.
             if report:
-                fps = count / (begin - last)
+                elapsed = begin - last
+                rx_fps = (received - last_received) / elapsed
+                draw_fps = drawn / elapsed
                 with stats.lock:
-                    s = dict(stats.values)
-                print("IPC={} Pose={} Seg={} Render={} GUI_RX={:.1f} FPS | PreviewAge={:.1f}ms | Drop={} RenderDrop={} SHMBusy={} GUI_skip={} RenderErr={}".format(
+                    s = dict(stats.values) if begin - stats.received_at <= 3. else {}
+                draw_p95 = float(np.percentile(draw_costs, 95)) if draw_costs else 0.
+                event_p95 = float(np.percentile(event_costs, 95)) if event_costs else 0.
+                print("IPC={} Pose={} Seg={} Render={} GUI_RX={:.1f} GUI_DRAW={:.1f} FPS | PreviewAge={:.1f}ms | DrawP95={:.1f}ms EventP95={:.1f}ms | Drop={} RenderDrop={} SHMBusy={} SHM_skip={} GUI_skip={} MaskRLE_skip={} RenderErr={}".format(
                     s.get("intra_process_fps", "?"), s.get("pose_completed_fps", "?"),
-                    s.get("seg_completed_fps", "?"), s.get("render_fps", "?"), fps, age_ms,
-                    s.get("overwritten_pending_frames_total", "?"), s.get("render_dropped_total", "?"),
-                    s.get("preview_busy_total", "?"), skipped, s.get("render_errors_total", "?")), flush=True)
-                last, count = begin, 0
+                    s.get("seg_completed_fps", "?"), s.get("render_fps", "?"), rx_fps, draw_fps, age_ms,
+                    draw_p95, event_p95, s.get("overwritten_pending_frames_total", "?"),
+                    s.get("render_dropped_total", "?"), s.get("preview_busy_total", "?"),
+                    source_skipped, gui_skipped, s.get("seg_no_subscriber_total", "?"),
+                    s.get("render_errors_total", "?")), flush=True)
+                last, last_received, drawn = begin, received, 0
+                draw_costs.clear()
+                event_costs.clear()
             if frame is not None or stale != was_stale or report:
+                draw_begin = time.monotonic()
                 panel = cached.copy()
                 h, w = panel.shape[:2]
                 cv2.rectangle(panel, (0, h-22), (w-1, h-1), (20,20,20), -1)
                 line = ("WAITING FOR FIRST FRAME" if not stamp else
                         "DISPLAY STALE - held preview" if stale else
-                        "SHM | GUI RX %.1f FPS | age %.0f ms" % (fps, age_ms))
+                        "SHM | RX %.1f DRAW %.1f FPS | age %.0f ms" % (rx_fps, draw_fps, age_ms))
                 cv2.putText(panel, line, (5, h-7), cv2.FONT_HERSHEY_SIMPLEX, .43,
                             (0,100,255) if stale else (255,255,255), 1)
                 cv2.imshow(WINDOW, panel)
+                draw_costs.append((time.monotonic()-draw_begin)*1000.)
+                if frame is not None:
+                    drawn += 1
                 was_stale = stale
-            if cv2.waitKey(1) & 255 in (27, ord("q")):
+            event_begin = time.monotonic()
+            key = cv2.waitKey(1) & 255
+            event_costs.append((time.monotonic()-event_begin)*1000.)
+            if key in (27, ord("q")):
                 break
-            try:
-                v = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE)
-                if seen_visible and v < 1:
-                    break
-                seen_visible = seen_visible or v >= 1
-            except cv2.error:
-                if seen_visible:
-                    break
-            time.sleep(max(0., 1./120. - (time.monotonic()-begin)))
+            # Checking the window manager on every polling iteration is unnecessary.
+            if begin >= next_window_check:
+                next_window_check = begin + .25
+                try:
+                    v = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE)
+                    if seen_visible and v < 1:
+                        break
+                    seen_visible = seen_visible or v >= 1
+                except cv2.error:
+                    if seen_visible:
+                        break
+            time.sleep(max(0., 1./60. - (time.monotonic()-begin)))
     except KeyboardInterrupt:
         pass
     finally:
-        mailbox.close()
+        reader.close()
         executor.shutdown()
         spin.join(timeout=2)
         cv2.destroyAllWindows()

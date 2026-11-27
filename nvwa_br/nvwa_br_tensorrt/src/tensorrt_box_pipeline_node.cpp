@@ -352,14 +352,21 @@ private:
         if(im.encoding=="rgb8")cv::cvtColor(display,display,cv::COLOR_RGB2BGR);
         const bool valid=fresh(job->stamp_ns);
         if(valid&&job->seg_ok) {
+          // Same-color debug masks need only one blend. Overlaps receive
+          // the same opacity as a single mask; inference masks are unchanged.
+          cv::Mat combined,mask;
           for(const auto& inst:job->seg_frame.instances) {
             if(inst.mask.size()!=size_t(im.width)*im.height)continue;
             cv::Mat full(int(im.height),int(im.width),CV_8UC1,
               const_cast<uint8_t*>(inst.mask.data()));
-            cv::Mat mask,tint(display.size(),display.type(),cv::Scalar(50,180,50)),blend;
             cv::resize(full,mask,display.size(),0,0,cv::INTER_NEAREST);
+            if(combined.empty())mask.copyTo(combined);
+            else cv::bitwise_or(combined,mask,combined);
+          }
+          if(!combined.empty()) {
+            cv::Mat tint(display.size(),display.type(),cv::Scalar(50,180,50)),blend;
             cv::addWeighted(display,.65,tint,.35,0.,blend);
-            blend.copyTo(display,mask);
+            blend.copyTo(display,combined);
           }
         }
         if(valid&&job->pose_ok) {
@@ -493,7 +500,15 @@ private:
         publishSegInvalid(image,"RESULT_EXPIRED");
         return;
       }
-      publishSeg(job,result);
+      // The native preview consumes the decoded masks directly. Avoid scanning
+      // and serializing full-resolution RLE masks when nobody subscribes.
+      // Keep the existing wire contract for both DDS and intra-process users.
+      if(seg_pub_->get_subscription_count()!=0 ||
+         seg_pub_->get_intra_process_subscription_count()!=0) {
+        publishSeg(job,result);
+      } else {
+        ++seg_no_subscriber_total_;
+      }
       if(render_enabled_){job.seg_frame=std::move(result);job.seg_ok=true;}
       ++seg_completed_;
     } catch(const nvwa::GpuAdmissionTimeout&) {
@@ -544,6 +559,7 @@ private:
     last_rendered_=rendered;
     put("render_dropped_total",render_dropped_.load());put("render_errors_total",render_errors_.load());
     put("preview_busy_total",preview_busy_.load());
+    put("seg_no_subscriber_total",seg_no_subscriber_total_.load());
     put("input_frames_total",received);put("paired_frames_total",paired);
     put("overwritten_pending_frames_total",overwritten_.load());
     put("invalid_frames_total",invalid_frames_.load());
@@ -608,7 +624,7 @@ private:
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_;
   bool render_enabled_=false;
   std::unique_ptr<nvwa_trt::PreviewShm> preview_shm_;
-  std::atomic<uint64_t> preview_busy_{0};
+  std::atomic<uint64_t> preview_busy_{0},seg_no_subscriber_total_{0};
   rclcpp::TimerBase::SharedPtr stats_timer_;
 };
 
