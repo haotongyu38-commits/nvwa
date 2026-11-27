@@ -1,5 +1,6 @@
 #include "trt_runtime.hpp"
 #include "trt_seg_runtime.hpp"
+#include "preview_shm.hpp"
 #include <nvwa_interfaces/msg/cuboid_keypoints.hpp>
 #include <nvwa_common/inference_latency.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
@@ -68,7 +69,12 @@ public:
     seg_pub_=create_publisher<Array>("/br/diagnostics/seg_frame",1);
     stats_pub_=create_publisher<Array>("/br/diagnostics/box_pipeline_stats",1);
     if(publish_debug)debug_pub_=create_publisher<Image>(debug_topic,rclcpp::SensorDataQoS().keep_last(1));
-    if(render)preview_pub_=create_publisher<Image>("/br/vision/debug/rendered",rclcpp::SensorDataQoS().keep_last(1));
+    const auto preview_path=declare_parameter<std::string>("preview_shm_path","");
+    if(render) {
+      if(!preview_path.empty())preview_shm_=std::make_unique<nvwa_trt::PreviewShm>(preview_path);
+      else preview_pub_=create_publisher<Image>("/br/vision/debug/rendered",rclcpp::SensorDataQoS().keep_last(1));
+    }
+    render_enabled_=render;
     image_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     rclcpp::SubscriptionOptions opts;opts.callback_group=image_group_;
     image_sub_=create_subscription<Image>(image_topic,rclcpp::SensorDataQoS().keep_last(1),
@@ -314,7 +320,7 @@ private:
   // Called under mutex_ only when both inference workers finished this job.
   void finishPair(const std::shared_ptr<Job>& job) {
     pipeline_ms_=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-job->dispatched).count();
-    if(preview_pub_&&!stopping_) {
+    if(render_enabled_&&!stopping_) {
       if(render_pending_)++render_dropped_;
       render_pending_=job;
       render_cv_.notify_one();
@@ -335,7 +341,9 @@ private:
         if(!im.width||!im.height||im.width>4096||im.height>4096||
            im.step<size_t(im.width)*3||im.data.size()<size_t(im.step)*im.height||
            (im.encoding!="rgb8"&&im.encoding!="bgr8"))continue;
-        const int w=640,h=std::max(1,int(std::lround(double(im.height)*w/im.width)));
+        const double scale=std::min(640.0/im.width,720.0/im.height);
+        const int w=std::max(1,int(std::lround(im.width*scale)));
+        const int h=std::max(1,int(std::lround(im.height*scale)));
         const double sx=double(w)/im.width,sy=double(h)/im.height;
         cv::Mat raw(int(im.height),int(im.width),CV_8UC3,
           const_cast<uint8_t*>(im.data.data()),im.step);
@@ -385,11 +393,18 @@ private:
           "STALE FRAME";
         cv::putText(display,label,cv::Point(5,13),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
         if(!fresh(job->stamp_ns)){++render_dropped_;continue;}
-        auto out=std::make_unique<Image>();
-        out->header=im.header;out->height=display.rows;out->width=display.cols;
-        out->encoding="bgr8";out->is_bigendian=false;out->step=display.cols*3;
-        out->data.assign(display.datastart,display.dataend);
-        preview_pub_->publish(std::move(out));
+        if(preview_shm_) {
+          if(!display.isContinuous())display=display.clone();
+          if(!preview_shm_->write(display.data,display.cols,display.rows,display.cols*3)) {
+            ++preview_busy_;continue;
+          }
+        } else {
+          auto out=std::make_unique<Image>();
+          out->header=im.header;out->height=display.rows;out->width=display.cols;
+          out->encoding="bgr8";out->is_bigendian=false;out->step=display.cols*3;
+          out->data.assign(display.datastart,display.dataend);
+          preview_pub_->publish(std::move(out));
+        }
         ++render_completed_;
       }catch(const std::exception& e){
         ++render_errors_;
@@ -443,7 +458,7 @@ private:
       publishPoseStatus(image,boxes.empty()?Status::WARN:Status::OK,
         boxes.empty()?"NO_DETECTIONS":"DETECTIONS_READY",
         static_cast<uint32_t>(boxes.size()),job.sequence);
-      if(preview_pub_){job.pose_boxes=std::move(boxes);job.pose_ok=true;}
+      if(render_enabled_){job.pose_boxes=std::move(boxes);job.pose_ok=true;}
     } catch(const nvwa::GpuAdmissionTimeout&) {
       ++pose_errors_;
       publishPoseStatus(image,Status::WARN,"GPU_ADMISSION_TIMEOUT",0,job.sequence);
@@ -479,7 +494,7 @@ private:
         return;
       }
       publishSeg(job,result);
-      if(preview_pub_){job.seg_frame=std::move(result);job.seg_ok=true;}
+      if(render_enabled_){job.seg_frame=std::move(result);job.seg_ok=true;}
       ++seg_completed_;
     } catch(const nvwa::GpuAdmissionTimeout&) {
       ++seg_errors_;
@@ -528,6 +543,7 @@ private:
     put("render_fps",elapsed>0?double(rendered-last_rendered_)/elapsed:0.);
     last_rendered_=rendered;
     put("render_dropped_total",render_dropped_.load());put("render_errors_total",render_errors_.load());
+    put("preview_busy_total",preview_busy_.load());
     put("input_frames_total",received);put("paired_frames_total",paired);
     put("overwritten_pending_frames_total",overwritten_.load());
     put("invalid_frames_total",invalid_frames_.load());
@@ -590,6 +606,9 @@ private:
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_;
+  bool render_enabled_=false;
+  std::unique_ptr<nvwa_trt::PreviewShm> preview_shm_;
+  std::atomic<uint64_t> preview_busy_{0};
   rclcpp::TimerBase::SharedPtr stats_timer_;
 };
 

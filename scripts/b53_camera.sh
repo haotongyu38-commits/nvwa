@@ -14,6 +14,8 @@ pose="${POSE_ENGINE:-$base/r9_pose_v1_5_ft/weights/best.engine}"
 seg="${SEG_ENGINE:-$base/r9_seg_v1_5_ft/weights/best.engine}"
 export B53_MODE="${B53_MODE:-box}"
 export B53_VIEW="${B53_VIEW:-rendered}"
+export B53_PREVIEW_TRANSPORT="${B53_PREVIEW_TRANSPORT:-shm}"
+[[ "$B53_PREVIEW_TRANSPORT" == shm || "$B53_PREVIEW_TRANSPORT" == dds ]] || { echo "B53_PREVIEW_TRANSPORT must be shm or dds"; exit 2; }
 [[ "$B53_VIEW" == rendered || "$B53_VIEW" == legacy ]] || { echo "B53_VIEW must be rendered or legacy"; exit 2; }
 render_preview=0
 if [[ "$B53_MODE" == box && "$B53_VIEW" == rendered ]]; then render_preview=1; fi
@@ -48,6 +50,8 @@ if [[ "${B53_ENABLE_DEPTH:-0}" == "1" ]]; then
 fi
 
 pids=()
+preview_dir=""
+preview_path=""
 declare -A child_names=()
 cleanup() {
   trap - EXIT INT TERM
@@ -55,6 +59,7 @@ cleanup() {
   sleep 1
   for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
   wait || true
+  if [[ -n "$preview_dir" ]]; then rm -f -- "$preview_dir/frame"; rmdir -- "$preview_dir" || true; fi
 }
 start() {
   local name="$1"
@@ -68,6 +73,12 @@ start() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [[ "$render_preview" == 1 && "$B53_PREVIEW_TRANSPORT" == shm ]]; then
+  preview_dir="$(mktemp -d /dev/shm/nvwa-b53.XXXXXXXX)"
+  preview_path="$preview_dir/frame"
+  echo "[B53] Display transport: shared memory ($preview_path)"
+fi
 
 echo "[B53] Starting D455 color stream and paired TensorRT Pose+Seg pipeline"
 echo "[B53] ROS_DOMAIN_ID=$ROS_DOMAIN_ID"
@@ -85,7 +96,7 @@ if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
   echo "[B53] Transport: intra-process, shared C++ container"
   start composed ros2 launch nvwa_br_tensorrt b53_composed.launch.py \
     pose_engine_path:="$pose" seg_engine_path:="$seg" \
-    enable_depth:="${B53_ENABLE_DEPTH:-0}" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}" render_preview:="$render_preview"
+    enable_depth:="${B53_ENABLE_DEPTH:-0}" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}" render_preview:="$render_preview" preview_shm_path:="$preview_path"
 else
   echo "[B53] Transport: separate ROS processes"
   start camera ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
@@ -100,6 +111,8 @@ if [[ "${B53_FIXED_CAMERA_FPS:-1}" == 1 ]]; then
   fi
 fi
 if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == dds ]]; then
+preview_args=()
+if [[ -n "$preview_path" ]]; then preview_args=(-p "preview_shm_path:=$preview_path"); fi
 start inference ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p image_topic:=/br/wrist/color/image_raw \
   -p debug_image_topic:=/br/vision/debug/image \
@@ -110,7 +123,7 @@ start inference ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p max_frame_age_s:=0.25 \
   -p preprocess_threads:=${B53_PREPROCESS_THREADS:-4} \
   -p publish_debug_image:=false \
-  -p render_preview:=$([[ "$render_preview" == 1 ]] && echo true || echo false)
+  -p render_preview:=$([[ "$render_preview" == 1 ]] && echo true || echo false) "${preview_args[@]}"
 fi
 
 # Fail explicitly if a component constructor failed and the container stayed alive.
@@ -132,7 +145,11 @@ fi
 # One raw-image subscription in the viewer, no duplicated full-resolution debug topic.
 # Exit and clean up if the camera, inference process, or GUI exits.
 if [[ "$render_preview" == 1 ]]; then
-  start viewer python3 -u scripts/b53_render_view.py
+  if [[ -n "$preview_path" ]]; then
+    start viewer python3 -u scripts/b53_shm_view.py "$preview_path"
+  else
+    start viewer python3 -u scripts/b53_render_view.py
+  fi
 else
   start viewer python3 -u scripts/b53_view.py
 fi

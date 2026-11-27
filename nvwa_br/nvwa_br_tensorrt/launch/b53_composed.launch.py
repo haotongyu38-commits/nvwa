@@ -45,6 +45,7 @@ def setup(context):
             "preprocess_threads": int(get("preprocess_threads")),
             "publish_debug_image": False,
             "render_preview": get("render_preview") == "1",
+            "preview_shm_path": get("preview_shm_path"),
         }],
         extra_arguments=[{"use_intra_process_comms": True}],
     )
@@ -66,5 +67,6 @@ def generate_launch_description():
         DeclareLaunchArgument("enable_depth", default_value="0"),
         DeclareLaunchArgument("preprocess_threads", default_value="4"),
         DeclareLaunchArgument("render_preview", default_value="1"),
+        DeclareLaunchArgument("preview_shm_path", default_value=""),
         OpaqueFunction(function=setup),
     ])

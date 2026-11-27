@@ -1,0 +1,164 @@
+"""Read the latest native BGR8 preview via a private /dev/shm mailbox."""
+import errno
+import fcntl
+import mmap
+import os
+import struct
+import sys
+import time
+import threading
+import cv2
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from diagnostic_msgs.msg import DiagnosticArray
+
+HEADER = struct.Struct("<QQIIII")
+CAPACITY = 640 * 720 * 3
+SIZE = HEADER.size + CAPACITY
+WINDOW = "B53 TensorRT | shared-memory preview"
+
+
+class Mailbox:
+    def __init__(self, path):
+        self.path = path
+        self.fd = None
+        self.mm = None
+        self.sequence = 0
+
+    def read(self):
+        if self.mm is None:
+            try:
+                fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                return None
+            try:
+                if os.fstat(fd).st_size != SIZE:
+                    os.close(fd)
+                    return None
+                self.mm = mmap.mmap(fd, SIZE, access=mmap.ACCESS_READ)
+                self.fd = fd
+            except Exception:
+                os.close(fd)
+                raise
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EACCES, errno.EINTR):
+                return None
+            raise
+        try:
+            seq, stamp, w, h, stride, size = HEADER.unpack_from(self.mm)
+            if not seq or seq == self.sequence:
+                return None
+            if not (0 < w <= 640 and 0 < h <= 720 and stride == w * 3
+                    and size == stride * h and size <= CAPACITY):
+                raise RuntimeError("Invalid preview header")
+            pixels = self.mm[HEADER.size:HEADER.size + size]
+            skipped = max(0, seq - self.sequence - 1) if self.sequence else 0
+            self.sequence = seq
+            return np.frombuffer(pixels, np.uint8).reshape(h, w, 3), stamp, skipped
+        finally:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+
+    def close(self):
+        if self.mm is not None:
+            self.mm.close()
+        if self.fd is not None:
+            os.close(self.fd)
+
+
+class Stats(Node):
+    def __init__(self):
+        super().__init__("b53_shm_view")
+        self.lock = threading.Lock()
+        self.values = {}
+        self.create_subscription(DiagnosticArray, "/br/diagnostics/box_pipeline_stats",
+                                 self.receive, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+    def receive(self, msg):
+        if msg.status:
+            with self.lock:
+                self.values = {v.key: v.value for v in msg.status[0].values}
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: b53_shm_view.py /dev/shm/.../frame")
+    cv2.setNumThreads(1)
+    path = sys.argv[1]
+    rclpy.init(args=[])
+    stats = Stats()
+    executor = SingleThreadedExecutor()
+    executor.add_node(stats)
+    spin = threading.Thread(target=executor.spin, daemon=True)
+    spin.start()
+    mailbox = Mailbox(path)
+    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW, 960, 540)
+    cached = np.zeros((360, 640, 3), np.uint8)
+    stamp = 0
+    seen_visible = False
+    was_stale = None
+    fps = 0.
+    count = skipped = 0
+    last = time.monotonic()
+    print("[B53] Shared-memory display ready. Q/Esc or Ctrl+C to exit.", flush=True)
+    try:
+        while rclpy.ok():
+            begin = time.monotonic()
+            frame = mailbox.read()
+            if frame is not None:
+                cached, stamp, lost = frame
+                skipped += lost
+                count += 1
+            age_ms = (time.monotonic_ns() - stamp) / 1e6 if stamp else float("inf")
+            stale = age_ms > 500
+            report = begin - last >= 1.
+            if report:
+                fps = count / (begin - last)
+                with stats.lock:
+                    s = dict(stats.values)
+                print("IPC={} Pose={} Seg={} Render={} GUI_RX={:.1f} FPS | PreviewAge={:.1f}ms | Drop={} RenderDrop={} SHMBusy={} GUI_skip={} RenderErr={}".format(
+                    s.get("intra_process_fps", "?"), s.get("pose_completed_fps", "?"),
+                    s.get("seg_completed_fps", "?"), s.get("render_fps", "?"), fps, age_ms,
+                    s.get("overwritten_pending_frames_total", "?"), s.get("render_dropped_total", "?"),
+                    s.get("preview_busy_total", "?"), skipped, s.get("render_errors_total", "?")), flush=True)
+                last, count = begin, 0
+            if frame is not None or stale != was_stale or report:
+                panel = cached.copy()
+                h, w = panel.shape[:2]
+                cv2.rectangle(panel, (0, h-22), (w-1, h-1), (20,20,20), -1)
+                line = ("WAITING FOR FIRST FRAME" if not stamp else
+                        "DISPLAY STALE - held preview" if stale else
+                        "SHM | GUI RX %.1f FPS | age %.0f ms" % (fps, age_ms))
+                cv2.putText(panel, line, (5, h-7), cv2.FONT_HERSHEY_SIMPLEX, .43,
+                            (0,100,255) if stale else (255,255,255), 1)
+                cv2.imshow(WINDOW, panel)
+                was_stale = stale
+            if cv2.waitKey(1) & 255 in (27, ord("q")):
+                break
+            try:
+                v = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE)
+                if seen_visible and v < 1:
+                    break
+                seen_visible = seen_visible or v >= 1
+            except cv2.error:
+                if seen_visible:
+                    break
+            time.sleep(max(0., 1./120. - (time.monotonic()-begin)))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        mailbox.close()
+        executor.shutdown()
+        spin.join(timeout=2)
+        cv2.destroyAllWindows()
+        stats.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
