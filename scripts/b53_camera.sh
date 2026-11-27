@@ -1,22 +1,70 @@
 #!/usr/bin/env bash
-set -eo pipefail
+set -Eeuo pipefail
 cd "$(dirname "$0")/.."
+
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-21}"
+export ROS_DOMAIN_ID="\${ROS_DOMAIN_ID:-21}"
+
 base=/data/workspace/nvwa_update/r9/runs
-pose="${POSE_ENGINE:-$base/r9_pose_v1_5_ft/weights/best.engine}"
-seg="${SEG_ENGINE:-$base/r9_seg_v1_5_ft/weights/best.engine}"
-for f in "$pose" "$seg"; do test -r "$f" || { echo "Missing engine: $f"; exit 1; }; done
-python3 -c 'import cv2, numpy, rclpy; from nvwa_interfaces.msg import CuboidKeypoints'
+pose="\${POSE_ENGINE:-$base/r9_pose_v1_5_ft/weights/best.engine}"
+seg="\${SEG_ENGINE:-$base/r9_seg_v1_5_ft/weights/best.engine}"
+for f in "$pose" "$seg"; do
+  test -r "$f" || { echo "[B53] Missing TensorRT engine: $f"; exit 1; }
+done
 ros2 pkg prefix realsense2_camera >/dev/null
+test -x install/nvwa_br_tensorrt/lib/nvwa_br_tensorrt/br_tensorrt_box_pipeline || {
+  echo "[B53] Paired pipeline executable missing. Rebuild BR first."; exit 1;
+}
+python3 -c 'import cv2, numpy, rclpy; from nvwa_interfaces.msg import CuboidKeypoints'
+
+# Pose and Seg share one acquired frame and one CPU preprocessing result.
+# The D455 depth stream is intentionally disabled during Box-only validation:
+# no current Box model consumes depth. Set B53_ENABLE_DEPTH=1 when testing RGB-D.
+camera_args=(
+  camera_namespace:=br camera_name:=wrist
+  enable_color:=true enable_infra:=false
+  enable_sync:=false rgb_camera.color_profile:=1280x720x30
+  enable_depth:=false align_depth.enable:=false
+)
+if [[ "\${B53_ENABLE_DEPTH:-0}" == "1" ]]; then
+  camera_args+=(
+    enable_depth:=true enable_sync:=true align_depth.enable:=true
+    depth_module.depth_profile:=848x480x30
+  )
+fi
+
 pids=()
-cleanup(){ trap - EXIT INT TERM; for p in "${pids[@]}"; do kill -INT -- "-$p" 2>/dev/null || true; done; sleep 1; for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done; wait || true; }
+cleanup() {
+  trap - EXIT INT TERM
+  for p in "\${pids[@]}"; do kill -INT -- "-$p" 2>/dev/null || true; done
+  sleep 1
+  for p in "\${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
+  wait || true
+}
+start() {
+  setsid "$@" &
+  pids+=("$!")
+}
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-start(){ setsid "$@" & pids+=("$!"); }
-start ros2 launch realsense2_camera rs_launch.py camera_namespace:=br camera_name:=wrist enable_color:=true enable_depth:=true enable_sync:=true align_depth.enable:=true
-start ros2 run nvwa_br_tensorrt br_tensorrt_pose --ros-args -p engine_path:="$pose" -p image_topic:=/br/wrist/color/image_raw -p confidence:=0.5
-start ros2 run nvwa_br_tensorrt br_tensorrt_seg --ros-args -p engine_path:="$seg" -p image_topic:=/br/wrist/color/image_raw -p optical_frame:=wrist_color_optical_frame -p input_tensor:=images -p detection_tensor:=output0 -p prototype_tensor:=output1 -p 'class_names:=[block350_red,block350_blue,top200]' -p mask_coefficients:=32 -p pixel_grid:=raw_color
+
+echo "[B53] Starting D455 color stream and paired TensorRT Pose+Seg pipeline"
+echo "[B53] ROS_DOMAIN_ID=$ROS_DOMAIN_ID"
+echo "[B53] Pose engine: $pose"
+echo "[B53] Seg engine:  $seg"
+echo "[B53] Depth enabled: \${B53_ENABLE_DEPTH:-0}"
+
+start ros2 launch realsense2_camera rs_launch.py "\${camera_args[@]}"
+start ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
+  -p image_topic:=/br/wrist/color/image_raw \
+  -p debug_image_topic:=/br/vision/debug/image \
+  -p pose_engine_path:="$pose" \
+  -p seg_engine_path:="$seg" \
+  -p pose_confidence:=0.5 \
+  -p seg_confidence:=0.5 \
+  -p max_frame_age_s:=0.25
+
+# One GUI window. ROS subscriptions run on their own executor thread.
 python3 scripts/b53_view.py
