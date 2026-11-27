@@ -7,6 +7,7 @@
 #include <nvwa_common/preview_size_evidence.hpp>
 #include <nvwa_common/preview_instance_quality.hpp>
 #include <nvwa_common/preview_fusion.hpp>
+#include <nvwa_common/preview_class_stability.hpp>
 #include <cstdlib>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <opencv2/calib3d.hpp>
@@ -528,6 +529,7 @@ private:
       add(evidence,"planes",std::to_string(measured.plane_count));
       add(evidence,"outline_mm",cv::format("%.0f",size.outline_m*1000.));
       add(evidence,"supported_span_mm",cv::format("%.0f",size.supported_span_m*1000.));
+      add(evidence,"size_reject_reason",size.reason);
       add(evidence,"top_rejected",top&&size.rejects_top?"true":"false");
       add(evidence,"top_candidate",top&&!size.rejects_top?"true":"false");
       add(evidence,"up","UNKNOWN");
@@ -832,17 +834,38 @@ private:
           for(size_t i=0;i<job->pose_boxes.size();++i)
             merged_pose[i]=nvwa::mergedTopCandidate(job->pose_boxes[i],instances,int(im.width),int(im.height));
         }
+        nvwa::PreviewFusion preview_fusion;
+        std::vector<int> stable_classes(job->pose_boxes.size(),-1);
+        if(valid&&job->pose_ok&&job->seg_ok){
+          preview_fusion=nvwa::fusePreviewInstances(job->pose_boxes,instances,
+            merged_pose,merged_seg,int(im.width),int(im.height));
+          std::vector<int> paired_classes(job->pose_boxes.size(),-1);
+          for(size_t i=0;i<paired_classes.size();++i){
+            const int si=preview_fusion.pose_to_seg[i];
+            if(si>=0&&size_t(si)<instances.size()&&
+               job->pose_boxes[i].class_id==instances[size_t(si)].box.class_id)
+              paired_classes[i]=job->pose_boxes[i].class_id;
+          }
+          stable_classes=preview_class_stabilizer_.update(job->pose_boxes,paired_classes,job->stamp_ns);
+        }else preview_class_stabilizer_.reset();
         if(valid&&job->seg_ok&&!job->seg_frame.instances.empty()) {
           // Decode returns score-ordered masks. Paint low scores first so
           // the highest score owns overlapping preview pixels. Blend once.
           cv::Mat tint=display.clone(),mask;
           for(auto it=job->seg_frame.instances.rbegin();it!=job->seg_frame.instances.rend();++it) {
-            if(merged_seg[size_t(std::distance(it,job->seg_frame.instances.rend())-1)])continue;
+            const size_t si=size_t(std::distance(it,job->seg_frame.instances.rend())-1);
+            if(merged_seg[si])continue;
             if(it->mask.size()!=size_t(im.width)*im.height)continue;
+            int display_class=it->box.class_id;
+            const int pi=si<preview_fusion.seg_to_pose.size()?preview_fusion.seg_to_pose[si]:-1;
+            if(display_class==2||pi>=0){
+              const int stable=(pi>=0&&size_t(pi)<stable_classes.size())?stable_classes[size_t(pi)]:-1;
+              display_class=stable>=0?stable:-1; // unconfirmed pairs stay neutral, not flashing yellow
+            }
             cv::Mat full(int(im.height),int(im.width),CV_8UC1,
               const_cast<uint8_t*>(it->mask.data()));
             cv::resize(full,mask,display.size(),0,0,cv::INTER_NEAREST);
-            tint.setTo(classColor(it->box.class_id),mask);
+            tint.setTo(classColor(display_class),mask);
           }
           cv::addWeighted(display,.76,tint,.24,0.,display);
         }
@@ -876,7 +899,12 @@ private:
             if(!boxValid(box)||box.x2<=0||box.y2<=0||box.x1>=im.width||box.y1>=im.height)continue;
             const bool edge=box.x1<0||box.y1<0||box.x2>im.width||box.y2>im.height;
             if(edge)++edge_boxes;
-            const auto color=classColor(box.class_id);
+            const int paired_seg=bi<preview_fusion.pose_to_seg.size()?preview_fusion.pose_to_seg[bi]:-1;
+            const int stable_class=bi<stable_classes.size()?stable_classes[bi]:-1;
+            const bool pending_class=(paired_seg>=0&&stable_class<0)||
+              (box.class_id==2&&paired_seg<0);
+            const int display_class=stable_class>=0?stable_class:box.class_id;
+            const cv::Scalar color=pending_class?cv::Scalar(175,175,175):classColor(display_class);
             const cv::Point a(px(box.x1),py(box.y1)),b(px(box.x2),py(box.y2));
             if(merged_pose[bi]){
               const cv::Scalar gray(170,170,170);
@@ -895,14 +923,15 @@ private:
               continue;
             }
             cv::rectangle(display,a,b,color,1,cv::LINE_AA);
-            const auto name=box.class_id>=0&&box.class_id<3?names[box.class_id]:"unknown";
-            bool seg_support=false;
-            if(job->seg_ok)for(const auto& inst:job->seg_frame.instances) {
-              if(inst.box.class_id==box.class_id&&boxValid(inst.box)&&
-                 nvwa::bboxIoU(box,inst.box)>=.5f){seg_support=true;break;}
-            }
-            const std::string tag=std::string(name)+cv::format(" %.2f",box.score)+
-              (conflict[bi]?" !X":"")+(edge?" EDGE":"")+(seg_support?(job->seg_frame.strict_rejection.empty()?" S+":" Sp+"):" S-");
+            std::string name=display_class>=0&&display_class<3?names[display_class]:"unknown";
+            if(pending_class)name+="?";
+            const bool seg_support=paired_seg>=0&&size_t(paired_seg)<instances.size()&&
+              instances[size_t(paired_seg)].box.class_id==box.class_id;
+            const std::string fusion_tag=paired_seg<0?"":
+              (stable_class<0?" F?":(stable_class==box.class_id?" F+":" F~"));
+            const std::string tag=name+cv::format(" %.2f",box.score)+
+              (conflict[bi]?" !X":"")+(edge?" EDGE":"")+
+              (seg_support?(job->seg_frame.strict_rejection.empty()?" S+":" Sp+"):" S-")+fusion_tag;
             int baseline=0;
             const auto text_size=cv::getTextSize(tag,cv::FONT_HERSHEY_SIMPLEX,.4,1,&baseline);
             const cv::Point label_pos(std::clamp(a.x,0,std::max(0,w-text_size.width-2)),
@@ -1183,6 +1212,7 @@ private:
     out.status.push_back(std::move(s));stats_pub_->publish(out);
   }
 
+  nvwa::PreviewClassStabilizer preview_class_stabilizer_;
   std::unique_ptr<Engine> pose_engine_;
   std::unique_ptr<nvwa_trt::SegEngine> seg_engine_;
   double pose_conf_=.5,seg_conf_=.5,iou_=.5;

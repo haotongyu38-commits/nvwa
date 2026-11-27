@@ -1,11 +1,13 @@
 #pragma once
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
+#include <string>
 namespace nvwa {
 struct PreviewSizeEvidence {
   double outline_m=0.;
   double supported_span_m=0.;
   bool rejects_top=false;
+  std::string reason="NO_SIZE_CONFLICT";
 };
 inline PreviewSizeEvidence previewSizeEvidence(const MeasuredCuboid& m){
   PreviewSizeEvidence e;
@@ -26,8 +28,17 @@ inline PreviewSizeEvidence previewSizeEvidence(const MeasuredCuboid& m){
         e.supported_span_m=std::max(e.supported_span_m,std::min(a,b));
     }
   }
-  // Diagnostic only: a merged mask may still violate the single-object assumption.
-  e.rejects_top=std::isfinite(e.supported_span_m)&&e.supported_span_m>.26&&e.supported_span_m<=.40;
+  // A >260 mm supported span is direct evidence against a 200 mm top.
+  // Also accept a large supported face edge when multiple independent planes
+  // were fitted: this catches partially cropped 350 mm bases whose opposite
+  // boundary is hidden, while avoiding a one-plane outline-only rejection.
+  // Very long spans/outlines can still be merged masks or background.
+  if(std::isfinite(e.supported_span_m)&&e.supported_span_m>.26&&e.supported_span_m<=.40){
+    e.rejects_top=true;e.reason="SUPPORTED_SPAN_GT_260MM";return e;
+  }
+  if(m.plane_count>=2&&std::isfinite(e.outline_m)&&e.outline_m>.26&&e.outline_m<=.40){
+    e.rejects_top=true;e.reason="MULTI_PLANE_OUTLINE_GT_260MM";return e;
+  }
   return e;
 }
 // One unambiguous same-frame Seg support for a Pose box. No cross-frame
