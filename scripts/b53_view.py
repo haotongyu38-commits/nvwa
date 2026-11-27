@@ -298,17 +298,35 @@ def main():
     executor.add_node(node)
     spin_thread = threading.Thread(target=executor.spin, daemon=True)
     spin_thread.start()
+    # Some HighGUI backends return 0 or -1 before mapping the native window,
+    # and some never implement WND_PROP_VISIBLE. Neither is an exit signal.
+    # Only observe a close after the window has actually reported visible.
+    window = "B53 TensorRT | Live + Paired Pose/Seg"
+    seen_visible = False
+    print("[B53] Viewer started; Q/Esc or Ctrl+C to exit.", flush=True)
     try:
         while rclpy.ok():
             begin = time.monotonic()
+            if seen_visible:
+                try:
+                    visible = cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE)
+                except cv2.error:
+                    visible = -1
+                if visible < 1:
+                    print("[B53] Viewer window closed.", flush=True)
+                    break
             node.draw()
             if cv2.waitKey(1) & 0xFF in (27, ord("q")):
+                print("[B53] Viewer exit key pressed.", flush=True)
                 break
-            if cv2.getWindowProperty("B53 TensorRT | Live + Paired Pose/Seg", cv2.WND_PROP_VISIBLE) < 1:
-                break
+            if not seen_visible:
+                try:
+                    seen_visible = cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) >= 1
+                except cv2.error:
+                    pass
             time.sleep(max(0.0, 1.0/30.0-(time.monotonic()-begin)))
     except KeyboardInterrupt:
-        pass
+        print("[B53] Viewer interrupted.", flush=True)
     finally:
         executor.shutdown()
         spin_thread.join(timeout=2.0)

@@ -42,6 +42,7 @@ if [[ "${B53_ENABLE_DEPTH:-0}" == "1" ]]; then
 fi
 
 pids=()
+declare -A child_names=()
 cleanup() {
   trap - EXIT INT TERM
   for p in "${pids[@]}"; do kill -INT -- "-$p" 2>/dev/null || true; done
@@ -50,8 +51,13 @@ cleanup() {
   wait || true
 }
 start() {
+  local name="$1"
+  shift
   setsid "$@" &
-  pids+=("$!")
+  local pid=$!
+  pids+=("$pid")
+  child_names["$pid"]="$name"
+  echo "[B53] Started $name (pid=$pid)"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -63,7 +69,7 @@ echo "[B53] Pose engine: $pose"
 echo "[B53] Seg engine:  $seg"
 echo "[B53] Depth enabled: ${B53_ENABLE_DEPTH:-0}"
 
-start ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
+start camera ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
 # Keep automatic exposure, but request constant frame rate where supported.
 # This service call is bounded and does not change system configuration.
 if [[ "${B53_FIXED_CAMERA_FPS:-1}" == 1 ]]; then
@@ -74,7 +80,7 @@ if [[ "${B53_FIXED_CAMERA_FPS:-1}" == 1 ]]; then
   fi
 fi
 if [[ "$B53_MODE" == box ]]; then
-start ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
+start inference ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p image_topic:=/br/wrist/color/image_raw \
   -p debug_image_topic:=/br/vision/debug/image \
   -p pose_engine_path:="$pose" \
@@ -88,5 +94,16 @@ fi
 
 # One raw-image subscription in the viewer, no duplicated full-resolution debug topic.
 # Exit and clean up if the camera, inference process, or GUI exits.
-start python3 scripts/b53_view.py
-wait -n "${pids[@]}"
+start viewer python3 -u scripts/b53_view.py
+# Report the original exit before the EXIT trap stops the other children.
+# Bash 5.1 (Ubuntu 22.04) supports wait -n -p.
+ended=""
+rc=0
+wait -n -p ended "${pids[@]}" || rc=$?
+name="unknown"
+if [[ -n "${ended:-}" ]]; then
+  name="${child_names[$ended]:-unknown}"
+fi
+echo "[B53] First child exited: $name (pid=${ended:-unknown}, code=$rc)" >&2
+if [[ "$name" != viewer && "$rc" == 0 ]]; then rc=1; fi
+exit "$rc"
