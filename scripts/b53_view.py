@@ -288,7 +288,7 @@ class View(Node):
             self.last_log = now
             ipc = float(stats.get("intra_process_fps", 0))
             print(result_line + " | " + line + f" | IPC {ipc:.1f} FPS"
-                  + f" | Drop {stats.get("overwritten_pending_frames_total", "?")}", flush=True)
+                  + f" | Drop {stats.get('overwritten_pending_frames_total', '?')}", flush=True)
 
 
 def main():
