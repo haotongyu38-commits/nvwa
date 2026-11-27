@@ -108,11 +108,12 @@ public:
     if(gpu_end_event_)cudaEventDestroy(gpu_end_event_);
   }
   struct Output{std::vector<float> detections,prototypes;};
-  Output infer(const std::vector<float>& chw,int64_t gpu_wait_budget_ms=1000){
+  Output infer(const std::vector<float>& chw,int64_t gpu_wait_budget_ms=1000,
+      const std::string& gpu_lock_path={}){
     if(chw.size()!=size_t(3)*height*width)throw std::runtime_error("Seg input length mismatch");
     Output o{std::vector<float>(channels_*anchors_),std::vector<float>(masks_*size_t(pw_)*ph_)};
     const auto stream=stream_->value;
-    nvwa::GpuExecutionGuard admission(gpu_wait_budget_ms);
+    nvwa::GpuExecutionGuard admission(gpu_wait_budget_ms,gpu_lock_path);
     last_gpu_wait_ms_=double(admission.waitNs())*1e-6;
     try{
       checkCuda(cudaEventRecord(gpu_start_event_,stream),"Seg event start");
