@@ -12,13 +12,17 @@ export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-21}"
 base=/data/workspace/nvwa_update/r9/runs
 pose="${POSE_ENGINE:-$base/r9_pose_v1_5_ft/weights/best.engine}"
 seg="${SEG_ENGINE:-$base/r9_seg_v1_5_ft/weights/best.engine}"
-for f in "$pose" "$seg"; do
-  test -r "$f" || { echo "[B53] Missing TensorRT engine: $f"; exit 1; }
-done
+export B53_MODE="${B53_MODE:-box}"
+[[ "$B53_MODE" == box || "$B53_MODE" == camera ]] || { echo "B53_MODE must be box or camera"; exit 2; }
 ros2 pkg prefix realsense2_camera >/dev/null
-test -x install/nvwa_br_tensorrt/lib/nvwa_br_tensorrt/br_tensorrt_box_pipeline || {
-  echo "[B53] Paired pipeline executable missing. Rebuild BR first."; exit 1;
-}
+if [[ "$B53_MODE" == box ]]; then
+  for f in "$pose" "$seg"; do
+    test -r "$f" || { echo "[B53] Missing TensorRT engine: $f"; exit 1; }
+  done
+  test -x install/nvwa_br_tensorrt/lib/nvwa_br_tensorrt/br_tensorrt_box_pipeline || {
+    echo "[B53] Paired pipeline executable missing. Rebuild BR first."; exit 1;
+  }
+fi
 python3 -c 'import cv2, numpy, rclpy; from nvwa_interfaces.msg import CuboidKeypoints'
 
 # Pose and Seg share one acquired frame and one CPU preprocessing result.
@@ -60,6 +64,16 @@ echo "[B53] Seg engine:  $seg"
 echo "[B53] Depth enabled: ${B53_ENABLE_DEPTH:-0}"
 
 start ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
+# Keep automatic exposure, but request constant frame rate where supported.
+# This service call is bounded and does not change system configuration.
+if [[ "${B53_FIXED_CAMERA_FPS:-1}" == 1 ]]; then
+  if timeout 12s ros2 param set /br/wrist rgb_camera.auto_exposure_priority false; then
+    echo "[B53] Auto exposure priority disabled (fixed FPS requested)"
+  else
+    echo "[B53] Camera option unavailable or service timed out; continuing"
+  fi
+fi
+if [[ "$B53_MODE" == box ]]; then
 start ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p image_topic:=/br/wrist/color/image_raw \
   -p debug_image_topic:=/br/vision/debug/image \
@@ -67,7 +81,12 @@ start ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p seg_engine_path:="$seg" \
   -p pose_confidence:=0.5 \
   -p seg_confidence:=0.5 \
-  -p max_frame_age_s:=0.25
+  -p max_frame_age_s:=0.25 \
+  -p preprocess_threads:=${B53_PREPROCESS_THREADS:-4} \
+  -p publish_debug_image:=false
+fi
 
-# One GUI window. ROS subscriptions run on their own executor thread.
-python3 scripts/b53_view.py
+# One raw-image subscription in the viewer, no duplicated full-resolution debug topic.
+# Exit and clean up if the camera, inference process, or GUI exits.
+start python3 scripts/b53_view.py
+wait -n "${pids[@]}"

@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <rclcpp/executors/multi_threaded_executor.hpp>
 
 using Image=sensor_msgs::msg::Image;
 using Keypoints=nvwa_interfaces::msg::CuboidKeypoints;
@@ -48,6 +49,10 @@ public:
        !std::isfinite(max_age)||max_age<.05||max_age>1.)
       throw std::invalid_argument("Invalid Box pipeline configuration");
     max_age_ns_=int64_t(max_age*1e9);
+    const int pre_threads=declare_parameter<int>("preprocess_threads",4);
+    if(pre_threads<1||pre_threads>16)throw std::invalid_argument("preprocess_threads must be 1..16");
+    cv::setNumThreads(pre_threads);
+    const bool publish_debug=declare_parameter<bool>("publish_debug_image",true);
     pose_engine_=std::make_unique<Engine>(pose_path,31,false,"pose");
     seg_engine_=std::make_unique<nvwa_trt::SegEngine>(
       seg_path,"images","output0","output1",3,32);
@@ -58,9 +63,11 @@ public:
     pose_status_pub_=create_publisher<Array>("/br/diagnostics/cuboid_frame_status",10);
     seg_pub_=create_publisher<Array>("/br/diagnostics/seg_frame",1);
     stats_pub_=create_publisher<Array>("/br/diagnostics/box_pipeline_stats",1);
-    debug_pub_=create_publisher<Image>(debug_topic,rclcpp::SensorDataQoS().keep_last(1));
+    if(publish_debug)debug_pub_=create_publisher<Image>(debug_topic,rclcpp::SensorDataQoS().keep_last(1));
+    image_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    rclcpp::SubscriptionOptions opts;opts.callback_group=image_group_;
     image_sub_=create_subscription<Image>(image_topic,rclcpp::SensorDataQoS().keep_last(1),
-      [this](Image::ConstSharedPtr msg){onImage(std::move(msg));});
+      [this](Image::ConstSharedPtr msg){onImage(std::move(msg));},opts);
     stats_timer_=create_wall_timer(std::chrono::seconds(1),[this]{publishStats();});
 
     dispatcher_=std::thread([this]{dispatchLoop();});
@@ -215,7 +222,7 @@ private:
         job->input=std::move(input);job->stamp_ns=stamp;
         job->dispatched=std::chrono::steady_clock::now();
         // The viewer receives only frames admitted to the paired Pose+Seg pipeline.
-        debug_pub_->publish(*job->image);
+        if(debug_pub_)debug_pub_->publish(*job->image);
         {
           std::lock_guard<std::mutex> lock(mutex_);
           pose_job_=job;seg_job_=job;
@@ -262,6 +269,7 @@ private:
       {
         std::lock_guard<std::mutex> lock(mutex_);
         pose_busy_=false;
+        if(!seg_busy_)pipeline_ms_=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-job->dispatched).count();
       }
       dispatch_cv_.notify_one();
     }
@@ -287,6 +295,7 @@ private:
       {
         std::lock_guard<std::mutex> lock(mutex_);
         seg_busy_=false;
+        if(!pose_busy_)pipeline_ms_=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-job->dispatched).count();
       }
       dispatch_cv_.notify_one();
     }
@@ -467,6 +476,7 @@ private:
   std::atomic<double> seg_gpu_ms_{0},seg_decode_ms_{0},seg_wall_ms_{0},pipeline_ms_{0};
   int64_t last_stats_ns_=0;
   uint64_t last_received_=0,last_paired_=0,last_pose_completed_=0,last_seg_completed_=0;
+  rclcpp::CallbackGroup::SharedPtr image_group_;
   rclcpp::Subscription<Image>::SharedPtr image_sub_;
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
@@ -478,7 +488,9 @@ int main(int argc,char** argv) {
   rclcpp::init(argc,argv);
   try {
     auto node=std::make_shared<BoxPipeline>();
-    rclcpp::spin(node);
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(),2);
+    executor.add_node(node);
+    executor.spin();
   } catch(const std::exception& e) {
     RCLCPP_FATAL(rclcpp::get_logger("br_tensorrt_box_pipeline"),"%s",e.what());
     rclcpp::shutdown();return 1;
