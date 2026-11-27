@@ -154,6 +154,16 @@ if [[ "$render_preview" == 1 ]]; then
 else
   start viewer python3 -u scripts/b53_view.py
 fi
+# Optional independent read-only terminal; closing it never stops the camera.
+if [[ "$render_preview" == 1 && "${B53_ENABLE_DEPTH:-0}" == 1 && "${B53_TASK_TERMINAL:-1}" == 1 ]]; then
+  if command -v gnome-terminal >/dev/null && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+    gnome-terminal --title="B53 Task Diagnostics" --working-directory="$PWD" -- \
+      bash -c 'source /opt/ros/humble/setup.bash; source install/setup.bash; exec python3 -u scripts/b53_task_terminal.py' ||
+      echo "[B53] Task terminal unavailable; run python3 scripts/b53_task_terminal.py separately."
+  else
+    echo "[B53] Open another terminal: ROS_DOMAIN_ID=$ROS_DOMAIN_ID python3 scripts/b53_task_terminal.py"
+  fi
+fi
 # Report the original exit before the EXIT trap stops the other children.
 # Bash 5.1 (Ubuntu 22.04) supports wait -n -p.
 ended=""

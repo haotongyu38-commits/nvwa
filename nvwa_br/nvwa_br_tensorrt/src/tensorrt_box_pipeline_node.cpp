@@ -2,6 +2,9 @@
 #include "trt_seg_runtime.hpp"
 #include "preview_shm.hpp"
 #include <nvwa_common/measured_cuboid_edges.hpp>
+#include <nvwa_common/merged_top_filter.hpp>
+#include <nvwa_common/preview_top_orientation.hpp>
+#include <cstdlib>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <opencv2/calib3d.hpp>
 #include <deque>
@@ -88,6 +91,10 @@ public:
         onImage(std::move(msg));
       },opts);
     depth_preview_=declare_parameter<bool>("depth_preview",false);
+    const auto envFlag=[](const char* key){const char* v=std::getenv(key);return v&&std::string(v)=="1";};
+    level_assumed_=declare_parameter<bool>("preview_assume_level",envFlag("B53_ASSUME_LEVEL"));
+    split_assumed_=declare_parameter<bool>("preview_assume_split_model",envFlag("B53_ASSUME_SPLIT_MODEL"));
+    task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
     if(depth_preview_&&render) {
       depth_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
       rclcpp::SubscriptionOptions dopt;dopt.callback_group=depth_group_;
@@ -358,7 +365,8 @@ private:
   }
   // Debug-only, same-acquisition aligned depth. Never reuse a previous
   // acquisition's fitted points or publish this as motion/pose authority.
-  std::string drawDepthGeometry(const Job& job,cv::Mat& display,double sx,double sy) {
+  std::string drawDepthGeometry(const Job& job,cv::Mat& display,double sx,double sy,
+      const std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task) {
     const auto& im=*job.image;
     Image::ConstSharedPtr depth;
     sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
@@ -392,6 +400,10 @@ private:
     cv::Mat D=info->d.empty()?cv::Mat():cv::Mat(info->d,true);
     if(!job.seg_ok||job.seg_frame.instances.empty())return "D NO_MASK";
     const cv::Scalar white(255,255,255),black(15,15,15);
+    cv::Mat color_raw(int(im.height),int(im.width),CV_8UC3,
+      const_cast<uint8_t*>(im.data.data()),im.step),color_clean;
+    cv::resize(color_raw,color_clean,display.size(),0,0,cv::INTER_AREA);
+    if(im.encoding=="rgb8")cv::cvtColor(color_clean,color_clean,cv::COLOR_RGB2BGR);
     size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
     const auto work_start=steadyNs();
     double max_length=0.;
@@ -405,7 +417,9 @@ private:
       return cv::Point(int(std::lround(uv[0].x*sx)),int(std::lround(uv[0].y*sy)));
     };
     // Limit the debug work per frame. No depth processing in GPU workers.
-    for(const auto& inst:job.seg_frame.instances){
+    for(size_t si=0;si<job.seg_frame.instances.size();++si){
+      const auto& inst=job.seg_frame.instances[si];
+      if(si<merged_seg.size()&&merged_seg[si])continue;
       // Prefer all visible instances in ordinary scenes; bound worst-case
       // CPU work and expose the number actually processed.
       if(processed>=8||!fresh(job.stamp_ns)||(processed>0&&steadyNs()-work_start>24000000LL))break;
@@ -459,8 +473,34 @@ private:
       }
       max_length=std::max(max_length,measured.longest_m);
       bool top=b.class_id==2;
-      if(job.pose_ok)for(const auto& p:job.pose_boxes)
+      if(job.pose_ok)for(size_t pi=0;pi<job.pose_boxes.size();++pi){
+        const auto& p=job.pose_boxes[pi];
+        if(pi<merged_pose.size()&&merged_pose[pi])continue;
         if(p.class_id==2&&nvwa::bboxIoU(p,b)>=.5f)top=true;
+      }
+      Status evidence;evidence.name="b53/instance/"+std::to_string(si);
+      evidence.hardware_id=im.header.frame_id;evidence.level=Status::OK;
+      evidence.message="GEOMETRY_CANDIDATE";
+      add(evidence,"class_id",std::to_string(b.class_id));
+      add(evidence,"bbox",cv::format("%.0f,%.0f,%.0f,%.0f",b.x1,b.y1,b.x2,b.y2));
+      add(evidence,"longest_mm",cv::format("%.0f",measured.longest_m*1000.));
+      add(evidence,"planes",std::to_string(measured.plane_count));
+      add(evidence,"top_candidate",top?"true":"false");
+      add(evidence,"up","UNKNOWN");
+      if(top){
+        const auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_);
+        evidence.values.pop_back();add(evidence,"up",state.up);
+        add(evidence,"orientation_reason",state.reason);
+        add(evidence,"red_angle_deg",cv::format("%.1f",state.red_angle));
+        add(evidence,"blue_angle_deg",cv::format("%.1f",state.blue_angle));
+        add(evidence,"color_faces",std::to_string(state.color_faces));
+        if(state.up!="UNKNOWN"){
+          const cv::Point at(int(b.x1*sx),std::clamp(int(b.y1*sy)+18,12,display.rows-8));
+          cv::putText(display,state.up,at,cv::FONT_HERSHEY_SIMPLEX,.42,black,3);
+          cv::putText(display,state.up,at,cv::FONT_HERSHEY_SIMPLEX,.42,white,1);
+        }
+      }
+      task.status.push_back(std::move(evidence));
       const bool conflict=top&&measured.exceeds_top;
       if(conflict)++top_conflicts;
       for(const auto& e:measured.edges){
@@ -491,6 +531,7 @@ private:
     std::shared_ptr<Job> job;
     cv::Mat base;
     double sx=1.,sy=1.;
+    std::vector<bool> merged_seg,merged_pose;
   };
   struct GeometrySnapshot {
     cv::Mat image;
@@ -512,7 +553,19 @@ private:
         auto& r=*request;
         if(!fresh(r.job->stamp_ns)){++geometry_expired_;continue;}
         const auto begin=steadyNs();
-        const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy);
+        Array task;task.header=r.job->image->header;
+        Status summary;summary.name="b53/frame";summary.hardware_id=task.header.frame_id;
+        summary.level=Status::OK;summary.message="DIAGNOSTIC_ONLY";
+        add(summary,"execution_authorized","false");
+        add(summary,"sequence",std::to_string(r.job->sequence));
+        add(summary,"merged_pose",std::to_string(std::count(r.merged_pose.begin(),r.merged_pose.end(),true)));
+        add(summary,"merged_seg",std::to_string(std::count(r.merged_seg.begin(),r.merged_seg.end(),true)));
+        add(summary,"seg_total",std::to_string(r.job->seg_frame.instances.size()));
+        add(summary,"level_assumed",level_assumed_?"true":"false");
+        add(summary,"split_assumed",split_assumed_?"true":"false");
+        task.status.push_back(std::move(summary));
+        const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task);
+        add(task.status[0],"geometry",detail);
         const double ms=double(steadyNs()-begin)*1e-6;
         depth_preview_ms_=ms;
         if(!fresh(r.job->stamp_ns)){++geometry_expired_;continue;}
@@ -525,6 +578,10 @@ private:
           geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence};
         }
         ++geometry_completed_;
+        if(steadyNs()>=next_task_ns_&&fresh(r.job->stamp_ns)){
+          next_task_ns_=steadyNs()+100000000LL;
+          task_pub_->publish(task);
+        }
       }catch(const std::exception& e){
         ++geometry_errors_;
         RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"Depth preview: %s",e.what());
@@ -568,11 +625,20 @@ private:
           }
         };
         const cv::Scalar ink(15,15,15);
+        const auto& instances=job->seg_frame.instances;
+        std::vector<bool> merged_seg(instances.size(),false),merged_pose(job->pose_boxes.size(),false);
+        if(valid&&job->seg_ok){
+          for(size_t i=0;i<instances.size();++i)
+            merged_seg[i]=nvwa::mergedTopCandidate(instances[i].box,instances,int(im.width),int(im.height));
+          for(size_t i=0;i<job->pose_boxes.size();++i)
+            merged_pose[i]=nvwa::mergedTopCandidate(job->pose_boxes[i],instances,int(im.width),int(im.height));
+        }
         if(valid&&job->seg_ok&&!job->seg_frame.instances.empty()) {
           // Decode returns score-ordered masks. Paint low scores first so
           // the highest score owns overlapping preview pixels. Blend once.
           cv::Mat tint=display.clone(),mask;
           for(auto it=job->seg_frame.instances.rbegin();it!=job->seg_frame.instances.rend();++it) {
+            if(merged_seg[size_t(std::distance(it,job->seg_frame.instances.rend())-1)])continue;
             if(it->mask.size()!=size_t(im.width)*im.height)continue;
             cv::Mat full(int(im.height),int(im.width),CV_8UC1,
               const_cast<uint8_t*>(it->mask.data()));
@@ -594,9 +660,9 @@ private:
               std::isfinite(b.y2)&&b.x2>b.x1&&b.y2>b.y1;
           };
           for(size_t i=0;i<boxes.size();++i) {
-            if(!boxValid(boxes[i]))continue;
+            if(merged_pose[i]||!boxValid(boxes[i]))continue;
             for(size_t j=0;j<i;++j) {
-              if(!boxValid(boxes[j])||boxes[i].class_id==boxes[j].class_id)continue;
+              if(merged_pose[j]||!boxValid(boxes[j])||boxes[i].class_id==boxes[j].class_id)continue;
               if(nvwa::bboxIoU(boxes[i],boxes[j])>=.5f) {
                 conflict[i]=conflict[j]=true;
                 label_row[i]=std::max(label_row[i],label_row[j]+1);
@@ -611,6 +677,22 @@ private:
             if(edge)++edge_boxes;
             const auto color=classColor(box.class_id);
             const cv::Point a(px(box.x1),py(box.y1)),b(px(box.x2),py(box.y2));
+            if(merged_pose[bi]){
+              const cv::Scalar gray(170,170,170);
+              auto dashed=[&](cv::Point u,cv::Point v){
+                const double len=cv::norm(v-u);if(len<1)return;
+                for(double t=0;t<len;t+=12){
+                  const auto p=u+(v-u)*(t/len),q=u+(v-u)*(std::min(t+6.,len)/len);
+                  cv::line(display,p,q,gray,1);
+                }
+              };
+              dashed(a,{b.x,a.y});dashed({b.x,a.y},b);dashed(b,{a.x,b.y});dashed({a.x,b.y},a);
+              cv::putText(display,"MERGED TOP",cv::Point(a.x,std::max(32,a.y-3)),
+                cv::FONT_HERSHEY_SIMPLEX,.42,ink,3);
+              cv::putText(display,"MERGED TOP",cv::Point(a.x,std::max(32,a.y-3)),
+                cv::FONT_HERSHEY_SIMPLEX,.42,gray,1);
+              continue;
+            }
             cv::rectangle(display,a,b,ink,4);
             cv::rectangle(display,a,b,color,2);
             const auto name=box.class_id>=0&&box.class_id<3?names[box.class_id]:"unknown";
@@ -646,14 +728,15 @@ private:
         const std::string label=valid?
           "Pose "+(job->pose_ok?std::to_string(job->pose_boxes.size()):"INVALID")+
           " | Seg "+(job->seg_ok?std::to_string(job->seg_frame.instances.size())+" "+job->seg_frame.reason:"INVALID")+
-          " | X "+std::to_string(conflict_pairs)+" E "+std::to_string(edge_boxes):
+          " | X "+std::to_string(conflict_pairs)+" M "+
+          std::to_string(std::count(merged_pose.begin(),merged_pose.end(),true))+" E "+std::to_string(edge_boxes):
           "STALE FRAME";
         cv::putText(display,label,cv::Point(5,13),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
         if(depth_preview_) {
           const auto tick=steadyNs();
           if(valid&&tick>=next_geometry_ns_){
             next_geometry_ns_=tick+30000000LL; // up to camera rate; latest-only slot
-            GeometryRequest req{job,display.clone(),sx,sy};
+            GeometryRequest req{job,display.clone(),sx,sy,merged_seg,merged_pose};
             bool queued=false;
             {
               std::lock_guard<std::mutex> lock(geometry_mutex_);
@@ -920,7 +1003,9 @@ private:
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_;
-  bool render_enabled_=false,depth_preview_=false;
+  bool render_enabled_=false,depth_preview_=false,level_assumed_=false,split_assumed_=false;
+  rclcpp::Publisher<Array>::SharedPtr task_pub_;
+  int64_t next_task_ns_=0;
   std::mutex depth_mutex_;
   std::deque<Image::ConstSharedPtr> depths_;
   std::deque<sensor_msgs::msg::CameraInfo::ConstSharedPtr> infos_;
