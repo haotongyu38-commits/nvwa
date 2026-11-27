@@ -1,0 +1,25 @@
+#include <nvwa_common/measured_cuboid_edges.hpp>
+#include <cassert>
+#include <iostream>
+using namespace nvwa;
+static std::vector<Eigen::Vector3d> fixture(double edge){
+  std::vector<Eigen::Vector3d> p;
+  // Two perpendicular visible faces meet along y. Exclude exact seam.
+  for(int i=1;i<=17;++i)for(int j=1;j<=17;++j){
+    const double a=edge*i/18,b=edge*j/18;
+    p.emplace_back(a,b,.8);
+    p.emplace_back(0,b,.8+a);
+  }
+  return p;
+}
+int main(){
+  auto large=measureVisibleEdges(fixture(.35));
+  auto small=measureVisibleEdges(fixture(.20));
+  assert(!large.edges.empty()&&large.exceeds_top);
+  assert(!small.edges.empty()&&!small.exceeds_top);
+  auto one=fixture(.35);std::vector<Eigen::Vector3d> face;
+  for(size_t i=0;i<one.size();i+=2)face.push_back(one[i]);
+  assert(measureVisibleEdges(face).edges.empty());
+  assert(!measureVisibleEdges({}).exceeds_top);
+  std::cout<<"PASS independent visible-edge support fixtures\n";
+}

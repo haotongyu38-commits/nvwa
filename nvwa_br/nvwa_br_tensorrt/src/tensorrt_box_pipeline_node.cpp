@@ -1,6 +1,11 @@
 #include "trt_runtime.hpp"
 #include "trt_seg_runtime.hpp"
 #include "preview_shm.hpp"
+#include <nvwa_common/measured_cuboid_edges.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+#include <opencv2/calib3d.hpp>
+#include <deque>
+#include <cstring>
 #include <nvwa_interfaces/msg/cuboid_keypoints.hpp>
 #include <nvwa_common/inference_latency.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
@@ -82,6 +87,23 @@ public:
         if(info.get_rmw_message_info().from_intra_process)++intra_received_;
         onImage(std::move(msg));
       },opts);
+    depth_preview_=declare_parameter<bool>("depth_preview",false);
+    if(depth_preview_&&render) {
+      depth_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+      rclcpp::SubscriptionOptions dopt;dopt.callback_group=depth_group_;
+      auto depth_topic=declare_parameter<std::string>("aligned_depth_topic","/br/wrist/aligned_depth_to_color/image_raw");
+      auto info_topic=declare_parameter<std::string>("color_info_topic","/br/wrist/color/camera_info");
+      depth_sub_=create_subscription<Image>(depth_topic,rclcpp::SensorDataQoS().keep_last(4),
+        [this](Image::ConstSharedPtr m){
+          std::lock_guard<std::mutex> l(depth_mutex_);
+          depths_.push_back(std::move(m));if(depths_.size()>8)depths_.pop_front();
+        },dopt);
+      info_sub_=create_subscription<sensor_msgs::msg::CameraInfo>(info_topic,rclcpp::SensorDataQoS().keep_last(4),
+        [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m){
+          std::lock_guard<std::mutex> l(depth_mutex_);
+          infos_.push_back(std::move(m));if(infos_.size()>8)infos_.pop_front();
+        },dopt);
+    }
     stats_timer_=create_wall_timer(std::chrono::seconds(1),[this]{publishStats();});
 
     dispatcher_=std::thread([this]{dispatchLoop();});
@@ -326,6 +348,114 @@ private:
       render_cv_.notify_one();
     }
   }
+  // Debug-only, same-acquisition aligned depth. Never reuse a previous
+  // acquisition's fitted points or publish this as motion/pose authority.
+  std::string drawDepthGeometry(const Job& job,cv::Mat& display,double sx,double sy) {
+    const auto& im=*job.image;
+    Image::ConstSharedPtr depth;
+    sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
+    int64_t nearest=1000000000LL;
+    {
+      std::lock_guard<std::mutex> l(depth_mutex_);
+      for(const auto& d:depths_)if(d&&d->header.frame_id==im.header.frame_id){
+        const auto delta=std::abs(stampNs(*d)-job.stamp_ns);
+        nearest=std::min(nearest,delta);
+        if(delta==0)depth=d;
+      }
+      for(const auto& i:infos_)if(i&&i->header.frame_id==im.header.frame_id&&
+          i->header.stamp==im.header.stamp)info=i;
+    }
+    if(!depth)return "D NO_SYNC "+std::to_string(nearest/1000000)+"ms";
+    if(!info)return "D NO_INFO_SYNC";
+    const auto& d=*depth;const auto& k=info->k;
+    const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
+    if(!bytes||d.is_bigendian||d.width!=im.width||d.height!=im.height||
+       d.step<size_t(d.width)*bytes||d.data.size()<size_t(d.step)*d.height||
+       info->width!=im.width||info->height!=im.height||
+       !std::all_of(k.begin(),k.end(),[](double x){return std::isfinite(x);})||
+       k[0]<=0||k[4]<=0||k[1]!=0||k[3]!=0||k[6]!=0||k[7]!=0||k[8]!=1||
+       info->binning_x>1||info->binning_y>1||info->roi.x_offset||info->roi.y_offset)
+      return "D GRID_INVALID";
+    if((info->distortion_model!="plumb_bob"&&info->distortion_model!="rational_polynomial")||
+       !std::all_of(info->d.begin(),info->d.end(),[](double x){return std::isfinite(x);})||
+       (!info->d.empty()&&info->d.size()!=(info->distortion_model=="plumb_bob"?5u:8u)))
+      return "D CALIB_INVALID";
+    cv::Mat K(3,3,CV_64F,const_cast<double*>(k.data()));
+    cv::Mat D=info->d.empty()?cv::Mat():cv::Mat(info->d,true);
+    if(!job.seg_ok||job.seg_frame.instances.empty())return "D NO_MASK";
+    const cv::Scalar white(255,255,255),black(15,15,15);
+    size_t processed=0,edges=0,corners=0,top_conflicts=0;
+    double max_length=0.;
+    auto project=[&](const Eigen::Vector3d& p)->std::optional<cv::Point>{
+      if(!p.allFinite()||p.z()<=.1)return std::nullopt;
+      std::vector<cv::Point3d> xyz{{p.x(),p.y(),p.z()}};
+      std::vector<cv::Point2d> uv;
+      cv::projectPoints(xyz,cv::Vec3d(0,0,0),cv::Vec3d(0,0,0),K,D,uv);
+      if(uv.empty()||!std::isfinite(uv[0].x)||!std::isfinite(uv[0].y)||
+         uv[0].x<0||uv[0].x>=im.width||uv[0].y<0||uv[0].y>=im.height)return std::nullopt;
+      return cv::Point(int(std::lround(uv[0].x*sx)),int(std::lround(uv[0].y*sy)));
+    };
+    // Limit the debug work per frame. No depth processing in GPU workers.
+    for(const auto& inst:job.seg_frame.instances){
+      if(processed>=3||!fresh(job.stamp_ns))break;
+      if(inst.mask.size()!=size_t(im.width)*im.height)continue;
+      const auto& b=inst.box;
+      if(!std::isfinite(b.x1)||!std::isfinite(b.y1)||!std::isfinite(b.x2)||!std::isfinite(b.y2)||
+         b.x1<0||b.y1<0||b.x2>im.width||b.y2>im.height||b.x2<=b.x1||b.y2<=b.y1)continue;
+      const int x0=std::max(1,int(std::ceil(b.x1))),y0=std::max(1,int(std::ceil(b.y1)));
+      const int x1=std::min(int(im.width)-1,int(std::ceil(b.x2)));
+      const int y1=std::min(int(im.height)-1,int(std::ceil(b.y2)));
+      if(x1<=x0||y1<=y0)continue;
+      ++processed;
+      const int stride=std::max(2,int(std::ceil(std::sqrt(double(x1-x0)*(y1-y0)/1000.))));
+      std::vector<cv::Point2d> pixels,norm;
+      std::vector<double> zs;
+      for(int y=y0;y<y1;y+=stride)for(int x=x0;x<x1;x+=stride){
+        const size_t q=size_t(y)*im.width+x;
+        if(!inst.mask[q]||!inst.mask[q-1]||!inst.mask[q+1]||
+           !inst.mask[q-im.width]||!inst.mask[q+im.width])continue;
+        const auto* p=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+        float z=0.;
+        if(bytes==2){uint16_t v;std::memcpy(&v,p,2);z=float(v)*.001f;}
+        else std::memcpy(&z,p,4);
+        if(!std::isfinite(z)||z<.15f||z>4.f)continue;
+        pixels.emplace_back(x,y);zs.push_back(z);
+      }
+      if(pixels.size()<80||pixels.size()>1600)continue;
+      cv::undistortPoints(pixels,norm,K,D);
+      std::vector<Eigen::Vector3d> points;points.reserve(norm.size());
+      for(size_t q=0;q<norm.size();++q)
+        if(std::isfinite(norm[q].x)&&std::isfinite(norm[q].y))
+          points.emplace_back(norm[q].x*zs[q],norm[q].y*zs[q],zs[q]);
+      const auto measured=nvwa::measureVisibleEdges(points);
+      max_length=std::max(max_length,measured.longest_m);
+      bool top=b.class_id==2;
+      if(job.pose_ok)for(const auto& p:job.pose_boxes)
+        if(p.class_id==2&&nvwa::bboxIoU(p,b)>=.5f)top=true;
+      const bool conflict=top&&measured.exceeds_top;
+      if(conflict)++top_conflicts;
+      for(const auto& e:measured.edges){
+        auto a=project(e.a),z=project(e.b);if(!a||!z)continue;
+        cv::line(display,*a,*z,black,5);cv::line(display,*a,*z,white,2);
+        const auto at=(*a+*z)*.5;
+        const auto label=cv::format("D %.0fmm",e.length()*1000.);
+        cv::putText(display,label,at,cv::FONT_HERSHEY_SIMPLEX,.4,black,3);
+        cv::putText(display,label,at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1);
+        ++edges;
+      }
+      for(const auto& p:measured.corners)if(auto q=project(p)){
+        cv::drawMarker(display,*q,black,cv::MARKER_DIAMOND,12,4);
+        cv::drawMarker(display,*q,white,cv::MARKER_DIAMOND,10,2);++corners;
+      }
+      if(conflict){
+        const cv::Point at(int(b.x1*sx),std::min(display.rows-24,int(b.y2*sy)));
+        cv::putText(display,"TOP SIZE CONFLICT?",at,cv::FONT_HERSHEY_SIMPLEX,.4,black,3);
+        cv::putText(display,"TOP SIZE CONFLICT?",at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1);
+      }
+    }
+    return "D E"+std::to_string(edges)+" C"+std::to_string(corners)+
+      " L"+std::to_string(int(std::lround(max_length*1000.)))+"mm X"+std::to_string(top_conflicts);
+  }
   void renderLoop() {
     for(;;) {
       std::shared_ptr<Job> job;
@@ -442,6 +572,14 @@ private:
           " | X "+std::to_string(conflict_pairs)+" E "+std::to_string(edge_boxes):
           "STALE FRAME";
         cv::putText(display,label,cv::Point(5,13),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
+        if(depth_preview_&&valid) {
+          const auto depth_begin=steadyNs();
+          const auto detail=drawDepthGeometry(*job,display,sx,sy);
+          depth_preview_ms_=double(steadyNs()-depth_begin)*1e-6;
+          cv::rectangle(display,cv::Point(0,19),cv::Point(w-1,35),ink,-1);
+          cv::putText(display,detail+cv::format(" %.1fms",depth_preview_ms_.load()),
+            cv::Point(5,31),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
+        }
         if(!fresh(job->stamp_ns)){++render_dropped_;continue;}
         if(preview_shm_) {
           if(!display.isContinuous())display=display.clone();
@@ -605,6 +743,7 @@ private:
     last_rendered_=rendered;
     put("render_dropped_total",render_dropped_.load());put("render_errors_total",render_errors_.load());
     put("preview_busy_total",preview_busy_.load());
+    put("depth_preview_ms",depth_preview_ms_.load());
     put("seg_no_subscriber_total",seg_no_subscriber_total_.load());
     put("input_frames_total",received);put("paired_frames_total",paired);
     put("overwritten_pending_frames_total",overwritten_.load());
@@ -668,7 +807,14 @@ private:
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_;
-  bool render_enabled_=false;
+  bool render_enabled_=false,depth_preview_=false;
+  std::mutex depth_mutex_;
+  std::deque<Image::ConstSharedPtr> depths_;
+  std::deque<sensor_msgs::msg::CameraInfo::ConstSharedPtr> infos_;
+  rclcpp::CallbackGroup::SharedPtr depth_group_;
+  rclcpp::Subscription<Image>::SharedPtr depth_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
+  std::atomic<double> depth_preview_ms_{0};
   std::unique_ptr<nvwa_trt::PreviewShm> preview_shm_;
   std::atomic<uint64_t> preview_busy_{0},seg_no_subscriber_total_{0};
   rclcpp::TimerBase::SharedPtr stats_timer_;

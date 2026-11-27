@@ -123,6 +123,7 @@ start inference ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p max_frame_age_s:=0.25 \
   -p preprocess_threads:=${B53_PREPROCESS_THREADS:-4} \
   -p publish_debug_image:=false \
+  -p depth_preview:=$([[ "${B53_ENABLE_DEPTH:-0}" == 1 ]] && echo true || echo false) \
   -p render_preview:=$([[ "$render_preview" == 1 ]] && echo true || echo false) "${preview_args[@]}"
 fi
 

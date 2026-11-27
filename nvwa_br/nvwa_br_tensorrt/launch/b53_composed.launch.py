@@ -45,6 +45,7 @@ def setup(context):
             "preprocess_threads": int(get("preprocess_threads")),
             "publish_debug_image": False,
             "render_preview": get("render_preview") == "1",
+            "depth_preview": depth,
             "preview_shm_path": get("preview_shm_path"),
         }],
         extra_arguments=[{"use_intra_process_comms": True}],
