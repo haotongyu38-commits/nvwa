@@ -33,10 +33,10 @@ inline TopFaceState previewMixedFace(const cv::Mat& bgr,const cv::Mat& mask,
   cv::cvtColor(warped,hsv,cv::COLOR_BGR2HSV);
   // Ignore rim, shadow and glare. Mask may encode true as 1 or 255.
   cv::Mat r1,r2,r,b;
-  cv::inRange(hsv,{0,65,50},{18,255,255},r1);
-  cv::inRange(hsv,{165,65,50},{179,255,255},r2);
+  cv::inRange(hsv,cv::Scalar(0,65,50),cv::Scalar(18,255,255),r1);
+  cv::inRange(hsv,cv::Scalar(165,65,50),cv::Scalar(179,255,255),r2);
   cv::bitwise_or(r1,r2,r);
-  cv::inRange(hsv,{90,60,45},{140,255,255},b);
+  cv::inRange(hsv,cv::Scalar(90,60,45),cv::Scalar(140,255,255),b);
   int count=0,nr=0,nb=0;
   int half[4][3]{}; // left,right,top,bottom: valid,red,blue
   for(int y=6;y<58;++y)for(int x=6;x<58;++x){
