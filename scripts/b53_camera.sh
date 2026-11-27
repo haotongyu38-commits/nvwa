@@ -4,11 +4,11 @@ cd "$(dirname "$0")/.."
 
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-export ROS_DOMAIN_ID="\${ROS_DOMAIN_ID:-21}"
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-21}"
 
 base=/data/workspace/nvwa_update/r9/runs
-pose="\${POSE_ENGINE:-$base/r9_pose_v1_5_ft/weights/best.engine}"
-seg="\${SEG_ENGINE:-$base/r9_seg_v1_5_ft/weights/best.engine}"
+pose="${POSE_ENGINE:-$base/r9_pose_v1_5_ft/weights/best.engine}"
+seg="${SEG_ENGINE:-$base/r9_seg_v1_5_ft/weights/best.engine}"
 for f in "$pose" "$seg"; do
   test -r "$f" || { echo "[B53] Missing TensorRT engine: $f"; exit 1; }
 done
@@ -27,7 +27,7 @@ camera_args=(
   enable_sync:=false rgb_camera.color_profile:=1280x720x30
   enable_depth:=false align_depth.enable:=false
 )
-if [[ "\${B53_ENABLE_DEPTH:-0}" == "1" ]]; then
+if [[ "${B53_ENABLE_DEPTH:-0}" == "1" ]]; then
   camera_args+=(
     enable_depth:=true enable_sync:=true align_depth.enable:=true
     depth_module.depth_profile:=848x480x30
@@ -37,9 +37,9 @@ fi
 pids=()
 cleanup() {
   trap - EXIT INT TERM
-  for p in "\${pids[@]}"; do kill -INT -- "-$p" 2>/dev/null || true; done
+  for p in "${pids[@]}"; do kill -INT -- "-$p" 2>/dev/null || true; done
   sleep 1
-  for p in "\${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
+  for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
   wait || true
 }
 start() {
@@ -54,9 +54,9 @@ echo "[B53] Starting D455 color stream and paired TensorRT Pose+Seg pipeline"
 echo "[B53] ROS_DOMAIN_ID=$ROS_DOMAIN_ID"
 echo "[B53] Pose engine: $pose"
 echo "[B53] Seg engine:  $seg"
-echo "[B53] Depth enabled: \${B53_ENABLE_DEPTH:-0}"
+echo "[B53] Depth enabled: ${B53_ENABLE_DEPTH:-0}"
 
-start ros2 launch realsense2_camera rs_launch.py "\${camera_args[@]}"
+start ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
 start ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p image_topic:=/br/wrist/color/image_raw \
   -p debug_image_topic:=/br/vision/debug/image \
