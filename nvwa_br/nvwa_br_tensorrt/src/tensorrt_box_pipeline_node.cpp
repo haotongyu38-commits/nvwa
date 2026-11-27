@@ -1,0 +1,445 @@
+#include "trt_runtime.hpp"
+#include "trt_seg_runtime.hpp"
+#include <nvwa_interfaces/msg/cuboid_keypoints.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#include <diagnostic_msgs/msg/key_value.hpp>
+#include <condition_variable>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using Image=sensor_msgs::msg::Image;
+using Keypoints=nvwa_interfaces::msg::CuboidKeypoints;
+using Array=diagnostic_msgs::msg::DiagnosticArray;
+using Status=diagnostic_msgs::msg::DiagnosticStatus;
+using nvwa_trt::Engine;
+using nvwa_trt::Letterboxed;
+
+class BoxPipeline final:public rclcpp::Node {
+  struct Job {
+    uint64_t sequence=0;
+    Image::ConstSharedPtr image;
+    std::shared_ptr<Letterboxed> input;
+    int64_t stamp_ns=0;
+    std::chrono::steady_clock::time_point dispatched;
+  };
+public:
+  BoxPipeline():Node("br_tensorrt_box_pipeline") {
+    const auto image_topic=declare_parameter<std::string>("image_topic","/br/wrist/color/image_raw");
+    const auto debug_topic=declare_parameter<std::string>("debug_image_topic","/br/vision/debug/image");
+    const auto pose_path=declare_parameter<std::string>("pose_engine_path","");
+    const auto seg_path=declare_parameter<std::string>("seg_engine_path","");
+    pose_conf_=declare_parameter<double>("pose_confidence",.5);
+    seg_conf_=declare_parameter<double>("seg_confidence",.5);
+    iou_=declare_parameter<double>("nms_iou",.5);
+    const double max_age=declare_parameter<double>("max_frame_age_s",.25);
+    if(image_topic.rfind("/br/",0)!=0||debug_topic.rfind("/br/vision/",0)!=0||
+       pose_path.empty()||seg_path.empty()||!std::isfinite(pose_conf_)||
+       pose_conf_<=0||pose_conf_>1||!std::isfinite(seg_conf_)||
+       seg_conf_<=0||seg_conf_>1||!std::isfinite(iou_)||iou_<=0||iou_>=1||
+       !std::isfinite(max_age)||max_age<.05||max_age>1.)
+      throw std::invalid_argument("Invalid Box pipeline configuration");
+    max_age_ns_=int64_t(max_age*1e9);
+    pose_engine_=std::make_unique<Engine>(pose_path,31,false,"pose");
+    seg_engine_=std::make_unique<nvwa_trt::SegEngine>(
+      seg_path,"images","output0","output1",3,32);
+    if(pose_engine_->width!=seg_engine_->width||pose_engine_->height!=seg_engine_->height)
+      throw std::runtime_error("Pose and Seg engine input sizes must match for shared preprocessing");
+
+    pose_pub_=create_publisher<Keypoints>("/br/vision/cuboid_keypoints",10);
+    pose_status_pub_=create_publisher<Array>("/br/diagnostics/cuboid_frame_status",10);
+    seg_pub_=create_publisher<Array>("/br/diagnostics/seg_frame",1);
+    stats_pub_=create_publisher<Array>("/br/diagnostics/box_pipeline_stats",1);
+    debug_pub_=create_publisher<Image>(debug_topic,rclcpp::SensorDataQoS().keep_last(1));
+    image_sub_=create_subscription<Image>(image_topic,rclcpp::SensorDataQoS().keep_last(1),
+      [this](Image::ConstSharedPtr msg){onImage(std::move(msg));});
+    stats_timer_=create_wall_timer(std::chrono::seconds(1),[this]{publishStats();});
+
+    dispatcher_=std::thread([this]{dispatchLoop();});
+    pose_worker_=std::thread([this]{poseLoop();});
+    seg_worker_=std::thread([this]{segLoop();});
+    RCLCPP_INFO(get_logger(),
+      "Box pipeline ready: one image subscription, shared preprocessing, paired Pose+Seg workers, separate TensorRT contexts/streams");
+  }
+
+  ~BoxPipeline() override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_=true;
+    }
+    dispatch_cv_.notify_all();
+    pose_cv_.notify_all();
+    seg_cv_.notify_all();
+    if(dispatcher_.joinable())dispatcher_.join();
+    if(pose_worker_.joinable())pose_worker_.join();
+    if(seg_worker_.joinable())seg_worker_.join();
+  }
+
+private:
+  static int64_t steadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  int64_t stampNs(const Image& image) const {
+    return int64_t(image.header.stamp.sec)*1000000000LL+image.header.stamp.nanosec;
+  }
+  bool fresh(int64_t stamp) const {
+    const auto current=now().nanoseconds();
+    return stamp>0&&current>=stamp&&current-stamp<max_age_ns_;
+  }
+  static void add(Status& status,const std::string& key,const std::string& value) {
+    diagnostic_msgs::msg::KeyValue item;
+    item.key=key;item.value=value;
+    status.values.push_back(std::move(item));
+  }
+  void publishPoseStatus(const Image& image,uint8_t level,const std::string& reason,
+                         uint32_t count,uint64_t sequence) {
+    Array out;out.header=image.header;
+    Status s;s.name="br_tensorrt_pose/frame";s.hardware_id=image.header.frame_id;
+    s.level=level;s.message=reason;
+    add(s,"frame_sequence",std::to_string(sequence));
+    add(s,"detection_count",std::to_string(count));
+    add(s,"image_width",std::to_string(image.width));
+    add(s,"image_height",std::to_string(image.height));
+    add(s,"inference_completed_ns",std::to_string(now().nanoseconds()));
+    out.status.push_back(std::move(s));
+    pose_status_pub_->publish(out);
+  }
+  static std::string encodeMask(const std::vector<uint8_t>& mask) {
+    std::string out;
+    for(size_t i=0;i<mask.size();) {
+      if(!mask[i]){++i;continue;}
+      const size_t begin=i;
+      while(i<mask.size()&&mask[i])++i;
+      if(!out.empty())out+=',';
+      out+=std::to_string(begin)+":"+std::to_string(i-begin);
+      if(out.size()>262144)throw std::runtime_error("Mask serialization budget exceeded");
+    }
+    return out;
+  }
+  void publishSeg(const Job& job,const nvwa::SegFrame& result) {
+    const auto& image=*job.image;
+    Array out;out.header=image.header;
+    Status summary;summary.name="seg/frame";summary.hardware_id=image.header.frame_id;
+    summary.level=result.instances.empty()?Status::WARN:Status::OK;
+    summary.message=result.reason;
+    add(summary,"diagnostic_only","true");
+    add(summary,"pixel_grid","raw_color");
+    add(summary,"width",std::to_string(image.width));
+    add(summary,"height",std::to_string(image.height));
+    add(summary,"count",std::to_string(result.instances.size()));
+    out.status.push_back(std::move(summary));
+    size_t serialized_bytes=0;
+    for(size_t i=0;i<result.instances.size();++i) {
+      const auto& instance=result.instances[i];
+      const auto& b=instance.box;
+      Status s;s.name="seg/instance/"+std::to_string(i);
+      s.hardware_id=image.header.frame_id;s.level=Status::OK;s.message="MASK_CANDIDATE";
+      add(s,"class_id",std::to_string(b.class_id));
+      static const char* names[]={"block350_red","block350_blue","top200"};
+      add(s,"class_name",b.class_id>=0&&b.class_id<3?names[b.class_id]:"unknown");
+      add(s,"confidence",std::to_string(b.score));
+      add(s,"x1",std::to_string(b.x1));add(s,"y1",std::to_string(b.y1));
+      add(s,"x2",std::to_string(b.x2));add(s,"y2",std::to_string(b.y2));
+      const auto runs=encodeMask(instance.mask);
+      serialized_bytes+=runs.size();
+      if(serialized_bytes>1048576)throw std::runtime_error("Frame mask serialization budget exceeded");
+      add(s,"mask_runs",runs);
+      out.status.push_back(std::move(s));
+    }
+    seg_pub_->publish(out);
+  }
+
+  void onImage(Image::ConstSharedPtr image) {
+    if(!image)return;
+    ++received_;
+    const auto stamp=stampNs(*image);
+    if(image->header.frame_id.empty()||image->header.stamp.nanosec>=1000000000u||
+       !fresh(stamp)) {
+      ++invalid_frames_;
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if(pending_)++overwritten_;
+      pending_=std::move(image);
+    }
+    dispatch_cv_.notify_one();
+  }
+
+  void dispatchLoop() {
+    for(;;) {
+      Image::ConstSharedPtr image;
+      uint64_t sequence=0;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        dispatch_cv_.wait(lock,[this]{
+          return stopping_||(pending_&&!pose_busy_&&!seg_busy_);
+        });
+        if(stopping_)return;
+        image=std::move(pending_);
+        pending_.reset();
+        pose_busy_=true;seg_busy_=true;
+        sequence=++sequence_;
+      }
+      const auto begin=std::chrono::steady_clock::now();
+      try {
+        auto input=std::make_shared<Letterboxed>(
+          nvwa_trt::preprocess(*image,pose_engine_->width,pose_engine_->height));
+        preprocess_ms_=std::chrono::duration<double,std::milli>(
+          std::chrono::steady_clock::now()-begin).count();
+        const auto stamp=stampNs(*image);
+        if(!fresh(stamp)) {
+          ++expired_before_dispatch_;
+          publishPoseStatus(*image,Status::WARN,"EXPIRED_AFTER_PREPROCESS",0,sequence);
+          publishSegInvalid(*image,"EXPIRED_AFTER_PREPROCESS");
+          markWorkersIdle();
+          continue;
+        }
+        auto job=std::make_shared<Job>();
+        job->sequence=sequence;job->image=std::move(image);
+        job->input=std::move(input);job->stamp_ns=stamp;
+        job->dispatched=std::chrono::steady_clock::now();
+        // The viewer receives only frames admitted to the paired Pose+Seg pipeline.
+        debug_pub_->publish(*job->image);
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          pose_job_=job;seg_job_=job;
+        }
+        ++paired_frames_;
+        pose_cv_.notify_one();seg_cv_.notify_one();
+      } catch(const std::exception& e) {
+        ++preprocess_errors_;
+        RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,
+          "Shared preprocessing failed: %s",e.what());
+        if(image) {
+          publishPoseStatus(*image,Status::ERROR,"PREPROCESS_ERROR",0,sequence);
+          publishSegInvalid(*image,"PREPROCESS_ERROR");
+        }
+        markWorkersIdle();
+      }
+    }
+  }
+  void markWorkersIdle() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      pose_busy_=false;seg_busy_=false;
+    }
+    dispatch_cv_.notify_one();
+  }
+  void poseLoop() {
+    uint64_t last_sequence=0;
+    for(;;) {
+      std::shared_ptr<Job> job;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        pose_cv_.wait(lock,[this,last_sequence]{
+          return stopping_||(pose_job_&&pose_job_->sequence!=last_sequence);
+        });
+        if(stopping_)return;
+        job=pose_job_;last_sequence=job->sequence;
+      }
+      runPose(*job);
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pose_busy_=false;
+      }
+      dispatch_cv_.notify_one();
+    }
+  }
+  void segLoop() {
+    uint64_t last_sequence=0;
+    for(;;) {
+      std::shared_ptr<Job> job;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        seg_cv_.wait(lock,[this,last_sequence]{
+          return stopping_||(seg_job_&&seg_job_->sequence!=last_sequence);
+        });
+        if(stopping_)return;
+        job=seg_job_;last_sequence=job->sequence;
+      }
+      runSeg(*job);
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        seg_busy_=false;
+      }
+      dispatch_cv_.notify_one();
+    }
+  }
+  void runPose(const Job& job) {
+    const auto& image=*job.image;
+    const auto begin=std::chrono::steady_clock::now();
+    try {
+      const auto remaining=max_age_ns_-(now().nanoseconds()-job.stamp_ns);
+      if(remaining<=0) {
+        ++pose_expired_;
+        publishPoseStatus(image,Status::WARN,"EXPIRED_BEFORE_GPU_ADMISSION",0,job.sequence);
+        return;
+      }
+      const auto raw=pose_engine_->infer(job.input->chw,remaining/1000000LL,
+        "/tmp/nvwa_gpu0.pose.inference.lock");
+      pose_gpu_ms_=pose_engine_->lastGpuStreamMs();
+      const auto decode_begin=std::chrono::steady_clock::now();
+      const nvwa::PoseTensorView view{raw.data(),pose_engine_->anchors,31,pose_engine_->channels_first};
+      const auto boxes=nvwa::decodeYolo11Pose(view,job.input->info,
+        float(pose_conf_),float(iou_),100);
+      pose_decode_ms_=std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-decode_begin).count();
+      if(!fresh(job.stamp_ns)) {
+        ++pose_expired_;
+        publishPoseStatus(image,Status::WARN,"RESULT_EXPIRED",0,job.sequence);
+        return;
+      }
+      uint32_t index=0;
+      for(const auto& b:boxes) {
+        Keypoints out;out.header=image.header;
+        out.class_id=static_cast<uint8_t>(b.class_id);
+        out.detection_index=index++;
+        out.frame_detection_count=static_cast<uint32_t>(boxes.size());
+        out.confidence=b.score;
+        out.bbox.x_offset=uint32_t(std::max(0.f,b.x1));
+        out.bbox.y_offset=uint32_t(std::max(0.f,b.y1));
+        out.bbox.width=uint32_t(std::max(0.f,b.x2-b.x1));
+        out.bbox.height=uint32_t(std::max(0.f,b.y2-b.y1));
+        for(int k=0;k<8;++k) {
+          out.keypoints[k].x=b.keypoints[k].x;
+          out.keypoints[k].y=b.keypoints[k].y;
+          out.keypoint_confidence[k]=b.keypoints[k].confidence;
+        }
+        pose_pub_->publish(out);
+      }
+      ++pose_completed_;
+      pipeline_ms_=std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-job.dispatched).count();
+      publishPoseStatus(image,boxes.empty()?Status::WARN:Status::OK,
+        boxes.empty()?"NO_DETECTIONS":"DETECTIONS_READY",
+        static_cast<uint32_t>(boxes.size()),job.sequence);
+    } catch(const nvwa::GpuAdmissionTimeout&) {
+      ++pose_errors_;
+      publishPoseStatus(image,Status::WARN,"GPU_ADMISSION_TIMEOUT",0,job.sequence);
+    } catch(const std::exception& e) {
+      ++pose_errors_;
+      publishPoseStatus(image,Status::ERROR,"POSE_INFERENCE_OR_DECODE_ERROR",0,job.sequence);
+      RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,"Pose worker: %s",e.what());
+    }
+    pose_wall_ms_=std::chrono::duration<double,std::milli>(
+      std::chrono::steady_clock::now()-begin).count();
+  }
+  void runSeg(const Job& job) {
+    const auto& image=*job.image;
+    const auto begin=std::chrono::steady_clock::now();
+    try {
+      const auto remaining=max_age_ns_-(now().nanoseconds()-job.stamp_ns);
+      if(remaining<=0) {
+        ++seg_expired_;
+        publishSegInvalid(image,"EXPIRED_BEFORE_GPU_ADMISSION");
+        return;
+      }
+      const auto raw=seg_engine_->infer(job.input->chw,remaining/1000000LL,
+        "/tmp/nvwa_gpu0.seg.inference.lock");
+      seg_gpu_ms_=seg_engine_->lastGpuStreamMs();
+      const auto decode_begin=std::chrono::steady_clock::now();
+      const auto result=seg_engine_->decode(raw,job.input->info,
+        int(image.width),int(image.height),float(seg_conf_),float(iou_));
+      seg_decode_ms_=std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-decode_begin).count();
+      if(!fresh(job.stamp_ns)) {
+        ++seg_expired_;
+        publishSegInvalid(image,"RESULT_EXPIRED");
+        return;
+      }
+      publishSeg(job,result);
+      ++seg_completed_;
+    } catch(const nvwa::GpuAdmissionTimeout&) {
+      ++seg_errors_;
+      publishSegInvalid(image,"GPU_ADMISSION_TIMEOUT");
+    } catch(const std::exception& e) {
+      ++seg_errors_;
+      publishSegInvalid(image,"SEG_INFERENCE_OR_DECODE_ERROR");
+      RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,"Seg worker: %s",e.what());
+    }
+    seg_wall_ms_=std::chrono::duration<double,std::milli>(
+      std::chrono::steady_clock::now()-begin).count();
+  }
+  void publishSegInvalid(const Image& image,const std::string& reason) {
+    Array out;out.header=image.header;
+    Status s;s.name="seg/frame";s.hardware_id=image.header.frame_id;
+    s.level=Status::WARN;s.message=reason;
+    add(s,"diagnostic_only","true");add(s,"pixel_grid","raw_color");
+    add(s,"width",std::to_string(image.width));add(s,"height",std::to_string(image.height));
+    add(s,"count","0");out.status.push_back(std::move(s));
+    seg_pub_->publish(out);
+  }
+  void publishStats() {
+    const auto now_steady=steadyNs();
+    const auto received=received_.load();
+    const auto elapsed=last_stats_ns_?double(now_steady-last_stats_ns_)*1e-9:0.;
+    const auto input_rate=elapsed>0?double(received-last_received_)/elapsed:0.;
+    const auto paired=paired_frames_.load();
+    const auto paired_rate=elapsed>0?double(paired-last_paired_)/elapsed:0.;
+    last_stats_ns_=now_steady;last_received_=received;last_paired_=paired;
+    Array out;out.header.stamp=now();
+    Status s;s.name="br_tensorrt_box_pipeline";s.hardware_id="wrist_color_optical_frame";
+    s.level=Status::OK;s.message="PAIRED_POSE_SEG_PIPELINE";
+    auto put=[&](const std::string& k,const auto& v){add(s,k,std::to_string(v));};
+    put("camera_input_fps",input_rate);put("paired_inference_fps",paired_rate);
+    put("input_frames_total",received);put("paired_frames_total",paired);
+    put("overwritten_pending_frames_total",overwritten_.load());
+    put("invalid_frames_total",invalid_frames_.load());
+    put("expired_before_dispatch_total",expired_before_dispatch_.load());
+    put("preprocess_errors_total",preprocess_errors_.load());
+    put("pose_completed_total",pose_completed_.load());put("seg_completed_total",seg_completed_.load());
+    put("pose_expired_total",pose_expired_.load());put("seg_expired_total",seg_expired_.load());
+    put("pose_errors_total",pose_errors_.load());put("seg_errors_total",seg_errors_.load());
+    put("preprocess_ms",preprocess_ms_.load());put("pose_gpu_ms",pose_gpu_ms_.load());
+    put("pose_decode_ms",pose_decode_ms_.load());put("pose_wall_ms",pose_wall_ms_.load());
+    put("seg_gpu_ms",seg_gpu_ms_.load());put("seg_decode_ms",seg_decode_ms_.load());
+    put("seg_wall_ms",seg_wall_ms_.load());put("paired_wall_ms",pipeline_ms_.load());
+    out.status.push_back(std::move(s));stats_pub_->publish(out);
+  }
+
+  std::unique_ptr<Engine> pose_engine_;
+  std::unique_ptr<nvwa_trt::SegEngine> seg_engine_;
+  double pose_conf_=.5,seg_conf_=.5,iou_=.5;
+  int64_t max_age_ns_=250000000;
+  std::mutex mutex_;
+  std::condition_variable dispatch_cv_,pose_cv_,seg_cv_;
+  bool stopping_=false,pose_busy_=false,seg_busy_=false;
+  Image::ConstSharedPtr pending_;
+  std::shared_ptr<Job> pose_job_,seg_job_;
+  uint64_t sequence_=0;
+  std::thread dispatcher_,pose_worker_,seg_worker_;
+  std::atomic<uint64_t> received_{0},overwritten_{0},invalid_frames_{0};
+  std::atomic<uint64_t> expired_before_dispatch_{0},preprocess_errors_{0};
+  std::atomic<uint64_t> paired_frames_{0},pose_completed_{0},seg_completed_{0};
+  std::atomic<uint64_t> pose_expired_{0},seg_expired_{0},pose_errors_{0},seg_errors_{0};
+  std::atomic<double> preprocess_ms_{0},pose_gpu_ms_{0},pose_decode_ms_{0},pose_wall_ms_{0};
+  std::atomic<double> seg_gpu_ms_{0},seg_decode_ms_{0},seg_wall_ms_{0},pipeline_ms_{0};
+  int64_t last_stats_ns_=0;
+  uint64_t last_received_=0,last_paired_=0;
+  rclcpp::Subscription<Image>::SharedPtr image_sub_;
+  rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
+  rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
+  rclcpp::Publisher<Image>::SharedPtr debug_pub_;
+  rclcpp::TimerBase::SharedPtr stats_timer_;
+};
+
+int main(int argc,char** argv) {
+  rclcpp::init(argc,argv);
+  try {
+    auto node=std::make_shared<BoxPipeline>();
+    rclcpp::spin(node);
+  } catch(const std::exception& e) {
+    RCLCPP_FATAL(rclcpp::get_logger("br_tensorrt_box_pipeline"),"%s",e.what());
+    rclcpp::shutdown();return 1;
+  }
+  rclcpp::shutdown();return 0;
+}
