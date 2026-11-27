@@ -303,7 +303,7 @@ private:
       }
       const auto raw=pose_engine_->infer(job.input->chw,std::max<int64_t>(1,remaining/1000000LL),
         "/tmp/nvwa_gpu0.pose.inference.lock");
-      pose_gpu_ms_=pose_engine_->lastGpuStreamMs();
+      pose_gpu_ms_=pose_engine_->last_gpu_stream_ms.load();
       const auto decode_begin=std::chrono::steady_clock::now();
       const nvwa::PoseTensorView view{raw.data(),pose_engine_->anchors,31,pose_engine_->channels_first};
       const auto boxes=nvwa::decodeYolo11Pose(view,job.input->info,
