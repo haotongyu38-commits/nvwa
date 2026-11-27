@@ -846,7 +846,7 @@ private:
                job->pose_boxes[i].class_id==instances[size_t(si)].box.class_id)
               paired_classes[i]=job->pose_boxes[i].class_id;
           }
-          stable_classes=preview_class_stabilizer_.update(job->pose_boxes,paired_classes,job->stamp_ns);
+          stable_classes=preview_class_stabilizer_.update(job->pose_boxes,paired_classes,steadyNs());
         }else preview_class_stabilizer_.reset();
         if(valid&&job->seg_ok&&!job->seg_frame.instances.empty()) {
           // Decode returns score-ordered masks. Paint low scores first so
