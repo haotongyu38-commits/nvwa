@@ -209,6 +209,25 @@ def is_still(
     return moved <= eps_linear_mps and turned <= eps_angular_rps
 
 
+def signed_yaw_error(measured_deg: float, truth_deg: float) -> float:
+    """方向感知的航向误差。
+
+    真值通常按"绝对值"填（例如转一圈就填 360）。但实际可能顺时针也可能
+    逆时针转，直接 `measured - truth` 在逆时针时会算出
+    `-358 - 360 = -718°` 这种垃圾数字。
+
+    规则：按实测转向决定真值的符号，再作差。
+
+        实测 +358°（顺时针），真值 360 -> -2.0°（少转 2 度）
+        实测 -358°（逆时针），真值 360 -> +2.0°（少转 2 度，方向相反）
+    """
+    if abs(truth_deg) < 1e-9:
+        return measured_deg
+    if abs(measured_deg) < 1e-9:
+        return -abs(truth_deg)
+    return measured_deg - math.copysign(abs(truth_deg), measured_deg)
+
+
 def format_report(track: Track, method: str, *, truth_length_m: float = 0.0,
                   truth_yaw_deg: float = 0.0) -> list[str]:
     """结果文本。真值缺失时如实写"未提供"，绝不用自身结果伪造误差。"""
@@ -245,14 +264,25 @@ def format_report(track: Track, method: str, *, truth_length_m: float = 0.0,
                          f"{100.0 * magnitude / track.path_length:.2f} % "
                          "(误差 / 总路程)")
     elif method == "rotation":
+        turned = math.degrees(track.yaw_total)
+        direction = ("顺时针" if turned > 0.05
+                     else "逆时针" if turned < -0.05 else "未转动")
         lines.append(f"真值                : {truth_yaw_deg:.1f}°")
-        lines.append(f"里程计累计航向      : "
-                     f"{math.degrees(track.yaw_total):+.2f}°")
+        lines.append(f"里程计累计航向      : {turned:+.2f}°  ({direction})")
         if abs(truth_yaw_deg) > 1e-9:
-            error = math.degrees(track.yaw_total) - truth_yaw_deg
+            # 方向感知：逆时针转一圈不能算成 -718°
+            error = signed_yaw_error(turned, truth_yaw_deg)
             lines.append(f"航向误差            : {error:+.2f}°")
             lines.append(f"漂移率              : "
-                         f"{100.0 * error / truth_yaw_deg:+.2f} %")
+                         f"{100.0 * error / abs(truth_yaw_deg):+.2f} %")
+            # 折算成"每圈误差"，多圈测试时看这个更直观
+            turns = abs(truth_yaw_deg) / 360.0
+            if turns > 1e-9:
+                lines.append(f"每 360° 折算误差    : {error / turns:+.2f}°")
+            # 误差/实测转角，用来判断是不是比例漂移
+            if abs(turned) > 1e-9:
+                lines.append(f"相对转角误差率      : "
+                             f"{100.0 * error / abs(turned):+.2f} %")
         else:
             lines.append("航向误差            : N/A（未提供真值）")
     else:

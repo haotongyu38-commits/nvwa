@@ -25,6 +25,7 @@ from nvwa_lio_accuracy.track_math import (  # noqa: E402
     Track,
     format_report,
     is_still,
+    signed_yaw_error,
     wrap_pi,
     yaw_from_quaternion,
 )
@@ -214,3 +215,51 @@ def test_thin_indices_keeps_endpoints():
 
 def test_thin_indices_noop_when_under_limit():
     assert thin_indices(5, 10) == [0, 1, 2, 3, 4]
+
+
+# ---- 航向误差必须方向感知 ----
+#
+# 实测踩过：逆时针转一圈，里程计累计 -358°，真值填 360，naive 相减得到
+# -718°，荒谬到没法解读。真值按绝对值填（转一圈就是 360），
+# 方向由实测转角决定。
+
+@pytest.mark.parametrize("measured,truth,expected", [
+    (358.0, 360.0, -2.0),      # 顺时针少转 2 度
+    (-358.0, 360.0, +2.0),     # 逆时针少转 2 度（不能是 -718）
+    (362.0, 360.0, +2.0),      # 转过头
+    (-362.0, 360.0, -2.0),
+    (180.0, 360.0, -180.0),    # 只转一半
+    (0.0, 360.0, -360.0),      # 完全没动
+    (359.6, 360.0, -0.4),      # 很准
+    (90.0, 90.0, 0.0),         # 四分之一圈也对
+    (-90.0, 90.0, 0.0),
+])
+def test_signed_yaw_error_is_direction_aware(measured, truth, expected):
+    assert signed_yaw_error(measured, truth) == pytest.approx(
+        expected, abs=1e-9)
+
+
+def test_signed_yaw_error_never_explodes():
+    """任何组合都不该出现"两数相加"量级的荒谬误差。"""
+    for measured in (-720.0, -360.0, -358.0, -1.0, 0.0, 1.0, 358.0, 360.0):
+        for truth in (0.0, 90.0, 180.0, 360.0, -360.0):
+            error = signed_yaw_error(measured, truth)
+            assert abs(error) <= max(abs(measured), abs(truth)) + 1e-9, (
+                f"实测 {measured}° 真值 {truth}° 得到误差 {error}°")
+
+
+def test_rotation_report_uses_direction_aware_error():
+    """报告里必须出现方向标签和每圈折算误差，别再让人自己算。"""
+    track = Track()
+    steps = 84
+    for index in range(steps + 1):
+        yaw = wrap_pi(math.radians(-358.0) * index / steps)
+        track.add(index * 0.1, 0.0, 0.0, yaw)
+
+    lines = "\n".join(format_report(
+        track, "rotation", truth_yaw_deg=360.0))
+    assert "逆时针" in lines, "报告没标旋转方向"
+    assert "+2.00°" in lines, f"逆时针误差应为 +2.00°，实际报告：\n{lines}"
+    assert "-718" not in lines, "又出现 naive 相减的荒谬值"
+    assert "每 360° 折算误差" in lines
+

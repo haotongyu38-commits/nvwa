@@ -161,3 +161,46 @@ def test_update_only_touches_attributes_that_exist():
     assert not missing, (
         f"update() 引用了从未赋值的属性: {sorted(missing)}——"
         f"第一帧就会 AttributeError")
+
+
+# ---- 命令行版的角度误差也必须方向感知 ----
+#
+# 实测踩过：逆时针转一圈，里程计累计 -358°，真值填 360，
+# naive 相减得到 -718°，荒谬到没法解读。
+
+CONSOLE_PATH = (ROOT / "nvwa_br" / "nvwa_br_localization" / "odom_accuracy_test"
+                / "odom_accuracy_test" / "odom_accuracy_test_node.py")
+
+
+@pytest.fixture(scope="module")
+def console():
+    tree = ast.parse(CONSOLE_PATH.read_text(encoding="utf-8"))
+    namespace = {"math": math}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "signed_angle_error":
+            module = ast.Module(body=[node], type_ignores=[])
+            exec(compile(module, str(CONSOLE_PATH), "exec"), namespace)
+    assert "signed_angle_error" in namespace, (
+        "命令行版没有 signed_angle_error：逆时针转一圈会报 -718°")
+    return namespace
+
+
+@pytest.mark.parametrize("measured,target,expected", [
+    (358.0, 360.0, -2.0),
+    (-358.0, 360.0, +2.0),
+    (362.0, 360.0, +2.0),
+    (-362.0, 360.0, -2.0),
+    (180.0, 360.0, -180.0),
+    (0.0, 360.0, -360.0),
+])
+def test_console_signed_angle_error(console, measured, target, expected):
+    got = console["signed_angle_error"](measured, target)
+    assert got == pytest.approx(expected, abs=1e-9)
+
+
+def test_console_relative_error_uses_abs_target():
+    """相对误差的分母必须是 |真值|，否则逆时针时符号会翻。"""
+    text = CONSOLE_PATH.read_text(encoding="utf-8")
+    assert "err / abs(self.target_angle_deg) * 100" in text, (
+        "相对误差仍用带符号的真值做分母，逆时针时符号会翻")
+

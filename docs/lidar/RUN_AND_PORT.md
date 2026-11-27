@@ -234,6 +234,26 @@ ros2 launch nvwa_lio_accuracy accuracy_test.launch.py method:=linear ground_trut
 > 且检测到 stdin 不是终端时会明确提示并自动降级。要手动控制用
 > `ros2 service call /accuracy_test/stop std_srvs/srv/Trigger`。
 
+### 转一圈测出 2° 误差怎么办
+
+**先别改参数。** 2° 很可能不是里程计的错——人眼"转回原来朝向"的重复精度
+本来就有 ±1°～±3°，跟待测的量在同一个数量级。
+
+怎么把两者分开、三个能判定根因的实验（激光笔真值 / 多圈对比 / 转速对比），
+以及"确认是里程计问题后按什么顺序查"：
+**[YAW_ACCURACY_DIAGNOSIS.md](YAW_ACCURACY_DIAGNOSIS.md)**
+
+多圈对比示例（最省事，先做这个）：
+
+```bash
+# 1 圈
+ros2 launch nvwa_lio_accuracy accuracy_test.launch.py \
+  method:=rotation ground_truth_yaw_deg:=360.0
+# 3 圈，看报告里的"每 360° 折算误差"
+ros2 launch nvwa_lio_accuracy accuracy_test.launch.py \
+  method:=rotation ground_truth_yaw_deg:=1080.0
+```
+
 
 ## 6. 建图
 

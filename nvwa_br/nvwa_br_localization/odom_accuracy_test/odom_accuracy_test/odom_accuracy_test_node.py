@@ -24,6 +24,23 @@ def quat_to_yaw(x: float, y: float, z: float, w: float) -> float:
     return math.atan2(siny_cosp, cosy_cosp)
 
 
+def signed_angle_error(measured_deg: float, target_deg: float) -> float:
+    """方向感知的角度误差（nvwa 定制）。
+
+    真值按绝对值填（转一圈就是 360）。但实际可能顺指针也可能逆时针转，
+    直接 `measured - target` 在逆时针时会算出 -718° 这种垃圾数字。
+    按实测转向决定目标符号再作差：
+
+        实测 +358°（顺时针），目标 360 -> -2.0°（少转 2 度）
+        实测 -358°（逆时针），目标 360 -> +2.0°（少转 2 度，方向相反）
+    """
+    if abs(target_deg) < 1e-9:
+        return measured_deg
+    if abs(measured_deg) < 1e-9:
+        return -abs(target_deg)
+    return measured_deg - math.copysign(abs(target_deg), measured_deg)
+
+
 @dataclass
 class Sample:
     stamp: float
@@ -183,8 +200,9 @@ class OdomAccuracyTester(Node):
             parts.append(f'距离误差 {err:+.3f} m ({err / self.target_distance * 100:+.2f}%)')
         if self.target_angle_deg is not None and abs(self.target_angle_deg) > 1e-9:
             yaw_deg = math.degrees(self.total_yaw)
-            err = yaw_deg - self.target_angle_deg
-            parts.append(f'角度误差 {err:+.2f} deg ({err / self.target_angle_deg * 100:+.2f}%)')
+            err = signed_angle_error(yaw_deg, self.target_angle_deg)
+            parts.append(f'角度误差 {err:+.2f} deg '
+                         f'({err / abs(self.target_angle_deg) * 100:+.2f}%)')
         print(' | '.join(parts))
 
     def print_summary(self) -> None:
@@ -216,13 +234,18 @@ class OdomAccuracyTester(Node):
             print(f'横向漂移        : {m["lateral"]:+.4f} m')
 
         if self.target_angle_deg is not None:
-            err = yaw_deg - self.target_angle_deg
+            # 方向感知：逆时针转一圈不能算成 -718°
+            err = signed_angle_error(yaw_deg, self.target_angle_deg)
+            direction = ('顺时针' if yaw_deg > 0.05
+                         else '逆时针' if yaw_deg < -0.05 else '未转动')
             print('\n--- 航向角精度 ---')
-            print(f'人工测量真值    : {self.target_angle_deg:.3f} deg')
+            print(f'人工测量真值    : {abs(self.target_angle_deg):.3f} deg'
+                  f'（{direction}）')
             print(f'里程计测量值    : {yaw_deg:.3f} deg')
             print(f'角度误差        : {err:+.3f} deg')
             if abs(self.target_angle_deg) > 1e-9:
-                print(f'角度相对误差    : {err / self.target_angle_deg * 100:+.3f} %')
+                print(f'角度相对误差    : '
+                      f'{err / abs(self.target_angle_deg) * 100:+.3f} %')
 
         if self.target_distance is None and self.target_angle_deg is None:
             print('\n提示：下次加 --distance 或 --angle 参数即可直接计算精度误差。')
