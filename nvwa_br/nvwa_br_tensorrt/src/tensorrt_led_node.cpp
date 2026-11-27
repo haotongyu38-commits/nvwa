@@ -17,8 +17,8 @@ public:
   LedDetector():Node("br_tensorrt_led"){
     const auto path=declare_parameter<std::string>("engine_path","");
     const auto topic=declare_parameter<std::string>("image_topic","");
-    const auto topics=declare_parameter<std::vector<std::string>>("image_topics",{});
-    const auto frames=declare_parameter<std::vector<std::string>>("optical_frames",{});
+    const auto topics=declare_parameter<std::vector<std::string>>("image_topics",std::vector<std::string>{});
+    const auto frames=declare_parameter<std::vector<std::string>>("optical_frames",std::vector<std::string>{});
     const auto output=declare_parameter<std::string>("output_topic","/br/diagnostics/led_candidates");
     names_=declare_parameter<std::vector<std::string>>("class_names",std::vector<std::string>{});
     frame_=declare_parameter<std::string>("optical_frame","");
