@@ -14,8 +14,8 @@ public:
   LogoNode():Node("br_tensorrt_logo"){
     const auto path=declare_parameter<std::string>("engine_path","");
     const auto topic=declare_parameter<std::string>("image_topic","/br/camera/color/image_raw");
-    const auto topics=declare_parameter<std::vector<std::string>>("image_topics",{});
-    const auto frames=declare_parameter<std::vector<std::string>>("optical_frames",{});
+    const auto topics=declare_parameter<std::vector<std::string>>("image_topics",std::vector<std::string>{});
+    const auto frames=declare_parameter<std::vector<std::string>>("optical_frames",std::vector<std::string>{});
     const auto age=declare_parameter<double>("max_inference_age_s",.15);
     if(!std::isfinite(age)||age<=0||age>1.)throw std::invalid_argument("Invalid inference age");
     age_ns_=int64_t(std::llround(age*1e9));
