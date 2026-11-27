@@ -35,6 +35,14 @@ int main(){
   assert(a.up=="RED_UP");
   mask.rowRange(0,100).setTo(0);
   assert(previewTopOrientation(measured,image,project,true,true,mask).up=="UNKNOWN");
+  // A 10 degree image-plane roll: local preview may infer direction,
+  // but the main API still requires its original 5 degree tolerance.
+  measured.outlines[0]=f;
+  const Eigen::AngleAxisd rot(10.*3.141592653589793/180.,Eigen::Vector3d::UnitZ());
+  for(auto& q:measured.outlines[0].corners)q=rot*q;
+  image.setTo(cv::Scalar(255,0,0));image.rowRange(0,100).setTo(cv::Scalar(0,0,255));
+  a=previewTopOrientation(measured,image,project,true,true);
+  assert(a.up=="RED_UP"&&a.reason=="LOCAL_TILT_CANDIDATE"&&std::abs(a.red_angle-10)<.1);
   measured.longest_m=.30;
   assert(previewTopOrientation(measured,image,project,true,true).up=="UNKNOWN");
   std::cout<<"PASS local preview orientation fixtures\n";

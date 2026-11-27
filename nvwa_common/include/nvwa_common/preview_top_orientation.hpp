@@ -134,7 +134,18 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
   int red_face=-1;
   const auto faces=cuboidFaces();
   for(int i=0;i<6;++i)if((basis*faces[i].normal).dot(red)>.98)red_face=i;
-  if(red_face<0||!upwardFace(R)){out.reason="UP_AXIS_UNCERTAIN";return out;}
+  if(red_face<0){out.reason="UP_AXIS_UNCERTAIN";return out;}
+  if(!upwardFace(R)){
+    // Local preview only: the operator's level assumption is approximate.
+    // Retain the strict main API unchanged. Report actual angular offset;
+    // do not imply a calibrated gravity or manipulation plan.
+    const auto up=upwardFace(R,std::cos(15.*3.141592653589793/180.));
+    if(!up){out.reason="UP_AXIS_UNCERTAIN";return out;}
+    out.up=*up==red_face?"RED_UP":*up==(red_face^1)?"BLUE_UP":"MIXED";
+    out.red_angle=std::acos(std::clamp((R*faces[red_face].normal).z(),-1.,1.))*180./3.141592653589793;
+    out.blue_angle=180.-out.red_angle;
+    out.reason="LOCAL_TILT_CANDIDATE";return out;
+  }
   const std::vector<int> hypotheses{red_face};
   const auto color=inferredUpColor(R,hypotheses);
   const auto rp=planTopFlip(R,hypotheses,FaceColor::Red),bp=planTopFlip(R,hypotheses,FaceColor::Blue);

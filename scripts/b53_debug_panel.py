@@ -33,11 +33,12 @@ def decision(row, target):
         return "SET TARGET", -1.
     up = row.get("up", "UNKNOWN")
     angle = number(row.get("red_angle_deg" if target == "RED_UP" else "blue_angle_deg"))
-    if up == target and 0 <= angle <= 5.1:
+    tol = 15.1 if row.get("orientation_reason") == "LOCAL_TILT_CANDIDATE" else 5.1
+    if up == target and 0 <= angle <= tol:
         return "MATCH / NO FLIP", angle
-    if up == "MIXED" and 84.9 <= angle <= 95.1:
+    if up == "MIXED" and 90-tol <= angle <= 90+tol:
         return "FLIP 90 DEG", angle
-    if up in ("RED_UP", "BLUE_UP") and up != target and 174.9 <= angle <= 180.1:
+    if up in ("RED_UP", "BLUE_UP") and up != target and 180-tol <= angle <= 180.1:
         return "FLIP 180 DEG", angle
     return "UNKNOWN", angle
 
@@ -145,7 +146,9 @@ def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
             summary.get("merged_pose","?"),summary.get("merged_seg","?"),
             summary.get("size_rejected_pose","?"),summary.get("size_rejected_seg","?"),
             summary.get("unresolved_top","?")),FG,.43)
-        text(15,312,"Level=%s  Split model=%s" % (summary.get("level_assumed","?"),summary.get("split_assumed","?")),MUTED,.43)
+        text(15,312,"Dup %s  Bg %s  2-face Q %s  3-face T %s" % (
+            summary.get("duplicate_seg","?"),summary.get("background_skipped","?"),
+            summary.get("edge_corners","?"),summary.get("orthogonal_triples","?")),MUTED,.43)
     else:
         text(15,272,"WAITING / STALE",AMBER,.67,2)
         text(15,293,"No fresh RGB-D task evidence",MUTED)
@@ -168,7 +171,8 @@ def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
                 text(28,y+15,"%s R%s B%s F%s" % (r.get("orientation_reason","?"),
                     r.get("red_fraction","?"),r.get("blue_fraction","?"),r.get("tested_faces","?")),MUTED,.36)
             else:
-                text(28,y+15,"%s | %s%s"%(r.get("up"),result," %.1f deg"%angle if angle>=0 else ""),GREEN if result.startswith("MATCH") else AMBER,.40)
+                text(28,y+15,"%s | %s%s%s"%(r.get("up"),result," %.1f deg"%angle if angle>=0 else "",
+                    " ~level" if r.get("orientation_reason")=="LOCAL_TILT_CANDIDATE" else ""),GREEN if result.startswith("MATCH") else AMBER,.40)
     if len(ordered)>8:
         text(15,661,"+%d more instances"%(len(ordered)-8),MUTED,.40)
     rule(673)

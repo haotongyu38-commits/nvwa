@@ -15,11 +15,15 @@ struct FaceOutline {
   std::array<Eigen::Vector3d,4> corners;
   std::array<bool,4> side_supported{};
   std::array<bool,4> corner_supported{};
+  size_t plane_index=0;
 };
 struct MeasuredCuboid {
   std::vector<MeasuredEdge> edges;
   std::vector<Eigen::Vector3d> corners;
   std::vector<FaceOutline> outlines;
+  // Two-face boundary intersections are estimates, NOT triple-plane corners.
+  std::vector<Eigen::Vector3d> edge_corners;
+  size_t orthogonal_triples=0;
   size_t plane_count=0;
   double longest_m=0.;
   bool exceeds_top=false;
@@ -69,7 +73,7 @@ inline std::optional<FaceOutline> fitVisibleOutline(
   if(w<.045||h<.045||w>.8||h>.8)return std::nullopt;
   const double tol=std::clamp(std::min(w,h)*.09,.008,.022);
   const std::array<Eigen::Vector2d,4> q{{{x0,y0},{x1,y0},{x1,y1},{x0,y1}}};
-  FaceOutline result;
+  FaceOutline result;result.plane_index=index;
   for(size_t i=0;i<4;++i){
     result.corners[i]=origin+q[i].x()*ax+q[i].y()*ay;
     const Eigen::Vector2d a=q[i],d=q[(i+1)%4]-a;
@@ -129,6 +133,22 @@ inline MeasuredCuboid measureVisibleEdges(const std::vector<Eigen::Vector3d>& po
     if(!covered(u)||!covered(v))continue;
     out.edges.push_back({line->point+lo*line->direction,line->point+hi*line->direction,i,j});
     out.longest_m=std::max(out.longest_m,hi-lo);
+    // Two supported face boundaries must independently agree near an end
+    // of the measured seam. No extrapolation beyond 35 mm of support.
+    for(const auto& fa:out.outlines)if(fa.plane_index==i)
+      for(const auto& fb:out.outlines)if(fb.plane_index==j)
+        for(size_t ca=0;ca<4;++ca)if(fa.corner_supported[ca])
+          for(size_t cb=0;cb<4;++cb)if(fb.corner_supported[cb]){
+            const Eigen::Vector3d pa=fa.corners[ca],pb=fb.corners[cb];
+            if((pa-pb).norm()>.025)continue;
+            const Eigen::Vector3d mid=(pa+pb)*.5;
+            const double q=(mid-line->point).dot(line->direction);
+            const Eigen::Vector3d v=line->point+q*line->direction;
+            if((mid-v).norm()>.018||std::min(std::abs(q-lo),std::abs(q-hi))>.035)continue;
+            if((pa-v).norm()>.025||(pb-v).norm()>.025)continue;
+            if(std::none_of(out.edge_corners.begin(),out.edge_corners.end(),
+              [&](const auto& old){return (old-v).norm()<.02;}))out.edge_corners.push_back(v);
+          }
   }
   // Conservative diagnostic threshold: observed support > 240 mm is
   // inconsistent with a 200 mm cube IF mask/planes belong to one cuboid.
@@ -139,17 +159,19 @@ inline MeasuredCuboid measureVisibleEdges(const std::vector<Eigen::Vector3d>& po
       const auto& a=planes[i];const auto& b=planes[j];const auto& c=planes[k];
       if(std::abs(a.normal.dot(b.normal))>.15||std::abs(a.normal.dot(c.normal))>.15||
          std::abs(b.normal.dot(c.normal))>.15||a.rmse>.006||b.rmse>.006||c.rmse>.006)continue;
-      auto ab=planeIntersection(a,b,.9),ac=planeIntersection(a,c,.9);
-      if(!ab||!ac)continue;
-      auto p=intersectLines(*ab,*ac,.008,.9);
-      if(!p||!p->allFinite()||p->z()<=.1||std::abs(signedDistance(c,*p))>.008)continue;
+      ++out.orthogonal_triples;
+      Eigen::Matrix3d A;A.row(0)=a.normal.transpose();A.row(1)=b.normal.transpose();A.row(2)=c.normal.transpose();
+      if(std::abs(A.determinant())<.85)continue;
+      const Eigen::Vector3d rhs(-a.offset,-b.offset,-c.offset);
+      const Eigen::Vector3d p=A.colPivHouseholderQr().solve(rhs);
+      if(!p.allFinite()||p.z()<=.1||(A*p-rhs).norm()>.008)continue;
       bool near=true;
       for(size_t f:{i,j,k}){
         size_t n=0;
-        for(size_t q:planes[f].inliers)if((points[q]-*p).norm()<.055)++n;
+        for(size_t q:planes[f].inliers)if((points[q]-p).norm()<.055)++n;
         if(n<3)near=false;
       }
-      if(near)out.corners.push_back(*p);
+      if(near)out.corners.push_back(p);
     }
   return out;
 }

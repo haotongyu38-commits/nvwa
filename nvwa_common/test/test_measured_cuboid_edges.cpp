@@ -17,6 +17,14 @@ int main(){
   auto small=measureVisibleEdges(fixture(.20));
   assert(!large.edges.empty()&&large.exceeds_top);
   assert(!small.edges.empty()&&!small.exceeds_top);
+  assert(large.corners.empty()&&large.orthogonal_triples==0);
+  assert(!large.edge_corners.empty());
+  auto triple=fixture(.35);
+  for(int i=1;i<=17;++i)for(int j=1;j<=17;++j)
+    triple.emplace_back(.35*i/18,0,.8+.35*j/18);
+  const auto three=measureVisibleEdges(triple);
+  assert(three.orthogonal_triples==1&&!three.corners.empty());
+  assert((three.corners[0]-Eigen::Vector3d(0,0,.8)).norm()<.01);
   auto one=fixture(.35);std::vector<Eigen::Vector3d> face;
   for(size_t i=0;i<one.size();i+=2)face.push_back(one[i]);
   const auto single=measureVisibleEdges(face);

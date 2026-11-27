@@ -5,6 +5,7 @@
 #include <nvwa_common/merged_top_filter.hpp>
 #include <nvwa_common/preview_top_orientation.hpp>
 #include <nvwa_common/preview_size_evidence.hpp>
+#include <nvwa_common/preview_instance_quality.hpp>
 #include <cstdlib>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <opencv2/calib3d.hpp>
@@ -411,7 +412,9 @@ private:
       const_cast<uint8_t*>(im.data.data()),im.step),color_clean;
     cv::resize(color_raw,color_clean,display.size(),0,0,cv::INTER_AREA);
     if(im.encoding=="rgb8")cv::cvtColor(color_clean,color_clean,cv::COLOR_RGB2BGR);
+    cv::Mat hsv;cv::cvtColor(color_clean,hsv,cv::COLOR_BGR2HSV);
     size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
+    size_t edge_corners=0,triples=0,background=0;
     const auto work_start=steadyNs();
     double max_length=0.;
     auto project=[&](const Eigen::Vector3d& p)->std::optional<cv::Point>{
@@ -439,6 +442,10 @@ private:
       const int y1=std::min(int(im.height)-1,int(std::ceil(b.y2)));
       if(x1<=x0||y1<=y0)continue;
       ++processed;
+      cv::Mat full_mask(int(im.height),int(im.width),CV_8UC1,
+        const_cast<uint8_t*>(inst.mask.data())),small_mask;
+      cv::resize(full_mask,small_mask,color_clean.size(),0,0,cv::INTER_NEAREST);
+      if(nvwa::previewBackgroundMask(hsv,small_mask)){++background;continue;}
       const int stride=std::max(2,int(std::ceil(std::sqrt(double(x1-x0)*(y1-y0)/1000.))));
       std::vector<cv::Point2d> pixels,norm;
       std::vector<double> zs;
@@ -462,6 +469,7 @@ private:
       const auto measured=nvwa::measureVisibleEdges(points);
       if(!measured.plane_count)continue;
       measured_ok[si]=true;
+      triples+=measured.orthogonal_triples;
       const auto size=nvwa::previewSizeEvidence(measured);
       rejected[si]=size.rejects_top;
       const cv::Scalar outline_color(255,80,255);
@@ -503,9 +511,6 @@ private:
       add(evidence,"top_candidate",top&&!size.rejects_top?"true":"false");
       add(evidence,"up","UNKNOWN");
       if(top&&!size.rejects_top){
-        cv::Mat full_mask(int(im.height),int(im.width),CV_8UC1,
-          const_cast<uint8_t*>(inst.mask.data())),small_mask;
-        cv::resize(full_mask,small_mask,color_clean.size(),0,0,cv::INTER_NEAREST);
         const auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_,small_mask);
         evidence.values.pop_back();add(evidence,"up",state.up);
         add(evidence,"orientation_reason",state.reason);
@@ -534,6 +539,10 @@ private:
         cv::putText(display,label,at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1,cv::LINE_AA);
         ++edges;
       }
+      for(const auto& p:measured.edge_corners)if(auto q=project(p)){
+        cv::drawMarker(display,*q,black,cv::MARKER_SQUARE,12,4,cv::LINE_AA);
+        cv::drawMarker(display,*q,white,cv::MARKER_SQUARE,10,2,cv::LINE_AA);++edge_corners;
+      }
       for(const auto& p:measured.corners)if(auto q=project(p)){
         cv::drawMarker(display,*q,black,cv::MARKER_DIAMOND,12,4);
         cv::drawMarker(display,*q,white,cv::MARKER_DIAMOND,10,2);++corners;
@@ -544,8 +553,12 @@ private:
         cv::putText(display,"TOP REJECTED: SIZE",at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1);
       }
     }
+    add(task.status[0],"background_skipped",std::to_string(background));
+    add(task.status[0],"orthogonal_triples",std::to_string(triples));
+    add(task.status[0],"edge_corners",std::to_string(edge_corners));
     return "D "+std::to_string(processed)+"/"+std::to_string(job.seg_frame.instances.size())+
-      " E"+std::to_string(edges)+" C"+std::to_string(corners)+
+      " E"+std::to_string(edges)+" C"+std::to_string(corners)+"/"+std::to_string(triples)+
+      " Q"+std::to_string(edge_corners)+
       " F"+std::to_string(outline_edges)+"/"+std::to_string(outline_corners)+
       " L"+std::to_string(int(std::lround(max_length*1000.)))+"mm X"+std::to_string(top_conflicts);
   }
@@ -593,6 +606,11 @@ private:
           const_cast<uint8_t*>(im.data.data()),im.step);
         cv::resize(raw,r.base,r.base.size(),0,0,cv::INTER_AREA);
         if(im.encoding=="rgb8")cv::cvtColor(r.base,r.base,cv::COLOR_RGB2BGR);
+        const auto duplicates=nvwa::duplicatePreviewMasks(r.job->seg_frame.instances,r.merged_seg,
+          int(im.width),int(im.height));
+        add(task.status[0],"duplicate_seg",std::to_string(std::count(duplicates.begin(),duplicates.end(),true)));
+        // Geometry/association only. Keep raw upper panel and raw ROS output.
+        for(size_t i=0;i<duplicates.size();++i)if(duplicates[i])r.merged_seg[i]=true;
         std::vector<int> association(r.job->pose_boxes.size(),-1);
         std::vector<bool> rejected(r.job->seg_frame.instances.size(),false),measured_ok(rejected.size(),false);
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
