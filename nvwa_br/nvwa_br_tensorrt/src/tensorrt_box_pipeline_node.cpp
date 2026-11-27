@@ -1,6 +1,7 @@
 #include "trt_runtime.hpp"
 #include "trt_seg_runtime.hpp"
 #include <nvwa_interfaces/msg/cuboid_keypoints.hpp>
+#include <nvwa_common/inference_latency.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
@@ -190,9 +191,15 @@ private:
         sequence=++sequence_;
       }
       const auto begin=std::chrono::steady_clock::now();
+      const auto begin_ns=steadyNs();
       try {
         auto input=std::make_shared<Letterboxed>(
           nvwa_trt::preprocess(*image,pose_engine_->width,pose_engine_->height));
+        const auto end_ns=steadyNs();
+        {
+          std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
+          preprocess_latency_.record(begin_ns,end_ns);
+        }
         preprocess_ms_=std::chrono::duration<double,std::milli>(
           std::chrono::steady_clock::now()-begin).count();
         const auto stamp=stampNs(*image);
@@ -246,7 +253,12 @@ private:
         if(stopping_)return;
         job=pose_job_;last_sequence=job->sequence;
       }
+      const auto worker_start=steadyNs();
       runPose(*job);
+      {
+        std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
+        pose_wall_latency_.record(worker_start,steadyNs());
+      }
       {
         std::lock_guard<std::mutex> lock(mutex_);
         pose_busy_=false;
@@ -266,7 +278,12 @@ private:
         if(stopping_)return;
         job=seg_job_;last_sequence=job->sequence;
       }
+      const auto worker_start=steadyNs();
       runSeg(*job);
+      {
+        std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
+        seg_wall_latency_.record(worker_start,steadyNs());
+      }
       {
         std::lock_guard<std::mutex> lock(mutex_);
         seg_busy_=false;
@@ -407,6 +424,25 @@ private:
     put("pose_decode_ms",pose_decode_ms_.load());put("pose_wall_ms",pose_wall_ms_.load());
     put("seg_gpu_ms",seg_gpu_ms_.load());put("seg_decode_ms",seg_decode_ms_.load());
     put("seg_wall_ms",seg_wall_ms_.load());put("paired_wall_ms",pipeline_ms_.load());
+    std::optional<nvwa::LatencySummary> pre_summary,pose_summary,seg_summary;
+    {
+      std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
+      pre_summary=preprocess_latency_.summary();
+      pose_summary=pose_wall_latency_.summary();
+      seg_summary=seg_wall_latency_.summary();
+    }
+    auto addSummary=[&](const std::string& prefix,
+                        const std::optional<nvwa::LatencySummary>& value){
+      if(!value)return;
+      add(s,prefix+"_samples",std::to_string(value->samples));
+      add(s,prefix+"_p50_ms",std::to_string(value->p50_ms));
+      add(s,prefix+"_p95_ms",std::to_string(value->p95_ms));
+      add(s,prefix+"_p99_ms",std::to_string(value->p99_ms));
+      add(s,prefix+"_max_ms",std::to_string(value->max_ms));
+    };
+    addSummary("preprocess",pre_summary);
+    addSummary("pose_wall",pose_summary);
+    addSummary("seg_wall",seg_summary);
     out.status.push_back(std::move(s));stats_pub_->publish(out);
   }
 
@@ -415,6 +451,8 @@ private:
   double pose_conf_=.5,seg_conf_=.5,iou_=.5;
   int64_t max_age_ns_=250000000;
   std::mutex mutex_;
+  std::mutex metrics_mutex_;
+  nvwa::InferenceLatency preprocess_latency_,pose_wall_latency_,seg_wall_latency_;
   std::condition_variable dispatch_cv_,pose_cv_,seg_cv_;
   bool stopping_=false,pose_busy_=false,seg_busy_=false;
   Image::ConstSharedPtr pending_;
