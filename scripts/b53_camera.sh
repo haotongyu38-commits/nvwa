@@ -2,8 +2,11 @@
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 
+# ROS 2 setup scripts may reference unset trace variables; source safely under nounset.
+set +u
 source /opt/ros/humble/setup.bash
 source install/setup.bash
+set -u
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-21}"
 
 base=/data/workspace/nvwa_update/r9/runs
