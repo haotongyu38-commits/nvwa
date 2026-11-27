@@ -38,8 +38,12 @@ acc = _load()
 
 def write_csv(path: pathlib.Path, t, x, y, yaw) -> pathlib.Path:
     lines = ["t,x,y,yaw"]
+    # 必须先把 numpy 标量转成内置 float 再格式化。
+    # numpy 2.x 起 repr(np.float64(0.0)) 是 'np.float64(0.0)' 而不是 '0.0'，
+    # 直接 !r 会把这种文本写进 CSV，genfromtxt 解析成全 NaN，
+    # 于是所有用例都以"含 NaN/Inf"失败——看着像生产代码坏了，其实是测试脚手架。
     lines += [
-        f"{ti!r},{xi!r},{yi!r},{yi_yaw!r}"
+        f"{float(ti)!r},{float(xi)!r},{float(yi)!r},{float(yi_yaw)!r}"
         for ti, xi, yi, yi_yaw in zip(t, x, y, yaw)
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

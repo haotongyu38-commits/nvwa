@@ -23,8 +23,63 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
 
+# ---- 本仓库定制（留痕）--------------------------------------------------
+# 标题、自动开始延时、误差判级阈值。集中在这里，改行为不用翻整份文件。
+UI_TITLE = 'MEIC_nvwa 雷达精度测试'
+
+# 启动后多少秒内没有任何按键就自动开始采集。
+AUTO_START_DELAY_S = 5.0
+
+# 旋转误差判级（度）：<= GOOD 绿色，<= FAIR 黄色，否则红色。
+ANGLE_ERR_GOOD_DEG = 2.0
+ANGLE_ERR_FAIR_DEG = 5.0
+# 距离误差判级（占真值百分比）：<= GOOD 绿，<= FAIR 黄，否则红。
+DIST_ERR_GOOD_PCT = 1.0
+DIST_ERR_FAIR_PCT = 3.0
+# ------------------------------------------------------------------------
+
+
 def wrap_to_pi(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def signed_angle_error(measured_deg: float, target_deg: float) -> float:
+    """方向感知的角度误差。
+
+    只看大小会掉进两个坑：
+
+    * 目标 360°、实际转到 +358°，直接相减得 -2°，这个是对的；
+    * 但同一个动作如果**逆时针**转到 -358°，直接相减得 -718°，
+      完全是垃圾数字——方向反了，目标值也要跟着反号。
+
+    所以这里按实测转角的符号决定目标值的符号：
+
+        实际 +358°（顺时针），目标 ±360° -> -2.0°   （少转 2 度）
+        实际 -358°（逆时针），目标 ±360° -> +2.0°   （少转 2 度，方向相反）
+    """
+    if abs(target_deg) < 1e-9:
+        return measured_deg
+    if abs(measured_deg) < 1e-9:
+        return -abs(target_deg)
+    target = math.copysign(abs(target_deg), measured_deg)
+    return measured_deg - target
+
+
+def rotation_direction(measured_deg: float) -> str:
+    if measured_deg > 0.05:
+        return '顺时针'
+    if measured_deg < -0.05:
+        return '逆时针'
+    return '未转动'
+
+
+def grade_color(abs_error: float, good: float, fair: float) -> str:
+    """绿=合格，黄=勉强，红=不合格。一眼就能看出误差档次。"""
+    if abs_error <= good:
+        return '#7CFC8A'
+    if abs_error <= fair:
+        return '#FFD166'
+    return '#FF7373'
 
 
 def quat_to_yaw(x: float, y: float, z: float, w: float) -> float:
@@ -356,11 +411,11 @@ class DashboardUI:
         # The old UI devoted too much screen area to small text.  This version
         # uses six large metric cards plus three large plotting/status panels.
         self.fig = plt.figure(figsize=(20.0, 11.2))
-        self.fig.canvas.manager.set_window_title('ROS2 实车里程计精度仪表盘 · 3D版')
-        self.fig.suptitle(
-            'ROS2 实车里程计精度仪表盘',
-            fontsize=22 * self.font_scale, fontweight='bold', y=0.985,
-        )
+        self.fig.canvas.manager.set_window_title(UI_TITLE)
+        self.fig.suptitle(UI_TITLE,
+                          fontsize=22 * self.font_scale, fontweight='bold',
+                          y=0.985,
+                          )
 
         gs = self.fig.add_gridspec(
             16, 24, left=0.035, right=0.985, top=0.945, bottom=0.155,
@@ -394,35 +449,25 @@ class DashboardUI:
             self.card_values.append(value)
 
         # Main plots: XY gets most of the screen; speed/yaw are still large.
-        self.ax_xyz = self.fig.add_subplot(gs[3:12, 0:14], projection='3d')
-        self.ax_speed = self.fig.add_subplot(gs[3:7, 14:24])
-        self.ax_yaw = self.fig.add_subplot(gs[7:12, 14:24])
+        #
+        # 底部原来是三块面板（连接统计 / 关键节点 / 关键话题），信息互相重复，
+        # 把绘图区挤得很矮。实车反馈"下边一大堆东西太多"，压成一条状态栏，
+        # 省下来的行全部还给轨迹图。
+        self.ax_xyz = self.fig.add_subplot(gs[3:13, 0:14], projection='3d')
+        self.ax_speed = self.fig.add_subplot(gs[3:8, 14:24])
+        self.ax_yaw = self.fig.add_subplot(gs[8:13, 14:24])
 
-        # Bottom status panels: counts/connections, nodes, topics/services.
-        self.ax_ros = self.fig.add_subplot(gs[12:16, 0:8])
-        self.ax_nodes = self.fig.add_subplot(gs[12:16, 8:16])
-        self.ax_topics = self.fig.add_subplot(gs[12:16, 16:24])
-        for ax in (self.ax_ros, self.ax_nodes, self.ax_topics):
-            ax.set_xticks([]); ax.set_yticks([])
-            ax.set_facecolor('#0d0d0d')
-            for spine in ax.spines.values():
-                spine.set_color('#404040')
-                spine.set_linewidth(1.2)
+        self.ax_status = self.fig.add_subplot(gs[13:16, 0:24])
+        self.ax_status.set_xticks([]); self.ax_status.set_yticks([])
+        self.ax_status.set_facecolor('#0d0d0d')
+        for spine in self.ax_status.spines.values():
+            spine.set_color('#404040')
+            spine.set_linewidth(1.2)
 
-        self.ros_text = self.ax_ros.text(
-            0.035, 0.94, '', va='top', ha='left',
-            fontsize=14.2 * self.font_scale, fontweight='bold',
-            transform=self.ax_ros.transAxes, linespacing=1.38,
-        )
-        self.nodes_text = self.ax_nodes.text(
-            0.035, 0.94, '', va='top', ha='left',
-            fontsize=13.2 * self.font_scale,
-            transform=self.ax_nodes.transAxes, linespacing=1.28,
-        )
-        self.topics_text = self.ax_topics.text(
-            0.035, 0.94, '', va='top', ha='left',
-            fontsize=12.8 * self.font_scale,
-            transform=self.ax_topics.transAxes, linespacing=1.24,
+        self.status_text = self.ax_status.text(
+            0.012, 0.88, '', va='top', ha='left',
+            fontsize=15.5 * self.font_scale, fontweight='bold',
+            transform=self.ax_status.transAxes, linespacing=1.6,
         )
 
         self.xyz_line, = self.ax_xyz.plot([], [], [], linewidth=3.6, label='三维轨迹')
@@ -462,12 +507,18 @@ class DashboardUI:
         self.ax_yaw.tick_params(labelsize=13 * self.font_scale)
         self.ax_yaw.grid(True, alpha=0.28, linewidth=1.0)
 
+        # 自动开始的状态必须先于 FuncAnimation 建好：
+        # 第一帧可能在 show() 之前的任何一次 draw 里就被调到。
+        self._t_launch = time.monotonic()
+        self._auto_started = False
         self._build_controls()
         self.animation = FuncAnimation(
             self.fig, self.update, interval=1000.0 / self.ui_hz,
             cache_frame_data=False,
         )
         self.fig.canvas.mpl_connect('close_event', self.on_close)
+        # 键盘快捷键：不用去点那几个按钮（实车戴手套点不准）。
+        self.fig.canvas.mpl_connect('key_press_event', self.on_key)
 
     def _build_controls(self):
         # Large field-friendly controls.  Text boxes keep labels above them so
@@ -610,10 +661,14 @@ class DashboardUI:
             return text
         return '…' + text[-(max_len - 1):]
 
-    def _set_card(self, idx: int, value: str, ok: Optional[bool] = None, smaller: bool = False):
+    def _set_card(self, idx: int, value: str, ok: Optional[bool] = None,
+                  smaller: bool = False, color: Optional[str] = None):
         self.card_values[idx].set_text(value)
         self.card_values[idx].set_fontsize((23 if smaller else 29) * self.font_scale)
-        if ok is True:
+        if color is not None:
+            # 分级配色（绿/黄/红）优先于 ok 的二分配色
+            self.card_values[idx].set_color(color)
+        elif ok is True:
             self.card_values[idx].set_color('#7CFC8A')
         elif ok is False:
             self.card_values[idx].set_color('#FF7373')
@@ -633,21 +688,49 @@ class DashboardUI:
             displacement = math.hypot(forward, lateral)
             speed, cmd_speed = speeds[-1], cmd_speeds[-1]
 
+        # ---- 自动开始 ----
+        # 启动后 AUTO_START_DELAY_S 秒内没有任何按键，就自动归零并开始采集，
+        # 免得人站那儿干等。按键走过同一条 _begin_fresh 路径。
+        if not self._auto_started and (time.monotonic() - self._t_launch) >= AUTO_START_DELAY_S:
+            self._auto_started = True
+            if not snap.collecting:
+                self._begin_fresh(
+                    f'启动后 {AUTO_START_DELAY_S:.0f} 秒无操作，已自动归零并开始采集。')
+
         dist_err_text = '--'
         dist_err_card = '--'
+        dist_err_color = None
         if snap.target_distance is not None:
             err = forward - snap.target_distance
             pct = (err / snap.target_distance * 100.0) if abs(snap.target_distance) > 1e-9 else float('nan')
             dist_err_text = f'{err:+.4f} m' + (f' ({pct:+.2f}%)' if math.isfinite(pct) else '')
             dist_err_card = f'{err:+.3f} m\n{pct:+.2f}%' if math.isfinite(pct) else f'{err:+.3f} m'
+            if math.isfinite(pct):
+                dist_err_color = grade_color(
+                    abs(pct), DIST_ERR_GOOD_PCT, DIST_ERR_FAIR_PCT)
 
+        # ---- 角度：方向感知 + 误差当主数字 ----
+        #
+        # 以前卡片第一行是"已转角度"（358°），误差缩在第二行小字里，
+        # 一眼看不出到底差在哪。现在第一行直接是**误差**（-2.0°），
+        # 第二行才是"已转多少 + 转向"，并按阈值染色。
         angle_err_text = '--'
-        angle_err_card = f'{yaw_deg:+.1f}°'
+        angle_err_value = None
+        direction = rotation_direction(yaw_deg)
         if snap.target_angle_deg is not None:
-            err = yaw_deg - snap.target_angle_deg
-            pct = (err / snap.target_angle_deg * 100.0) if abs(snap.target_angle_deg) > 1e-9 else float('nan')
-            angle_err_text = f'{err:+.2f}°' + (f' ({pct:+.2f}%)' if math.isfinite(pct) else '')
-            angle_err_card = f'{yaw_deg:+.1f}°\n误差 {err:+.1f}°'
+            err = signed_angle_error(yaw_deg, snap.target_angle_deg)
+            angle_err_value = err
+            denom = abs(snap.target_angle_deg)
+            pct = (err / denom * 100.0) if denom > 1e-9 else float('nan')
+            angle_err_text = f'{err:+.2f}°' + (
+                f' ({pct:+.2f}%)' if math.isfinite(pct) else '')
+            angle_err_card = f'{err:+.1f}°\n已转 {yaw_deg:+.1f}° {direction}'
+            angle_err_color = grade_color(
+                abs(err), ANGLE_ERR_GOOD_DEG, ANGLE_ERR_FAIR_DEG)
+        else:
+            # 没填真值时不编造"误差"，老实显示转角和方向
+            angle_err_card = f'{yaw_deg:+.1f}°\n{direction}'
+            angle_err_color = None
 
         # Big metric cards.
         odom_value = f'{snap.odom_hz:.1f} Hz\n{age_text}' if snap.odom_connected else '未连接'
@@ -655,8 +738,8 @@ class DashboardUI:
         self._set_card(1, f'{forward:+.3f} m')
         self._set_card(2, f'{lateral:+.3f} m')
         self._set_card(3, f'{speed:.2f} / {cmd_speed:.2f}\nm/s', smaller=True)
-        self._set_card(4, dist_err_card, None, smaller=True)
-        self._set_card(5, angle_err_card, None, smaller=True)
+        self._set_card(4, dist_err_card, None, smaller=True, color=dist_err_color)
+        self._set_card(5, angle_err_card, None, smaller=True, color=angle_err_color)
 
         # Interactive 3D trajectory.  Matplotlib's 3D axes retain the user's
         # camera rotation while data and limits update.
@@ -706,51 +789,61 @@ class DashboardUI:
             self.ax_yaw.set_xlim(0.0, 5.0)
             self.ax_yaw.set_ylim(-10.0, 10.0)
 
-        nodes = self._trim_relevant(snap.nodes, ('nav', 'lio', 'odom', 'gicp', 'controller', 'sensor'), 4)
-        topics = self._trim_relevant(snap.topics, ('odom', 'cmd_vel', 'tf', 'scan', 'cloud', 'plan'), 4)
-        services = self._trim_relevant(snap.services, ('lifecycle', 'clear', 'controller', 'planner', 'map'), 2)
-
         mode = '采集中' if snap.collecting else '暂停'
         odom_state = '已连接' if snap.odom_connected else '未连接'
         cmd_state = '已连接' if snap.cmd_connected else '未连接'
-        self.ros_text.set_text(
-            'ROS 连接状态\n'
-            f'ODOM：{odom_state}   pub={snap.odom_publishers}\n'
-            f'CMD： {cmd_state}   pub={snap.cmd_publishers}\n'
-            f'Nodes {len(snap.nodes)}   Topics {len(snap.topics)}   Services {len(snap.services)}\n'
-            f'模式：{mode}\n'
-            f'状态：{self.status_message}'
+        odom_bits = [f'{snap.odom_hz:.1f} Hz', age_text]
+        self.status_text.set_text(
+            f'里程计 {self.node.odom_topic}  {odom_state}  '
+            f'{" / ".join(odom_bits)}     指令 {cmd_state}     模式 {mode}\n'
+            f'{self.status_message}\n'
+            f'[空格] 开始/暂停    [R] 归零    [P] 暂停    '
+            f'启动 {AUTO_START_DELAY_S:.0f} 秒内无操作会自动开始'
         )
-        self.nodes_text.set_text(
-            '关键节点\n' + ('\n'.join('• ' + self._shorten(x) for x in nodes) if nodes else '• --')
-        )
-        topic_lines = ['关键话题 / 服务']
-        topic_lines += ['• ' + self._shorten(x) for x in topics]
-        if services:
-            topic_lines.append('服务:')
-            topic_lines += ['• ' + self._shorten(x) for x in services]
-        self.topics_text.set_text('\n'.join(topic_lines))
 
-        # Keep full diagnostic information available in the terminal too.
+        # 标题带误差，抬头就能看到，不用眯着眼找小字。
         if snap.target_distance is not None or snap.target_angle_deg is not None:
             self.fig.suptitle(
-                f'ROS2 实车里程计精度仪表盘    距离误差 {dist_err_text}    角度误差 {angle_err_text}',
+                f'{UI_TITLE}     距离误差 {dist_err_text}     角度误差 {angle_err_text}',
                 fontsize=20 * self.font_scale, fontweight='bold', y=0.985,
             )
         else:
-            self.fig.suptitle(
-                'ROS2 实车里程计精度仪表盘',
-                fontsize=22 * self.font_scale, fontweight='bold', y=0.985,
-            )
+            self.fig.suptitle(UI_TITLE,
+                              fontsize=22 * self.font_scale,
+                              fontweight='bold', y=0.985)
 
         return (
-            *self.card_values, self.ros_text, self.nodes_text, self.topics_text,
+            *self.card_values, self.status_text,
             self.xyz_line, self.xyz_current, self.heading_line,
             self.speed_meas, self.speed_cmd, self.yaw_line,
         )
 
     def on_close(self, _event):
         self.node.set_collecting(False)
+
+    def on_key(self, event):
+        """键盘快捷键。
+
+        [空格] / [回车]  未采集 -> 归零并开始；采集中 -> 暂停
+        [r]              归零，重新准备下一趟
+        [p]              暂停
+        """
+        key = (event.key or '').lower()
+        if key in (' ', 'enter', 'space'):
+            if self.node.snapshot().collecting:
+                self.pause(None)
+            else:
+                self._begin_fresh('键盘开始：已归零并开始采集。')
+        elif key == 'r':
+            self.reset(None)
+        elif key == 'p':
+            self.pause(None)
+
+    def _begin_fresh(self, message: str) -> None:
+        """归零 + 开始采集。自动开始和按键开始走同一条路径。"""
+        self.reset(None)
+        self.start(None)
+        self.status_message = message
 
     def run(self):
         if getattr(self, 'maximize', False):
