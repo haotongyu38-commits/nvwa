@@ -6,6 +6,7 @@
 #include <nvwa_common/preview_top_orientation.hpp>
 #include <nvwa_common/preview_size_evidence.hpp>
 #include <nvwa_common/preview_instance_quality.hpp>
+#include <nvwa_common/preview_fusion.hpp>
 #include <cstdlib>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <opencv2/calib3d.hpp>
@@ -404,9 +405,9 @@ private:
     cv::Mat K(3,3,CV_64F,const_cast<double*>(k.data()));
     cv::Mat D=info->d.empty()?cv::Mat():cv::Mat(info->d,true);
     if(!job.seg_ok||job.seg_frame.instances.empty())return "D NO_MASK";
-    for(size_t i=0;i<job.pose_boxes.size();++i)
-      if(!merged_pose[i])association[i]=nvwa::previewPoseAssociation(job.pose_boxes[i],
-        job.seg_frame.instances,merged_seg,int(im.width),int(im.height));
+    const auto fused=nvwa::fusePreviewInstances(job.pose_boxes,job.seg_frame.instances,
+      merged_pose,merged_seg,int(im.width),int(im.height));
+    association=fused.pose_to_seg;
     const cv::Scalar white(255,255,255),black(15,15,15);
     cv::Mat color_raw(int(im.height),int(im.width),CV_8UC3,
       const_cast<uint8_t*>(im.data.data()),im.step),color_clean;
@@ -471,6 +472,23 @@ private:
       measured_ok[si]=true;
       triples+=measured.orthogonal_triples;
       const auto size=nvwa::previewSizeEvidence(measured);
+      const int pi=fused.seg_to_pose[si];
+      const int pose_class=pi>=0?job.pose_boxes[size_t(pi)].class_id:-1;
+      const int material=nvwa::materialColor(hsv,small_mask);
+      std::vector<cv::Point2d> geom_pixels;
+      auto collect=[&](const Eigen::Vector3d& pt){
+        auto q=project(pt);
+        if(!q||q->x<3||q->y<3||q->x>=display.cols-3||q->y>=display.rows-3)return;
+        const cv::Point2d v(q->x/sx,q->y/sy);
+        // Prefer true intersections (added first); collapse nearby boundary
+        // estimates to prevent duplicate correspondences at shared corners.
+        if(std::none_of(geom_pixels.begin(),geom_pixels.end(),
+          [&](const auto& old){return cv::norm(old-v)<8.;}))geom_pixels.push_back(v);
+      };
+      for(const auto& pt:measured.corners)collect(pt);
+      for(const auto& pt:measured.edge_corners)collect(pt);
+      for(const auto& face:measured.outlines)for(size_t i=0;i<4;++i)
+        if(face.corner_supported[i])collect(face.corners[i]);
       rejected[si]=size.rejects_top;
       const cv::Scalar outline_color(255,80,255);
       // Draw supported plane-boundary estimates separately from actual
@@ -501,7 +519,9 @@ private:
       Status evidence;evidence.name="b53/instance/"+std::to_string(si);
       evidence.hardware_id=im.header.frame_id;evidence.level=Status::OK;
       evidence.message="GEOMETRY_CANDIDATE";
-      add(evidence,"class_id",std::to_string(b.class_id));
+      add(evidence,"seg_class",std::to_string(b.class_id));
+      add(evidence,"pose_class",std::to_string(pose_class));
+      add(evidence,"source",pi>=0?"POSE+SEG+DEPTH":"SEG+DEPTH");
       add(evidence,"bbox",cv::format("%.0f,%.0f,%.0f,%.0f",b.x1,b.y1,b.x2,b.y2));
       add(evidence,"longest_mm",cv::format("%.0f",measured.longest_m*1000.));
       add(evidence,"planes",std::to_string(measured.plane_count));
@@ -510,6 +530,7 @@ private:
       add(evidence,"top_rejected",top&&size.rejects_top?"true":"false");
       add(evidence,"top_candidate",top&&!size.rejects_top?"true":"false");
       add(evidence,"up","UNKNOWN");
+      bool oriented_top=false;
       if(top&&!size.rejects_top){
         const auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_,small_mask);
         evidence.values.pop_back();add(evidence,"up",state.up);
@@ -521,11 +542,33 @@ private:
         add(evidence,"red_fraction",cv::format("%.2f",state.red_fraction));
         add(evidence,"blue_fraction",cv::format("%.2f",state.blue_fraction));
         if(state.up!="UNKNOWN"){
+          oriented_top=true;
           const cv::Point at(int(b.x1*sx),std::clamp(int(b.y1*sy)+18,12,display.rows-8));
           cv::putText(display,state.up,at,cv::FONT_HERSHEY_SIMPLEX,.42,black,3);
           cv::putText(display,state.up,at,cv::FONT_HERSHEY_SIMPLEX,.42,white,1);
         }
       }
+      const auto cls=nvwa::previewFusedClass(pose_class,b.class_id,size.rejects_top,material,oriented_top);
+      add(evidence,"class_id",std::to_string(cls.id));
+      add(evidence,"fusion_reason",cls.reason);
+      std::vector<cv::Point2d> pose_pixels;
+      if(pi>=0&&!(pose_class==2&&size.rejects_top)){
+        for(const auto& k:job.pose_boxes[size_t(pi)].keypoints)
+          if(k.confidence>=.5f&&std::isfinite(k.x)&&std::isfinite(k.y)&&
+             k.x>=0&&k.y>=0&&k.x<im.width&&k.y<im.height)pose_pixels.emplace_back(k.x,k.y);
+      }
+      const auto pairs=nvwa::fusePreviewCorners(pose_pixels,geom_pixels,
+        std::clamp(.08*std::min(double(b.x2-b.x1),double(b.y2-b.y1)),6.,24.));
+      double error=0.;
+      for(const auto& pair:pairs){
+        error+=pair.error;
+        const cv::Point at(int(std::lround(pair.pixel.x*sx)),int(std::lround(pair.pixel.y*sy)));
+        // Fused candidate pixel is an overlay, not a canonical 3D keypoint.
+        cv::circle(display,at,5,black,2,cv::LINE_AA);
+        cv::circle(display,at,4,cv::Scalar(80,255,100),1,cv::LINE_AA);
+      }
+      add(evidence,"corner_pairs",std::to_string(pairs.size()));
+      add(evidence,"corner_error_px",pairs.empty()?"--":cv::format("%.1f",error/pairs.size()));
       task.status.push_back(std::move(evidence));
       const bool conflict=top&&size.rejects_top;
       if(conflict)++top_conflicts;
@@ -655,6 +698,39 @@ private:
             cv::circle(r.base,at,3,col,solid?-1:1,cv::LINE_AA);
           }
         }
+        // Preserve all surviving single-model candidates even when depth,
+        // association or fitting failed. They are not task-ready.
+        size_t paired=0,seg_only=0,pose_only=0;
+        for(size_t j=0;j<segs.size();++j){
+          if(r.merged_seg[j])continue;
+          int pi=-1;for(size_t i=0;i<association.size();++i)if(association[i]==int(j))pi=int(i);
+          if(pi>=0)++paired;else ++seg_only;
+          if(accounted(j))continue;
+          Status e;e.name="b53/instance/"+std::to_string(j);e.hardware_id=im.header.frame_id;
+          e.level=Status::WARN;e.message="NO_GEOMETRY";
+          const int pc=pi>=0?r.job->pose_boxes[size_t(pi)].class_id:-1;
+          const int sc=segs[j].box.class_id;
+          const auto cls=nvwa::previewFusedClass(pc,sc,false,-1,false);
+          add(e,"class_id",std::to_string(cls.id));add(e,"pose_class",std::to_string(pc));
+          add(e,"seg_class",std::to_string(sc));add(e,"source",pi>=0?"POSE+SEG":"SEG_ONLY");
+          add(e,"fusion_reason","NO_GEOMETRY");add(e,"up","UNKNOWN");
+          add(e,"top_candidate",pc==2||sc==2?"true":"false");
+          add(e,"orientation_reason","NO_GEOMETRY");
+          task.status.push_back(std::move(e));
+        }
+        for(size_t i=0;i<r.job->pose_boxes.size();++i){
+          if(r.merged_pose[i]||association[i]>=0)continue;
+          ++pose_only;const auto& b=r.job->pose_boxes[i];
+          Status e;e.name="b53/pose/"+std::to_string(i);e.hardware_id=im.header.frame_id;
+          e.level=Status::WARN;e.message="NO_SEG";
+          add(e,"class_id",std::to_string(b.class_id));add(e,"pose_class",std::to_string(b.class_id));
+          add(e,"seg_class","-1");add(e,"source","POSE_ONLY");add(e,"fusion_reason","NO_SEG");
+          add(e,"top_candidate",b.class_id==2?"true":"false");add(e,"up","UNKNOWN");
+          add(e,"orientation_reason","NO_SEG");task.status.push_back(std::move(e));
+        }
+        add(task.status[0],"paired_instances",std::to_string(paired));
+        add(task.status[0],"seg_only",std::to_string(seg_only));
+        add(task.status[0],"pose_only",std::to_string(pose_only));
         add(task.status[0],"unresolved_top",std::to_string(unresolved));
         add(task.status[0],"size_rejected_pose",std::to_string(size_rejected_pose));
         add(task.status[0],"size_rejected_seg",std::to_string(std::count_if(

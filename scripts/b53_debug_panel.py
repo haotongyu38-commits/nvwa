@@ -146,9 +146,9 @@ def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
             summary.get("merged_pose","?"),summary.get("merged_seg","?"),
             summary.get("size_rejected_pose","?"),summary.get("size_rejected_seg","?"),
             summary.get("unresolved_top","?")),FG,.43)
-        text(15,312,"Dup %s  Bg %s  2-face Q %s  3-face T %s" % (
-            summary.get("duplicate_seg","?"),summary.get("background_skipped","?"),
-            summary.get("edge_corners","?"),summary.get("orthogonal_triples","?")),MUTED,.43)
+        text(15,312,"Paired %s  Seg-only %s  Pose-only %s  Dup %s  Bg %s" % (
+            summary.get("paired_instances","?"),summary.get("seg_only","?"),summary.get("pose_only","?"),
+            summary.get("duplicate_seg","?"),summary.get("background_skipped","?")),MUTED,.43)
     else:
         text(15,272,"WAITING / STALE",AMBER,.67,2)
         text(15,293,"No fresh RGB-D task evidence",MUTED)
@@ -161,8 +161,8 @@ def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
         cid=r.get("class_id")
         name={"0":"RED BASE","1":"BLUE BASE","2":"TOP"}.get(cid,"UNKNOWN")
         color={"0":RED,"1":CYAN,"2":AMBER}.get(cid,MUTED)
-        text(15,y,"#%s %s  edge %s / face %s mm  P%s" % (
-            r.get("instance","?"),name,r.get("longest_mm","?"),r.get("outline_mm","?"),r.get("planes","?")),color,.44)
+        text(15,y,"#%s %s | %s | %s mm" % (
+            r.get("instance","?"),name,r.get("source","?"),r.get("outline_mm","?")),color,.43)
         if r.get("top_rejected")=="true":
             text(28,y+15,"TOP REJECTED: size %s mm"%r.get("supported_span_mm","?"),AMBER,.40)
         elif r.get("top_candidate")=="true":
@@ -173,9 +173,14 @@ def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
             else:
                 text(28,y+15,"%s | %s%s%s"%(r.get("up"),result," %.1f deg"%angle if angle>=0 else "",
                     " ~level" if r.get("orientation_reason")=="LOCAL_TILT_CANDIDATE" else ""),GREEN if result.startswith("MATCH") else AMBER,.40)
+        else:
+            short=lambda v: {"0":"R","1":"B","2":"T"}.get(v,"-")
+            text(28,y+15,"P%s S%s | %s | K%s err %spx" % (
+                short(r.get("pose_class")),short(r.get("seg_class")),r.get("fusion_reason","?"),
+                r.get("corner_pairs","0"),r.get("corner_error_px","--")),MUTED,.38)
     if len(ordered)>8:
         text(15,661,"+%d more instances"%(len(ordered)-8),MUTED,.40)
     rule(673)
-    text(15,692,"RGB / Pose above  |  geometry below",MUTED,.43)
+    text(15,692,"Green ring: agreed Pose + mask-depth corner",MUTED,.43)
     text(15,710,"Orientation only; no tower structure or motion approval.",MUTED,.40)
     return out
