@@ -241,7 +241,9 @@ class View(Node):
         cv2.rectangle(canvas, (0, 332), (1280, 360), (0, 0, 0), -1)
         line = (
             f"Camera {float(stats.get('camera_input_fps', 0)):.1f} FPS | "
-            f"Paired {float(stats.get('paired_inference_fps', 0)):.1f} FPS | "
+            f"Dispatch {float(stats.get('paired_dispatch_fps', 0)):.1f} FPS | "
+            f"Pose {float(stats.get('pose_completed_fps', 0)):.1f} FPS | "
+            f"Seg {float(stats.get('seg_completed_fps', 0)):.1f} FPS | "
             f"Pre {float(stats.get('preprocess_ms', 0)):.1f}ms | "
             f"Pose GPU {float(stats.get('pose_gpu_ms', 0)):.1f}ms | "
             f"Seg GPU {float(stats.get('seg_gpu_ms', 0)):.1f}ms"
