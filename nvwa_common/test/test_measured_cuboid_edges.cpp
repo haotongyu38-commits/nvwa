@@ -18,7 +18,8 @@ int main(){
   assert(!large.edges.empty()&&large.exceeds_top);
   assert(!small.edges.empty()&&!small.exceeds_top);
   assert(large.corners.empty()&&large.orthogonal_triples==0);
-  assert(!large.edge_corners.empty());
+  // Small fixture samples each face within the 25 mm cross-face gate.
+  assert(!small.edge_corners.empty());
   auto triple=fixture(.35);
   for(int i=1;i<=17;++i)for(int j=1;j<=17;++j)
     triple.emplace_back(.35*i/18,0,.8+.35*j/18);
