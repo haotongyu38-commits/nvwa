@@ -566,6 +566,25 @@ private:
         task.status.push_back(std::move(summary));
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task);
         add(task.status[0],"geometry",detail);
+        // Never select one oriented candidate while other surviving top
+        // candidates lack geometry. Count unaccounted Pose/Seg tops.
+        size_t unresolved=0;
+        const auto accounted=[&](size_t i){
+          const std::string name="b53/instance/"+std::to_string(i);
+          return std::any_of(task.status.begin()+1,task.status.end(),[&](const Status& s){return s.name==name;});
+        };
+        const auto& segs=r.job->seg_frame.instances;
+        for(size_t i=0;i<segs.size();++i)
+          if(segs[i].box.class_id==2&&!r.merged_seg[i]&&!accounted(i))++unresolved;
+        for(size_t i=0;i<r.job->pose_boxes.size();++i){
+          const auto& p=r.job->pose_boxes[i];
+          if(p.class_id!=2||r.merged_pose[i])continue;
+          size_t matches=0;
+          for(size_t j=0;j<segs.size();++j)
+            if(!r.merged_seg[j]&&nvwa::bboxIoU(p,segs[j].box)>=.5f&&accounted(j))++matches;
+          if(matches!=1)++unresolved;
+        }
+        add(task.status[0],"unresolved_top",std::to_string(unresolved));
         const double ms=double(steadyNs()-begin)*1e-6;
         depth_preview_ms_=ms;
         if(!fresh(r.job->stamp_ns)){++geometry_expired_;continue;}

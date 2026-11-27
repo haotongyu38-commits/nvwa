@@ -39,6 +39,18 @@ inline bool mergedTopCandidate(const PoseBox& top,const std::vector<SegInstance>
     }
     if(!total||ma<12||mb<12||double(both)>.12*std::min(ma,mb)||
        double(ma+mb-both)<.35*total||double(std::min(ma,mb))<.12*total)continue;
+    // Include other distinct base masks when checking whether an apparent
+    // large top mask has independent support. Four stacked bases must not
+    // look like an independent top just because this pair covers only two.
+    std::vector<size_t> group{ids[a],ids[b]};
+    for(size_t id:ids){
+      if(std::find(group.begin(),group.end(),id)!=group.end())continue;
+      bool distinct=true;
+      for(size_t k:group)if(bboxIoU(seg[id].box,seg[k].box)>.20f||
+        mergeIntersection(seg[id].box,seg[k].box)>.30*std::min(mergeArea(seg[id].box),mergeArea(seg[k].box)))
+        distinct=false;
+      if(distinct)group.push_back(id);
+    }
     bool independent=false;
     for(const auto& s:seg){
       if(s.box.class_id!=2||!validMergeBox(s.box)||s.mask.size()!=size_t(w)*h||
@@ -46,7 +58,11 @@ inline bool mergedTopCandidate(const PoseBox& top,const std::vector<SegInstance>
       size_t own=0,exclusive=0;
       for(int y=y0;y<y1;y+=stride)for(int x=x0;x<x1;x+=stride){
         const size_t q=size_t(y)*w+x;
-        if(s.mask[q]){++own;if(!m.mask[q]&&!n.mask[q])++exclusive;}
+        if(s.mask[q]){
+          ++own;bool base=false;
+          for(size_t id:group)if(seg[id].mask[q]){base=true;break;}
+          if(!base)++exclusive;
+        }
       }
       if(own>=12&&exclusive>=12&&double(exclusive)>.25*own){independent=true;break;}
     }

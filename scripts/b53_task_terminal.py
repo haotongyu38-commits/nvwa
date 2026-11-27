@@ -69,17 +69,19 @@ class Monitor(Node):
             lines.append(f.get("geometry", "NO_GEOMETRY"))
             lines.append("假设: 相机水平=" + f.get("level_assumed", "?") + "  对置双色模型=" + f.get("split_assumed", "?"))
             candidates = []
+            top_count = 0
             for s in m.status[1:]:
                 d = fields(s)
                 name = {"0":"红塔基", "1":"蓝塔基", "2":"塔顶"}.get(d.get("class_id"), "?")
                 lines.append(f"#{s.name.rsplit('/',1)[-1]} {name}  棱段 {d.get('longest_mm','?')}mm  面 {d.get('planes','?')}  bbox={d.get('bbox','?')}")
                 if d.get("top_candidate") == "true":
+                    top_count += 1
                     up = d.get("up", "UNKNOWN")
                     lines.append(f"    颜色朝上: {up} | {d.get('orientation_reason','?')}")
                     if up != "UNKNOWN":
                         candidates.append(d)
-            if len(candidates) != 1 or not target:
-                lines.append("任务: UNKNOWN — 需要唯一方向候选和明确目标颜色")
+            if len(candidates) != 1 or top_count != 1 or not target or f.get("unresolved_top") != "0":
+                lines.append("任务: UNKNOWN — 需要唯一方向候选、完整候选核对和明确目标颜色")
             else:
                 d = candidates[0]
                 angle = float(d["red_angle_deg" if target == "RED_UP" else "blue_angle_deg"])

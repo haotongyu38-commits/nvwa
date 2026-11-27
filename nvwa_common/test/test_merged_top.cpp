@@ -20,5 +20,12 @@ int main(){
   auto same=red;same.box.class_id=1;
   assert(!mergedTopCandidate(big.box,{red,same},w,h));
   assert(mergedTopCandidate(big.box,{red,blue,big},w,h));
+  // An independently supported top region vetoes the heuristic.
+  auto independent=make(2,8,0,167,112);
+  assert(!mergedTopCandidate(independent.box,{red,blue,independent},w,h));
+  auto r1=make(0,10,5,85,55),r2=make(0,10,60,85,110);
+  auto b1=make(1,90,5,165,55),b2=make(1,90,60,165,110);
+  auto four=make(2,8,3,167,112);
+  assert(mergedTopCandidate(four.box,{r1,r2,b1,b2,four},w,h));
   std::cout<<"PASS merged-top fixtures\n";
 }
