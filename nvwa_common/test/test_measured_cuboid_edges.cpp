@@ -19,7 +19,15 @@ int main(){
   assert(!small.edges.empty()&&!small.exceeds_top);
   auto one=fixture(.35);std::vector<Eigen::Vector3d> face;
   for(size_t i=0;i<one.size();i+=2)face.push_back(one[i]);
-  assert(measureVisibleEdges(face).edges.empty());
+  const auto single=measureVisibleEdges(face);
+  assert(single.edges.empty()&&single.corners.empty()&&!single.exceeds_top);
+  assert(single.outlines.size()==1);
+  assert(std::count(single.outlines[0].side_supported.begin(),single.outlines[0].side_supported.end(),true)==4);
+  assert(std::count(single.outlines[0].corner_supported.begin(),single.outlines[0].corner_supported.end(),true)==4);
+  const auto &o=single.outlines[0];
+  assert((o.corners[1]-o.corners[0]).norm()>.28);
+  assert((o.corners[1]-o.corners[0]).norm()<.36);
+  assert(measureVisibleEdges({}).outlines.empty());
   assert(!measureVisibleEdges({}).exceeds_top);
   std::cout<<"PASS independent visible-edge support fixtures\n";
 }

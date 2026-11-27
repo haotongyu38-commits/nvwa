@@ -392,7 +392,8 @@ private:
     cv::Mat D=info->d.empty()?cv::Mat():cv::Mat(info->d,true);
     if(!job.seg_ok||job.seg_frame.instances.empty())return "D NO_MASK";
     const cv::Scalar white(255,255,255),black(15,15,15);
-    size_t processed=0,edges=0,corners=0,top_conflicts=0;
+    size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
+    const auto work_start=steadyNs();
     double max_length=0.;
     auto project=[&](const Eigen::Vector3d& p)->std::optional<cv::Point>{
       if(!p.allFinite()||p.z()<=.1)return std::nullopt;
@@ -405,7 +406,9 @@ private:
     };
     // Limit the debug work per frame. No depth processing in GPU workers.
     for(const auto& inst:job.seg_frame.instances){
-      if(processed>=3||!fresh(job.stamp_ns))break;
+      // Prefer all visible instances in ordinary scenes; bound worst-case
+      // CPU work and expose the number actually processed.
+      if(processed>=8||!fresh(job.stamp_ns)||(processed>0&&steadyNs()-work_start>24000000LL))break;
       if(inst.mask.size()!=size_t(im.width)*im.height)continue;
       const auto& b=inst.box;
       if(!std::isfinite(b.x1)||!std::isfinite(b.y1)||!std::isfinite(b.x2)||!std::isfinite(b.y2)||
@@ -436,6 +439,24 @@ private:
         if(std::isfinite(norm[q].x)&&std::isfinite(norm[q].y))
           points.emplace_back(norm[q].x*zs[q],norm[q].y*zs[q],zs[q]);
       const auto measured=nvwa::measureVisibleEdges(points);
+      const cv::Scalar outline_color(255,80,255);
+      // Draw supported plane-boundary estimates separately from actual
+      // two-/three-plane intersections. Suppress image-border corner claims.
+      for(const auto& face:measured.outlines){
+        for(size_t i=0;i<4;++i){
+          auto a=project(face.corners[i]),z=project(face.corners[(i+1)%4]);
+          if(!a||!z||!face.side_supported[i])continue;
+          cv::line(display,*a,*z,black,3);cv::line(display,*a,*z,outline_color,1);
+          ++outline_edges;
+        }
+        for(size_t i=0;i<4;++i)if(face.corner_supported[i]){
+          auto q=project(face.corners[i]);
+          if(!q||q->x<3||q->y<3||q->x>=display.cols-3||q->y>=display.rows-3)continue;
+          cv::drawMarker(display,*q,black,cv::MARKER_CROSS,12,4);
+          cv::drawMarker(display,*q,outline_color,cv::MARKER_CROSS,10,2);
+          ++outline_corners;
+        }
+      }
       max_length=std::max(max_length,measured.longest_m);
       bool top=b.class_id==2;
       if(job.pose_ok)for(const auto& p:job.pose_boxes)
@@ -461,7 +482,9 @@ private:
         cv::putText(display,"TOP SIZE CONFLICT?",at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1);
       }
     }
-    return "D E"+std::to_string(edges)+" C"+std::to_string(corners)+
+    return "D "+std::to_string(processed)+"/"+std::to_string(job.seg_frame.instances.size())+
+      " E"+std::to_string(edges)+" C"+std::to_string(corners)+
+      " F"+std::to_string(outline_edges)+"/"+std::to_string(outline_corners)+
       " L"+std::to_string(int(std::lround(max_length*1000.)))+"mm X"+std::to_string(top_conflicts);
   }
   struct GeometryRequest {
@@ -629,7 +652,7 @@ private:
         if(depth_preview_) {
           const auto tick=steadyNs();
           if(valid&&tick>=next_geometry_ns_){
-            next_geometry_ns_=tick+200000000LL; // max 5 Hz
+            next_geometry_ns_=tick+30000000LL; // up to camera rate; latest-only slot
             GeometryRequest req{job,display.clone(),sx,sy};
             bool queued=false;
             {
@@ -653,8 +676,8 @@ private:
             !snap.image.empty()&&snap.image.size()==display.size();
           cv::Mat panel=usable?snap.image.clone():cv::Mat(display.size(),display.type(),ink);
           cv::rectangle(panel,cv::Point(0,std::max(0,h-40)),cv::Point(w-1,h-1),ink,-1);
-          const auto banner=usable?cv::format("DEPTH SNAPSHOT seq=%llu age=%.0fms",
-            static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):
+          const auto banner=usable?cv::format("DEPTH %.1f FPS seq=%llu age=%.0fms",
+            geometry_fps_.load(),static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):
             std::string("DEPTH SNAPSHOT WAITING / EXPIRED");
           cv::putText(panel,banner,cv::Point(5,std::max(12,h-27)),
             cv::FONT_HERSHEY_SIMPLEX,.38,cv::Scalar(255,255,255),1);
@@ -826,7 +849,11 @@ private:
     put("render_dropped_total",render_dropped_.load());put("render_errors_total",render_errors_.load());
     put("preview_busy_total",preview_busy_.load());
     put("depth_preview_ms",depth_preview_ms_.load());
-    put("geometry_completed_total",geometry_completed_.load());
+    const auto geo_done=geometry_completed_.load();
+    geometry_fps_=elapsed>0?double(geo_done-last_geometry_completed_)/elapsed:0.;
+    last_geometry_completed_=geo_done;
+    put("geometry_fps",geometry_fps_.load());
+    put("geometry_completed_total",geo_done);
     put("geometry_skipped_total",geometry_skipped_.load());
     put("geometry_expired_total",geometry_expired_.load());
     put("geometry_errors_total",geometry_errors_.load());
@@ -908,6 +935,8 @@ private:
   std::optional<GeometrySnapshot> geometry_snapshot_;
   std::thread geometry_worker_;
   int64_t next_geometry_ns_=0;
+  uint64_t last_geometry_completed_=0;
+  std::atomic<double> geometry_fps_{0};
   std::atomic<uint64_t> geometry_completed_{0},geometry_skipped_{0},geometry_expired_{0},geometry_errors_{0};
   std::unique_ptr<nvwa_trt::PreviewShm> preview_shm_;
   std::atomic<uint64_t> preview_busy_{0},seg_no_subscriber_total_{0};
