@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -110,16 +111,26 @@ def test_launch_wraps_upstream_bringup() -> None:
 
 
 def test_launch_declares_arguments() -> None:
-    """启动层必须真的能被解析，且参数齐全。"""
+    """启动层必须真的能被解析，且参数齐全。
+
+    安装前缀沿用仓库约定：`NVWA_INSTALL_PREFIX`，默认 `/tmp/im`。
+    （原来硬编码 `/tmp/im`，换成别的 build/install base 跑就会假失败。）
+    """
+    # br_nav2.launch.py 需要这两个包同时在场才解析得动
+    required = ("nvwa_lidar_bringup", "pb2025_nav_bringup")
+    prefix = os.environ.get("NVWA_INSTALL_PREFIX", "/tmp/im")
+
     proc = subprocess.run(
         ["bash", "-lc",
          "source /opt/ros/humble/setup.sh && "
-         "source /tmp/im/setup.bash 2>/dev/null; "
+         f"source {prefix}/setup.bash 2>/dev/null; "
          f"ros2 launch nvwa_lidar_bringup {LAUNCH.name} --show-args"],
         capture_output=True, text=True, timeout=120,
     )
-    if "Package 'nvwa_lidar_bringup' not found" in proc.stderr + proc.stdout:
-        pytest.skip("工作区未构建，跳过参数解析检查")
+    output = proc.stderr + proc.stdout
+    missing = [name for name in required if f"package '{name}' not found" in output]
+    if missing:
+        pytest.skip(f"工作区未完整构建（缺 {missing}），跳过参数解析检查")
     assert proc.returncode == 0, f"launch 解析失败：{proc.stderr[-800:]}"
     for arg in ("map", "prior_pcd_file", "params_file", "use_composition", "slam"):
         assert f"'{arg}'" in proc.stdout, f"启动层缺少参数 {arg}"

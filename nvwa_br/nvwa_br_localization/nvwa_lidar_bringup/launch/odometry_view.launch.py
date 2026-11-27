@@ -25,6 +25,7 @@
 """
 
 import os
+import sys
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -37,6 +38,9 @@ from launch.actions import (
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gen_robot_urdf import build_urdf  # noqa: E402
 
 
 def _truthy(value: str) -> bool:
@@ -62,6 +66,22 @@ def _build(context) -> list:
             "odom_frame": LaunchConfiguration("odom_frame"),
         }.items(),
     ))
+
+    if _truthy(LaunchConfiguration("joint_states").perform(context)):
+        # URDF 里有 7 个 revolute 关节（4 轮 + 云台 3 个）。robot_state_publisher
+        # 只为 fixed 关节发 /tf_static，可动关节要等 /joint_states 才有 TF。
+        # 实车没有关节角测量 -> 这 7 个 link 没 TF -> RViz 里轮子/云台/相机不显示。
+        # 本节点补发占位零位，只为让模型完整，不代表真实关节角。
+        actions.append(Node(
+            package="nvwa_lidar_bringup",
+            executable="visual_joint_state_publisher.py",
+            name="nvwa_visual_joint_state_publisher",
+            output="screen",
+            parameters=[{
+                "robot_description": build_urdf(
+                    LaunchConfiguration("robot_xmacro").perform(context)),
+            }],
+        ))
 
     if not _truthy(LaunchConfiguration("rviz").perform(context)):
         actions.append(LogInfo(msg="[NVWA] rviz:=false，只算不看"))
@@ -104,5 +124,12 @@ def generate_launch_description():
             description="上游 URDF 里的雷达 link 名，不要改成 livox_frame"),
         DeclareLaunchArgument("base_frame", default_value="base_footprint"),
         DeclareLaunchArgument("odom_frame", default_value="odom"),
+        DeclareLaunchArgument(
+            "joint_states", default_value="true",
+            description=("true = 发占位零位 joint_states，让轮子/云台/相机"
+                         "在 RViz 里显示完整（不是实测关节角）")),
+        DeclareLaunchArgument(
+            "robot_xmacro", default_value="pb2025_sentry_robot.sdf.xmacro",
+            description="上游 URDF 模型文件名"),
         OpaqueFunction(function=_build),
     ])

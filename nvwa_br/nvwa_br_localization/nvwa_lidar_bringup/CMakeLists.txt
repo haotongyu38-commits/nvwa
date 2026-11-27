@@ -13,6 +13,10 @@ install(FILES scripts/lidar_profile.py DESTINATION share/${PROJECT_NAME}/launch)
 install(PROGRAMS scripts/lidar_profile.py scripts/lidar_netcheck.py
         DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/gen_robot_urdf.py DESTINATION lib/${PROJECT_NAME})
+# 模型补全：为 URDF 里的可动关节发占位零位 joint_states，
+# 否则轮子/云台/相机因为没有 TF 而在 RViz 里不显示。
+install(PROGRAMS scripts/visual_joint_state_publisher.py
+        DESTINATION lib/${PROJECT_NAME})
 
 # ---------------------------------------------------------------------------
 # Livox SDK2 运行时库（移植必需）

@@ -103,6 +103,46 @@ ros2 launch nvwa_lidar_bringup odometry_view.launch.py rviz:=false
 ros2 launch nvwa_lidar_bringup odometry_view.launch.py use_sim_feed:=true
 ```
 
+### 关于 "RViz 里车不完整、有零件不显示"
+
+不是 RViz 的问题，也不是 URDF 坏了。URDF 里有 **7 个 `revolute` 关节**：
+
+```
+front_left_wheel_joint   front_right_wheel_joint
+rear_left_wheel_joint    rear_right_wheel_joint
+gimbal_yaw_odom_joint    gimbal_yaw_joint    gimbal_pitch_joint
+```
+
+`robot_state_publisher` 只为**固定**关节发 `/tf_static`；可动关节的 TF 必须由
+`/joint_states` 驱动。实车没有关节角测量，于是这 7 个 link 永远没有 TF，
+RobotModel 就不画它们 —— 表现为"轮子、云台不见了"。`front_industrial_camera`
+挂在 `gimbal_pitch` 下面，会跟着一起消失。
+
+`odometry_view.launch.py` 因此额外起了一个
+`nvwa_visual_joint_state_publisher`，把这些可动关节按 **0 位**持续发布，
+让模型显示完整。
+
+> **这些 0 位不是测量值**，只为了让 RViz 有得画。任何需要真实关节角的
+> 功能都不能拿它当真值。节点启动时会自己打一条 warning 说明。
+>
+> **不影响里程计**：雷达 `front_mid360` 挂在 `chassis` 上，
+> `chassis → base_footprint` 是 fixed 关节：
+>
+> ```
+> front_mid360 --[front_livox_joint, fixed]--> chassis
+> chassis      --[base_to_chassis, fixed]---> base_footprint
+> ```
+>
+> 整条链跟上面这 7 个可动关节无关。`tests/layering/test_lidar_tf_chain.py`
+> 把这条不变量钉死了：**谁把雷达挪到云台上，那条测试就会失败**，
+> 因为那时占位零位就变成里程计的真实输入了。
+
+不想补全（例如真车上有真实的关节角发布者）就关掉：
+
+```bash
+ros2 launch nvwa_lidar_bringup odometry_view.launch.py joint_states:=false
+```
+
 ### 关于 `~~~~/.../point_lio/ doesn't exist`
 
 启动时如果看到这一行：
