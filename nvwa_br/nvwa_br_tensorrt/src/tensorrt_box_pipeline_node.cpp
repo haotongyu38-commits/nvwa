@@ -413,7 +413,7 @@ private:
                  nvwa::bboxIoU(box,inst.box)>=.5f){seg_support=true;break;}
             }
             const std::string tag=std::string(name)+cv::format(" %.2f",box.score)+
-              (conflict[bi]?" !X":"")+(edge?" EDGE":"")+(seg_support?" S+":" S-");
+              (conflict[bi]?" !X":"")+(edge?" EDGE":"")+(seg_support?(job->seg_frame.strict_rejection.empty()?" S+":" Sp+"):" S-");
             int baseline=0;
             const auto text_size=cv::getTextSize(tag,cv::FONT_HERSHEY_SIMPLEX,.4,1,&baseline);
             const cv::Point label_pos(std::clamp(a.x,0,std::max(0,w-text_size.width-2)),
@@ -535,7 +535,8 @@ private:
       seg_gpu_ms_=seg_engine_->lastGpuStreamMs();
       const auto decode_begin=std::chrono::steady_clock::now();
       auto result=seg_engine_->decode(raw,job.input->info,
-        int(image.width),int(image.height),float(seg_conf_),float(iou_));
+        int(image.width),int(image.height),float(seg_conf_),float(iou_),
+        render_enabled_?nvwa::SegDecodePolicy::Preview:nvwa::SegDecodePolicy::Strict);
       seg_decode_ms_=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-decode_begin).count();
       if(!fresh(job.stamp_ns)) {
@@ -548,7 +549,9 @@ private:
       // Keep the existing wire contract for both DDS and intra-process users.
       if(seg_pub_->get_subscription_count()!=0 ||
          seg_pub_->get_intra_process_subscription_count()!=0) {
-        publishSeg(job,result);
+        // Preview-only masks cannot reach existing geometry consumers.
+        if(!result.strict_rejection.empty())publishSegInvalid(image,result.strict_rejection);
+        else publishSeg(job,result);
       } else {
         ++seg_no_subscriber_total_;
       }

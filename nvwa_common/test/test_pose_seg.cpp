@@ -26,6 +26,28 @@ int main(){
   assert(run(raw,std::vector<float>(25)).reason=="INVALID_LAYOUT");
   auto clipped=raw;clipped[0]=2;
   assert(run(clipped,proto).reason=="CLIPPED_INSTANCE");
+  auto preview=[&](const std::vector<float>& d){
+    return decodeSegBuffer(d,d.size()/8,2,2,false,proto,5,5,20,20,20,16,
+      {1,0,2},.5f,.5f,SegDecodePolicy::Preview);
+  };
+  auto partial=preview(clipped);
+  assert(partial.reason=="PREVIEW_CLIPPED_INSTANCE"&&partial.strict_rejection=="CLIPPED_INSTANCE");
+  assert(partial.instances.size()==1&&partial.instances[0].box.x1==0);
+  assert(std::count(partial.instances[0].mask.begin(),partial.instances[0].mask.end(),uint8_t(1))==96);
+  // A completely unrelated clipped box must not erase a visible candidate.
+  auto outside=raw;outside[0]=-20;
+  auto mixed=raw;mixed.insert(mixed.end(),outside.begin(),outside.end());
+  assert(decodeSegBuffer(mixed,2,2,2,false,proto,5,5,20,20,20,16,{1,0,2}).reason=="CLIPPED_INSTANCE");
+  auto kept=preview(mixed);
+  assert(kept.instances.size()==1&&kept.strict_rejection=="CLIPPED_INSTANCE");
+  assert(kept.instances[0].mask==inst.mask);
+  auto other_class=raw;other_class[4]=.1f;other_class[5]=.95f;
+  auto conflict=raw;conflict.insert(conflict.end(),other_class.begin(),other_class.end());
+  assert(decodeSegBuffer(conflict,2,2,2,false,proto,5,5,20,20,20,16,{1,0,2}).reason=="CLASS_CONFLICT");
+  auto both=preview(conflict);
+  assert(both.instances.size()==2&&both.strict_rejection=="CLASS_CONFLICT");
+  assert(preview(raw).strict_rejection.empty());
+  assert(preview(negative).reason=="PREVIEW_INSUFFICIENT_MASK");
   auto duplicate=raw;duplicate.insert(duplicate.end(),raw.begin(),raw.end());
   auto d=decodeSeg({duplicate.data(),2,8,false},proto,2,2,5,5,20,20,20,16,{1,0,2});
   assert(d.instances.size()==1);

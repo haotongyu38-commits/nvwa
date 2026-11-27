@@ -15,10 +15,13 @@ struct SegInstance {
 struct SegFrame {
   std::string reason="INVALID_LAYOUT";
   std::vector<SegInstance> instances;
+  // Nonempty only for relaxed debug previews; never serialize as geometry input.
+  std::string strict_rejection{};
 };
+enum class SegDecodePolicy { Strict, Preview };
 inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& proto,
     size_t classes,size_t masks,int pw,int ph,int nw,int nh,int iw,int ih,
-    LetterboxTransform lb,float conf=.5f,float iou=.5f){
+    LetterboxTransform lb,float conf=.5f,float iou=.5f,SegDecodePolicy policy=SegDecodePolicy::Strict){
   if(!det.values||!det.anchors||det.anchors>100000||classes<1||classes>128||
      masks<1||masks>64||det.channels!=4+classes+masks||
      pw<1||ph<1||pw>512||ph>512||nw<1||nh<1||nw>2048||nh>2048||
@@ -32,6 +35,8 @@ inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& pr
     return {"INVALID_PROTOTYPES",{}};
   struct Candidate{PoseBox box;size_t anchor;};
   std::vector<Candidate> candidates;
+  std::string rejection;
+  const auto preview=policy==SegDecodePolicy::Preview;
   for(size_t a=0;a<det.anchors;++a){
     int cls=-1;float score=-1;
     for(size_t c=0;c<classes;++c){
@@ -48,8 +53,15 @@ inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& pr
     if(!std::isfinite(box.x1)||!std::isfinite(box.y1)||!std::isfinite(box.x2)||
        !std::isfinite(box.y2)||box.x2<=box.x1||box.y2<=box.y1)
       return {"INVALID_BOX",{}};
-    // Retain only wholly visible candidates for the geometry branch.
-    if(box.x1<0||box.y1<0||box.x2>iw||box.y2>ih)return {"CLIPPED_INSTANCE",{}};
+    // Strict geometry keeps its original fail-closed contract. In debug
+    // preview only, clip to visible pixels before integer conversion.
+    if(box.x1<0||box.y1<0||box.x2>iw||box.y2>ih) {
+      if(!preview)return {"CLIPPED_INSTANCE",{}};
+      rejection="CLIPPED_INSTANCE";
+      box.x1=std::clamp(box.x1,0.f,float(iw));box.x2=std::clamp(box.x2,0.f,float(iw));
+      box.y1=std::clamp(box.y1,0.f,float(ih));box.y2=std::clamp(box.y2,0.f,float(ih));
+      if(box.x2<=box.x1||box.y2<=box.y1)continue;
+    }
     candidates.push_back({box,a});
     if(candidates.size()>1024)return {"CANDIDATE_BUDGET",{}};
   }
@@ -59,7 +71,11 @@ inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& pr
   for(const auto& c:candidates){
     bool suppressed=false;
     for(const auto& k:selected)if(bboxIoU(c.box,k.box)>iou){
-      if(c.box.class_id!=k.box.class_id)return {"CLASS_CONFLICT",{}};
+      if(c.box.class_id!=k.box.class_id){
+        if(!preview)return {"CLASS_CONFLICT",{}};
+        if(rejection.empty())rejection="CLASS_CONFLICT";
+        continue;
+      }
       suppressed=true;
     }
     if(!suppressed)selected.push_back(c);
@@ -91,10 +107,17 @@ inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& pr
         // sigmoid(z)>0.5 iff z>0; avoid exponent overflow.
         if(z>0){inst.mask[size_t(y)*iw+x]=1;++count;}
       }
-    if(count<16)return {"INSUFFICIENT_MASK",{}};
+    if(count<16){
+      if(!preview)return {"INSUFFICIENT_MASK",{}};
+      if(rejection.empty())rejection="INSUFFICIENT_MASK";
+      continue;
+    }
     out.instances.push_back(std::move(inst));
   }
-  if(!out.instances.empty())out.reason="SEG_CANDIDATES";
+  if(!rejection.empty()){
+    out.strict_rejection=rejection;
+    out.reason="PREVIEW_"+rejection;
+  }else if(!out.instances.empty())out.reason="SEG_CANDIDATES";
   return out;
 }
 // Safe owning-buffer entry point for runtime callers. Reject truncated buffers
@@ -102,10 +125,10 @@ inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& pr
 inline SegFrame decodeSegBuffer(const std::vector<float>& raw,size_t anchors,
     size_t classes,size_t masks,bool channels_first,const std::vector<float>& proto,
     int pw,int ph,int nw,int nh,int iw,int ih,LetterboxTransform lb,
-    float conf=.5f,float iou=.5f){
+    float conf=.5f,float iou=.5f,SegDecodePolicy policy=SegDecodePolicy::Strict){
   if(!anchors||anchors>100000||classes<1||classes>128||masks<1||masks>64||
      raw.size()!=anchors*(4+classes+masks))return {};
   return decodeSeg({raw.data(),anchors,4+classes+masks,channels_first},proto,
-    classes,masks,pw,ph,nw,nh,iw,ih,lb,conf,iou);
+    classes,masks,pw,ph,nw,nh,iw,ih,lb,conf,iou,policy);
 }
 } // namespace nvwa
