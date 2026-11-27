@@ -26,8 +26,8 @@ public:
     grid_=declare_parameter<std::string>("pixel_grid","");
     frame_=declare_parameter<std::string>("optical_frame","");
     const auto topic=declare_parameter<std::string>("image_topic","");
-    const auto topics=declare_parameter<std::vector<std::string>>("image_topics",{});
-    const auto frames=declare_parameter<std::vector<std::string>>("optical_frames",{});
+    const auto topics=declare_parameter<std::vector<std::string>>("image_topics",std::vector<std::string>{});
+    const auto frames=declare_parameter<std::vector<std::string>>("optical_frames",std::vector<std::string>{});
     const auto output=declare_parameter<std::string>("output_topic","/br/diagnostics/seg_frame");
     conf_=declare_parameter<double>("confidence",.5);
     iou_=declare_parameter<double>("nms_iou",.5);
