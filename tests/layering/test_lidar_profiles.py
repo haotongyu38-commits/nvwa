@@ -164,3 +164,48 @@ def test_livox_sdk_library_exists_for_this_arch():
         f"当前架构 ({machine}) 需要的 {so_path.name} 不在仓库里：{so_path}\n"
         f"arm64 机器请先运行 scripts/setup_livox_sdk.sh")
     assert so_path.stat().st_size > 100_000, "SDK 库文件小得不像话，可能是占位文件"
+
+
+def test_point_lio_log_dir_exists():
+    """point_lio 启动时要往 <源码目录>/Log/ 写两个调试文本。
+
+    git 不跟踪空目录，这个目录一旦丢失，启动时会打印很吓人的
+        ~~~~<源码目录>/ doesn't exist
+    实际只是调试文件开不出来（不影响算法），但会让人以为里程计挂了。
+    """
+    log_dir = (ROOT / "nvwa_br" / "nvwa_br_localization" / "point_lio" / "Log")
+    assert log_dir.is_dir(), (
+        f"point_lio/Log/ 丢了（{log_dir}）：启动时会打印误导性的 "
+        f"'~~~~... does not exist'。用 .gitignore/.gitkeep 把目录留住。")
+    assert any(log_dir.iterdir()), (
+        "point_lio/Log/ 是空目录，git 不会跟踪——必须放个占位文件")
+
+
+def test_odometry_view_rviz_is_wired():
+    """里程计可视化：配置存在、话题对、且真的被安装并被 launch 使用。"""
+    rviz = BRINGUP / "rviz" / "lidar_odometry.rviz"
+    assert rviz.is_file(), "缺少里程计 RViz 配置"
+
+    data = yaml.safe_load(rviz.read_text(encoding="utf-8"))
+    manager = data["Visualization Manager"]
+    assert manager["Global Options"]["Fixed Frame"] == "odom", (
+        "固定坐标系必须是 odom：loam_interface 和 sensor_scan_generation "
+        "都把结果发在 odom 下，用别的 frame 会一片空白")
+
+    topics = {str(display.get("Topic", "")) for display in manager["Displays"]}
+    for expected in ("/registered_scan", "/odometry"):
+        assert expected in topics, f"RViz 配置里没有 {expected} 显示项"
+
+    classes = {str(display.get("Class", ""))
+               for display in manager["Displays"]}
+    assert "rviz_default_plugins/TF" in classes, "RViz 配置里没有 TF，看不到坐标链"
+
+    cmake = (BRINGUP / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "rviz" in cmake, "CMakeLists.txt 没有安装 rviz/ 目录"
+
+    launch = BRINGUP / "launch" / "odometry_view.launch.py"
+    assert launch.is_file(), "缺少 odometry_view.launch.py"
+    text = launch.read_text(encoding="utf-8")
+    assert "lidar_odometry.rviz" in text, "launch 没有引用 RViz 配置"
+    assert "br_lidar_odometry.launch.py" in text, (
+        "launch 没有包含真正的里程计启动文件")

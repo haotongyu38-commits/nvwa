@@ -75,6 +75,55 @@ source /data/workspace/nvwa/install/setup.bash       # 或你实际用的 instal
 ros2 launch nvwa_lidar_bringup br_lidar_odometry.launch.py use_sim_feed:=false
 ```
 
+### 推荐：带 RViz 一起起（看得见才调得动）
+
+`br_lidar_odometry.launch.py` 只算不看。调里程计时看不到点云和位姿，
+等于闭着眼睛调。用这个：
+
+```bash
+ros2 launch nvwa_lidar_bringup odometry_view.launch.py
+```
+
+它做的事就是"`br_lidar_odometry` + RViz"，不改任何计算逻辑。RViz 里：
+
+| 显示项 | 话题 | 看什么 |
+|---|---|---|
+| 白点 RegisteredScan | `/registered_scan` | 有没有跟丢、有没有重影 |
+| 橙点 RawLidar | `/livox/lidar/pointcloud` | 原始点云对不对 |
+| 红轴 Odometry | `/odometry` | 车在不在动、方向对不对 |
+| TF | — | `odom→base_footprint` 链有没有断 |
+
+固定坐标系是 **`odom`**。
+
+```bash
+# 只要计算，不弹窗
+ros2 launch nvwa_lidar_bringup odometry_view.launch.py rviz:=false
+
+# 没有实车，用合成数据验证链路
+ros2 launch nvwa_lidar_bringup odometry_view.launch.py use_sim_feed:=true
+```
+
+### 关于 `~~~~/.../point_lio/ doesn't exist`
+
+启动时如果看到这一行：
+
+```
+[pointlio_mapping-2] ~~~~/home/oy/nvwa/nvwa_br/nvwa_br_localization/point_lio/ doesn't exist
+```
+
+**它不是"目录不存在"，也不影响里程计。** 这句来自
+`point_lio/src/parameters.cpp` 的 `open_file()`：它要往 `<源码目录>/Log/`
+写两个调试文本（`mat_out.txt`、`imu_pbp.txt`），目录不存在就 open 失败，
+然后打印了 `ROOT_DIR` —— 而 `ROOT_DIR` 本身是存在的，所以这条信息很误导。
+
+已修：补了 `point_lio/Log/.gitignore` 把目录留住（git 不跟踪空目录）。
+仍看到这句说明克隆早于修复，`git pull` 后再试，或手动：
+
+```bash
+mkdir -p nvwa_br/nvwa_br_localization/point_lio/Log
+```
+
+
 ## 4. 确认数据都到了（必做）
 
 ```bash
