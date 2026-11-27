@@ -67,21 +67,30 @@ class Monitor(Node):
             f = fields(m.status[0])
             lines.append(f"帧 {f.get('sequence')}  age={age*1000:.0f}ms | 合并过滤 Pose={f.get('merged_pose')} Seg={f.get('merged_seg')}")
             lines.append(f.get("geometry", "NO_GEOMETRY"))
+            lines.append(f"尺寸排除 Pose={f.get('size_rejected_pose','?')} 实例={f.get('size_rejected_seg','?')} | 未关联 top={f.get('unresolved_top','?')}")
             lines.append("假设: 相机水平=" + f.get("level_assumed", "?") + "  对置双色模型=" + f.get("split_assumed", "?"))
             candidates = []
             top_count = 0
             for s in m.status[1:]:
                 d = fields(s)
                 name = {"0":"红塔基", "1":"蓝塔基", "2":"塔顶"}.get(d.get("class_id"), "?")
-                lines.append(f"#{s.name.rsplit('/',1)[-1]} {name}  棱段 {d.get('longest_mm','?')}mm  面 {d.get('planes','?')}  bbox={d.get('bbox','?')}")
+                lines.append(f"#{s.name.rsplit('/',1)[-1]} {name} 棱段 {d.get('longest_mm','?')}mm / 面边界 {d.get('outline_mm','?')}mm  面 {d.get('planes','?')}")
+                if d.get("top_rejected") == "true":
+                    lines.append(f"    排除 top200: 支持跨度 {d.get('supported_span_mm','?')}mm")
                 if d.get("top_candidate") == "true":
                     top_count += 1
                     up = d.get("up", "UNKNOWN")
                     lines.append(f"    颜色朝上: {up} | {d.get('orientation_reason','?')}")
                     if up != "UNKNOWN":
                         candidates.append(d)
+                        if target:
+                            angle = float(d["red_angle_deg" if target == "RED_UP" else "blue_angle_deg"])
+                            local = ("方向匹配 / 无需翻转" if up == target and 0 <= angle <= 5.1 else
+                                     "约90°翻转" if 84.9 <= angle <= 95.1 else
+                                     "约180°翻转" if 174.9 <= angle <= 180.1 else "UNKNOWN")
+                            lines.append(f"    此候选: {local} ({angle:.1f}°)，非全场任务确认")
             if len(candidates) != 1 or top_count != 1 or not target or f.get("unresolved_top") != "0":
-                lines.append("任务: UNKNOWN — 需要唯一方向候选、完整候选核对和明确目标颜色")
+                lines.append(f"全场任务: UNKNOWN — 方向已知 {len(candidates)}/{top_count}，未关联 {f.get('unresolved_top','?')}")
             else:
                 d = candidates[0]
                 angle = float(d["red_angle_deg" if target == "RED_UP" else "blue_angle_deg"])

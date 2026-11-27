@@ -4,6 +4,7 @@
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
 #include <nvwa_common/preview_top_orientation.hpp>
+#include <nvwa_common/preview_size_evidence.hpp>
 #include <cstdlib>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <opencv2/calib3d.hpp>
@@ -366,7 +367,8 @@ private:
   // Debug-only, same-acquisition aligned depth. Never reuse a previous
   // acquisition's fitted points or publish this as motion/pose authority.
   std::string drawDepthGeometry(const Job& job,cv::Mat& display,double sx,double sy,
-      const std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task) {
+      const std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
+      std::vector<int>& association,std::vector<bool>& rejected,std::vector<bool>& measured_ok) {
     const auto& im=*job.image;
     Image::ConstSharedPtr depth;
     sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
@@ -399,6 +401,9 @@ private:
     cv::Mat K(3,3,CV_64F,const_cast<double*>(k.data()));
     cv::Mat D=info->d.empty()?cv::Mat():cv::Mat(info->d,true);
     if(!job.seg_ok||job.seg_frame.instances.empty())return "D NO_MASK";
+    for(size_t i=0;i<job.pose_boxes.size();++i)
+      if(!merged_pose[i])association[i]=nvwa::previewPoseAssociation(job.pose_boxes[i],
+        job.seg_frame.instances,merged_seg,int(im.width),int(im.height));
     const cv::Scalar white(255,255,255),black(15,15,15);
     cv::Mat color_raw(int(im.height),int(im.width),CV_8UC3,
       const_cast<uint8_t*>(im.data.data()),im.step),color_clean;
@@ -453,6 +458,10 @@ private:
         if(std::isfinite(norm[q].x)&&std::isfinite(norm[q].y))
           points.emplace_back(norm[q].x*zs[q],norm[q].y*zs[q],zs[q]);
       const auto measured=nvwa::measureVisibleEdges(points);
+      if(!measured.plane_count)continue;
+      measured_ok[si]=true;
+      const auto size=nvwa::previewSizeEvidence(measured);
+      rejected[si]=size.rejects_top;
       const cv::Scalar outline_color(255,80,255);
       // Draw supported plane-boundary estimates separately from actual
       // two-/three-plane intersections. Suppress image-border corner claims.
@@ -476,7 +485,7 @@ private:
       if(job.pose_ok)for(size_t pi=0;pi<job.pose_boxes.size();++pi){
         const auto& p=job.pose_boxes[pi];
         if(pi<merged_pose.size()&&merged_pose[pi])continue;
-        if(p.class_id==2&&nvwa::bboxIoU(p,b)>=.5f)top=true;
+        if(p.class_id==2&&association[pi]==int(si))top=true;
       }
       Status evidence;evidence.name="b53/instance/"+std::to_string(si);
       evidence.hardware_id=im.header.frame_id;evidence.level=Status::OK;
@@ -485,9 +494,12 @@ private:
       add(evidence,"bbox",cv::format("%.0f,%.0f,%.0f,%.0f",b.x1,b.y1,b.x2,b.y2));
       add(evidence,"longest_mm",cv::format("%.0f",measured.longest_m*1000.));
       add(evidence,"planes",std::to_string(measured.plane_count));
-      add(evidence,"top_candidate",top?"true":"false");
+      add(evidence,"outline_mm",cv::format("%.0f",size.outline_m*1000.));
+      add(evidence,"supported_span_mm",cv::format("%.0f",size.supported_span_m*1000.));
+      add(evidence,"top_rejected",top&&size.rejects_top?"true":"false");
+      add(evidence,"top_candidate",top&&!size.rejects_top?"true":"false");
       add(evidence,"up","UNKNOWN");
-      if(top){
+      if(top&&!size.rejects_top){
         const auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_);
         evidence.values.pop_back();add(evidence,"up",state.up);
         add(evidence,"orientation_reason",state.reason);
@@ -501,7 +513,7 @@ private:
         }
       }
       task.status.push_back(std::move(evidence));
-      const bool conflict=top&&measured.exceeds_top;
+      const bool conflict=top&&size.rejects_top;
       if(conflict)++top_conflicts;
       for(const auto& e:measured.edges){
         auto a=project(e.a),z=project(e.b);if(!a||!z)continue;
@@ -518,8 +530,8 @@ private:
       }
       if(conflict){
         const cv::Point at(int(b.x1*sx),std::min(display.rows-24,int(b.y2*sy)));
-        cv::putText(display,"TOP SIZE CONFLICT?",at,cv::FONT_HERSHEY_SIMPLEX,.4,black,3);
-        cv::putText(display,"TOP SIZE CONFLICT?",at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1);
+        cv::putText(display,"TOP REJECTED: SIZE",at,cv::FONT_HERSHEY_SIMPLEX,.4,black,3);
+        cv::putText(display,"TOP REJECTED: SIZE",at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1);
       }
     }
     return "D "+std::to_string(processed)+"/"+std::to_string(job.seg_frame.instances.size())+
@@ -564,27 +576,66 @@ private:
         add(summary,"level_assumed",level_assumed_?"true":"false");
         add(summary,"split_assumed",split_assumed_?"true":"false");
         task.status.push_back(std::move(summary));
-        const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task);
+        // Start the lower panel from clean RGB. Raw top boxes and masks are
+        // intentionally confined to LIVE RGB until same-frame geometry agrees.
+        const auto& im=*r.job->image;
+        cv::Mat raw(int(im.height),int(im.width),CV_8UC3,
+          const_cast<uint8_t*>(im.data.data()),im.step);
+        cv::resize(raw,r.base,r.base.size(),0,0,cv::INTER_AREA);
+        if(im.encoding=="rgb8")cv::cvtColor(r.base,r.base,cv::COLOR_RGB2BGR);
+        std::vector<int> association(r.job->pose_boxes.size(),-1);
+        std::vector<bool> rejected(r.job->seg_frame.instances.size(),false),measured_ok(rejected.size(),false);
+        const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
+          association,rejected,measured_ok);
         add(task.status[0],"geometry",detail);
         // Never select one oriented candidate while other surviving top
         // candidates lack geometry. Count unaccounted Pose/Seg tops.
         size_t unresolved=0;
-        const auto accounted=[&](size_t i){
+        const auto accounted=[&](size_t i){return i<measured_ok.size()&&measured_ok[i];};
+        const auto oriented=[&](size_t i){
           const std::string name="b53/instance/"+std::to_string(i);
-          return std::any_of(task.status.begin()+1,task.status.end(),[&](const Status& s){return s.name==name;});
+          for(auto it=task.status.begin()+1;it!=task.status.end();++it)if(it->name==name)
+            for(const auto& v:it->values)if(v.key=="up"&&v.value!="UNKNOWN")return true;
+          return false;
         };
         const auto& segs=r.job->seg_frame.instances;
         for(size_t i=0;i<segs.size();++i)
           if(segs[i].box.class_id==2&&!r.merged_seg[i]&&!accounted(i))++unresolved;
+        size_t size_rejected_pose=0;
         for(size_t i=0;i<r.job->pose_boxes.size();++i){
           const auto& p=r.job->pose_boxes[i];
-          if(p.class_id!=2||r.merged_pose[i])continue;
-          size_t matches=0;
-          for(size_t j=0;j<segs.size();++j)
-            if(!r.merged_seg[j]&&nvwa::bboxIoU(p,segs[j].box)>=.5f&&accounted(j))++matches;
-          if(matches!=1)++unresolved;
+          if(r.merged_pose[i])continue;
+          const int match=association[i];
+          const bool has=match>=0&&accounted(size_t(match));
+          if(p.class_id==2){
+            if(!has){++unresolved;continue;}
+            if(rejected[size_t(match)]){++size_rejected_pose;continue;}
+            if(!oriented(size_t(match)))continue; // counted as unresolved instance in terminal
+          }
+          // Pose points remain visible on accepted candidates for comparison.
+          // No raw box outlines in the lower, geometry-only panel.
+          const cv::Scalar col=p.class_id==0?cv::Scalar(65,65,255):
+            p.class_id==1?cv::Scalar(255,255,0):cv::Scalar(0,240,255);
+          for(const auto& k:p.keypoints){
+            if(!std::isfinite(k.x)||!std::isfinite(k.y)||!std::isfinite(k.confidence)||
+               k.x<0||k.y<0||k.x>=im.width||k.y>=im.height)continue;
+            const cv::Point at(int(std::lround(k.x*r.sx)),int(std::lround(k.y*r.sy)));
+            cv::circle(r.base,at,3,cv::Scalar(15,15,15),2);
+            cv::circle(r.base,at,2,col,k.confidence>=.5f?-1:1);
+          }
         }
         add(task.status[0],"unresolved_top",std::to_string(unresolved));
+        add(task.status[0],"size_rejected_pose",std::to_string(size_rejected_pose));
+        add(task.status[0],"size_rejected_seg",std::to_string(std::count_if(
+          task.status.begin()+1,task.status.end(),[](const Status& s){
+            return std::any_of(s.values.begin(),s.values.end(),[](const auto& v){
+              return v.key=="top_rejected"&&v.value=="true";
+            });
+          })));
+        cv::rectangle(r.base,cv::Point(0,0),cv::Point(r.base.cols-1,18),cv::Scalar(15,15,15),-1);
+        cv::putText(r.base,"GEOMETRY | top reject "+std::to_string(size_rejected_pose)+
+          " | unresolved "+std::to_string(unresolved),cv::Point(5,13),
+          cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
         const double ms=double(steadyNs()-begin)*1e-6;
         depth_preview_ms_=ms;
         if(!fresh(r.job->stamp_ns)){++geometry_expired_;continue;}
