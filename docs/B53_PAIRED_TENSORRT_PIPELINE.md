@@ -88,7 +88,7 @@ POSE_ENGINE=/path/to/pose.engine SEG_ENGINE=/path/to/seg.engine bash scripts/b53
 - Paired debug frame: `/br/vision/debug/image`
 - Pipeline performance: `/br/diagnostics/box_pipeline_stats`
 
-The pipeline stats include camera input FPS, paired inference FPS, overwritten pending frames, preprocessing time, per-model GPU time, decode time, worker wall time, expiration counts and errors.
+The pipeline stats include camera input FPS, paired dispatch FPS, actual Pose and Seg completion FPS, overwritten pending frames, preprocessing time, per-model GPU time, decode time, worker wall time, expiration counts and errors.
 
 ## What is not claimed yet
 
