@@ -24,6 +24,17 @@ int main(){
   assert(previewTopOrientation(measured,image,project,false,true).up=="UNKNOWN");
   image.setTo(cv::Scalar(255,0,0));
   assert(previewTopOrientation(measured,image,project,true,true).up=="UNKNOWN");
+  // Orange-red/cyan under simulated white balance, partially supported face.
+  cv::Mat hsv(200,200,CV_8UC3,cv::Scalar(92,180,150));
+  hsv.rowRange(0,100).setTo(cv::Scalar(16,180,180));
+  cv::cvtColor(hsv,image,cv::COLOR_HSV2BGR);
+  cv::Mat mask(200,200,CV_8UC1,cv::Scalar(1));
+  measured.outlines[0].side_supported[0]=false;
+  measured.outlines[0].corner_supported[0]=false;
+  a=previewTopOrientation(measured,image,project,true,true,mask);
+  assert(a.up=="RED_UP");
+  mask.rowRange(0,100).setTo(0);
+  assert(previewTopOrientation(measured,image,project,true,true,mask).up=="UNKNOWN");
   measured.longest_m=.30;
   assert(previewTopOrientation(measured,image,project,true,true).up=="UNKNOWN");
   std::cout<<"PASS local preview orientation fixtures\n";

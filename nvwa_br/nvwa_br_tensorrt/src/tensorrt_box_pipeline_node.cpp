@@ -469,14 +469,13 @@ private:
         for(size_t i=0;i<4;++i){
           auto a=project(face.corners[i]),z=project(face.corners[(i+1)%4]);
           if(!a||!z||!face.side_supported[i])continue;
-          cv::line(display,*a,*z,black,3);cv::line(display,*a,*z,outline_color,1);
+          cv::line(display,*a,*z,outline_color,1,cv::LINE_AA);
           ++outline_edges;
         }
         for(size_t i=0;i<4;++i)if(face.corner_supported[i]){
           auto q=project(face.corners[i]);
           if(!q||q->x<3||q->y<3||q->x>=display.cols-3||q->y>=display.rows-3)continue;
-          cv::drawMarker(display,*q,black,cv::MARKER_CROSS,12,4);
-          cv::drawMarker(display,*q,outline_color,cv::MARKER_CROSS,10,2);
+          cv::drawMarker(display,*q,outline_color,cv::MARKER_CROSS,7,1,cv::LINE_AA);
           ++outline_corners;
         }
       }
@@ -500,12 +499,18 @@ private:
       add(evidence,"top_candidate",top&&!size.rejects_top?"true":"false");
       add(evidence,"up","UNKNOWN");
       if(top&&!size.rejects_top){
-        const auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_);
+        cv::Mat full_mask(int(im.height),int(im.width),CV_8UC1,
+          const_cast<uint8_t*>(inst.mask.data())),small_mask;
+        cv::resize(full_mask,small_mask,color_clean.size(),0,0,cv::INTER_NEAREST);
+        const auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_,small_mask);
         evidence.values.pop_back();add(evidence,"up",state.up);
         add(evidence,"orientation_reason",state.reason);
         add(evidence,"red_angle_deg",cv::format("%.1f",state.red_angle));
         add(evidence,"blue_angle_deg",cv::format("%.1f",state.blue_angle));
         add(evidence,"color_faces",std::to_string(state.color_faces));
+        add(evidence,"tested_faces",std::to_string(state.tested_faces));
+        add(evidence,"red_fraction",cv::format("%.2f",state.red_fraction));
+        add(evidence,"blue_fraction",cv::format("%.2f",state.blue_fraction));
         if(state.up!="UNKNOWN"){
           const cv::Point at(int(b.x1*sx),std::clamp(int(b.y1*sy)+18,12,display.rows-8));
           cv::putText(display,state.up,at,cv::FONT_HERSHEY_SIMPLEX,.42,black,3);
@@ -517,11 +522,12 @@ private:
       if(conflict)++top_conflicts;
       for(const auto& e:measured.edges){
         auto a=project(e.a),z=project(e.b);if(!a||!z)continue;
-        cv::line(display,*a,*z,black,5);cv::line(display,*a,*z,white,2);
+        cv::line(display,*a,*z,black,3);cv::line(display,*a,*z,white,1,cv::LINE_AA);
         const auto at=(*a+*z)*.5;
         const auto label=cv::format("D %.0fmm",e.length()*1000.);
-        cv::putText(display,label,at,cv::FONT_HERSHEY_SIMPLEX,.4,black,3);
-        cv::putText(display,label,at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1);
+        const auto label_size=cv::getTextSize(label,cv::FONT_HERSHEY_SIMPLEX,.4,1,nullptr);
+        cv::rectangle(display,at+cv::Point(0,-label_size.height-1),at+cv::Point(label_size.width+1,2),black,-1);
+        cv::putText(display,label,at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1,cv::LINE_AA);
         ++edges;
       }
       for(const auto& p:measured.corners)if(auto q=project(p)){
@@ -620,8 +626,7 @@ private:
             if(!std::isfinite(k.x)||!std::isfinite(k.y)||!std::isfinite(k.confidence)||
                k.x<0||k.y<0||k.x>=im.width||k.y>=im.height)continue;
             const cv::Point at(int(std::lround(k.x*r.sx)),int(std::lround(k.y*r.sy)));
-            cv::circle(r.base,at,3,cv::Scalar(15,15,15),2);
-            cv::circle(r.base,at,2,col,k.confidence>=.5f?-1:1);
+            cv::circle(r.base,at,2,col,k.confidence>=.5f?-1:1,cv::LINE_AA);
           }
         }
         add(task.status[0],"unresolved_top",std::to_string(unresolved));
@@ -719,7 +724,9 @@ private:
         }
         size_t conflict_pairs=0,edge_boxes=0;
         if(valid&&job->pose_ok) {
-          static const char* names[]={"block350_red","block350_blue","top200"};
+          static const char* names[]={"RED350","BLUE350","TOP200"};
+          const bool verbose_kp=std::getenv("B53_KEYPOINT_SCORES")&&
+            std::string(std::getenv("B53_KEYPOINT_SCORES"))=="1";
           auto px=[&](float x){return int(std::lround(std::clamp(double(x)*sx,0.,double(w-1))));};
           auto py=[&](float y){return int(std::lround(std::clamp(double(y)*sy,0.,double(h-1))));};
           const auto& boxes=job->pose_boxes;
@@ -763,8 +770,7 @@ private:
                 cv::FONT_HERSHEY_SIMPLEX,.42,gray,1);
               continue;
             }
-            cv::rectangle(display,a,b,ink,4);
-            cv::rectangle(display,a,b,color,2);
+            cv::rectangle(display,a,b,color,1,cv::LINE_AA);
             const auto name=box.class_id>=0&&box.class_id<3?names[box.class_id]:"unknown";
             bool seg_support=false;
             if(job->seg_ok)for(const auto& inst:job->seg_frame.instances) {
@@ -777,8 +783,11 @@ private:
             const auto text_size=cv::getTextSize(tag,cv::FONT_HERSHEY_SIMPLEX,.4,1,&baseline);
             const cv::Point label_pos(std::clamp(a.x,0,std::max(0,w-text_size.width-2)),
               std::clamp(std::max(32,a.y-4)+int(label_row[bi])*14,0,std::max(0,h-5)));
-            cv::putText(display,tag,label_pos,cv::FONT_HERSHEY_SIMPLEX,.4,ink,3);
-            cv::putText(display,tag,label_pos,cv::FONT_HERSHEY_SIMPLEX,.4,color,1);
+            const cv::Point tl(label_pos.x,std::max(0,label_pos.y-text_size.height-2));
+            const cv::Point br(std::min(w-1,label_pos.x+text_size.width+2),
+              std::min(h-1,label_pos.y+baseline+1));
+            cv::rectangle(display,tl,br,ink,-1);
+            cv::putText(display,tag,label_pos,cv::FONT_HERSHEY_SIMPLEX,.4,color,1,cv::LINE_AA);
             for(size_t i=0;i<box.keypoints.size();++i) {
               const auto& k=box.keypoints[i];
               if(!std::isfinite(k.x)||!std::isfinite(k.y)||!std::isfinite(k.confidence)||
@@ -786,11 +795,11 @@ private:
               // Keep confidence visible: solid = high, hollow = low.
               const bool high=k.confidence>=.5f;
               const cv::Point p(px(k.x),py(k.y));
-              cv::circle(display,p,high?4:3,ink,high?-1:3);
-              cv::circle(display,p,high?3:2,color,high?-1:1);
-              const auto kp=std::to_string(i)+cv::format(":%.2f",k.confidence);
-              cv::putText(display,kp,p+cv::Point(4,-3),cv::FONT_HERSHEY_SIMPLEX,.32,ink,3);
-              cv::putText(display,kp,p+cv::Point(4,-3),cv::FONT_HERSHEY_SIMPLEX,.32,color,1);
+              cv::circle(display,p,2,color,high?-1:1,cv::LINE_AA);
+              if(high||verbose_kp){
+                const auto kp=std::to_string(i)+(verbose_kp?cv::format(":%.2f",k.confidence):"");
+                cv::putText(display,kp,p+cv::Point(3,-3),cv::FONT_HERSHEY_SIMPLEX,.32,color,1,cv::LINE_AA);
+              }
             }
           }
         }

@@ -165,7 +165,8 @@ def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
         elif r.get("top_candidate")=="true":
             result,angle=decision(r,target)
             if r.get("up","UNKNOWN")=="UNKNOWN":
-                text(28,y+15,"UNKNOWN: "+r.get("orientation_reason","?"),MUTED,.40)
+                text(28,y+15,"%s R%s B%s F%s" % (r.get("orientation_reason","?"),
+                    r.get("red_fraction","?"),r.get("blue_fraction","?"),r.get("tested_faces","?")),MUTED,.36)
             else:
                 text(28,y+15,"%s | %s%s"%(r.get("up"),result," %.1f deg"%angle if angle>=0 else ""),GREEN if result.startswith("MATCH") else AMBER,.40)
     if len(ordered)>8:
