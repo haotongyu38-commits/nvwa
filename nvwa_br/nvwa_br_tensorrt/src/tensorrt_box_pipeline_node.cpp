@@ -284,7 +284,7 @@ private:
         publishPoseStatus(image,Status::WARN,"EXPIRED_BEFORE_GPU_ADMISSION",0,job.sequence);
         return;
       }
-      const auto raw=pose_engine_->infer(job.input->chw,remaining/1000000LL,
+      const auto raw=pose_engine_->infer(job.input->chw,std::max<int64_t>(1,remaining/1000000LL),
         "/tmp/nvwa_gpu0.pose.inference.lock");
       pose_gpu_ms_=pose_engine_->lastGpuStreamMs();
       const auto decode_begin=std::chrono::steady_clock::now();
@@ -317,8 +317,6 @@ private:
         pose_pub_->publish(out);
       }
       ++pose_completed_;
-      pipeline_ms_=std::chrono::duration<double,std::milli>(
-        std::chrono::steady_clock::now()-job.dispatched).count();
       publishPoseStatus(image,boxes.empty()?Status::WARN:Status::OK,
         boxes.empty()?"NO_DETECTIONS":"DETECTIONS_READY",
         static_cast<uint32_t>(boxes.size()),job.sequence);
@@ -343,7 +341,7 @@ private:
         publishSegInvalid(image,"EXPIRED_BEFORE_GPU_ADMISSION");
         return;
       }
-      const auto raw=seg_engine_->infer(job.input->chw,remaining/1000000LL,
+      const auto raw=seg_engine_->infer(job.input->chw,std::max<int64_t>(1,remaining/1000000LL),
         "/tmp/nvwa_gpu0.seg.inference.lock");
       seg_gpu_ms_=seg_engine_->lastGpuStreamMs();
       const auto decode_begin=std::chrono::steady_clock::now();
