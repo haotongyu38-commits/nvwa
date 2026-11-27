@@ -72,14 +72,15 @@ struct Engine {
     if(!file)throw std::runtime_error("Engine read error");
     runtime.reset(nvinfer1::createInferRuntime(logger));
     if(!runtime)throw std::runtime_error("createInferRuntime failed");
-    engine.reset(runtime->deserializeCudaEngine(serialized.data(),serialized.size()));
-    // Ultralytics export may prefix the plan with a little-endian JSON length.
-    if(!engine&&serialized.size()>6){
+    // Identify the Ultralytics JSON prefix before the first deserialize.
+    size_t plan_offset=0;
+    if(serialized.size()>6){
       const auto* b=reinterpret_cast<const unsigned char*>(serialized.data());
       const uint32_t n=uint32_t(b[0])|(uint32_t(b[1])<<8)|(uint32_t(b[2])<<16)|(uint32_t(b[3])<<24);
       if(n>=2&&n<=1048576&&size_t(n)+4<serialized.size()&&serialized[4]=='{'&&serialized[3+n]=='}')
-        engine.reset(runtime->deserializeCudaEngine(serialized.data()+4+n,serialized.size()-4-n));
+        plan_offset=size_t(n)+4;
     }
+    engine.reset(runtime->deserializeCudaEngine(serialized.data()+plan_offset,serialized.size()-plan_offset));
     if(!engine)throw std::runtime_error("TensorRT deserialize failed (version/GPU mismatch?)");
     if(engine->getNbIOTensors()!=2)
       throw std::runtime_error("Expected exactly 1 input and 1 raw output tensor");

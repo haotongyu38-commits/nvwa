@@ -47,13 +47,14 @@ public:
     if(!f)throw std::runtime_error("Seg engine read error");
     runtime_.reset(nvinfer1::createInferRuntime(logger_));
     if(!runtime_)throw std::runtime_error("Seg runtime creation failed");
-    engine_.reset(runtime_->deserializeCudaEngine(data.data(),data.size()));
-    if(!engine_&&data.size()>6){
+    size_t plan_offset=0;
+    if(data.size()>6){
       const auto* b=reinterpret_cast<const unsigned char*>(data.data());
       const uint32_t n=uint32_t(b[0])|(uint32_t(b[1])<<8)|(uint32_t(b[2])<<16)|(uint32_t(b[3])<<24);
       if(n>=2&&n<=1048576&&size_t(n)+4<data.size()&&data[4]=='{'&&data[3+n]=='}')
-        engine_.reset(runtime_->deserializeCudaEngine(data.data()+4+n,data.size()-4-n));
+        plan_offset=size_t(n)+4;
     }
+    engine_.reset(runtime_->deserializeCudaEngine(data.data()+plan_offset,data.size()-plan_offset));
     if(!engine_||engine_->getNbIOTensors()!=3)throw std::runtime_error("Require one input and two Seg outputs");
     std::set<std::string> seen;
     for(int i=0;i<engine_->getNbIOTensors();++i){

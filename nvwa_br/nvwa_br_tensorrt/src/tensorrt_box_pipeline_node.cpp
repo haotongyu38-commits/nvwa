@@ -109,6 +109,7 @@ public:
     dispatcher_=std::thread([this]{dispatchLoop();});
     pose_worker_=std::thread([this]{poseLoop();});
     seg_worker_=std::thread([this]{segLoop();});
+    if(depth_preview_&&render)geometry_worker_=std::thread([this]{geometryLoop();});
     if(render)render_worker_=std::thread([this]{renderLoop();});
     RCLCPP_INFO(get_logger(),
       "Box pipeline ready: one image subscription, shared preprocessing, paired Pose+Seg workers, separate TensorRT contexts/streams");
@@ -123,10 +124,17 @@ public:
     pose_cv_.notify_all();
     seg_cv_.notify_all();
     render_cv_.notify_all();
+    {
+      std::lock_guard<std::mutex> lock(geometry_mutex_);
+      geometry_stop_=true;
+      geometry_pending_.reset();
+    }
+    geometry_cv_.notify_all();
     if(dispatcher_.joinable())dispatcher_.join();
     if(pose_worker_.joinable())pose_worker_.join();
     if(seg_worker_.joinable())seg_worker_.join();
     if(render_worker_.joinable())render_worker_.join();
+    if(geometry_worker_.joinable())geometry_worker_.join();
   }
 
 private:
@@ -456,6 +464,50 @@ private:
     return "D E"+std::to_string(edges)+" C"+std::to_string(corners)+
       " L"+std::to_string(int(std::lround(max_length*1000.)))+"mm X"+std::to_string(top_conflicts);
   }
+  struct GeometryRequest {
+    std::shared_ptr<Job> job;
+    cv::Mat base;
+    double sx=1.,sy=1.;
+  };
+  struct GeometrySnapshot {
+    cv::Mat image;
+    int64_t stamp=0;
+    uint64_t sequence=0;
+  };
+  // Geometry gets a bounded, rate-limited slot. It never waits on or blocks
+  // inference or the live renderer. Snapshot retains its own matching RGB.
+  void geometryLoop(){
+    for(;;){
+      std::optional<GeometryRequest> request;
+      {
+        std::unique_lock<std::mutex> lock(geometry_mutex_);
+        geometry_cv_.wait(lock,[this]{return geometry_stop_||geometry_pending_.has_value();});
+        if(geometry_stop_)return;
+        request=std::move(geometry_pending_);geometry_pending_.reset();
+      }
+      try {
+        auto& r=*request;
+        if(!fresh(r.job->stamp_ns)){++geometry_expired_;continue;}
+        const auto begin=steadyNs();
+        const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy);
+        const double ms=double(steadyNs()-begin)*1e-6;
+        depth_preview_ms_=ms;
+        if(!fresh(r.job->stamp_ns)){++geometry_expired_;continue;}
+        cv::rectangle(r.base,cv::Point(0,19),cv::Point(r.base.cols-1,35),cv::Scalar(15,15,15),-1);
+        cv::putText(r.base,detail+cv::format(" %.1fms",ms),cv::Point(5,31),
+          cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
+        {
+          std::lock_guard<std::mutex> lock(geometry_mutex_);
+          if(geometry_stop_)return;
+          geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence};
+        }
+        ++geometry_completed_;
+      }catch(const std::exception& e){
+        ++geometry_errors_;
+        RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"Depth preview: %s",e.what());
+      }
+    }
+  }
   void renderLoop() {
     for(;;) {
       std::shared_ptr<Job> job;
@@ -471,7 +523,9 @@ private:
         if(!im.width||!im.height||im.width>4096||im.height>4096||
            im.step<size_t(im.width)*3||im.data.size()<size_t(im.step)*im.height||
            (im.encoding!="rgb8"&&im.encoding!="bgr8"))continue;
-        const double scale=std::min(640.0/im.width,720.0/im.height);
+        // SHM capacity is 640x720. In depth mode two independent panels
+        // each fit 640x360, including the exact-frame geometry snapshot.
+        const double scale=std::min(640.0/im.width,(depth_preview_?360.0:720.0)/im.height);
         const int w=std::max(1,int(std::lround(im.width*scale)));
         const int h=std::max(1,int(std::lround(im.height*scale)));
         const double sx=double(w)/im.width,sy=double(h)/im.height;
@@ -572,13 +626,41 @@ private:
           " | X "+std::to_string(conflict_pairs)+" E "+std::to_string(edge_boxes):
           "STALE FRAME";
         cv::putText(display,label,cv::Point(5,13),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
-        if(depth_preview_&&valid) {
-          const auto depth_begin=steadyNs();
-          const auto detail=drawDepthGeometry(*job,display,sx,sy);
-          depth_preview_ms_=double(steadyNs()-depth_begin)*1e-6;
-          cv::rectangle(display,cv::Point(0,19),cv::Point(w-1,35),ink,-1);
-          cv::putText(display,detail+cv::format(" %.1fms",depth_preview_ms_.load()),
-            cv::Point(5,31),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
+        if(depth_preview_) {
+          const auto tick=steadyNs();
+          if(valid&&tick>=next_geometry_ns_){
+            next_geometry_ns_=tick+200000000LL; // max 5 Hz
+            GeometryRequest req{job,display.clone(),sx,sy};
+            bool queued=false;
+            {
+              std::lock_guard<std::mutex> lock(geometry_mutex_);
+              if(!geometry_stop_){
+                if(geometry_pending_)++geometry_skipped_;
+                geometry_pending_=std::move(req);queued=true;
+              }
+            }
+            if(queued)geometry_cv_.notify_one();
+          }
+          GeometrySnapshot snap;
+          {
+            std::lock_guard<std::mutex> lock(geometry_mutex_);
+            if(geometry_snapshot_)snap=*geometry_snapshot_;
+          }
+          // Never overlay older geometry onto a newer RGB acquisition.
+          // Explicitly label the independent snapshot with acquisition age.
+          const int64_t age_ns=now().nanoseconds()-snap.stamp;
+          const bool usable=snap.stamp>0&&age_ns>=0&&age_ns<=500000000LL&&
+            !snap.image.empty()&&snap.image.size()==display.size();
+          cv::Mat panel=usable?snap.image.clone():cv::Mat(display.size(),display.type(),ink);
+          cv::rectangle(panel,cv::Point(0,std::max(0,h-40)),cv::Point(w-1,h-1),ink,-1);
+          const auto banner=usable?cv::format("DEPTH SNAPSHOT seq=%llu age=%.0fms",
+            static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):
+            std::string("DEPTH SNAPSHOT WAITING / EXPIRED");
+          cv::putText(panel,banner,cv::Point(5,std::max(12,h-27)),
+            cv::FONT_HERSHEY_SIMPLEX,.38,cv::Scalar(255,255,255),1);
+          cv::putText(display,"LIVE RGB",cv::Point(5,std::max(12,h-7)),
+            cv::FONT_HERSHEY_SIMPLEX,.38,cv::Scalar(255,255,255),1);
+          cv::Mat combined;cv::vconcat(display,panel,combined);display=std::move(combined);
         }
         if(!fresh(job->stamp_ns)){++render_dropped_;continue;}
         if(preview_shm_) {
@@ -744,6 +826,10 @@ private:
     put("render_dropped_total",render_dropped_.load());put("render_errors_total",render_errors_.load());
     put("preview_busy_total",preview_busy_.load());
     put("depth_preview_ms",depth_preview_ms_.load());
+    put("geometry_completed_total",geometry_completed_.load());
+    put("geometry_skipped_total",geometry_skipped_.load());
+    put("geometry_expired_total",geometry_expired_.load());
+    put("geometry_errors_total",geometry_errors_.load());
     put("seg_no_subscriber_total",seg_no_subscriber_total_.load());
     put("input_frames_total",received);put("paired_frames_total",paired);
     put("overwritten_pending_frames_total",overwritten_.load());
@@ -815,6 +901,14 @@ private:
   rclcpp::Subscription<Image>::SharedPtr depth_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
   std::atomic<double> depth_preview_ms_{0};
+  std::mutex geometry_mutex_;
+  std::condition_variable geometry_cv_;
+  bool geometry_stop_=false;
+  std::optional<GeometryRequest> geometry_pending_;
+  std::optional<GeometrySnapshot> geometry_snapshot_;
+  std::thread geometry_worker_;
+  int64_t next_geometry_ns_=0;
+  std::atomic<uint64_t> geometry_completed_{0},geometry_skipped_{0},geometry_expired_{0},geometry_errors_{0};
   std::unique_ptr<nvwa_trt::PreviewShm> preview_shm_;
   std::atomic<uint64_t> preview_busy_{0},seg_no_subscriber_total_{0};
   rclcpp::TimerBase::SharedPtr stats_timer_;

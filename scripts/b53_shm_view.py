@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.executors import SingleThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor, ExternalShutdownException
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from diagnostic_msgs.msg import DiagnosticArray
 
@@ -140,7 +140,12 @@ def main():
     stats = Stats()
     executor = SingleThreadedExecutor()
     executor.add_node(stats)
-    spin = threading.Thread(target=executor.spin, daemon=True)
+    def spin_until_shutdown():
+        try:
+            executor.spin()
+        except ExternalShutdownException:
+            pass
+    spin = threading.Thread(target=spin_until_shutdown, daemon=True)
     spin.start()
     reader = LatestReader(path)
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
@@ -148,6 +153,7 @@ def main():
     cached = np.zeros((360, 640, 3), np.uint8)
     stamp = 0
     seen_visible = False
+    last_height = 360
     was_stale = None
     rx_fps = draw_fps = 0.
     drawn = last_received = 0
@@ -163,6 +169,9 @@ def main():
             frame, received, source_skipped, gui_skipped = reader.take()
             if frame is not None:
                 cached, stamp = frame
+                if cached.shape[0] != last_height:
+                    last_height = cached.shape[0]
+                    cv2.resizeWindow(WINDOW, 800, min(900, int(800 * last_height / cached.shape[1])))
             age_ms = (time.monotonic_ns() - stamp) / 1e6 if stamp else float("inf")
             stale = age_ms > 500
             report = begin - last >= 1.
@@ -174,13 +183,18 @@ def main():
                     s = dict(stats.values) if begin - stats.received_at <= 3. else {}
                 draw_p95 = float(np.percentile(draw_costs, 95)) if draw_costs else 0.
                 event_p95 = float(np.percentile(event_costs, 95)) if event_costs else 0.
-                print("IPC={} Pose={} Seg={} Render={} GUI_RX={:.1f} GUI_DRAW={:.1f} FPS | PreviewAge={:.1f}ms | DrawP95={:.1f}ms EventP95={:.1f}ms | Drop={} RenderDrop={} SHMBusy={} SHM_skip={} GUI_skip={} MaskRLE_skip={} RenderErr={}".format(
+                print("IPC={} Pose={} Seg={} Render={} GUI_RX={:.1f} GUI_DRAW={:.1f} FPS | PreviewAge={:.1f}ms | DrawP95={:.1f}ms EventP95={:.1f}ms | Drop={} RenderDrop={} SHMBusy={} SHM_skip={} GUI_skip={} MaskRLE_skip={} RenderErr={} | Pre={}ms PoseWall={}ms SegWall={}ms SegDecode={}ms Pair={}ms Geo={}ms GeoDone={} GeoSkip={} GeoExp={} GeoErr={}".format(
                     s.get("intra_process_fps", "?"), s.get("pose_completed_fps", "?"),
                     s.get("seg_completed_fps", "?"), s.get("render_fps", "?"), rx_fps, draw_fps, age_ms,
                     draw_p95, event_p95, s.get("overwritten_pending_frames_total", "?"),
                     s.get("render_dropped_total", "?"), s.get("preview_busy_total", "?"),
                     source_skipped, gui_skipped, s.get("seg_no_subscriber_total", "?"),
-                    s.get("render_errors_total", "?")), flush=True)
+                    s.get("render_errors_total", "?"),
+                    *[("%.1f" % float(s[k])) if k in s else "?" for k in (
+                        "preprocess_ms", "pose_wall_ms", "seg_wall_ms", "seg_decode_ms",
+                        "paired_wall_ms", "depth_preview_ms")],
+                    s.get("geometry_completed_total","?"), s.get("geometry_skipped_total","?"),
+                    s.get("geometry_expired_total","?"), s.get("geometry_errors_total","?")), flush=True)
                 last, last_received, drawn = begin, received, 0
                 draw_costs.clear()
                 event_costs.clear()
