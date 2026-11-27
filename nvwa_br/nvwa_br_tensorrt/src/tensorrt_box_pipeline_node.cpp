@@ -374,6 +374,9 @@ private:
       const std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
       std::vector<int>& association,std::vector<bool>& rejected,std::vector<bool>& measured_ok) {
     const auto& im=*job.image;
+    const auto fused=nvwa::fusePreviewInstances(job.pose_boxes,job.seg_frame.instances,
+      merged_pose,merged_seg,int(im.width),int(im.height));
+    association=fused.pose_to_seg;
     Image::ConstSharedPtr depth;
     sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
     int64_t nearest=1000000000LL;
@@ -405,9 +408,7 @@ private:
     cv::Mat K(3,3,CV_64F,const_cast<double*>(k.data()));
     cv::Mat D=info->d.empty()?cv::Mat():cv::Mat(info->d,true);
     if(!job.seg_ok||job.seg_frame.instances.empty())return "D NO_MASK";
-    const auto fused=nvwa::fusePreviewInstances(job.pose_boxes,job.seg_frame.instances,
-      merged_pose,merged_seg,int(im.width),int(im.height));
-    association=fused.pose_to_seg;
+
     const cv::Scalar white(255,255,255),black(15,15,15);
     cv::Mat color_raw(int(im.height),int(im.width),CV_8UC3,
       const_cast<uint8_t*>(im.data.data()),im.step),color_clean;
@@ -559,16 +560,37 @@ private:
       }
       const auto pairs=nvwa::fusePreviewCorners(pose_pixels,geom_pixels,
         std::clamp(.08*std::min(double(b.x2-b.x1),double(b.y2-b.y1)),6.,24.));
-      double error=0.;
+      double error=0.;size_t supported_pairs=0;
+      std::string fused_pixels;
       for(const auto& pair:pairs){
-        error+=pair.error;
+        // Reject fused pixels unsupported by the same Seg mask. Allow a
+        // small neighborhood for quantization at the silhouette.
+        const int x=int(std::lround(pair.pixel.x)),y=int(std::lround(pair.pixel.y));
+        bool inside=false;
+        for(int yy=std::max(0,y-4);yy<=std::min(int(im.height)-1,y+4);++yy)
+          for(int xx=std::max(0,x-4);xx<=std::min(int(im.width)-1,x+4);++xx)
+            if(inst.mask[size_t(yy)*im.width+xx])inside=true;
+        if(!inside)continue;
+        error+=pair.error;++supported_pairs;
+        if(!fused_pixels.empty())fused_pixels+=";";
+        fused_pixels+=cv::format("%.1f,%.1f",pair.pixel.x,pair.pixel.y);
         const cv::Point at(int(std::lround(pair.pixel.x*sx)),int(std::lround(pair.pixel.y*sy)));
         // Fused candidate pixel is an overlay, not a canonical 3D keypoint.
         cv::circle(display,at,5,black,2,cv::LINE_AA);
         cv::circle(display,at,4,cv::Scalar(80,255,100),1,cv::LINE_AA);
       }
-      add(evidence,"corner_pairs",std::to_string(pairs.size()));
-      add(evidence,"corner_error_px",pairs.empty()?"--":cv::format("%.1f",error/pairs.size()));
+      add(evidence,"corner_pairs",std::to_string(supported_pairs));
+      add(evidence,"corner_error_px",supported_pairs?cv::format("%.1f",error/supported_pairs):"--");
+      add(evidence,"fused_candidate_uv",fused_pixels);
+      const char* class_name=cls.id==0?"RED350":cls.id==1?"BLUE350":cls.id==2?"TOP200":"UNKNOWN";
+      const cv::Scalar class_col=cls.id==0?cv::Scalar(65,65,255):
+        cls.id==1?cv::Scalar(255,255,0):cls.id==2?cv::Scalar(0,240,255):cv::Scalar(200,200,200);
+      const std::string name=std::string(pi>=0?"PS ":"S ")+class_name;
+      const cv::Point label_pos(std::clamp(int(b.x1*sx),0,std::max(0,display.cols-100)),
+        std::clamp(int(b.y1*sy)-3,47,display.rows-8));
+      const auto ts=cv::getTextSize(name,cv::FONT_HERSHEY_SIMPLEX,.36,1,nullptr);
+      cv::rectangle(display,label_pos+cv::Point(0,-ts.height-1),label_pos+cv::Point(ts.width+2,2),black,-1);
+      cv::putText(display,name,label_pos,cv::FONT_HERSHEY_SIMPLEX,.36,class_col,1,cv::LINE_AA);
       task.status.push_back(std::move(evidence));
       const bool conflict=top&&size.rejects_top;
       if(conflict)++top_conflicts;
