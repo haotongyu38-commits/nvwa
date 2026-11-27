@@ -1,4 +1,4 @@
-"""Low-overhead GUI for the paired C++ TensorRT Box pipeline."""
+"""Single-window, dual-panel GUI: smooth live preview + exact-frame Pose/Seg result."""
 import time
 import threading
 from collections import OrderedDict
@@ -14,7 +14,8 @@ from diagnostic_msgs.msg import DiagnosticArray
 from nvwa_interfaces.msg import CuboidKeypoints
 
 NAMES = ["block350_red", "block350_blue", "top200"]
-IMAGE_TOPIC = "/br/vision/debug/image"
+LIVE_TOPIC = "/br/wrist/color/image_raw"
+PAIRED_TOPIC = "/br/vision/debug/image"
 
 
 def key(header):
@@ -59,15 +60,16 @@ class View(Node):
     def __init__(self):
         super().__init__("b53_camera_view")
         self.lock = threading.Lock()
-        self.images = OrderedDict()
+        self.live_images = OrderedDict()
+        self.paired_images = OrderedDict()
         self.poses = OrderedDict()
         self.segs = OrderedDict()
         self.status = OrderedDict()
         self.stats = {}
-        self.last_image_arrival = 0.0
-        self.last_rendered = None
+        self.last_live_arrival = 0.0
         self.last_log = 0.0
-        self.create_subscription(Image, IMAGE_TOPIC, self.image, qos_profile_sensor_data)
+        self.create_subscription(Image, LIVE_TOPIC, self.live_image, qos_profile_sensor_data)
+        self.create_subscription(Image, PAIRED_TOPIC, self.paired_image, qos_profile_sensor_data)
         self.create_subscription(CuboidKeypoints, "/br/vision/cuboid_keypoints", self.pose, 10)
         self.create_subscription(
             DiagnosticArray, "/br/diagnostics/cuboid_frame_status", self.frame, 10
@@ -77,19 +79,32 @@ class View(Node):
         )
         self.create_subscription(DiagnosticArray, "/br/diagnostics/seg_frame", self.seg, 1)
 
-    def image(self, msg):
+    @staticmethod
+    def image_view(msg):
         if msg.encoding not in ("rgb8", "bgr8") or msg.step < msg.width * 3:
-            return
+            return None
         if len(msg.data) < msg.step * msg.height:
-            return
-        # Keep the ROS message alive; the NumPy view avoids an extra full-frame copy.
+            return None
+        # Keep msg alive with the cache entry; no full-frame memcpy in callback.
         buf = np.frombuffer(msg.data, dtype=np.uint8)
-        view = buf.reshape(msg.height, msg.step)[:, :msg.width * 3].reshape(
+        return buf.reshape(msg.height, msg.step)[:, :msg.width * 3].reshape(
             msg.height, msg.width, 3
         )
+
+    def live_image(self, msg):
+        view = self.image_view(msg)
+        if view is None:
+            return
         with self.lock:
-            put(self.images, key(msg.header), (time.monotonic(), msg, view))
-            self.last_image_arrival = time.monotonic()
+            put(self.live_images, key(msg.header), (time.monotonic(), msg, view))
+            self.last_live_arrival = time.monotonic()
+
+    def paired_image(self, msg):
+        view = self.image_view(msg)
+        if view is None:
+            return
+        with self.lock:
+            put(self.paired_images, key(msg.header), (time.monotonic(), msg, view))
 
     def pose(self, msg):
         k = key(msg.header)
@@ -119,33 +134,41 @@ class View(Node):
     def snapshot(self):
         now = time.monotonic()
         with self.lock:
-            if not self.images:
+            if not self.live_images:
                 return None
-            eligible = [
-                (k, v) for k, v in self.images.items()
+            live_k, live = next(reversed(self.live_images.items()))
+            paired_candidates = [
+                (k, v) for k, v in self.paired_images.items()
                 if now - v[0] >= 0.075
             ]
-            k, value = eligible[-1] if eligible else next(reversed(self.images.items()))
+            if paired_candidates:
+                paired_k, paired = paired_candidates[-1]
+                paired_data = (
+                    paired_k, paired[1], paired[2],
+                    dict(self.poses.get(paired_k, {})),
+                    self.segs.get(paired_k, []),
+                    self.status.get(paired_k, ("POSE PENDING", {}))[0],
+                )
+            else:
+                paired_data = None
             return (
-                k, value[0], value[1], value[2],
-                dict(self.poses.get(k, {})),
-                self.segs.get(k, []),
-                self.status.get(k, ("POSE PENDING", {}))[0],
-                dict(self.stats),
+                live[1], live[2], paired_data, dict(self.stats),
+                now - self.last_live_arrival,
             )
 
-    def draw(self):
-        snap = self.snapshot()
-        now = time.monotonic()
-        if snap is None or now - self.last_image_arrival > 1.0:
-            canvas = np.zeros((480, 800, 3), dtype=np.uint8)
-            cv2.putText(canvas, "WAITING FOR PAIRED PIPELINE", (24, 60),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 180, 255), 2)
-            cv2.imshow("B53 TensorRT Pose + Seg", canvas)
-            return
+    @staticmethod
+    def to_bgr(msg, view):
+        return cv2.cvtColor(view, cv2.COLOR_RGB2BGR) if msg.encoding == "rgb8" else view.copy()
 
-        k, arrival, msg, frame, poses, seg_statuses, pose_status, stats = snap
-        image = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR) if msg.encoding == "rgb8" else frame.copy()
+    def render_paired(self, paired_data):
+        if paired_data is None:
+            canvas = np.zeros((360, 640, 3), dtype=np.uint8)
+            cv2.putText(canvas, "WAITING FOR PAIRED POSE + SEG",
+                        (22, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 180, 255), 2)
+            return canvas, "Pose pending | Seg pending"
+
+        _, msg, view, poses, seg_statuses, pose_status = paired_data
+        image = self.to_bgr(msg, view)
         h, w = image.shape[:2]
         seg_status = "SEG PENDING"
         mask_count = 0
@@ -159,8 +182,9 @@ class View(Node):
                     mask = decode_rle(data.get("mask_runs", ""), w, h)
                     if not np.any(mask):
                         continue
-                    image[mask != 0] = (
-                        image[mask != 0].astype(np.uint16) * 6 // 10
+                    selected = mask != 0
+                    image[selected] = (
+                        image[selected].astype(np.uint16) * 6 // 10
                         + np.array([50, 180, 50], dtype=np.uint16) * 4 // 10
                     ).astype(np.uint8)
                     mask_count += 1
@@ -190,32 +214,55 @@ class View(Node):
                 cv2.putText(image, f"{index}:{confidence:.2f}", (xy[0] + 5, xy[1] - 5),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1)
 
-        line1 = (
-            f"Pose {len(poses)} | Mask {mask_count} | "
-            f"{pose_status} | {seg_status}"
-        )
-        line2 = (
-            f"Camera {float(stats.get('camera_input_fps', 0)):.1f} FPS  "
-            f"Paired {float(stats.get('paired_inference_fps', 0)):.1f} FPS  "
-            f"Pre {float(stats.get('preprocess_ms', 0)):.1f}ms  "
-            f"Pose GPU {float(stats.get('pose_gpu_ms', 0)):.1f}ms  "
+        # Fit each panel to 640x360; all coordinates were drawn on the original grid.
+        panel = cv2.resize(image, (640, 360), interpolation=cv2.INTER_AREA)
+        return panel, f"Pose {len(poses)} | Mask {mask_count} | {pose_status} | {seg_status}"
+
+    def draw(self):
+        snap = self.snapshot()
+        if snap is None or snap[4] > 1.0:
+            canvas = np.zeros((360, 1280, 3), dtype=np.uint8)
+            cv2.putText(canvas, "WAITING FOR LIVE D455", (30, 60),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 180, 255), 2)
+            cv2.imshow("B53 TensorRT | Live + Paired Pose/Seg", canvas)
+            return
+
+        live_msg, live_view, paired_data, stats, _ = snap
+        live = self.to_bgr(live_msg, live_view)
+        live_panel = cv2.resize(live, (640, 360), interpolation=cv2.INTER_AREA)
+        paired_panel, result_line = self.render_paired(paired_data)
+        canvas = np.hstack((live_panel, paired_panel))
+        cv2.rectangle(canvas, (0, 0), (640, 31), (0, 0, 0), -1)
+        cv2.rectangle(canvas, (640, 0), (1280, 31), (0, 0, 0), -1)
+        cv2.putText(canvas, "LIVE CAMERA", (12, 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 1)
+        cv2.putText(canvas, "PAIRED POSE + SEG (EXACT FRAME)", (652, 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1)
+        cv2.rectangle(canvas, (0, 332), (1280, 360), (0, 0, 0), -1)
+        line = (
+            f"Camera {float(stats.get('camera_input_fps', 0)):.1f} FPS | "
+            f"Paired {float(stats.get('paired_inference_fps', 0)):.1f} FPS | "
+            f"Pre {float(stats.get('preprocess_ms', 0)):.1f}ms | "
+            f"Pose GPU {float(stats.get('pose_gpu_ms', 0)):.1f}ms | "
             f"Seg GPU {float(stats.get('seg_gpu_ms', 0)):.1f}ms"
         )
-        cv2.rectangle(image, (0, 0), (w, 56), (0, 0, 0), -1)
-        cv2.putText(image, line1, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-        cv2.putText(image, line2, (10, 47), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 230, 255), 1)
-        cv2.imshow("B53 TensorRT Pose + Seg", image)
+        cv2.putText(canvas, result_line[:95], (650, 327),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1)
+        cv2.putText(canvas, line, (10, 352),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, (200, 230, 255), 1)
+        cv2.imshow("B53 TensorRT | Live + Paired Pose/Seg", canvas)
 
+        now = time.monotonic()
         if now - self.last_log >= 1.0:
             self.last_log = now
-            print(line1 + " | " + line2, flush=True)
+            print(result_line + " | " + line, flush=True)
 
 
 def main():
     rclpy.init()
     node = View()
-    cv2.namedWindow("B53 TensorRT Pose + Seg", cv2.WINDOW_NORMAL)
-    executor = MultiThreadedExecutor(num_threads=2)
+    cv2.namedWindow("B53 TensorRT | Live + Paired Pose/Seg", cv2.WINDOW_NORMAL)
+    executor = MultiThreadedExecutor(num_threads=3)
     executor.add_node(node)
     spin_thread = threading.Thread(target=executor.spin, daemon=True)
     spin_thread.start()
