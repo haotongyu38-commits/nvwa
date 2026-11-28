@@ -23,7 +23,7 @@ br_optical_receiver:
 br_apriltag_preview:
   ros__parameters:
     image_topic: /br/wrist/color/image_raw
-    window_width: 1120
+    window_width: 1440
     window_x: 380
     window_y: 80
     max_preview_overlay_lag_ms: 100 # display-only lag cap; never delays RGB or authorizes motion
