@@ -14,6 +14,7 @@ int main(int argc,char** argv){
   const auto path=n->declare_parameter("csv_path",std::string(""));
   const int hold=n->declare_parameter("hold_seconds",10),edge=n->declare_parameter("tag_edge_px",240);
   const bool full=n->declare_parameter("fullscreen",false);
+  const bool console_stats=n->declare_parameter("console_stats",false);
   if(hold<1||hold>3600||edge<80||edge>800||edge%8)throw std::runtime_error("invalid display configuration");
   const auto entries=nvwa::optical::loadCsv(path);
   auto dict=cv::aruco::getPredefinedDictionary(cv::aruco::DICT_APRILTAG_36h11);
@@ -29,7 +30,7 @@ int main(int argc,char** argv){
   for(;rclcpp::ok();){
    const auto elapsed=std::chrono::duration_cast<std::chrono::seconds>(Clock::now()-start).count();
    const auto i=std::size_t(elapsed/hold)%entries.size();const auto& e=entries[i];
-   if(i!=shown){shown=i;dynamic=tag(e.id);RCLCPP_INFO(n->get_logger(),"CSV %zu/%zu | ID=%d | %s",i+1,entries.size(),e.id,e.text.c_str());}
+   if(i!=shown){shown=i;dynamic=tag(e.id);if(console_stats)RCLCPP_INFO(n->get_logger(),"CSV %zu/%zu | ID=%d | %s",i+1,entries.size(),e.id,e.text.c_str());}
    cv::Mat img(h,w,CV_8UC3,cv::Scalar(32,32,32));
    auto draw=[&](const cv::Mat& m,int x){cv::Mat bgr;cv::cvtColor(m,bgr,cv::COLOR_GRAY2BGR);bgr.copyTo(img(cv::Rect(x,45,panel,panel)));};
    draw(fixed,20);draw(dynamic,panel+40);
