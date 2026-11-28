@@ -78,7 +78,7 @@ class AuxOverlay {
   if(!p.detect){put(f,im,"等待检测 / 结果过期",12,y+25,16,muted);return;}
   const auto& d=*p.detect;
   line(25,"检测频率",fmt(d.num("detect_hz"))+" Hz");
-  line(47,"GPU / TRT",fmt(d.num("gpu_ms"),2)+" / "+fmt(d.num("trt_ms"),2)+" ms");
+  line(47,"显卡 / 推理",fmt(d.num("gpu_ms"),2)+" / "+fmt(d.num("trt_ms"),2)+" ms");
   line(69,"预处理 / 解码",fmt(d.num("pre_ms"),2)+" / "+fmt(d.num("decode_ms"),2)+" ms");
   line(91,"目标数 / 置信",fmt(d.num("count"),0)+" / "+fmt(d.num("b0_score"),2));
   line(113,"检测帧延迟",fmt((h.stamp_ns-d.stamp)/1e6,0)+" ms");
@@ -88,7 +88,7 @@ class AuxOverlay {
    std::string mode=src=="sphere_rgbd"?"深度球面":src=="sphere_contour"?"轮廓估算":src=="sphere_bbox"?"球径估算":src=="logo_pnp"?"九点 PnP":src=="logo_partial_pnp"?"少点估算":"无有效测距";
    line(135,"测量方式",mode);
    line(157,"距离 / 滤波 m",fmt(g.num(valid?"range":"estimate_range"),3)+" / "+fmt(g.num(valid?"frange":"estimate_filtered_range"),3));
-   line(179,"偏差 dx / dy",fmt(g.num("dx"))+" / "+fmt(g.num("dy")));
+   line(179,"水平 / 垂直偏差",fmt(g.num("dx"))+" / "+fmt(g.num("dy")));
    line(201,"测量帧延迟",fmt((h.stamp_ns-g.stamp)/1e6,0)+" ms");
    line(223,"处理总耗时",fmt(g.num("infer_ms"),1)+" ms");
    (void)est;
