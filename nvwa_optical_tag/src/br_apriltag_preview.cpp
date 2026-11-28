@@ -111,6 +111,7 @@ class Preview final:public rclcpp::Node{
   // Prefer a fresh exact image/detection pair, never regress acquisition time.
   for(auto t=tags_.rbegin();t!=tags_.rend();++t){
    if(t->first<last)break;
+   if(t->first==last&&shown_tags_&&now-shown_received_>=std::chrono::milliseconds(hold_ms_))break;
    auto i=images_.find(t->first);if(i==images_.end()||!fresh(i->second.received)||!fresh(t->second.received))continue;
    if(i->second.msg->header.frame_id.empty()||i->second.msg->header.frame_id!=t->second.msg->header.frame_id)continue;
    if(adopt(i->second,t->second.msg))return;
@@ -210,8 +211,8 @@ public:
   line(canvas,200,"dx (px)",stat.offset?fmt(stat.d.x):"--",white_);
   line(canvas,226,"dy (px)",stat.offset?fmt(stat.d.y):"--",white_);
   line(canvas,252,"Error (px)",stat.offset?fmt(cv::norm(stat.d)):"--",white_);
-  line(canvas,278,"Depth Z (m)",stat.range.ok?fmt(stat.range.z,3):"--",white_);
-  line(canvas,304,"Range (m)",stat.range.ok?fmt(stat.range.d,3):"--",white_);
+  line(canvas,278,measured_?"Depth Z (m)":"Est. Z (m)",stat.range.ok?fmt(stat.range.z,3):"--",white_);
+  line(canvas,304,measured_?"Range (m)":"Est. range (m)",stat.range.ok?fmt(stat.range.d,3):"--",white_);
   line(canvas,330,"RMS (px)",stat.range.ok?fmt(stat.range.rms,2):"--",white_);
   text(canvas,std::string(measured_?"Measured edge ":"Estimated edge ")+fmt(edge_,3)+" m",{16,352},muted_,.46);
   if(stat.range.ambiguous)text(canvas,"PnP orientation ambiguous",{16,370},dynamic_,.45);
