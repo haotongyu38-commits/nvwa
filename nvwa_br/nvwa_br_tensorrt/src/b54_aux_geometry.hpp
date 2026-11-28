@@ -124,6 +124,69 @@ inline Geometry stoneAngularEstimate(const Info& info,const cv::Rect2f& box,doub
  if(!std::isfinite(z)||z<=radius||std::abs(zx-zy)>.25*z)return out;
  out.xyz={z*std::tan(mx),z*std::tan(my),z};out.valid=std::isfinite(cv::norm(out.xyz));return out;
 }
+// Optional RGB-only silhouette refinement. A sphere's undistorted tangent rays
+// lie on a cone; on the unit sphere they lie on a small circle n·ray=cos(alpha).
+// The network box restricts edge search. Bad/partial contours fall back to the
+// independent angular bbox estimate, never to a purported measured RGB-D pose.
+inline Geometry stoneSilhouetteEstimate(const Image& im,const Info& info,
+    const cv::Rect2f& box,double radius,const Geometry& bbox){
+ Geometry out;out.reason="单目轮廓估距";
+ if(!bbox.valid||box.width<36||box.height<36||im.step<size_t(im.width)*3||
+    im.data.size()<size_t(im.step)*im.height||(im.encoding!="bgr8"&&im.encoding!="rgb8"))return out;
+ int x0=std::max(0,int(std::floor(box.x-box.width*.15))),y0=std::max(0,int(std::floor(box.y-box.height*.15)));
+ int x1=std::min(int(im.width),int(std::ceil(box.x+box.width*1.15))),y1=std::min(int(im.height),int(std::ceil(box.y+box.height*1.15)));
+ if(x1-x0<10||y1-y0<10)return out;
+ cv::Mat src(im.height,im.width,CV_8UC3,const_cast<uint8_t*>(im.data.data()),im.step);
+ cv::Mat gray,small,gx,gy;
+ const cv::Rect roi(x0,y0,x1-x0,y1-y0);
+ cv::cvtColor(src(roi),gray,im.encoding=="rgb8"?cv::COLOR_RGB2GRAY:cv::COLOR_BGR2GRAY);
+ double scale=std::min(1.,256./std::max(gray.cols,gray.rows));
+ cv::resize(gray,small,{},scale,scale,cv::INTER_AREA);
+ double sx=double(small.cols)/gray.cols,sy=double(small.rows)/gray.rows;
+ cv::GaussianBlur(small,small,{3,3},.8);
+ cv::Sobel(small,gx,CV_32F,1,0,3);cv::Sobel(small,gy,CV_32F,0,1,3);
+ double u=(box.x+box.width*.5-x0)*sx,v=(box.y+box.height*.5-y0)*sy,rx=box.width*.5*sx,ry=box.height*.5*sy;
+ std::vector<cv::Point2f> pixels;std::array<int,4> sectors{};
+ for(int i=0;i<48;++i){
+  double t=6.283185307179586*i/48.,dx=std::cos(t),dy=std::sin(t);
+  double nx=dx/rx,ny=dy/ry,n=std::hypot(nx,ny);nx/=n;ny/=n;
+  double best=0,bx=0,by=0;
+  for(int j=0;j<=16;++j){
+   double r=.82+j*.0225;
+   int x=cvRound(u+r*rx*dx),y=cvRound(v+r*ry*dy);
+   if(x<1||y<1||x>=small.cols-1||y>=small.rows-1)continue;
+   double a=gx.at<float>(y,x),b=gy.at<float>(y,x);
+   double strength=std::abs(a*nx+b*ny),mag=std::hypot(a,b);
+   if(strength<35||strength<.65*mag)continue;
+   double score=strength*(1.-.7*std::abs(r-1.));
+   if(score>best){best=score;bx=x;by=y;}
+  }
+  if(best>0){pixels.emplace_back(float(x0+bx/sx),float(y0+by/sy));++sectors[i/12];}
+ }
+ if(pixels.size()<32||*std::min_element(sectors.begin(),sectors.end())<6)return out;
+ std::vector<cv::Point2f> rays;cv::undistortPoints(pixels,rays,K(info),D(info));
+ std::vector<Eigen::Vector3d> unit;for(auto p:rays){if(!std::isfinite(p.x)||!std::isfinite(p.y))return out;unit.push_back(Eigen::Vector3d(p.x,p.y,1).normalized());}
+ auto fit=[&](const std::vector<Eigen::Vector3d>& a,Eigen::Vector3d& n,double& angle){
+  Eigen::Vector3d mean=Eigen::Vector3d::Zero();for(const auto& p:a)mean+=p;mean/=a.size();
+  Eigen::Matrix3d cov=Eigen::Matrix3d::Zero();for(const auto& p:a){Eigen::Vector3d d=p-mean;cov+=d*d.transpose();}
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov);
+  if(eig.info()!=Eigen::Success||eig.eigenvalues()[1]<1e-9||eig.eigenvalues()[1]<.2*eig.eigenvalues()[2])return false;
+  n=eig.eigenvectors().col(0);if(n.dot(mean)<0)n=-n;
+  if(n.z()<=0)return false;
+  double sum=0;for(const auto& p:a)sum+=std::acos(std::clamp(n.dot(p),-1.,1.));angle=sum/a.size();
+  return std::isfinite(angle)&&angle>.001&&angle<1.2;
+ };
+ Eigen::Vector3d n;double alpha=0;
+ if(!fit(unit,n,alpha))return out;
+ std::vector<Eigen::Vector3d> in;for(auto p:unit)if(std::abs(std::acos(std::clamp(n.dot(p),-1.,1.))-alpha)<=.12*alpha)in.push_back(p);
+ if(in.size()<28||double(in.size())/unit.size()<.8||!fit(in,n,alpha))return out;
+ double sq=0;for(auto p:in){double e=std::acos(std::clamp(n.dot(p),-1.,1.))-alpha;sq+=e*e;}
+ double rms=std::sqrt(sq/in.size());if(rms>.065*alpha)return out;
+ Eigen::Vector3d c=n*(radius/std::sin(alpha));
+ cv::Vec3d xyz(c.x(),c.y(),c.z());
+ if(!c.allFinite()||c.z()<=radius||cv::norm(xyz-bbox.xyz)>.20*cv::norm(bbox.xyz))return out;
+ out.valid=true;out.xyz=xyz;out.rms=rms;out.coverage=double(in.size())/48.;return out;
+}
 // 3 independent constant-velocity Kalman axes. Reset on target loss,
 // acquisition discontinuity or a large jump; no predicted-only valid result.
 class Kalman3 {
