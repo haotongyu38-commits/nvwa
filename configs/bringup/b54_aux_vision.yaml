@@ -18,6 +18,7 @@ logo:
   confidence: 0.80
   keypoint_confidence: 0.65
 performance:
+  gpu_admission_ms: 10 # bounded host file-lock wait, not a CUDA kernel timeout
   fast_gpu: true       # persistent pinned buffers + static CUDA Graph, TRT enqueue fallback
   parallel_inference: true # separate Stone/Logo contexts/streams; false for A/B measurement
   box_min_fps: 25.0 # auxiliary rate drops to 15 Hz, never fully pauses on a box-rate dip
