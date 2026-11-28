@@ -73,13 +73,13 @@ inline std::optional<PlaneFit> ransacPlane(
 }
 inline std::vector<PlaneFit> extractPlanes(
     const std::vector<Eigen::Vector3d>& points,size_t max_planes=3,
-    double threshold_m=0.005,size_t min_inliers=60) {
+    double threshold_m=0.005,size_t min_inliers=60,int iterations=300) {
   std::vector<PlaneFit> planes;
   std::vector<Eigen::Vector3d> remaining=points;
   std::vector<size_t> indices(points.size());
   std::iota(indices.begin(),indices.end(),0);
   for(size_t k=0;k<max_planes && remaining.size()>=min_inliers;++k) {
-    auto fit=ransacPlane(remaining,threshold_m,min_inliers,300,42+unsigned(k));
+    auto fit=ransacPlane(remaining,threshold_m,min_inliers,iterations,42+unsigned(k));
     if(!fit)break;
     std::vector<bool> accepted(remaining.size(),false);
     for(const auto idx:fit->inliers)accepted[idx]=true;

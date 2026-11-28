@@ -2,6 +2,8 @@
 Both independent Ubuntu 22.04 / ROS2 Humble / C++17 systems. During a match, TR and BR must not exchange runtime messages.
 
 ## BR
+All BR YOLO inference MUST use the C++ TensorRT 10 backend: tower Pose, tower Seg, LED color Detect, Logo Detect and Mustika Detect. No CPU, PyTorch or OpenVINO inference fallback on BR. CPU-only CI builds geometry and routing code, not a YOLO inference backend. The original Isaac CUDA AprilTag project remains unchanged and separate. TR remains Intel OpenVINO. Model availability is checked at build/deployment; actual engine compatibility and accuracy require real GPU tests.
+
 Train with Ultralytics externally; the official CLI export is explicitly allowed for model conversion only.
 ```bash
 scripts/export_br_fp16.sh /absolute/path/to/BR/best.pt

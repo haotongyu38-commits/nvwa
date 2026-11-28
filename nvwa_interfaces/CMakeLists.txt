@@ -8,6 +8,7 @@ find_package(sensor_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
  "msg/TrDetection.msg"
  "msg/TrDetections.msg"
+ "msg/TrInventory.msg"
  "msg/TowerLayerMeasurement.msg"
  "msg/TowerViewCoverage.msg"
  "msg/TowerLayerEvidenceArray.msg"

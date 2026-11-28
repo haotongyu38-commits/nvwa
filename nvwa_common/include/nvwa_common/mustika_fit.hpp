@@ -57,10 +57,18 @@ inline MustikaFit localizeMustika(const DepthFrame& depth,const CameraIntrinsics
   if(!fit.valid||!fit.center.allFinite()||!std::isfinite(fit.condition)||fit.condition>20||
      fit.center.z()<=radius+.05||fit.residual_rmse>tolerance){out.reason="DEGENERATE_SPHERE";return out;}
   // Check that the fitted object accounts for the detector box size and location.
-  const double z=fit.center.z(),a=radius/std::sqrt(z*z-radius*radius);
-  const double px=K.fx*fit.center.x()/z+K.cx,py=K.fy*fit.center.y()/z+K.cy;
-  if(std::abs(px-u)>rx*.25||std::abs(py-v)>ry*.25||
-     K.fx*a/rx<.65||K.fx*a/rx>1.4||K.fy*a/ry<.65||K.fy*a/ry>1.4){
+  // Exact pinhole tangent bounds, including off-axis sphere displacement.
+  // A small fitted patch must account for most of the observed detector extent.
+  // The 0.8 lower extent ratio is a conservative diagnostic gate; calibrate
+  // detector-box error on held-out real captures before field acceptance.
+  const double z=fit.center.z(),den=z*z-radius*radius;
+  const double cx=fit.center.x(),cy=fit.center.y();
+  const double px=K.fx*cx*z/den+K.cx,py=K.fy*cy*z/den+K.cy;
+  const double hx=K.fx*radius*std::sqrt(cx*cx+den)/den;
+  const double hy=K.fy*radius*std::sqrt(cy*cy+den)/den;
+  if(!std::isfinite(px)||!std::isfinite(py)||!std::isfinite(hx)||!std::isfinite(hy)||
+     std::abs(px-u)>rx*.25||std::abs(py-v)>ry*.25||
+     hx/rx<.8||hx/rx>1.4||hy/ry<.8||hy/ry>1.4){
     out.reason="BOX_SPHERE_MISMATCH";return out;
   }
   double sq=0;size_t blocked=0;std::array<size_t,4> quadrants{},expected{};

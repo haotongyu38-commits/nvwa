@@ -21,12 +21,20 @@ tests=(
   test_mission_generation
   test_material_recipe
   test_logo_decode
+  test_yolo_led_decode
+  test_pose_seg
+  test_seg_mask_wire
   test_acquisition_cache
   test_depth_wait_budget
   test_fair_camera_scheduler
   test_vision_frame_tracker
+  test_vision_frame_faults
   test_latest_camera_frame_queue
+  test_latest_camera_inference_worker
+  test_gpu_execution_gate
   test_frame_age_gate
+  test_inference_latency
+  test_model_mode_router
   test_tower_rules
   test_eight_tower_history
   test_repair_verification
@@ -34,7 +42,7 @@ tests=(
 failed=0
 for name in "${tests[@]}";do
   echo "=== $name ==="
-  if "$CXX" -std=c++17 -O0 -g0 -UNDEBUG -I"$ROOT/nvwa_common/include" \
+  if "$CXX" -std=c++17 -O0 -g0 -pthread -UNDEBUG -I"$ROOT/nvwa_common/include" \
        "$ROOT/nvwa_common/test/$name.cpp" -o "$TMP/$name" && timeout 30s "$TMP/$name";then
     echo "PASS $name"
   else
