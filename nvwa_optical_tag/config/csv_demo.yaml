@@ -26,7 +26,7 @@ br_apriltag_preview:
     window_width: 1120
     window_x: 380
     window_y: 80
-    matched_hold_ms: 220 # absorb detector jitter; display only, never extends evidence validity
+    playout_delay_ms: 100 # fixed RGB playback delay for exact tag association; never waits for detector
     # Set true only after measuring the black tag edge on the physical screen.
     # The numeric size is inherited from br_optical_receiver.fixed_tag_edge_m.
     fixed_tag_size_measured: false
