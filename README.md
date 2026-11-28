@@ -50,6 +50,8 @@ bash scripts/b54_all_vision.sh verify --seconds 20
 
 用户提供的优化前截图显示 Stone/Logo 约 30–32 Hz，GPU 调用波动约 2–10 ms、显示调用约 6 ms、帧关联滞后 0–33 ms；这是瞬时现场截图，不是 P95 或新版性能结果。本轮的完整 ROS 2 编译、Graph 实机兼容性、并行/串行 A/B 和四模型联合实测尚未验收。建议同一场景稳定运行后分别采样，目标：四个模型各自接近 30 Hz，降低采集→检测 P95 和覆盖数，不能牺牲箱体帧率或显存余量来换取辅助加速。
 
+**实车联合测试（2026-11-28，用户提供 20 秒日志）**：Stone/Logo 各 30.0 Hz，Box Pose/Seg 中位数均 30 FPS，CUDA Graph 开启，辅助输入/检测/几何覆盖计数均 0，锁等待 P95 0 ms；Stone/Logo TRT P95 分别 3.75/3.96 ms，图像时间戳至检测 P95 40.55/40.81 ms；GPU 采样峰值利用率 62%、峰值已用 2214 MiB、最小空闲 5467 MiB、最高 55°C。原验收器因同一个 endpoint 的 DDS 未知名称与已解析名称均被记录而误判，已按 GID 合并名称历史；仍拒绝多个 endpoint、未知-only 或错误节点名、会话不符。新增 stamp-to-aux-input、aux-input-to-detect（steady clock）、dispatch-wait，以分离上游图像年龄与辅助流水线耗时。不将 ROS header stamp 年龄直接等同物理曝光到屏幕延迟，不凭约 33 ms 的差额断言 RealSense 同步是原因。此补丁未改变相机同步或调度，新增指标尚待实机编译与复测。
+
 ### 已有验证及边界
 
 | 证据 | 结果 | 范围 |
