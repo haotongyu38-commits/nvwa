@@ -46,6 +46,35 @@ inline Geometry logoPnP(const std::vector<meic_vision_servo::Point2>& uv,const I
  if(!r.valid){out.reason=r.reason;return out;}
  out.valid=true;out.xyz=r.tvec;out.rms=r.rms_px;out.ambiguous=r.tilt_ambiguous;out.reason="九点平面 PnP";return out;
 }
+// Project the actual metric logo origin through a robust planar homography.
+// This is pixel-only evidence, not a distance or pose. Undistort first, then
+// redistort the projected ray into the original RGB pixel coordinates.
+inline bool logoPixelCenter(const std::vector<meic_vision_servo::Point2>& uv,const Info& info,
+    const std::vector<cv::Point3f>& model,cv::Point2d& center){
+ if(uv.size()!=model.size())return false;
+ std::vector<cv::Point2f> obj,px,rays;
+ for(size_t i=0;i<uv.size();++i)if(std::isfinite(uv[i].x)&&std::isfinite(uv[i].y)){
+  obj.emplace_back(model[i].x,model[i].y);px.emplace_back(uv[i].x,uv[i].y);
+ }
+ if(obj.size()<4)return false;
+ cv::undistortPoints(px,rays,K(info),D(info));
+ std::vector<cv::Point2f> hull;cv::convexHull(obj,hull);
+ if(hull.size()<3||cv::contourArea(hull)<.0005)return false;
+ cv::Mat mask;
+ const auto H=cv::findHomography(obj,rays,cv::RANSAC,2./std::min(info.k[0],info.k[4]),mask,64,.99);
+ if(H.empty()||cv::countNonZero(mask)<4||cv::countNonZero(mask)<.75*obj.size())return false;
+ // Reject extrapolation from points concentrated on one side of the origin.
+ std::vector<cv::Point2f> inliers;for(size_t i=0;i<obj.size();++i)if(mask.at<uint8_t>(int(i)))inliers.push_back(obj[i]);
+ cv::convexHull(inliers,hull);if(hull.size()<3||cv::pointPolygonTest(hull,{0,0},false)<0)return false;
+ std::vector<cv::Point2f> origin{{0,0}},projected;
+ cv::perspectiveTransform(origin,projected,H);
+ if(projected.empty()||!std::isfinite(projected[0].x)||!std::isfinite(projected[0].y))return false;
+ std::vector<cv::Point3d> ray{{projected[0].x,projected[0].y,1.}};std::vector<cv::Point2d> result;
+ cv::projectPoints(ray,cv::Vec3d{},cv::Vec3d{},K(info),D(info),result);
+ if(result.empty()||!std::isfinite(result[0].x)||!std::isfinite(result[0].y)||
+    result[0].x<0||result[0].x>=info.width||result[0].y<0||result[0].y>=info.height)return false;
+ center=result[0];return true;
+}
 // Partial PnP is a separate preview estimate using actual indexed model points.
 // No bbox corners, no fabricated keypoints. Require tighter reprojection and
 // coverage thresholds; reject ambiguous planar orientation.
