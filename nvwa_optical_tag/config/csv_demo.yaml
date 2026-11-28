@@ -5,9 +5,11 @@ tr_csv_screen:
     hold_seconds: 10
     tag_edge_px: 240
     fullscreen: false
+    console_stats: false
 br_optical_receiver:
   ros__parameters:
     csv_demo: true
+    console_stats: false
     detections_topic: /br/vision/tag_detections
     camera_info_topic: /br/wrist/color/camera_info
     optical_frame: "" # test only: exact same nonempty acquisition frame as CameraInfo
@@ -16,3 +18,16 @@ br_optical_receiver:
     fixed_tag_edge_m: 0.12
     fixed_pose_calibrated: false
     corner_order: [0, 1, 2, 3]
+
+# Standalone live overlay; the box window is unchanged.
+br_apriltag_preview:
+  ros__parameters:
+    image_topic: /br/wrist/color/image_raw
+    window_width: 960
+    # Set true only after measuring the black tag edge on the physical screen.
+    # The numeric size is inherited from br_optical_receiver.fixed_tag_edge_m.
+    fixed_tag_size_measured: false
+# Use Ubuntu OpenCV with aruco/highgui, not the headless /usr/local build.
+b54_optical_build:
+  ros__parameters:
+    opencv_dir: /usr/lib/x86_64-linux-gnu/cmake/opencv4
