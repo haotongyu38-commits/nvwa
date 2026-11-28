@@ -80,7 +80,7 @@ class Worker {
  Pub::SharedPtr pub_;
  std::mutex mutex_;std::condition_variable cv_;Image::ConstSharedPtr pending_;
  bool stop_=false;std::thread thread_;
- std::atomic<bool> protect_{false};
+ std::atomic<bool> protect_{true};int stable_box_samples_=0;
  Kalman3 stone_kf_,logo_kf_;
  int64_t last_stone_=0,last_logo_=0;
  std::string last_stone_frame_,last_logo_frame_;
@@ -88,7 +88,7 @@ class Worker {
  static void number(Status& s,const std::string& k,double v){if(std::isfinite(v))field(s,k,std::to_string(v));}
  bool fresh(const Image& im)const{const auto d=now_ns_()-stamp(im.header);return stamp(im.header)>0&&d>=0&&d<300000000LL;}
  void publish(const Image& im,bool logo,const std::vector<Candidate>& candidates,const Geometry& g,const cv::Vec3d& smooth,
-              bool filtered,double ms,const Info* info,const std::string& reason){
+              bool filtered,double ms,const Info* info,const std::string& reason,const Geometry& estimate={}){
   Diag out;out.header=im.header;Status s;s.name=logo?"logo":"stone";s.hardware_id=im.header.frame_id;
   s.level=g.valid?Status::OK:Status::WARN;s.message=reason;
   field(s,"preview_only","true");field(s,"valid",g.valid?"true":"false");field(s,"filtered",filtered?"true":"false");
@@ -100,6 +100,7 @@ class Worker {
    number(s,p+"x1",b.x1);number(s,p+"y1",b.y1);number(s,p+"x2",b.x2);number(s,p+"y2",b.y2);number(s,p+"score",b.score);
    for(size_t k=0;k<candidates[i].uv.size();++k){auto& a=candidates[i].uv[k];number(s,p+"u"+std::to_string(k),a.x);number(s,p+"v"+std::to_string(k),a.y);}
   }
+  if(estimate.valid){number(s,"estimate_range",cv::norm(estimate.xyz));number(s,"estimate_z",estimate.xyz[2]);}
   if(g.valid){
    number(s,"x",g.xyz[0]);number(s,"y",g.xyz[1]);number(s,"z",g.xyz[2]);number(s,"range",cv::norm(g.xyz));
    number(s,"rms",g.rms);number(s,"coverage",g.coverage);
@@ -119,17 +120,18 @@ class Worker {
   if(frame==im->header.frame_id&&ts<=last)return;
   if(frame!=im->header.frame_id)kf.reset();
   last=ts;frame=im->header.frame_id;
-  Geometry g;cv::Vec3d filtered{};std::vector<Candidate> candidates;bool did_filter=false;
+  Geometry g,estimate;cv::Vec3d filtered{};std::vector<Candidate> candidates;bool did_filter=false;
   const auto begin=Clock::now();AuxInput input;
   try{
    if(!fresh(*im))return;
    if(protect_){kf.reset();publish(*im,logo,{},g,{},false,0,nullptr,"箱体优先，辅助推理暂缓");return;}
-   input=capture_(im); // only snapshots already-existing camera/depth caches
    auto net=nvwa_trt::preprocess(*im,engine->width,engine->height);
    if(!fresh(*im))return;
    auto raw=engine->infer(net.chw,0,"/tmp/nvwa_gpu0.aux.inference.lock");
    candidates=decode({raw.data(),engine->anchors,engine->channels,engine->channels_first},net.info,im->width,im->height,
      logo?cfg_.logo_conf:cfg_.stone_conf,cfg_.kpt_conf,logo);
+   // CameraInfo/depth callbacks can complete while the GPU runs. Snapshot now, never wait.
+   if(!candidates.empty())input=capture_(im);
    bool calibrated=input.info&&calibration(*input.info,*im);
    if(candidates.empty())g.reason="未识别到目标";
    else if(candidates.size()!=1)g.reason="多个候选，暂不绑定唯一测量";
@@ -137,17 +139,21 @@ class Worker {
    else{
     const auto& c=candidates.front();auto& b=c.box;
     if(logo)g=logoPnP(c.uv,*input.info,logo_points_);
-    else if(input.depth)g=stoneFit(*input.depth,*input.info,{b.x1,b.y1,b.x2-b.x1,b.y2-b.y1},cfg_.radius);
-    else g.reason="缺少同采集深度";
+    else {
+     cv::Rect2f box(b.x1,b.y1,b.x2-b.x1,b.y2-b.y1);
+     estimate=stoneAngularEstimate(*input.info,box,cfg_.radius);
+     if(input.depth)g=stoneFit(*input.depth,*input.info,box,cfg_.radius);
+     else g.reason="缺少同采集深度";
+    }
    }
-   if(!fresh(*im)){g.valid=false;g.reason="检测结果已过期";candidates.clear();}
+   if(!fresh(*im)){g.valid=false;estimate.valid=false;g.reason="检测结果已过期";candidates.clear();}
    if(g.valid&&(!std::isfinite(g.xyz[0])||!std::isfinite(g.xyz[1])||!std::isfinite(g.xyz[2])||g.xyz[2]<=0)){g.valid=false;g.reason="测量不合法";}
    if(g.valid&&!g.ambiguous){filtered=kf.update(g.xyz,ts,frame,logo?.012:.02);did_filter=true;}
    else kf.reset();
-  }catch(const nvwa::GpuAdmissionTimeout&){g={};g.reason="GPU 忙，跳过本帧";kf.reset();}
-   catch(const std::exception& e){g={};g.reason=std::string("推理或几何异常: ")+e.what();kf.reset();}
+  }catch(const nvwa::GpuAdmissionTimeout&){g={};estimate={};g.reason="GPU 忙，跳过本帧";kf.reset();}
+   catch(const std::exception& e){g={};estimate={};g.reason=std::string("推理或几何异常: ")+e.what();kf.reset();}
   auto ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
-  publish(*im,logo,candidates,g,filtered,did_filter,ms,input.info&&calibration(*input.info,*im)?input.info.get():nullptr,g.reason);
+  publish(*im,logo,candidates,g,filtered,did_filter,ms,input.info&&calibration(*input.info,*im)?input.info.get():nullptr,g.reason,estimate);
  }
  void loop(){
   auto stone_due=Clock::now(),logo_due=stone_due;bool prefer_logo=false;
@@ -177,9 +183,13 @@ public:
  void shutdown(){ {std::lock_guard<std::mutex> l(mutex_);stop_=true;pending_.reset();}cv_.notify_all();if(thread_.joinable())thread_.join();}
  void submit(Image::ConstSharedPtr im){
   // Never wait for an inference worker. Lock only around a shared-pointer move.
+  Image::ConstSharedPtr old;
   std::unique_lock<std::mutex> l(mutex_,std::try_to_lock);
-  if(!l||stop_)return;pending_=std::move(im);l.unlock();cv_.notify_one();
+  if(!l||stop_)return;old=std::move(pending_);pending_=std::move(im);l.unlock();cv_.notify_one();
  }
- void boxRate(double fps){protect_=fps<cfg_.box_min_fps;}
+ void boxRate(double fps){
+  if(!std::isfinite(fps)||fps<cfg_.box_min_fps){stable_box_samples_=0;protect_=true;}
+  else if(protect_&&++stable_box_samples_>=2){stable_box_samples_=0;protect_=false;}
+ }
 };
 }
