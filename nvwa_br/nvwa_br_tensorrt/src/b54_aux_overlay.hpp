@@ -32,6 +32,7 @@ class AuxOverlay {
  std::map<std::string,std::deque<Ptr>> records_;
  rclcpp::Subscription<Diag>::SharedPtr sub_;
  const bool stone_,logo_;
+ const std::string session_;
  static bool enabled(const char* k){auto p=std::getenv(k);return p&&*p;}
  static std::string fmt(double v,int digits=1){if(!std::isfinite(v))return "--";std::ostringstream s;s<<std::fixed<<std::setprecision(digits)<<v;return s.str();}
  static const cv::Scalar& color(bool logo){static const cv::Scalar stone(245,200,55),mark(225,95,240);return logo?mark:stone;}
@@ -86,6 +87,7 @@ class AuxOverlay {
   if(!(logo?logo_:stone_)){put(f,im,"未启用",12,y+25,16,muted);return;}
   if(!p.detect){put(f,im,"等待检测 / 结果过期",12,y+25,16,muted);return;}
   const auto& d=*p.detect;
+  if(d.get("gpu_verified")!="true"){put(f,im,"GPU 未验证 / 推理失败",12,y+25,16,{65,185,255});return;}
   line(25,"检测频率",fmt(d.num("detect_hz"))+" Hz"+(d.get("rate_limited")=="true"?" · 降载":""));
   line(47,"显卡 / 推理",fmt(d.num("gpu_ms"),2)+" / "+fmt(d.num("trt_ms"),2)+" ms");
   line(69,"预处理 / 解码",fmt(d.num("pre_ms"),2)+" / "+fmt(d.num("decode_ms"),2)+" ms");
@@ -105,7 +107,7 @@ class AuxOverlay {
  }
  Pair stone_result_,logo_result_;
 public:
- explicit AuxOverlay(rclcpp::Node& n):stone_(enabled("B54_STONE_ENGINE")),logo_(enabled("B54_LOGO_ENGINE")){
+ explicit AuxOverlay(rclcpp::Node& n):stone_(enabled("B54_STONE_ENGINE")),logo_(enabled("B54_LOGO_ENGINE")),session_(std::getenv("B54_AUX_SESSION")?std::getenv("B54_AUX_SESSION"):""){
   if(!stone_&&!logo_)return;
   sub_=n.create_subscription<Diag>("/br/diagnostics/b54_aux_preview",rclcpp::SensorDataQoS().keep_last(8),[this](Diag::ConstSharedPtr m){
    int64_t ts=int64_t(m->header.stamp.sec)*1000000000LL+m->header.stamp.nanosec;
@@ -114,7 +116,7 @@ public:
     if(s.name!="stone"&&s.name!="logo")continue;
     auto r=std::make_shared<Record>();r->stamp=ts;r->frame=m->header.frame_id;r->arrival=Clock::now();r->reason=s.message;
     for(auto& v:s.values)r->values.emplace(v.key,v.value);
-    if(r->get("preview_only")!="true")continue;
+    if(r->get("preview_only")!="true"||session_.empty()||r->get("session")!=session_||r->get("backend")!="TensorRT")continue;
     std::lock_guard<std::mutex> lock(mutex_);auto& q=records_[s.name];q.push_back(r);while(q.size()>20)q.pop_front();
    }
   });
