@@ -1,6 +1,6 @@
 """Pure-Python tests for the live TRT evidence contract; no ROS/GPU required."""
 import unittest
-from b54_verify_runtime import valid_record, metric, full_name, publisher_identity_ok
+from b54_verify_runtime import valid_record, metric, full_name, publisher_identity_ok, rejection_reason
 
 class RuntimeAuditTest(unittest.TestCase):
     def setUp(self):
@@ -19,6 +19,20 @@ class RuntimeAuditTest(unittest.TestCase):
                            ("engine_path", "/tmp/other.engine")):
             with self.subTest(key=key):
                 self.assertFalse(valid_record(dict(self.record, **{key: value}), self.path))
+
+    def test_rejection_categories(self):
+        for key, value, reason in (
+                ("error", "true", "runtime_error"),
+                ("backend", "CPU", "backend_mismatch"),
+                ("session", "", "missing_session"),
+                ("engine_path", "/wrong.engine", "engine_mismatch"),
+                ("gpu_verified", "false", "gpu_not_verified"),
+                ("gpu_count", "0", "invalid_gpu_count"),
+                ("gpu_ms", "nan", "invalid_gpu_timing"),
+                ("gpu_ms", "0", "invalid_gpu_timing")):
+            with self.subTest(key=key):
+                self.assertEqual(rejection_reason(dict(self.record, **{key:value}), self.path), reason)
+        self.assertIsNone(rejection_reason(self.record, self.path))
 
     def test_publisher_discovery_identity(self):
         expected = "/br_tensorrt_box_pipeline"
