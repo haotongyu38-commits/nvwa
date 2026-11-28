@@ -14,7 +14,7 @@ if [[ "$mode" == verify || "$mode" == verify-rgb ]]; then
   source /opt/ros/humble/setup.bash
   source install/setup.bash
   set -u
-  exec /usr/bin/python3 scripts/b54_verify_runtime.py "$mode"
+  exec /usr/bin/python3 scripts/b54_verify_runtime.py "$mode" "${@:2}"
 fi
 if [[ "$mode" == models ]]; then
   find /data/workspace -type f \( -name "*.pt" -o -name "*.onnx" -o -name "*.engine" \) 2>/dev/null | grep -Ei 'stone|mustika|logo|meic|volley|ball' || true
@@ -53,6 +53,10 @@ for name in ("stone","logo"):
         put(p+"SIZE",a["size"])
         put(p+"KPT_CONF",float(a["keypoint_confidence"]))
 put("B54_AUX_BOX_MIN_FPS",float(c["performance"]["box_min_fps"]))
+for key,env in (("fast_gpu","B54_AUX_FAST_GPU"),("parallel_inference","B54_AUX_PARALLEL")):
+    flag=c["performance"].get(key,True)
+    if type(flag) is not bool: raise ValueError(key+" must be bool")
+    put(env,int(flag))
 rgb=c.get("rgb_camera",{})
 driver=rgb.get("driver","external")
 if driver not in ("external","v4l2"): raise ValueError("RGB driver must be external or v4l2")
