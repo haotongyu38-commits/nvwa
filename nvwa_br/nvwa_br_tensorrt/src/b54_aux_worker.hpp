@@ -24,10 +24,12 @@ using Status=diagnostic_msgs::msg::DiagnosticStatus;
 struct AuxInput {Image::ConstSharedPtr rgb,depth;Info::ConstSharedPtr info;};
 struct Config {
  std::string stone_engine,logo_engine,logo_size="small";
+ bool standalone=false,silhouette=true;
  double stone_hz=5,logo_hz=5,stone_conf=.5,logo_conf=.8,kpt_conf=.65,radius=.105,box_min_fps=25.;
  static Config env(){
   Config c;auto str=[](const char* k,const std::string& d){const char* v=std::getenv(k);return v&&*v?std::string(v):d;};
   auto number=[&](const char* k,double d){return std::stod(str(k,std::to_string(d)));};
+  c.standalone=str("B54_AUX_STANDALONE","0")=="1";c.silhouette=str("B54_STONE_SILHOUETTE","1")=="1";
   c.stone_engine=str("B54_STONE_ENGINE","");c.logo_engine=str("B54_LOGO_ENGINE","");c.logo_size=str("B54_LOGO_SIZE","small");
   c.stone_hz=number("B54_STONE_HZ",5);c.logo_hz=number("B54_LOGO_HZ",5);
   c.stone_conf=number("B54_STONE_CONF",.5);c.logo_conf=number("B54_LOGO_CONF",.8);c.kpt_conf=number("B54_LOGO_KPT_CONF",.65);
@@ -81,14 +83,15 @@ class Worker {
  std::mutex mutex_;std::condition_variable cv_;Image::ConstSharedPtr pending_;
  bool stop_=false;std::thread thread_;
  std::atomic<bool> protect_{true};int stable_box_samples_=0;
- Kalman3 stone_kf_,logo_kf_;
+ Kalman3 stone_kf_,logo_kf_,stone_mono_kf_;
+ std::string mono_method_;
  int64_t last_stone_=0,last_logo_=0;
  std::string last_stone_frame_,last_logo_frame_;
  static void field(Status& s,const std::string& k,const std::string& v){diagnostic_msgs::msg::KeyValue a;a.key=k;a.value=v;s.values.push_back(std::move(a));}
  static void number(Status& s,const std::string& k,double v){if(std::isfinite(v))field(s,k,std::to_string(v));}
  bool fresh(const Image& im)const{const auto d=now_ns_()-stamp(im.header);return stamp(im.header)>0&&d>=0&&d<300000000LL;}
  void publish(const Image& im,bool logo,const std::vector<Candidate>& candidates,const Geometry& g,const cv::Vec3d& smooth,
-              bool filtered,double ms,const Info* info,const std::string& reason,const Geometry& estimate={}){
+              bool filtered,double ms,const Info* info,const std::string& reason,const Geometry& estimate={},const cv::Vec3d& mono_filtered={},bool mono_filter_valid=false){
   Diag out;out.header=im.header;Status s;s.name=logo?"logo":"stone";s.hardware_id=im.header.frame_id;
   s.level=g.valid?Status::OK:Status::WARN;s.message=reason;
   field(s,"preview_only","true");field(s,"valid",g.valid?"true":"false");field(s,"filtered",filtered?"true":"false");
@@ -100,8 +103,24 @@ class Worker {
    number(s,p+"x1",b.x1);number(s,p+"y1",b.y1);number(s,p+"x2",b.x2);number(s,p+"y2",b.y2);number(s,p+"score",b.score);
    for(size_t k=0;k<candidates[i].uv.size();++k){auto& a=candidates[i].uv[k];number(s,p+"u"+std::to_string(k),a.x);number(s,p+"v"+std::to_string(k),a.y);}
   }
-  if(estimate.valid){number(s,"estimate_range",cv::norm(estimate.xyz));number(s,"estimate_z",estimate.xyz[2]);}
+  field(s,"metric_source",g.valid?(logo?"logo_pnp":"sphere_rgbd"):estimate.valid?(estimate.reason=="单目轮廓估距"?"sphere_contour":"sphere_bbox"):"none");
+  field(s,"estimate_valid",estimate.valid?"true":"false");
+  if(estimate.valid){number(s,"estimate_range",cv::norm(estimate.xyz));number(s,"estimate_z",estimate.xyz[2]);
+   number(s,"estimate_x",estimate.xyz[0]);number(s,"estimate_y",estimate.xyz[1]);
+   if(mono_filter_valid)number(s,"estimate_filtered_range",cv::norm(mono_filtered));
+  }
+  // Pixel-only alignment remains useful with no metric result. Without calibrated K,
+  // reference is explicitly image center, not the optical principal point.
+  if(candidates.size()==1){const auto& b=candidates.front().box;
+   if(b.x1>=0&&b.y1>=0&&b.x2<im.width&&b.y2<im.height){
+    double u=(b.x1+b.x2)*.5,v=(b.y1+b.y2)*.5,cx=info?info->k[2]:(im.width-1)*.5,cy=info?info->k[5]:(im.height-1)*.5;
+    if(!g.valid&&estimate.valid&&info){std::vector<cv::Point3d> xyz{{estimate.xyz[0],estimate.xyz[1],estimate.xyz[2]}};std::vector<cv::Point2d> px;
+     cv::projectPoints(xyz,cv::Vec3d{},cv::Vec3d{},K(*info),D(*info),px);if(!px.empty()&&std::isfinite(px[0].x)&&std::isfinite(px[0].y)){u=px[0].x;v=px[0].y;}}
+    if(!g.valid){field(s,"pixel_reference",info?"principal_point":"image_center");number(s,"cx",cx);number(s,"cy",cy);number(s,"u",u);number(s,"v",v);number(s,"dx",u-cx);number(s,"dy",v-cy);}
+   }
+  }
   if(g.valid){
+   field(s,"pixel_reference","principal_point");
    number(s,"x",g.xyz[0]);number(s,"y",g.xyz[1]);number(s,"z",g.xyz[2]);number(s,"range",cv::norm(g.xyz));
    number(s,"rms",g.rms);number(s,"coverage",g.coverage);
    if(filtered){number(s,"fx",smooth[0]);number(s,"fy",smooth[1]);number(s,"fz",smooth[2]);number(s,"frange",cv::norm(smooth));}
@@ -118,13 +137,13 @@ class Worker {
   auto& last=logo?last_logo_:last_stone_;auto& frame=logo?last_logo_frame_:last_stone_frame_;
   auto ts=stamp(im->header);
   if(frame==im->header.frame_id&&ts<=last)return;
-  if(frame!=im->header.frame_id)kf.reset();
+  if(frame!=im->header.frame_id){kf.reset();if(!logo){stone_mono_kf_.reset();mono_method_.clear();}}
   last=ts;frame=im->header.frame_id;
-  Geometry g,estimate;cv::Vec3d filtered{};std::vector<Candidate> candidates;bool did_filter=false;
+  Geometry g,estimate;cv::Vec3d filtered{},mono_filtered{};bool mono_filter_valid=false;std::vector<Candidate> candidates;bool did_filter=false;
   const auto begin=Clock::now();AuxInput input;
   try{
    if(!fresh(*im))return;
-   if(protect_){kf.reset();publish(*im,logo,{},g,{},false,0,nullptr,"箱体优先，辅助推理暂缓");return;}
+   if(protect_){kf.reset();if(!logo){stone_mono_kf_.reset();mono_method_.clear();}publish(*im,logo,{},g,{},false,0,nullptr,"箱体优先，辅助推理暂缓");return;}
    auto net=nvwa_trt::preprocess(*im,engine->width,engine->height);
    if(!fresh(*im))return;
    auto raw=engine->infer(net.chw,0,"/tmp/nvwa_gpu0.aux.inference.lock");
@@ -144,16 +163,23 @@ class Worker {
      estimate=stoneAngularEstimate(*input.info,box,cfg_.radius);
      if(input.depth)g=stoneFit(*input.depth,*input.info,box,cfg_.radius);
      else g.reason="缺少同采集深度";
+     if(!g.valid&&estimate.valid&&cfg_.silhouette){auto contour=stoneSilhouetteEstimate(*im,*input.info,box,cfg_.radius,estimate);if(contour.valid)estimate=contour;}
+     if(!g.valid&&estimate.valid)g.reason=estimate.reason;
     }
    }
    if(!fresh(*im)){g.valid=false;estimate.valid=false;g.reason="检测结果已过期";candidates.clear();}
    if(g.valid&&(!std::isfinite(g.xyz[0])||!std::isfinite(g.xyz[1])||!std::isfinite(g.xyz[2])||g.xyz[2]<=0)){g.valid=false;g.reason="测量不合法";}
    if(g.valid&&!g.ambiguous){filtered=kf.update(g.xyz,ts,frame,logo?.012:.02);did_filter=true;}
    else kf.reset();
-  }catch(const nvwa::GpuAdmissionTimeout&){g={};estimate={};g.reason="GPU 忙，跳过本帧";kf.reset();}
-   catch(const std::exception& e){g={};estimate={};g.reason=std::string("推理或几何异常: ")+e.what();kf.reset();}
+   if(!logo){
+    if(!g.valid&&estimate.valid){if(mono_method_!=estimate.reason)stone_mono_kf_.reset();mono_method_=estimate.reason;
+     mono_filtered=stone_mono_kf_.update(estimate.xyz,ts,frame,estimate.reason=="单目轮廓估距"?.04:.07);mono_filter_valid=true;}
+    else{stone_mono_kf_.reset();mono_method_.clear();}
+   }
+  }catch(const nvwa::GpuAdmissionTimeout&){g={};estimate={};g.reason="GPU 忙，跳过本帧";kf.reset();if(!logo){stone_mono_kf_.reset();mono_method_.clear();}}
+   catch(const std::exception& e){g={};estimate={};g.reason=std::string("推理或几何异常: ")+e.what();kf.reset();if(!logo){stone_mono_kf_.reset();mono_method_.clear();}}
   auto ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
-  publish(*im,logo,candidates,g,filtered,did_filter,ms,input.info&&calibration(*input.info,*im)?input.info.get():nullptr,g.reason,estimate);
+  publish(*im,logo,candidates,g,filtered,did_filter,ms,input.info&&calibration(*input.info,*im)?input.info.get():nullptr,g.reason,estimate,mono_filtered,mono_filter_valid);
  }
  void loop(){
   auto stone_due=Clock::now(),logo_due=stone_due;bool prefer_logo=false;
@@ -175,6 +201,7 @@ class Worker {
 public:
  Worker(Config c,Pub::SharedPtr pub,std::function<AuxInput(Image::ConstSharedPtr)> capture,
         std::function<int64_t()> now_ns):cfg_(std::move(c)),capture_(std::move(capture)),now_ns_(std::move(now_ns)),pub_(std::move(pub)){
+  if(cfg_.standalone)protect_=false;
   if(!cfg_.stone_engine.empty())stone_=std::make_unique<nvwa_trt::Engine>(cfg_.stone_engine,5,false,"stone_aux",true);
   if(!cfg_.logo_engine.empty()){logo_points_=logoPoints(cfg_.logo_size);logo_=std::make_unique<nvwa_trt::Engine>(cfg_.logo_engine,32,false,"logo_aux",true);}
  }
