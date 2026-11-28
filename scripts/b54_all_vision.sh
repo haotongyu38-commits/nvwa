@@ -10,7 +10,7 @@ if [[ "$mode" == rgb-build ]]; then
   exec bash scripts/b54_build.sh
 fi
 if [[ "$mode" == models ]]; then
-  find /data/workspace -type f \( -name "*.pt" -o -name "*.onnx" -o -name "*.engine" \) 2>/dev/null | grep -Ei 'stone|mustika|logo|meic' || true
+  find /data/workspace -type f \( -name "*.pt" -o -name "*.onnx" -o -name "*.engine" \) 2>/dev/null | grep -Ei 'stone|mustika|logo|meic|volley|ball' || true
   exit 0
 fi
 if [[ "$mode" != run && "$mode" != prepare && "$mode" != rgb ]]; then
@@ -47,6 +47,10 @@ for name in ("stone","logo"):
         put(p+"KPT_CONF",float(a["keypoint_confidence"]))
 put("B54_AUX_BOX_MIN_FPS",float(c["performance"]["box_min_fps"]))
 rgb=c.get("rgb_camera",{})
+driver=rgb.get("driver","external")
+if driver not in ("external","v4l2"): raise ValueError("RGB driver must be external or v4l2")
+put("B54_RGB_DRIVER",driver)
+put("B54_RGB_V4L2_PARAMS",rgb.get("v4l2_params","configs/bringup/b54_rgb_v4l2.yaml"))
 for k,d in (("image_topic","/br/rgb_only/image_raw"),("camera_info_topic","/br/rgb_only/camera_info")):
     v=rgb.get(k,d)
     if not isinstance(v,str) or not v.startswith("/") or any(ch.isspace() for ch in v): raise ValueError("invalid RGB topic: "+k)
@@ -99,6 +103,10 @@ if [[ "$mode" == rgb ]]; then
   for exe in br_b54_rgb_aux br_b54_aux_view; do
     [[ -x "$prefix/lib/nvwa_br_tensorrt/$exe" ]] || { echo "[B54] Missing $exe; run rgb-build first." >&2; exit 1; }
   done
+  if [[ "$B54_RGB_DRIVER" == v4l2 ]]; then
+    ros2 pkg prefix v4l2_camera >/dev/null || { echo "[B54] Optional driver missing: ros-humble-v4l2-camera" >&2; exit 1; }
+    [[ -r "$B54_RGB_V4L2_PARAMS" ]] || { echo "[B54] Missing V4L2 YAML: $B54_RGB_V4L2_PARAMS" >&2; exit 1; }
+  fi
   raw_dir="$(mktemp -d /dev/shm/nvwa-rgb-aux.XXXXXXXX)"
   export B54_RAW_PREVIEW_SHM="$raw_dir/rgb"
   pids=()
@@ -113,7 +121,12 @@ if [[ "$mode" == rgb ]]; then
   trap 'exit 130' INT
   trap 'exit 143' TERM
   echo "[B54] RGB-only: $B54_RGB_IMAGE_TOPIC + $B54_RGB_INFO_TOPIC | domain $ROS_DOMAIN_ID"
-  echo "[B54] Start exactly one external RGB camera driver publishing those topics."
+  if [[ "$B54_RGB_DRIVER" == v4l2 ]]; then
+    driver_prefix="$(ros2 pkg prefix v4l2_camera)"
+    "$driver_prefix/lib/v4l2_camera/v4l2_camera_node" --ros-args --params-file "$B54_RGB_V4L2_PARAMS" -r __ns:=/br/rgb_only -r image_raw:="$B54_RGB_IMAGE_TOPIC" -r camera_info:="$B54_RGB_INFO_TOPIC" & pids+=("$!")
+  else
+    echo "[B54] Start exactly one external RGB camera driver publishing those topics."
+  fi
   "$prefix/lib/nvwa_br_tensorrt/br_b54_rgb_aux" & pids+=("$!")
   "$prefix/lib/nvwa_br_tensorrt/br_b54_aux_view" & pids+=("$!")
   rc=0; wait -n "${pids[@]}" || rc=$?; exit "$rc"
