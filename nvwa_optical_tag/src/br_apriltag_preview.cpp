@@ -97,6 +97,7 @@ class Preview final:public rclcpp::Node{
  std::mutex info_mutex_;
  std::atomic<uint64_t> rgb_count_{0},tag_count_{0},render_count_{0},gui_count_{0};
  std::atomic<bool> stop_{false};
+ std::atomic<double> gui_call_ms_{0.};
  rclcpp::CallbackGroup::SharedPtr meta_group_;
  rclcpp::Subscription<Info>::SharedPtr info_sub_;
  rclcpp::Subscription<Tags>::SharedPtr tag_sub_;
@@ -314,7 +315,7 @@ public:
    aux_->draw(font,image_area,roi,shown);
    if(overlay)drawShapes(font,image_area,roi,shown,*o,exact);
    put(font,canvas,"辅助视觉 · 共用实时画面",S+16,28,21,white_);
-   put(font,canvas,"接收 "+fmt(rf,0)+"  检测 "+fmt(tf,0)+"  渲染 "+fmt(df,0)+"  显示 "+fmt(gf,0)+" 帧/秒",S+16,49,15,muted_);
+   put(font,canvas,"接收 "+fmt(rf,0)+"  检测 "+fmt(tf,0)+"  渲染 "+fmt(df,0)+"  显示 "+fmt(gf,0)+" 帧/秒 | 显示调用 "+fmt(gui_call_ms_.load(),1)+" ms",S+16,49,15,muted_);
    if(!shown.sequence)put(font,canvas,"等待共享内存画面",S+200,H/2,22,muted_);
    const std::string footer=!live?"相机暂无新帧，测量失效":overlay?(exact?"同帧检测":"预览框滞后 "+std::to_string(lag/1000000)+" 毫秒，测量来自原检测帧"):valid?"检测与画面不同步，不绘制旧框":"视频独立播放，等待检测结果";
    put(font,canvas,footer,S+16,H-20,15,muted_);
@@ -325,8 +326,10 @@ public:
   uint64_t last=0;std::shared_ptr<const cv::Mat> held;
   while(running()){
    auto s=display_.latest();
-   if(s.value&&s.version!=last){held=s.value;cv::imshow(window_,*held);last=s.version;++gui_count_;}
-   int key=cv::waitKey(5)&255;if(key=='q'||key=='Q'||key==27)return false;
+   const auto gui_begin=Clock::now();bool changed=s.value&&s.version!=last;
+   if(changed){held=s.value;cv::imshow(window_,*held);last=s.version;++gui_count_;}
+   int key=cv::waitKey(5)&255;
+   if(changed){double ms=std::chrono::duration<double,std::milli>(Clock::now()-gui_begin).count();auto old=gui_call_ms_.load();gui_call_ms_.store(old>0?.8*old+.2*ms:ms);}if(key=='q'||key=='Q'||key==27)return false;
    std::this_thread::sleep_for(8ms);
   }
   return true;
