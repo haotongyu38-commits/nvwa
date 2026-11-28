@@ -17,6 +17,17 @@ LEGACY_NAMES = {"stone_node", "nvwa_tr_stone", "tr_stone", "meic_logo_pnp",
 def full_name(name, ns):
     return ns.rstrip("/") + "/" + name
 
+def known_publisher_names(names):
+    # Fast DDS graph discovery may initially expose placeholders for an
+    # endpoint before its node metadata arrives. Never treat them as a
+    # second publisher, and never accept an unknown-only endpoint.
+    return {name for name in names if name not in {
+        "_NODE_NAMESPACE_UNKNOWN_/_NODE_NAME_UNKNOWN_",
+        "/_NODE_NAMESPACE_UNKNOWN_/_NODE_NAME_UNKNOWN_"}}
+
+def publisher_identity_ok(by_gid, expected):
+    return len(by_gid) == 1 and known_publisher_names(next(iter(by_gid.values()))) == {expected}
+
 def settings(mode):
     import yaml
     cfg = yaml.safe_load((ROOT / "configs/bringup/b54_aux_vision.yaml").read_text())
@@ -78,8 +89,7 @@ def main():
     samples = {name: {} for name in models}
     rejected = {name: 0 for name in models}
     sessions = set()
-    publishers = set()
-    endpoints = set()
+    by_gid = {}
     legacy = set()
     box_samples = []
     gpu_process = None
@@ -120,24 +130,31 @@ def main():
         while time.monotonic() < deadline:
             rclpy.spin_once(node, timeout_sec=.10)
             for e in node.get_publishers_info_by_topic(TOPIC):
-                publishers.add(full_name(e.node_name, e.node_namespace))
-                endpoints.add(bytes(e.endpoint_gid))
+                by_gid.setdefault(bytes(e.endpoint_gid), set()).add(full_name(e.node_name, e.node_namespace))
             legacy.update(full_name(n, ns) for n, ns in node.get_node_names_and_namespaces()
                           if n in LEGACY_NAMES)
+        publishers = set().union(*by_gid.values()) if by_gid else set()
         print(f"[B54] ROS domain={domain} expected publisher={expected}")
         if legacy:
             print("[B54] Legacy CPU-route node names found in this domain: " + ", ".join(sorted(legacy)))
             print("[B54] Stop the old launch in its own terminal; no process was killed.")
             return 1
         if args.preflight:
-            if publishers:
+            if by_gid:
                 print("[B54] Auxiliary publisher already exists: " + ", ".join(sorted(publishers)))
                 return 1
             print("[B54] Preflight graph clear (discovery snapshot; not a guarantee about other domains).")
             return 0
         print("[B54] Observed publishers: " + (", ".join(sorted(publishers)) or "none"))
-        print(f"[B54] Publisher endpoints observed={len(endpoints)} sessions={len(sessions)}")
-        ok = publishers == {expected} and len(endpoints) == 1 and len(sessions) == 1
+        print(f"[B54] Publisher endpoints observed={len(by_gid)} sessions={len(sessions)}")
+        identity_ok = publisher_identity_ok(by_gid, expected)
+        if publishers != known_publisher_names(publishers):
+            print("[B54] DDS discovery placeholder observed; evaluated by endpoint GID, not as an extra node.")
+        if not identity_ok:
+            print("[B54] Publisher identity mismatch or unresolved endpoint")
+        if len(sessions) != 1:
+            print("[B54] Expected exactly one verified runtime session")
+        ok = identity_ok and len(sessions) == 1
         for name, records in samples.items():
             ordered = sorted(records.values(), key=lambda r: r[0])
             rows = [r[1] for r in ordered]
@@ -151,7 +168,8 @@ def main():
             print("  p50/p95 ms: pre=" + metric(rows,"pre_ms") +
                   " TRT=" + metric(rows,"trt_ms") + " GPU stream=" + metric(rows,"gpu_ms") +
                   " lock wait=" + metric(rows,"gpu_wait_ms") + " decode=" + metric(rows,"decode_ms"))
-            print("  capture-to-detect=" + metric(rows,"acquisition_age_ms") + " queue=" + metric(rows,"detect_queue_ms") + " enqueue=" + metric(rows,"enqueue_ms"))
+            print("  stamp-to-detect=" + metric(rows,"acquisition_age_ms") + " queue=" + metric(rows,"detect_queue_ms") + " enqueue=" + metric(rows,"enqueue_ms"))
+            print("  stamp-to-aux-input=" + metric(rows,"input_age_ms") + " aux-input-to-detect=" + metric(rows,"aux_elapsed_ms") + " dispatch-wait=" + metric(rows,"dispatch_wait_ms"))
             if rows:
                 print("  load shedding=" + rows[-1].get("rate_limited","unknown") + " cuda_graph=" + rows[-1].get("cuda_graph","unknown"))
                 print("  dropped during sample: " + ", ".join(k+"="+str(int(rows[-1].get(k,"0"))-int(rows[0].get(k,"0"))) for k in ("input_overwritten","input_busy","detect_overwritten","geometry_overwritten")))
