@@ -11,6 +11,8 @@ import re
 import sqlite3
 import time
 import numpy as np
+import cv2
+import b54_depth_v2 as v2
 from b54_depth_core import depth_quality, vertical_planes
 
 
@@ -47,13 +49,15 @@ def main():
     ap.add_argument('--every', type=int, default=5)
     ap.add_argument('--max-frames', type=int, default=120)
     ap.add_argument('--stride', type=int, default=6)
+    ap.add_argument('--algorithm', choices=['v1','v2'], default='v2')
+    ap.add_argument('--preview-every', type=int, default=10, help='save a marked depth PNG every N sampled frames; 0 disables')
     ap.add_argument('--roi', type=int, nargs=4, metavar=('X0','Y0','X1','Y1'))
     ap.add_argument('--distance-m', type=float, help='independently measured case distance')
     g=ap.add_mutually_exclusive_group()
     g.add_argument('--assume-level', action='store_true', help='lab only, explicitly uncalibrated optical -Y')
     g.add_argument('--up', type=float, nargs=3, help='measured up vector in aligned depth optical frame')
     a=ap.parse_args()
-    if a.every<1 or a.max_frames<1 or not 2<=a.stride<=32:
+    if a.every<1 or a.max_frames<1 or a.preview_every<0 or not 2<=a.stride<=32:
         ap.error('invalid sampling parameters')
     root=a.case/'bag' if (a.case/'bag').is_dir() else a.case
     files=sorted(root.glob('*.db3'), key=lambda p:[int(x) if x.isdigit() else x for x in re.split(r'(\d+)',p.name)])
@@ -74,6 +78,10 @@ def main():
     stamps={k:sorted(v) for k,v in infos.items()}
     a.out.mkdir(parents=True,exist_ok=False)
     counts=collections.Counter()
+    frame_counts=collections.Counter()
+    geometry_elapsed=[]
+    if a.preview_every:
+        (a.out/'previews').mkdir()
     fractions=[]
     roi_fractions=[]
     elapsed=[]
@@ -81,7 +89,7 @@ def main():
     with (a.out/'frames.jsonl').open('w') as jf, (a.out/'frames.csv').open('w',newline='') as cf:
         cols=['stamp_ns','frame_id','width','height','valid_fraction','usable_fraction',
               'median_z_m','roi_valid_fraction','roi_usable_fraction','roi_median_z_m',
-              'sync_ms','status','plane_count','elapsed_ms']
+              'sync_ms','status','plane_count','size_candidate_count','tower_count','geometry_ms','elapsed_ms']
         writer=csv.DictWriter(cf,fieldnames=cols)
         writer.writeheader()
         for i,(_,raw) in enumerate(messages(files,a.depth_topic)):
@@ -92,7 +100,7 @@ def main():
             start=time.perf_counter()
             m=deserialize_message(raw,Image)
             r=dict(stamp_ns=stamp(m),frame_id=m.header.frame_id,width=m.width,height=m.height,
-                   status='NO_CALIBRATION',sync_ms=None,planes=[])
+                   status='NO_CALIBRATION',sync_ms=None,planes=[],towers=[],geometry_ms=None)
             z=decode_depth(m)
             roi=tuple(a.roi) if a.roi else None
             if roi and not (0<=roi[0]<roi[2]<=m.width and 0<=roi[1]<roi[3]<=m.height):
@@ -118,7 +126,12 @@ def main():
                             and (ci.distortion_model or not np.any(d))):
                         r['status']='QUALITY_ONLY_NO_UP' if up is None else 'GEOMETRY_CANDIDATES'
                         if up is not None:
-                            r['planes']=vertical_planes(z,k,d if d.size else None,up,a.stride,roi=roi)
+                            gstart=time.perf_counter()
+                            fn=v2.planes if a.algorithm=='v2' else vertical_planes
+                            r['planes']=fn(z,k,d if d.size else None,up,a.stride,roi=roi)
+                            if a.algorithm=='v2': r['towers']=v2.towers(r['planes'],up)
+                            r['geometry_ms']=(time.perf_counter()-gstart)*1000
+                            geometry_elapsed.append(r['geometry_ms'])
                     else:
                         r['status']='INVALID_CALIBRATION'
                 else:
@@ -126,19 +139,37 @@ def main():
             r['elapsed_ms']=(time.perf_counter()-start)*1000
             r['plane_count']=len(r['planes'])
             counts[r['status']]+=1
+            accepted={'BASE_SIZE_ONLY','TOP_SIZE_ONLY','TWO_BASE_HYPOTHESIS','PARTIAL_BASE','PARTIAL_TWO_BASE'}
+            r['size_candidate_count']=sum(p['hypothesis'] in accepted for p in r['planes'])
+            r['tower_count']=len(r['towers'])
+            kinds=set()
             for p in r['planes']:
-                counts['candidate_'+p['hypothesis']]+=1
+                key='candidate_'+p['hypothesis']
+                counts[key]+=1; kinds.add(key)
+                if p.get('reject_reason'): counts['rejected_'+p['reject_reason']]+=1
+            for t in r['towers']:
+                key='tower_'+t['hypothesis']; counts[key]+=1; kinds.add(key)
+            frame_counts.update(kinds)
+            if r['size_candidate_count']: frame_counts['any_size_candidate']+=1
+            if r['tower_count']: frame_counts['any_tower_candidate']+=1
+            if a.preview_every and n%a.preview_every==0:
+                img=v2.preview(z,r['planes'],r['towers'])
+                if not cv2.imwrite(str(a.out/'previews'/f'{n:05d}_{r["stamp_ns"]}.png'),img):
+                    raise OSError('preview write failed')
             fractions.append(r['valid_fraction'])
             elapsed.append(r['elapsed_ms'])
             jf.write(json.dumps(r,allow_nan=False)+'\n')
             writer.writerow({k:r.get(k) for k in cols})
             n+=1
     summary=dict(case=str(a.case.resolve()),frames=n,counts=dict(counts),up=up,
+                 algorithm=a.algorithm,every=a.every,stride=a.stride,max_frames=a.max_frames,
+                 frames_with=dict(frame_counts),geometry_ms_p95=float(np.percentile(geometry_elapsed,95)) if geometry_elapsed else None,
                  gravity_source='ASSUMED_LEVEL' if a.assume_level else 'USER_VECTOR' if up else 'NONE',
                  roi=a.roi,distance_m=a.distance_m,depth_topic=a.depth_topic,info_topic=a.info_topic,
                  valid_fraction_median=float(np.median(fractions)) if n else None,
                  roi_valid_fraction_median=float(np.median(roi_fractions)) if roi_fractions else None,
                  processing_ms_p95=float(np.percentile(elapsed,95)) if n else None,
+                 processing_ms_p50=float(np.median(elapsed)) if n else None,
                  note='Offline sampled candidate counts, not ground-truth accuracy; depth grid may be aligned/upscaled.')
     (a.out/'summary.json').write_text(json.dumps(summary,indent=2,ensure_ascii=False,allow_nan=False)+'\n')
     print(json.dumps(summary,indent=2,ensure_ascii=False))

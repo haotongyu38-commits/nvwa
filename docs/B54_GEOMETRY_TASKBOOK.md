@@ -36,3 +36,6 @@ D455：深度 FOV 87×58°、95 mm 基线、理想 0.6–6 m、4 m 规格 <2%、
 测试：cd scripts && OPENBLAS_NUM_THREADS=1 python3 -m unittest -v test_b54_depth_core
 回放：source /opt/ros/humble/setup.bash；OPENBLAS_NUM_THREADS=1 python3 scripts/b54_depth_baseline.py /data/workspace/nvwa_test_data/tower_test_01 --out /data/workspace/nvwa_test_data/b54_run_01 --assume-level
 若相机不水平，去掉 --assume-level 先统计质量，或提供测量 --up X Y Z。不要把相机俯仰角凭空填入。默认每5帧抽样、最多120帧，--every 1 可逐帧；--roi X0 Y0 X1 Y1 可统计目标ROI有效率。输出路径必须不存在。当前不支持 MCAP；不会修改 bag 或启动摄像头。合成测试三项实际通过；ROS bag 读取与实机数据未测试。
+
+## 第二阶段更新
+见 [B54_DEPTH_V2.md](B54_DEPTH_V2.md)。保留 V1 对照；V2 加入局部法向筛选、结构候选、逐帧指标及标注图。P0-02/04 有初步离线实现，尚未通过真实数据验收；P0-03、05及后续任务未完成。
