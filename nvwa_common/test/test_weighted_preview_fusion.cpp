@@ -7,6 +7,8 @@ int main(){
   assert(base.id==0&&base.scores[2]==0.);
   const auto top=weightedMaterial(-1,0,2,.9,0.,1.,-1,true,false);
   assert(top.id==2);
+  assert(weightedMaterial(0,.98,1,.95,0.,.9,-1,true,false).id==2);
+  assert(weightedMaterial(0,.99,0,.99,0.,0.,0,false,false).id==-1);
   assert(weightedMaterial(2,.99,2,.99,0.,0.,-1,false,false).id==-1);
   assert(weightedMaterial(2,.99,2,.99,1.,0.,-1,false,true).id==-1);
   WeightedMaterialTracker tr;

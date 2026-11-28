@@ -28,12 +28,13 @@ inline WeightedClass weightedMaterial(int pose,double ps,int seg,double ss,
   auto vote=[&](double w,const FusionScores& v){
     total+=w;for(int i=0;i<3;++i)out.scores[i]+=w*v[i];
   };
+  const double base=evidenceQuality(base_quality),top=evidenceQuality(top_quality);
   auto net=[&](int cls,double confidence,double weight){
     if(cls<0||cls>2)return;
+    if((cls==2&&veto_top&&base>=.75)||(cls!=2&&mixed&&top>=.75&&!veto_top))weight*=.35;
     FusionScores v{};v[cls]=1.;vote(weight*evidenceQuality(confidence),v);
   };
   net(pose,ps,.15);net(seg,ss,.25);
-  const double base=evidenceQuality(base_quality),top=evidenceQuality(top_quality);
   if(base>0.||top>0.){
     const double q=std::max(base,top);
     vote(.45*q,{base/q,base/q,top/q});
@@ -58,15 +59,17 @@ struct FusionObservation {
   bool veto_top=false;
   std::array<double,3> center{};
   bool has_center=false;
+  double edge=0.;
 };
-struct StableMaterial {int id=-1;uint64_t track=0;int count=0;};
+struct StableMaterial {int id=-1;uint64_t track=0;int count=0;int display_id=-1;};
 class WeightedMaterialTracker {
-  struct Track {FusionObservation obs;FusionScores ema{};int id=-1,count=0;uint64_t track=0;};
+  struct Track {FusionObservation obs;FusionScores ema{};int id=-1,count=0;uint64_t track=0;int display_id=-1,miss=0;};
   std::vector<Track> prev_;
   int64_t last_=0;
   uint64_t next_=0;
   static double similarity(const FusionObservation& a,const FusionObservation& b){
     if(a.has_center&&b.has_center){
+      if(a.edge>0.&&b.edge>0.&&std::abs(a.edge-b.edge)>.06)return 0.;
       double sq=0.;for(int i=0;i<3;++i){const double d=a.center[i]-b.center[i];sq+=d*d;}
       if(!std::isfinite(sq)||sq>.085*.085)return 0.;
       return 1.-.45*std::sqrt(sq)/.085;
@@ -107,7 +110,11 @@ public:
       if(current<0||(v.veto_top&&current==2)){t.id=-1;t.count=0;t.ema=v.cls.scores;}
       else if(current!=t.id){t.id=current;t.count=1;t.ema=v.cls.scores;}
       else t.count=std::min(t.count+1,1000);
-      out[i]={t.count>=3&&evidenceWinner(t.ema)==current?current:-1,t.track,t.count};
+      const int confirmed=t.count>=3&&evidenceWinner(t.ema)==current?current:-1;
+      if(confirmed>=0){t.display_id=confirmed;t.miss=0;}
+      else if(current>=0||(v.veto_top&&t.display_id==2)||++t.miss>2)t.display_id=-1;
+      // Display-only hold on an ambiguous observation of the same object.
+      out[i]={confirmed,t.track,t.count,t.display_id};
       next.push_back(t);
     }
     prev_=std::move(next);return out;

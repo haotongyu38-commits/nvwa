@@ -408,7 +408,7 @@ def _render_chinese(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
         txt(16,649,"另有 %d 个实例（优先显示塔顶及否决项）"%(len(ordered)-6),12,muted)
     draw.line((14,670,WIDTH-14,670),fill=line)
     txt(16,680,"上：原始 YOLO  下：单块几何  青色括号：整塔候选",12,muted)
-    txt(16,699,"I / 点状括号：尺寸推断  绿环：融合点  白标：几何交点",12,muted)
+    txt(16,699,"I/虚线：尺寸推断  H：短暂保留  绿环：融合点  白标：交点",12,muted)
     return np.asarray(image)[:,:,::-1].copy()
 
 

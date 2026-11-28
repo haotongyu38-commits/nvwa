@@ -3,6 +3,9 @@
 #include <iostream>
 using namespace nvwa;
 int main(){
+ static_assert(v3_material::base_edge==.35&&v3_material::top_edge==.20);
+ static_assert(v3_material::tower_height==2*.35+.20);
+ static_assert(v3_material::full_layers==3);
  assert(splitTopHalves(.092,.104,.196,.201,.002,3));
  assert(!splitTopHalves(.35,.35,.70,.35,0,0));
  assert(!splitTopHalves(.10,.10,.20,.20,.035,0));

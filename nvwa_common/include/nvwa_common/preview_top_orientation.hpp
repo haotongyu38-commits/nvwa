@@ -131,7 +131,8 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
       else if(state.orientation=="RED_TOP")axis=-y;
       is_mixed=axis.norm()>.9;
     }
-    if(axis.norm()<.9)continue;
+    // Only a supported mixed face establishes direction; a cropped pure face is not enough.
+    if(axis.norm()<.9||!is_mixed)continue;
     if(out.color_faces&&red.dot(axis)<.95){out.reason="COLOR_AXIS_CONFLICT";return out;}
     if(!out.color_faces)red=axis;
     ++out.color_faces;mixed=mixed||is_mixed;

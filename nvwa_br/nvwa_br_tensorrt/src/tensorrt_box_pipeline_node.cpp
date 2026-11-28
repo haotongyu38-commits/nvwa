@@ -429,13 +429,14 @@ private:
     size_t edge_corners=0,triples=0,background=0;
     const auto work_start=steadyNs();
     double max_length=0.;
-    auto project=[&](const Eigen::Vector3d& p)->std::optional<cv::Point>{
+    auto project=[&](const Eigen::Vector3d& p,bool inside=true)->std::optional<cv::Point>{
       if(!p.allFinite()||p.z()<=.1)return std::nullopt;
       std::vector<cv::Point3d> xyz{{p.x(),p.y(),p.z()}};
       std::vector<cv::Point2d> uv;
       cv::projectPoints(xyz,cv::Vec3d(0,0,0),cv::Vec3d(0,0,0),K,D,uv);
       if(uv.empty()||!std::isfinite(uv[0].x)||!std::isfinite(uv[0].y)||
-         uv[0].x<0||uv[0].x>=im.width||uv[0].y<0||uv[0].y>=im.height)return std::nullopt;
+         std::abs(uv[0].x)>4.*im.width||std::abs(uv[0].y)>4.*im.height||
+         (inside&&(uv[0].x<0||uv[0].x>=im.width||uv[0].y<0||uv[0].y>=im.height)))return std::nullopt;
       return cv::Point(int(std::lround(uv[0].x*sx)),int(std::lround(uv[0].y*sy)));
     };
     const auto sample=[&](const nvwa::SegInstance& inst,int requested){
@@ -461,7 +462,7 @@ private:
       return result;
     };
     std::vector<nvwa::PhysicalHint> hints;
-    const auto budget=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<12000000LL;};
+    const auto budget=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<18000000LL;};
     nvwa::rebuildPhysicalMasks(job.seg_frame.instances,merged_seg,hints,int(im.width),int(im.height),
       color_clean,hsv,level_assumed_,split_assumed_,sample,project,budget);
     rejected.resize(job.seg_frame.instances.size(),false);measured_ok.resize(rejected.size(),false);
@@ -523,11 +524,30 @@ private:
       const int material=nvwa::materialColor(hsv,small_mask);
       const Eigen::Vector3d up(0,-1,0);
       const bool partial=level_assumed_&&b.y2>=im.height-10&&b.y1>5;
-      auto base_cube=nvwa::fitLocalCube(measured,points,.35,partial,up);
-      auto top_cube=nvwa::fitLocalCube(measured,points,.20,false,up);
+      auto base_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::base_edge,partial,up);
+      auto top_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::top_edge,false,up);
       if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
       auto cube=base_cube?base_cube:top_cube;
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
+      // Draw CAD-model edges only on camera-facing faces. Dotted = nominal
+      // hypothesis, never an observed edge; clip segments at the image border.
+      if(cube){
+        const auto vs=cube->vertices();
+        const int faces[6][4]={{0,1,2,3},{4,5,6,7},{0,1,5,4},{1,2,6,5},{2,3,7,6},{3,0,4,7}};
+        const cv::Scalar cad(110,215,255);
+        for(const auto& f:faces){
+          const Eigen::Vector3d fc=(vs[f[0]]+vs[f[1]]+vs[f[2]]+vs[f[3]])*.25;
+          if((fc-cube->center).dot(fc)>=0.)continue;
+          for(int k=0;k<4;++k){
+            auto a=project(vs[f[k]],false),b=project(vs[f[(k+1)%4]],false);
+            if(!a||!b||!cv::clipLine(display.size(),*a,*b))continue;
+            const double len=cv::norm(*b-*a);
+            if(len<1.)continue;
+            for(double u=0;u<len;u+=9.)
+              cv::line(display,*a+(*b-*a)*(u/len),*a+(*b-*a)*(std::min(u+4.,len)/len),cad,1,cv::LINE_AA);
+          }
+        }
+      }
       const auto physicalCorner=[&](const Eigen::Vector3d& pt){
         if(!cube)return false;
         for(const auto& v:cube->vertices())if((pt-v).norm()<=.025)return true;
@@ -637,8 +657,9 @@ private:
       }
       // Positive base evidence is independent of a top-size veto.
       const double base_quality=base_cube?base_cube->coverage:0.;
+      const bool reconstructed_top=hints[si].source=="MERGED_COLOR_HALVES";
       const auto cls=nvwa::weightedMaterial(pose_class,pi>=0?job.pose_boxes[size_t(pi)].score:0.,
-        b.class_id,b.score,base_quality,top_quality,material,oriented_top,veto_top);
+        reconstructed_top?-1:b.class_id,reconstructed_top?0.:b.score,base_quality,top_quality,material,oriented_top,veto_top);
       add(evidence,"class_id",std::to_string(cls.id));
       add(evidence,"raw_fused_class",std::to_string(cls.id));
       add(evidence,"fusion_reason",cls.id<0?"WEIGHT_UNCERTAIN":"WEIGHTED");
@@ -646,7 +667,7 @@ private:
       add(evidence,"top_candidate",!veto_top&&(top||cls.id==2||oriented_top)?"true":"false");
       std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
-      if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;}
+      if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;observation.edge=cube->edge;}
       weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred});
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
@@ -879,12 +900,12 @@ private:
           {
             if(st.id>=0)++verified;
             if(st.id==2)++stable_tops;
-            const int shown=st.id>=0?st.id:w.observation.cls.id;
+            const int shown=st.id>=0?st.id:st.display_id>=0?st.display_id:w.observation.cls.id;
             const char* name=shown==0?"RED350":shown==1?"BLUE350":shown==2?"TOP200":"UNKNOWN";
             const auto& b=w.observation.box;
             const cv::Point at(std::clamp(int(b[0]*r.sx),0,std::max(0,r.base.cols-110)),
               std::clamp(int(b[1]*r.sy)+13,47,r.base.rows-8));
-            const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":"? ")+name;
+            const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
             const auto ts=cv::getTextSize(label,cv::FONT_HERSHEY_SIMPLEX,.36,1,nullptr);
             cv::rectangle(r.base,at+cv::Point(0,-ts.height-1),at+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
             cv::putText(r.base,label,at,cv::FONT_HERSHEY_SIMPLEX,.36,
@@ -914,12 +935,13 @@ private:
         std::vector<bool> used(layers.size(),false);
         size_t towers=0,best_layers=0;bool best_inferred=false;
         for(size_t a=0;a<layers.size();++a){
-          if(layers[a].cls!=2)continue;
+          if(layers[a].cls!=2||used[a])continue;
           std::vector<size_t> chain{a};bool ambiguous=false;
           for(int step=0;step<2;++step){
             int match=-1;for(size_t j=0;j<layers.size();++j)
               if(!used[j]&&std::find(chain.begin(),chain.end(),j)==chain.end()&&
-                nvwa::localLayerContact(layers[j],layers[chain.back()])){
+                nvwa::localLayerContact(layers[j],layers[chain.back()])&&
+                nvwa::physicalLayerContact(*weighted[candidates[j]].cube,*weighted[candidates[chain.back()]].cube)){
                 if(match>=0){ambiguous=true;break;}match=int(j);
               }
             if(ambiguous||match<0)break;
@@ -946,7 +968,7 @@ private:
               else cv::line(r.base,q,end,col,2,cv::LINE_AA);
             }
           }
-          cv::putText(r.base,"T"+std::to_string(towers)+" "+std::to_string(chain.size())+"/3"+(inferred?" INF":""),
+          cv::putText(r.base,"T"+std::to_string(towers)+" "+std::to_string(chain.size())+"/"+std::to_string(nvwa::v3_material::full_layers)+(inferred?" INF":""),
             cv::Point(a0.x,std::max(48,a0.y-3)),cv::FONT_HERSHEY_SIMPLEX,.43,col,1,cv::LINE_AA);
         }
         add(task.status[0],"tower_candidates",std::to_string(towers));
