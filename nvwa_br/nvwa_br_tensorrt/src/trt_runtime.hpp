@@ -44,6 +44,14 @@ struct GpuBuffer {
   ~GpuBuffer(){if(pointer)cudaFree(pointer);}
   GpuBuffer(const GpuBuffer&)=delete;GpuBuffer& operator=(const GpuBuffer&)=delete;
 };
+// Persistent page-locked staging: async copies do not depend on pageable
+// memory staging performed by the CUDA driver. Allocated once per aux engine.
+struct PinnedBuffer {
+  void* pointer=nullptr;
+  explicit PinnedBuffer(size_t bytes){checkCuda(cudaMallocHost(&pointer,bytes),"cudaMallocHost");}
+  ~PinnedBuffer(){if(pointer)cudaFreeHost(pointer);}
+  PinnedBuffer(const PinnedBuffer&)=delete;PinnedBuffer& operator=(const PinnedBuffer&)=delete;
+};
 struct Engine {
   Logger logger;
   std::unique_ptr<nvinfer1::IRuntime> runtime;
@@ -56,17 +64,24 @@ struct Engine {
   bool channels_first=false;
   cudaStream_t stream=nullptr;
   cudaEvent_t gpu_start_event=nullptr,gpu_end_event=nullptr;
+  std::unique_ptr<PinnedBuffer> host_input,host_output;
+  cudaGraphExec_t graph_exec=nullptr;
+  bool graph_requested=false,graph_attempted=false;
+  std::atomic<bool> graph_active{false};
+  std::atomic<double> last_enqueue_ms{0};
   std::string model_name="unknown";
   size_t gpu_free_before_bytes=0,gpu_free_after_bytes=0,gpu_total_bytes=0;
   std::atomic<double> last_gpu_wait_ms{0},last_gpu_stream_ms{0},last_gpu_lock_ms{0};
   std::atomic<uint64_t> gpu_inference_count{0};
   ~Engine(){
+    if(stream)cudaStreamSynchronize(stream);
+    if(graph_exec)cudaGraphExecDestroy(graph_exec);
     if(gpu_start_event)cudaEventDestroy(gpu_start_event);
     if(gpu_end_event)cudaEventDestroy(gpu_end_event);
     if(stream)cudaStreamDestroy(stream);
   }
   explicit Engine(const std::string& path,size_t channel_count=31,bool multiclass_detect=false,
-      const std::string& model="unknown",bool low_priority=false):channels(channel_count),model_name(model) {
+      const std::string& model="unknown",bool low_priority=false,bool fast_aux=false):channels(channel_count),graph_requested(fast_aux),model_name(model) {
     if(multiclass_detect ? (channels<6||channels>20) : (channels!=31&&channels!=5&&channels!=32))
       throw std::invalid_argument("Unsupported raw tensor channel count");
     std::ifstream file(path,std::ios::binary|std::ios::ate);
@@ -128,7 +143,8 @@ struct Engine {
       throw std::runtime_error("setTensorAddress failed");
     if(low_priority){int least=0,greatest=0;checkCuda(cudaDeviceGetStreamPriorityRange(&least,&greatest),"CUDA priority range");
       checkCuda(cudaStreamCreateWithPriority(&stream,cudaStreamNonBlocking,least),"low priority auxiliary stream");}
-    else checkCuda(cudaStreamCreate(&stream),"cudaStreamCreate");
+    else checkCuda(cudaStreamCreateWithFlags(&stream,fast_aux?cudaStreamNonBlocking:cudaStreamDefault),"cudaStreamCreate");
+    if(fast_aux){host_input=std::make_unique<PinnedBuffer>(input->bytes);host_output=std::make_unique<PinnedBuffer>(output->bytes);}
     checkCuda(cudaEventCreate(&gpu_start_event),"cudaEventCreate start");
     checkCuda(cudaEventCreate(&gpu_end_event),"cudaEventCreate end");
     size_t total_after=0;
@@ -139,6 +155,32 @@ struct Engine {
       <<" load_delta_bytes="<<(gpu_free_before_bytes>gpu_free_after_bytes?
         gpu_free_before_bytes-gpu_free_after_bytes:0)<<"\n";
   }
+  // Fixed binding addresses and static shapes. Capture only enqueueV3;
+  // transfers and timing events remain outside the graph. One context/stream
+  // is owned by one inference worker, and no graph is shared across engines.
+  void prepareGraph(){
+    if(!graph_requested||graph_attempted)return;
+    graph_attempted=true;
+    if(!context->enqueueV3(stream))throw std::runtime_error("TensorRT graph warmup failed");
+    checkCuda(cudaStreamSynchronize(stream),"graph warmup sync");
+    auto begin=cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal);
+    if(begin==cudaSuccess){
+      bool enqueued=context->enqueueV3(stream);
+      cudaGraph_t graph=nullptr;auto end=cudaStreamEndCapture(stream,&graph);
+      if(enqueued&&end==cudaSuccess&&graph){
+        auto made=cudaGraphInstantiate(&graph_exec,graph,nullptr,nullptr,0);
+        if(made==cudaSuccess)graph_active=true;
+        else if(graph_exec){cudaGraphExecDestroy(graph_exec);graph_exec=nullptr;}
+      }
+      if(graph)cudaGraphDestroy(graph);
+    }
+    if(!graph_active){
+      // Unsupported graph capture is not a CPU fallback: ordinary enqueueV3.
+      (void)cudaGetLastError();
+      checkCuda(cudaStreamSynchronize(stream),"recover from graph capture");
+      std::cerr<<"[TensorRT] "<<model_name<<" CUDA graph unavailable; using enqueueV3\n";
+    }
+  }
   std::vector<float> infer(const std::vector<float>& chw,int64_t gpu_wait_budget_ms=1000,
       const std::string& gpu_lock_path={}) {
     if(chw.size()!=size_t(3)*height*width)throw std::runtime_error("input size mismatch");
@@ -146,18 +188,28 @@ struct Engine {
     nvwa::GpuExecutionGuard admission(gpu_wait_budget_ms,gpu_lock_path);
     last_gpu_wait_ms.store(double(admission.waitNs())*1e-6);
     try{
+      const void* src=chw.data();void* dst=values.data();
+      if(host_input){std::memcpy(host_input->pointer,chw.data(),input->bytes);src=host_input->pointer;dst=host_output->pointer;}
+      if(graph_requested&&!graph_attempted){
+        checkCuda(cudaMemcpyAsync(input->pointer,src,input->bytes,cudaMemcpyHostToDevice,stream),"graph warmup input");
+        prepareGraph();
+      }
       checkCuda(cudaEventRecord(gpu_start_event,stream),"GPU event start");
-      checkCuda(cudaMemcpyAsync(input->pointer,chw.data(),input->bytes,
+      checkCuda(cudaMemcpyAsync(input->pointer,src,input->bytes,
                    cudaMemcpyHostToDevice,stream),"copy H2D");
-      if(!context->enqueueV3(stream))throw std::runtime_error("enqueueV3 failed");
-      checkCuda(cudaMemcpyAsync(values.data(),output->pointer,output->bytes,
+      auto enq=std::chrono::steady_clock::now();
+      if(graph_active)checkCuda(cudaGraphLaunch(graph_exec,stream),"CUDA graph launch");
+      else if(!context->enqueueV3(stream))throw std::runtime_error("enqueueV3 failed");
+      last_enqueue_ms.store(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-enq).count());
+      checkCuda(cudaMemcpyAsync(dst,output->pointer,output->bytes,
                    cudaMemcpyDeviceToHost,stream),"copy D2H");
       checkCuda(cudaEventRecord(gpu_end_event,stream),"GPU event end");
       checkCuda(cudaEventSynchronize(gpu_end_event),"GPU event synchronize");
       float elapsed_ms=0;
       checkCuda(cudaEventElapsedTime(&elapsed_ms,gpu_start_event,gpu_end_event),"GPU event elapsed");
       last_gpu_stream_ms.store(elapsed_ms);
-      checkCuda(cudaStreamSynchronize(stream),"sync");
+      // End event is after D2H; a second stream synchronization is redundant.
+      if(host_output)std::memcpy(values.data(),host_output->pointer,output->bytes);
     }catch(...){cudaStreamSynchronize(stream);throw;}
     last_gpu_lock_ms.store(double(admission.holdNs())*1e-6);
     const auto count=gpu_inference_count.fetch_add(1)+1;
