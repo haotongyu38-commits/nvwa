@@ -503,6 +503,7 @@ private:
       color_clean,hsv,level_assumed_,split_assumed_,sample,project,budget);
     auto& segs=job.seg_frame.instances;
     const size_t primary_count=segs.size();
+    rejected.resize(primary_count,false);measured_ok.resize(primary_count,false);
     const auto initial=nvwa::fusePreviewInstances(job.pose_boxes,segs,merged_pose,merged_seg,int(im.width),int(im.height));
     auto fused=initial;
     association=fused.pose_to_seg;
@@ -623,6 +624,7 @@ private:
           if(overlap)continue;
           nvwa::SegInstance candidate;candidate.box=b;
           candidate.mask.assign(size_t(im.width)*im.height,0);
+          int bx0=int(im.width),by0=int(im.height),bx1=0,by1=0;
           // Refine within cells on the native depth grid. The coarse
           // cell only proposes an ROI, not a measured filled rectangle.
           for(int cell:region.cells){
@@ -630,11 +632,14 @@ private:
             for(int y=y0;y<std::min(roi.y+roi.height,y0+step);++y)
               for(int x=x0;x<std::min(roi.x+roi.width,x0+step);++x){
                 const float z=depthAt(x,y);
-                if(std::isfinite(z)&&z>=.15f&&z<=4.f&&std::abs(z-grid[cell].depth)<=.035f&&colorAt(x,y))
+                if(std::isfinite(z)&&z>=.15f&&z<=4.f&&std::abs(z-grid[cell].depth)<=.035f&&colorAt(x,y)){
                   candidate.mask[size_t(y)*im.width+x]=1;
+                  bx0=std::min(bx0,x);by0=std::min(by0,y);bx1=std::max(bx1,x+1);by1=std::max(by1,y+1);
+                }
               }
           }
-          nvwa::physicalBounds(candidate,int(im.width),int(im.height));
+          candidate.box.x1=float(bx0);candidate.box.y1=float(by0);
+          candidate.box.x2=float(bx1);candidate.box.y2=float(by1);
           if(!nvwa::validMergeBox(candidate.box)||!recoveryBudget())continue;
           auto samples=sample(candidate,0);
           if(samples.size()<80||samples.size()>1600||!recoveryBudget())continue;
@@ -645,7 +650,7 @@ private:
           // proposals: require a full supported square, no cropped fit.
           const auto base=nvwa::fitLocalCube(measured,cloud,nvwa::v3_material::base_edge,false,up);
           const auto top=nvwa::fitLocalCube(measured,cloud,nvwa::v3_material::top_edge,false,up);
-          if(bool(base)==bool(top)||!recoveryBudget())continue;
+          if(bool(base)==bool(top)||!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL)continue;
           // Do not certify a 200 mm colored patch on a larger plane.
           // Require all four measured face sides plus color structure or
           // later orientation evidence; nominal CAD remains a proposal.
@@ -675,7 +680,7 @@ private:
             }
             if(!mixed)continue;
           }
-          if(!recoveryBudget())break;
+          if(!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL)break;
           const bool guided=poseSupport(region);
           segs.push_back(std::move(candidate));merged_seg.push_back(false);
           hints.push_back({guided?"POSE_RGBD_RECOVERY":"RGBD_RECOVERY",false,std::move(samples),std::move(measured)});
