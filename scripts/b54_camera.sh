@@ -2,6 +2,13 @@
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 [[ -r install/setup.bash ]] || { echo "[B54] Build the native B54 workspace first." >&2; exit 1; }
+# Default B54 camera command is the joint desktop test. The private box-only
+# child is also available explicitly for camera-only diagnostics.
+if [[ "${1:-}" == --box-only ]]; then
+  shift
+else
+  exec bash scripts/b54_optical_demo.sh br "${1:-configs/bringup/b54_camera.yaml}"
+fi
 # Read once at startup. No Python perception/GUI process is started.
 config="${1:-configs/bringup/b54_camera.yaml}"
 values="$(python3 scripts/b54_bringup_config.py "$config")" || exit 2
