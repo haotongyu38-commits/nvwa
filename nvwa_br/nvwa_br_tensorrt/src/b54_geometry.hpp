@@ -1,0 +1,166 @@
+#pragma once
+#include <Eigen/Dense>
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/calib3d.hpp>
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <vector>
+#include <string>
+#include <limits>
+namespace b54 {
+using V=Eigen::Vector3d;
+struct Patch {
+  cv::Rect box; std::vector<cv::Point> hull;
+  V center=V::Zero(),normal=V::Zero(),axis=V::Zero();
+  double width=0,height=0,lo=0,hi=0,residual=0,red=0,blue=0;
+  int count=0,kind=0,color=-1,direction=-1; bool clipped=false,inferred=false,horizontal=false;
+};
+struct Tower {cv::Rect box;int layers=0;bool inferred=false;int direction=-1;};
+struct Result {std::vector<Patch> patches;std::vector<Tower> towers;double valid=0,usable=0;int components=0;};
+inline bool near(double x,double y,double t){return std::abs(x-y)<=t;}
+struct DSU {
+  std::vector<int> p,sz;
+  explicit DSU(int n):p(n),sz(n,1){std::iota(p.begin(),p.end(),0);}
+  int root(int a){while(p[a]!=a){p[a]=p[p[a]];a=p[a];}return a;}
+  void join(int a,int b){a=root(a);b=root(b);if(a==b)return;if(sz[a]<sz[b])std::swap(a,b);p[b]=a;sz[a]+=sz[b];}
+};
+inline double quant(std::vector<double> a,double q){
+  const size_t i=size_t(q*(a.size()-1));std::nth_element(a.begin(),a.begin()+i,a.end());return a[i];
+}
+inline void assemble(Result& out,const V& up){
+  struct Block {V center;double lo,hi,edge;int layers,dir;cv::Rect box;bool inf;};
+  std::vector<Block> blocks;
+  for(const auto& p:out.patches){
+    if(p.kind<1||p.horizontal)continue;
+    const double edge=p.kind==1?.2:.35;
+    V c=p.center-p.normal*(edge*.5);c-=up*c.dot(up);
+    const double lo=p.inferred?p.hi-edge*p.count:p.lo;
+    bool dupe=false;
+    for(auto& b:blocks)if(near(b.edge,edge,.001)&&b.layers==p.count&&(b.center-c).norm()<.07&&near(b.hi,p.hi,.045)&&near(b.lo,lo,.065)){
+      b.box|=p.box;b.inf|=p.inferred;if(b.dir<0)b.dir=p.direction;else if(p.direction>=0&&b.dir!=p.direction)b.dir=-1;dupe=true;break;
+    }
+    if(!dupe)blocks.push_back({c,lo,p.hi,edge,p.count,p.direction,p.box,p.inferred||p.count>1});
+  }
+  auto contact=[&](size_t a,size_t b){return a!=b&&blocks[a].edge>.3&&near(blocks[a].hi,blocks[b].lo,.065)&&(blocks[a].center-blocks[b].center).norm()<=.10;};
+  for(size_t i=0;i<blocks.size();++i){
+    bool upper=false;for(size_t j=0;j<blocks.size();++j)upper|=contact(i,j);if(upper)continue;
+    const auto& b=blocks[i];Tower t{b.box,b.layers,b.inf,b.dir};
+    size_t current=i;bool ambiguous=false;int bases=b.edge>.3?b.layers:0;
+    while(t.layers<3){
+      std::vector<size_t> matches;
+      for(size_t j=0;j<blocks.size();++j)if(contact(j,current)&&bases+blocks[j].layers<=2)matches.push_back(j);
+      if(matches.size()!=1){ambiguous=matches.size()>1;break;}
+      const auto j=matches.front();int uses=0;for(size_t k=0;k<blocks.size();++k)uses+=contact(j,k);
+      if(uses!=1){ambiguous=true;break;}
+      t.layers+=blocks[j].layers;bases+=blocks[j].layers;t.box|=blocks[j].box;t.inferred|=blocks[j].inf;current=j;
+    }
+    if(!ambiguous&&t.layers>=2)out.towers.push_back(t);
+  }
+}
+// Organized local normal/plane graph. No global top-N plane competition.
+// The grid is a bounded sampling resolution, not a limit on plane count.
+inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,const cv::Mat& D,V up,int stride=4){
+  Result out;if(depth.empty()||depth.type()!=CV_32FC1||stride<2||stride>16||!up.allFinite()||up.norm()<1e-8)return out;
+  up.normalize();const int w=depth.cols,h=depth.rows,gw=(w+stride-1)/stride,gh=(h+stride-1)/stride,N=gw*gh;
+  int valid=0,usable=0;
+  for(int y=0;y<h;++y){const float* row=depth.ptr<float>(y);for(int x=0;x<w;++x){float z=row[x];valid+=std::isfinite(z)&&z>0;usable+=std::isfinite(z)&&z>=.35&&z<=4.;}}
+  out.valid=double(valid)/(w*h);out.usable=double(usable)/(w*h);
+  std::vector<cv::Point2d> uv,rays;uv.reserve(N);
+  for(int y=0;y<gh;++y)for(int x=0;x<gw;++x)uv.emplace_back(x*stride,y*stride);
+  cv::undistortPoints(uv,rays,K,D);
+  const double nan=std::numeric_limits<double>::quiet_NaN();
+  std::vector<V> p(N,V(nan,nan,nan)),n(N,V(nan,nan,nan));
+  for(int i=0;i<N;++i){const float z=depth.at<float>((i/gw)*stride,(i%gw)*stride);if(std::isfinite(z)&&z>=.35&&z<=4.)p[i]=V(rays[i].x*z,rays[i].y*z,z);}
+  auto ok=[&](int i){return i>=0&&i<N&&p[i].allFinite();};
+  auto diff=[&](int i,int a,int b)->V{
+    V u=V::Constant(nan),v=u;if(ok(a))u=p[i]-p[a];if(ok(b))v=p[b]-p[i];
+    const bool ua=u.allFinite()&&u.norm()<.075,va=v.allFinite()&&v.norm()<.075;
+    if(ua&&va){if((u-v).norm()<.025)return (u+v)*.5;return u.norm()<v.norm()?u:v;}
+    return ua?u:va?v:V::Constant(nan).eval();
+  };
+  for(int i=0;i<N;++i)if(ok(i)){
+    const int x=i%gw,y=i/gw;
+    V a=diff(i,x?i-1:-1,x+1<gw?i+1:-1),b=diff(i,y?i-gw:-1,y+1<gh?i+gw:-1);
+    if(!a.allFinite()||!b.allFinite())continue;
+    V q=a.cross(b);if(q.norm()>1e-8)n[i]=q.normalized();
+  }
+  DSU ds(N);
+  auto compatible=[&](int i,int j,double distance){
+    if(!ok(i)||!ok(j)||!n[i].allFinite()||!n[j].allFinite())return false;
+    const V d=p[j]-p[i];
+    return d.norm()<distance&&std::abs(n[i].dot(n[j]))>=.92&&std::abs(n[i].dot(d))<.012&&std::abs(n[j].dot(d))<.012;
+  };
+  for(int i=0;i<N;++i)if(ok(i)){
+    const int x=i%gw,y=i/gw;
+    if(x+1<gw&&compatible(i,i+1,.075))ds.join(i,i+1);
+    if(y+1<gh&&compatible(i,i+gw,.075))ds.join(i,i+gw);
+    // Bridge only a missing sample, never a valid contradictory surface.
+    if(x+2<gw&&!ok(i+1)&&compatible(i,i+2,.10))ds.join(i,i+2);
+    if(y+2<gh&&!ok(i+gw)&&compatible(i,i+2*gw,.10))ds.join(i,i+2*gw);
+  }
+  std::vector<std::vector<int>> components(N);
+  for(int i=0;i<N;++i)if(ok(i)&&n[i].allFinite())components[ds.root(i)].push_back(i);
+  cv::Mat hsv;
+  if(!bgr.empty()&&bgr.size()==depth.size()&&bgr.type()==CV_8UC3)cv::cvtColor(bgr,hsv,cv::COLOR_BGR2HSV);
+  for(const auto& ids:components){
+    if(ids.size()<30)continue;
+    ++out.components;
+    V c=V::Zero();for(int i:ids)c+=p[i];c/=double(ids.size());
+    Eigen::Matrix3d cov=Eigen::Matrix3d::Zero();for(int i:ids){V v=p[i]-c;cov.noalias()+=v*v.transpose();}
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov/double(ids.size()));
+    if(eig.info()!=Eigen::Success||eig.eigenvalues()[1]<1e-5)continue;
+    V normal=eig.eigenvectors().col(0);if(normal.dot(c)>0)normal=-normal;
+    if(std::sqrt(std::max(0.,eig.eigenvalues()[0]))>.018)continue;
+    const double tilt=std::abs(normal.dot(up));const bool horizontal=tilt>.94;
+    if(!horizontal&&tilt>.30)continue;
+    V axis=horizontal?V(eig.eigenvectors().col(2)):V(normal.cross(up).normalized());
+    V vertical=horizontal?V(normal.cross(axis).normalized()):up;
+    std::vector<double> aa,bb;std::vector<cv::Point> px;std::vector<cv::Point2f> planepts;
+    V cr=V::Zero(),cb=V::Zero();int nr=0,nb=0;
+    for(int i:ids){
+      if(std::abs((p[i]-c).dot(normal))>.018)continue;
+      const int x=i%gw*stride,y=i/gw*stride;const double a=p[i].dot(axis),b=p[i].dot(vertical);
+      aa.push_back(a);bb.push_back(b);px.emplace_back(x,y);
+      if(horizontal)planepts.emplace_back(float(a),float(b));
+      if(!hsv.empty()){
+        const auto v=hsv.at<cv::Vec3b>(y,x);
+        if(v[1]>=50&&v[2]>=45){
+          if(v[0]<=18||v[0]>=165){++nr;cr+=p[i];}
+          else if(v[0]>=90&&v[0]<=140){++nb;cb+=p[i];}
+        }
+      }
+    }
+    if(px.size()<30)continue;
+    Patch q;q.normal=normal;q.axis=axis;q.horizontal=horizontal;
+    const double a0=quant(aa,.01),a1=quant(aa,.99),b0=quant(bb,.01),b1=quant(bb,.99);
+    q.width=a1-a0;q.height=b1-b0;q.lo=b0;q.hi=b1;
+    q.center=c+axis*((a0+a1)*.5-c.dot(axis))+vertical*((b0+b1)*.5-c.dot(vertical));
+    if(horizontal){const auto rect=cv::minAreaRect(planepts);q.width=rect.size.width;q.height=rect.size.height;}
+    if(std::min(q.width,q.height)<.08||q.width>.80||q.height>1.05)continue;
+    q.box=cv::boundingRect(px);cv::convexHull(px,q.hull);
+    const bool left=q.box.x<=stride,top=q.box.y<=stride,right=q.box.br().x>=w-2*stride,bottom=q.box.br().y>=h-2*stride;
+    q.clipped=left||top||right||bottom;q.residual=std::sqrt(std::max(0.,eig.eigenvalues()[0]));
+    q.red=double(nr)/px.size();q.blue=double(nb)/px.size();
+    if(q.red>.65&&q.blue<.10)q.color=0;else if(q.blue>.65&&q.red<.10)q.color=1;
+    if(!q.clipped&&near(q.width,.20,.035)&&near(q.height,.20,.035)){q.kind=1;q.count=1;}
+    else if(!q.clipped&&near(q.width,.35,.045)&&near(q.height,.35,.045)){q.kind=2;q.count=1;}
+    else if(!horizontal&&!q.clipped&&near(q.width,.35,.045)&&near(q.height,.70,.065)){q.kind=3;q.count=2;q.inferred=true;}
+    else if(!horizontal&&bottom&&!left&&!right&&!top&&up.y()<-.95&&near(q.width,.35,.045)&&q.height>=.12&&q.height<=.76){
+      q.kind=q.height>.395?3:2;q.count=q.kind==3?2:1;q.inferred=true;
+    }
+    // Color evidence is independent of size. Only a mixed supported side
+    // may suggest a color axis; pure horizontal face alone is not a tower.
+    if(q.kind==1&&!horizontal&&q.red>.20&&q.blue>.20&&q.red+q.blue>.70&&nr&&nb){
+      V a=cr/double(nr)-cb/double(nb);a-=normal*a.dot(normal);
+      if(a.norm()>.065){
+        a.normalize();double u=a.dot(up),side=std::abs(a.dot(axis));
+        if(u>.965)q.direction=0;else if(u<-.965)q.direction=2;else if(std::abs(u)<.26&&side>.965)q.direction=1;
+      }
+    }
+    out.patches.push_back(std::move(q));
+  }
+  assemble(out,up);return out;
+}
+} // namespace b54

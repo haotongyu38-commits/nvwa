@@ -49,7 +49,9 @@ if [[ "$B53_MODE" == box ]]; then
   }
 fi
 if [[ "${B54_LIVE:-0}" == 1 ]]; then
-  python3 -c 'import cv2, numpy, rclpy; from sensor_msgs.msg import Image, CameraInfo'
+  prefix="$(ros2 pkg prefix nvwa_br_tensorrt)"
+  test -x "$prefix/lib/nvwa_br_tensorrt/br_b54_live" || { echo "[B54] C++ viewer missing. Build B54 first." >&2; exit 1; }
+  [[ "$B53_PREVIEW_TRANSPORT" == shm ]] || { echo "[B54] Native comparison requires SHM" >&2; exit 2; }
 else
   python3 -c 'import cv2, numpy, rclpy; from nvwa_interfaces.msg import CuboidKeypoints'
 fi
@@ -170,7 +172,10 @@ fi
 if [[ "$B53_SHOW_DEBUG" == 0 ]]; then
   echo "[B53] Headless mode; no viewer or SHM mailbox. Ctrl+C to stop."
 elif [[ "${B54_LIVE:-0}" == 1 ]]; then
-  start viewer python3 -u scripts/b54_live_view.py "$preview_path"
+  native_args=(-p "preview_shm_path:=$preview_path" -p "stride:=${B54_STRIDE:-4}")
+  if [[ "${B53_ASSUME_LEVEL:-0}" == 1 ]]; then native_args+=(-p assume_level:=true); fi
+  if [[ -n "${B54_UP:-}" ]]; then native_args+=(-p "optical_up:=[${B54_UP}]"); fi
+  start viewer ros2 run nvwa_br_tensorrt br_b54_live --ros-args "${native_args[@]}"
 elif [[ "$render_preview" == 1 ]]; then
   if [[ -n "$preview_path" ]]; then
     start viewer python3 -u scripts/b53_shm_view.py "$preview_path"

@@ -42,3 +42,6 @@ D455：深度 FOV 87×58°、95 mm 基线、理想 0.6–6 m、4 m 规格 <2%、
 
 ## Live-first update
 Use scripts/b54_camera.sh for every interactive iteration. Offline replay is optional regression evidence, not a prerequisite to view the camera. See B54_LIVE.md. Next priorities: organized local patch proposals including visible horizontal faces, measured gravity, then motion-compensated temporal evidence. Do not infer unseen top surface or fuse unrelated camera frames.
+
+## 强制语言约束 / C++ runtime
+全部实时感知、融合、跟踪、可视化使用 C++17/CUDA。Python 仅离线评测/测试，ROS launch 配置除外。不再使用 Python 实时节点。见 B54_NATIVE_CPP.md。区域生长原生基线已接入，待完整编译与相机验证；IMU/TF、时序融合及正式决策仍未完成。
