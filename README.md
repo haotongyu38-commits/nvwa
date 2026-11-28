@@ -52,6 +52,8 @@ bash scripts/b54_all_vision.sh verify --seconds 20
 
 **实车联合测试（2026-11-28，用户提供 20 秒日志）**：Stone/Logo 各 30.0 Hz，Box Pose/Seg 中位数均 30 FPS，CUDA Graph 开启，辅助输入/检测/几何覆盖计数均 0，锁等待 P95 0 ms；Stone/Logo TRT P95 分别 3.75/3.96 ms，图像时间戳至检测 P95 40.55/40.81 ms；GPU 采样峰值利用率 62%、峰值已用 2214 MiB、最小空闲 5467 MiB、最高 55°C。原验收器因同一个 endpoint 的 DDS 未知名称与已解析名称均被记录而误判，已按 GID 合并名称历史；仍拒绝多个 endpoint、未知-only 或错误节点名、会话不符。新增 stamp-to-aux-input、aux-input-to-detect（steady clock）、dispatch-wait，以分离上游图像年龄与辅助流水线耗时。不将 ROS header stamp 年龄直接等同物理曝光到屏幕延迟，不凭约 33 ms 的差额断言 RealSense 同步是原因。此补丁未改变相机同步或调度，新增指标尚待实机编译与复测。
 
+**第二次联合采样（用户提供日志）**：有效 Stone/Logo 检测记录分别 573/573，拒绝 18/17，成功计数速率 29.1 Hz；Box 双模型仍为 30 FPS。进入辅助流水线前图像年龄 P50/P95 约 33.98/37.47 ms，辅助流水线内部 P95 6.11/6.38 ms。拒绝原因尚未定位；验收器新增 rejection categories 与原始错误示例，不放宽验证条件。GPU 采样峰值利用率 97%，不能将峰值理解成持续饱和；未发现覆盖队列或成功样本中的 GPU 锁等待。下一步先采集拒绝原因，然后在单独相机测试中比较 RGB-only（depth/sync/align 全关）与原 RGB-D（全开）图像时间戳年龄。RealSense [ROS wrapper 文档](https://dev.realsenseai.com/docs/ros2-wrapper/) 及 [上游 D455 延迟讨论 #2843](https://github.com/realsenseai/realsense-ros/issues/2843) 说明对齐/点云滤波可能隐式要求同步；仅关闭 enable_sync 不保证解除等待。保留当前生产 RGB-D 配置与四模型架构，未改动时间戳或伪造深度；物理曝光延迟需独立测量。
+
 ### 已有验证及边界
 
 | 证据 | 结果 | 范围 |
