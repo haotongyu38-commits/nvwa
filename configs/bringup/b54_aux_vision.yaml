@@ -5,6 +5,7 @@ stone:
   onnx: /data/workspace/models/stone/best.onnx
   max_infer_hz: 5.0
   confidence: 0.50
+  silhouette_refinement: true
   radius_m: 0.105   # V3 nominal radius; measure actual inflated ball for precision
 logo:
   enabled: true
@@ -18,3 +19,10 @@ logo:
   keypoint_confidence: 0.65
 performance:
   box_min_fps: 25.0 # pause auxiliary inference below measured input/Pose/Seg rate
+
+# rgb mode uses an already running calibrated ROS 2 RGB camera driver.
+# Only these two topics are needed; no RealSense/Isaac/box engines.
+rgb_camera:
+  image_topic: /br/rgb_only/image_raw
+  camera_info_topic: /br/rgb_only/camera_info
+  ros_domain_id: 21
