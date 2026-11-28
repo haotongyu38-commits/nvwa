@@ -254,9 +254,9 @@ public:
    auto obs=observations_.latest();auto o=obs.value;
    const bool same=shown&&o&&fresh(o->received)&&!o->frame.empty()&&o->frame==shown->header.frame_id;
    int64_t lag=same?stamp(shown->header)-o->stamp_ns:-1;
-   const bool valid=live&&same&&lag>=0&&lag<=300000000LL;
-   const bool overlay=valid&&lag<=int64_t(overlay_ms_)*1000000LL&&
+   const bool valid=live&&same&&lag>=0&&lag<=300000000LL&&
        (!o->width||(int(shown->width)==o->width&&int(shown->height)==o->height));
+   const bool overlay=valid&&lag<=int64_t(overlay_ms_)*1000000LL;
    const bool exact=overlay&&lag==0;
    const double elapsed=std::chrono::duration<double>(now-rate_time).count();
    if(elapsed>=1.){
