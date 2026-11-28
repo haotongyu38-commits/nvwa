@@ -96,7 +96,8 @@ class View{
   row(296,logo_?"重投影 px":"球面残差 mm",valid?fmt(num(s,"rms")*(logo_?1:1000),2):"--",white_);
   row(321,logo_?"倾角二义性":"深度支持率",valid?(logo_?(value(s,"ambiguous")=="true"?"有":"无"):fmt(num(s,"coverage")*100,1)+"%"):"--",white_);
   row(346,"处理耗时 ms",fmt(num(s,"infer_ms"),1),muted_);
-  text(panel_,"滤波仅用于显示，不授权运动",14,391,15,muted_);
+  if(!logo_)row(369,"单目估算 m",fmt(num(s,"estimate_range"),3),muted_);
+  text(panel_,"滤波仅用于显示，不授权运动",14,396,15,muted_);
  }
 public:
  View(bool logo):panel_(H,S,CV_8UC3),canvas_(H,W,CV_8UC3),title_(logo?"B54 - MEIC Logo":"B54 - Stone"),key_(logo?"logo":"stone"),logo_(logo){
