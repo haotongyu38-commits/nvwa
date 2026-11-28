@@ -58,14 +58,14 @@ if(NVWA_BUILD_TENSORRT)
       /usr/local/lib
       /usr/local/lib64
     REQUIRED)
-  add_executable(br_tensorrt_box_pipeline src/tensorrt_box_pipeline_node.cpp)
-  target_include_directories(br_tensorrt_box_pipeline PRIVATE ${TENSORRT_INCLUDE_DIR})
+  add_executable(br_tensorrt_box_pipeline src/tensorrt_box_pipeline_node.cpp src/logo_pnp_core/pose_pnp.cpp)
+  target_include_directories(br_tensorrt_box_pipeline PRIVATE ${TENSORRT_INCLUDE_DIR} src/logo_pnp_core)
   ament_target_dependencies(br_tensorrt_box_pipeline rclcpp sensor_msgs diagnostic_msgs nvwa_interfaces nvwa_common)
   target_link_libraries(br_tensorrt_box_pipeline
     ${TENSORRT_LIBRARY} CUDA::cudart Threads::Threads ${OpenCV_LIBS} Eigen3::Eigen Freetype::Freetype)
-  add_library(br_tensorrt_box_component SHARED src/tensorrt_box_pipeline_node.cpp)
+  add_library(br_tensorrt_box_component SHARED src/tensorrt_box_pipeline_node.cpp src/logo_pnp_core/pose_pnp.cpp)
   target_compile_definitions(br_tensorrt_box_component PRIVATE B53_COMPONENT_BUILD)
-  target_include_directories(br_tensorrt_box_component PRIVATE ${TENSORRT_INCLUDE_DIR})
+  target_include_directories(br_tensorrt_box_component PRIVATE ${TENSORRT_INCLUDE_DIR} src/logo_pnp_core)
   ament_target_dependencies(br_tensorrt_box_component rclcpp rclcpp_components sensor_msgs diagnostic_msgs nvwa_interfaces nvwa_common)
   target_link_libraries(br_tensorrt_box_component ${TENSORRT_LIBRARY} CUDA::cudart Threads::Threads ${OpenCV_LIBS} Eigen3::Eigen Freetype::Freetype)
   rclcpp_components_register_nodes(br_tensorrt_box_component "BoxPipeline")
