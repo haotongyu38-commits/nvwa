@@ -47,9 +47,13 @@ int main(){
   cv::projectPoints(model,rvec,tvec,K(info),D(info),uv);
   std::vector<meic_vision_servo::Point2> points;
   for(auto p:uv)points.push_back({p.x,p.y});
+  cv::Point2d center;assert(logoPixelCenter(points,info,model,center));
+  std::vector<cv::Point3f> origin{{0,0,0}};std::vector<cv::Point2f> projected;
+  cv::projectPoints(origin,rvec,tvec,K(info),D(info),projected);
+  assert(cv::norm(center-cv::Point2d(projected.front()))<.1);
   auto fit=logoPnP(points,info,model);
   assert(fit.valid&&cv::norm(fit.xyz-tvec)<.015);
-  points.resize(3);assert(!logoPnP(points,info,model).valid);assert(!logoPartialPnP(points,info,model).valid);
+  points.resize(3);assert(!logoPixelCenter(points,info,model,center));assert(!logoPnP(points,info,model).valid);assert(!logoPartialPnP(points,info,model).valid);
  }
  Kalman3 filter;cv::Vec3d p(0,0,.8);
  assert(cv::norm(filter.update(p,1000000000LL,"camera",.02)-p)<1e-8);
