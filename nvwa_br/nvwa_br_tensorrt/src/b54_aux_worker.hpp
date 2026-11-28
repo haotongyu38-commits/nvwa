@@ -24,13 +24,13 @@ using Status=diagnostic_msgs::msg::DiagnosticStatus;
 struct AuxInput {Image::ConstSharedPtr rgb,depth;Info::ConstSharedPtr info;};
 struct Config {
  std::string stone_engine,logo_engine,logo_size="small",session;
- bool standalone=false,silhouette=true;
+ bool standalone=false,silhouette=true,fast_gpu=true;
  double stone_hz=30,logo_hz=30,stone_conf=.5,logo_conf=.8,kpt_conf=.65,radius=.105,box_min_fps=25.;
  static Config env(){
   Config c;auto str=[](const char* k,const std::string& d){const char* v=std::getenv(k);return v&&*v?std::string(v):d;};
   auto number=[&](const char* k,double d){return std::stod(str(k,std::to_string(d)));};
   c.standalone=str("B54_AUX_STANDALONE","0")=="1";c.silhouette=str("B54_STONE_SILHOUETTE","1")=="1";
-  c.session=str("B54_AUX_SESSION","");
+  c.session=str("B54_AUX_SESSION","");c.fast_gpu=str("B54_AUX_FAST_GPU","1")=="1";
   c.stone_engine=str("B54_STONE_ENGINE","");c.logo_engine=str("B54_LOGO_ENGINE","");c.logo_size=str("B54_LOGO_SIZE","small");
   c.stone_hz=number("B54_STONE_HZ",30);c.logo_hz=number("B54_LOGO_HZ",30);
   c.stone_conf=number("B54_STONE_CONF",.5);c.logo_conf=number("B54_LOGO_CONF",.8);c.kpt_conf=number("B54_LOGO_KPT_CONF",.65);
@@ -86,7 +86,7 @@ class Worker {
  std::mutex mutex_;std::condition_variable cv_;Image::ConstSharedPtr pending_;
  bool stop_=false;std::thread thread_;
  std::atomic<bool> protect_{false};int stable_box_samples_=0;
- struct Job {Image::ConstSharedPtr im;std::vector<Candidate> candidates;std::string error;double pre_ms=0,trt_ms=0,gpu_ms=0,decode_ms=0,geometry_ms=0;Clock::time_point begin;bool pre_shared=false;uint64_t gpu_count=0;double wait_ms=0;};
+ struct Job {Image::ConstSharedPtr im;std::vector<Candidate> candidates;std::string error;double pre_ms=0,trt_ms=0,gpu_ms=0,decode_ms=0,geometry_ms=0;Clock::time_point begin;bool pre_shared=false;uint64_t gpu_count=0;double wait_ms=0,enqueue_ms=0,acquisition_age_ms=0;bool graph=false;};
  struct GeometrySlot {std::mutex mutex;std::condition_variable cv;std::unique_ptr<Job> pending;bool stop=false;std::thread worker;};
  GeometrySlot stone_geo_,logo_geo_;
  std::atomic<double> stone_rate_{0},logo_rate_{0};
@@ -105,7 +105,7 @@ class Worker {
   field(s,"ambiguous",g.ambiguous?"true":"false");number(s,"width",im.width);number(s,"height",im.height);
   number(s,"count",candidates.size());number(s,"infer_ms",ms);
   field(s,"stage",detection_only?"detect":"geometry");field(s,"backend","TensorRT");field(s,"session",cfg_.session);field(s,"engine_path",logo?cfg_.logo_engine:cfg_.stone_engine);field(s,"gpu_verified",timing&&timing->gpu_count>0&&timing->error.empty()?"true":"false");field(s,"rate_limited",protect_?"true":"false");field(s,"error",timing&&!timing->error.empty()?"true":"false");
-  if(timing){field(s,"gpu_count",std::to_string(timing->gpu_count));number(s,"gpu_wait_ms",timing->wait_ms);number(s,"pre_ms",timing->pre_ms);number(s,"trt_ms",timing->trt_ms);number(s,"gpu_ms",timing->gpu_ms);number(s,"decode_ms",timing->decode_ms);number(s,"geometry_ms",timing->geometry_ms);number(s,"detect_hz",logo?logo_rate_.load():stone_rate_.load());}
+  if(timing){field(s,"gpu_count",std::to_string(timing->gpu_count));number(s,"gpu_wait_ms",timing->wait_ms);number(s,"enqueue_ms",timing->enqueue_ms);number(s,"acquisition_age_ms",timing->acquisition_age_ms);field(s,"cuda_graph",timing->graph?"true":"false");number(s,"pre_ms",timing->pre_ms);number(s,"trt_ms",timing->trt_ms);number(s,"gpu_ms",timing->gpu_ms);number(s,"decode_ms",timing->decode_ms);number(s,"geometry_ms",timing->geometry_ms);number(s,"detect_hz",logo?logo_rate_.load():stone_rate_.load());}
   if(info){number(s,"cx",info->k[2]);number(s,"cy",info->k[5]);}
   for(size_t i=0;i<candidates.size();++i){
    auto& b=candidates[i].box;auto p="b"+std::to_string(i)+"_";
@@ -213,7 +213,7 @@ class Worker {
    else{job.pre_ms=shared_ms;job.pre_shared=true;}
    if(!fresh(*im))return;
    auto t=Clock::now();auto raw=engine->infer(shared->chw,2,"/tmp/nvwa_gpu0.aux.inference.lock");
-   job.trt_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();job.gpu_ms=engine->last_gpu_stream_ms.load();job.gpu_count=engine->gpu_inference_count.load();job.wait_ms=engine->last_gpu_wait_ms.load();
+   job.trt_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();job.gpu_ms=engine->last_gpu_stream_ms.load();job.gpu_count=engine->gpu_inference_count.load();job.wait_ms=engine->last_gpu_wait_ms.load();job.enqueue_ms=engine->last_enqueue_ms.load();job.graph=engine->graph_active.load();
    t=Clock::now();job.candidates=decode({raw.data(),engine->anchors,engine->channels,engine->channels_first},shared->info,im->width,im->height,
        logo?cfg_.logo_conf:cfg_.stone_conf,cfg_.kpt_conf,logo);
    job.decode_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();
@@ -222,6 +222,7 @@ class Worker {
    auto now=Clock::now();double dt=std::chrono::duration<double>(now-previous).count();
    if(previous!=Clock::time_point{}&&dt>0){double prev=rate.load();rate=prev>0?.8*prev+.2/dt:1./dt;}
    previous=now;
+   job.acquisition_age_ms=double(now_ns_()-stamp(im->header))*1e-6;
    Geometry empty;const auto ms=job.pre_ms+job.trt_ms+job.decode_ms;
    publish(*im,logo,job.candidates,empty,{},false,ms,nullptr,job.candidates.empty()?"未识别到目标":"测距计算中",{}, {},false,&job,true);
   }catch(const nvwa::GpuAdmissionTimeout&){job.error="GPU 忙，跳过本帧";}
@@ -238,7 +239,9 @@ class Worker {
     std::unique_lock<std::mutex> l(mutex_);
     cv_.wait_for(l,std::chrono::milliseconds(10),[&]{return stop_||pending_;});
     if(stop_)return;
-    auto now=Clock::now();st=stone_&&now+std::chrono::milliseconds(2)>=stone_due;lg=logo_&&now+std::chrono::milliseconds(2)>=logo_due;
+    auto now=Clock::now();// At native camera rate, use each unique latest frame immediately; no artificial deadline gate.
+    st=stone_&&((!protect_&&cfg_.stone_hz>=30.)||now+std::chrono::milliseconds(2)>=stone_due);
+    lg=logo_&&((!protect_&&cfg_.logo_hz>=30.)||now+std::chrono::milliseconds(2)>=logo_due);
     if(!pending_||(!st&&!lg)){cv_.wait_for(l,std::chrono::milliseconds(4),[&]{return stop_;});continue;}
     im=std::move(pending_);
     // Degrade auxiliary rate rather than stop indefinitely on a box-rate dip.
@@ -264,9 +267,10 @@ public:
  Worker(Config c,Pub::SharedPtr pub,std::function<AuxInput(Image::ConstSharedPtr)> capture,
         std::function<int64_t()> now_ns):cfg_(std::move(c)),capture_(std::move(capture)),now_ns_(std::move(now_ns)),pub_(std::move(pub)){
   if(cfg_.standalone)protect_=false;
-  if(!cfg_.stone_engine.empty())stone_=std::make_unique<nvwa_trt::Engine>(cfg_.stone_engine,5,false,"stone_aux",true);
-  if(!cfg_.logo_engine.empty()){logo_points_=logoPoints(cfg_.logo_size);logo_=std::make_unique<nvwa_trt::Engine>(cfg_.logo_engine,32,false,"logo_aux",true);}
+  if(!cfg_.stone_engine.empty())stone_=std::make_unique<nvwa_trt::Engine>(cfg_.stone_engine,5,false,"stone_aux",false,cfg_.fast_gpu);
+  if(!cfg_.logo_engine.empty()){logo_points_=logoPoints(cfg_.logo_size);logo_=std::make_unique<nvwa_trt::Engine>(cfg_.logo_engine,32,false,"logo_aux",false,cfg_.fast_gpu);}
   for(const auto& entry:{std::make_pair(stone_.get(),&cfg_.stone_engine),std::make_pair(logo_.get(),&cfg_.logo_engine)})if(entry.first){
+   if(cfg_.fast_gpu){std::vector<float> zero(size_t(3)*entry.first->width*entry.first->height);entry.first->infer(zero,1000,"/tmp/nvwa_gpu0.aux.inference.lock");}
    std::cerr<<"[B54] AUX_RUNTIME backend=TensorRT model="<<entry.first->model_name<<" engine="<<*entry.second<<" input="<<entry.first->width<<"x"<<entry.first->height<<" channels="<<entry.first->channels<<" session="<<cfg_.session<<"\n";
   }
  }
