@@ -74,7 +74,7 @@ class View{
   // Preserve full upstream reason in ROS diagnostics, concise Chinese on GUI.
   if(s=="九点平面 PnP"||s=="RGB-D 球心候选"||s=="未识别到目标"||s=="多个候选，暂不绑定唯一测量"||
      s=="缺少匹配的相机内参"||s=="缺少同采集深度"||s=="深度球面证据不足"||s=="箱体优先，辅助推理暂缓"||
-     s=="GPU 忙，跳过本帧"||s=="检测结果已过期"||s=="测量不合法"||s=="单目轮廓估距"||s=="单目球径估算")return s;
+     s=="GPU 忙，跳过本帧"||s=="检测结果已过期"||s=="测量不合法"||s=="单目轮廓估距"||s=="单目球径估算"||s=="少点 PnP 估距")return s;
   return "几何或推理未通过";
  }
  void drawPanel(const std::shared_ptr<const Result>& r,bool live){
@@ -85,12 +85,12 @@ class View{
   if(!live){text(panel_,"相机断流，测量失效",14,95,17,orange_);return;}
   if(!r){text(panel_,"相机在线，等待检测",14,95,17,muted_);return;}
   const auto& s=r->status;bool valid=value(s,"valid")=="true",filtered=valid&&value(s,"filtered")=="true";
-  bool mono=!logo_&&!valid&&value(s,"estimate_valid")=="true";
+  bool mono=!valid&&value(s,"estimate_valid")=="true";
   bool pixel=value(s,"pixel_reference")!="--";
   text(panel_,reason(s.message),14,94,16,valid?green_:orange_);
   row(121,"候选数量",fmt(num(s,"count"),0),white_);
   row(146,"置信度",fmt(num(s,"b0_score"),2),white_);
-  row(171,mono?"单目估距 m":"原始距离 m",valid?fmt(num(s,"range"),3):mono?fmt(num(s,"estimate_range"),3):"--",mono?orange_:white_);
+  row(171,mono?(logo_?"少点估距 m":"单目估距 m"):"原始距离 m",valid?fmt(num(s,"range"),3):mono?fmt(num(s,"estimate_range"),3):"--",mono?orange_:white_);
   row(196,mono?"估距滤波 m":"滤波距离 m",filtered?fmt(num(s,"frange"),3):mono?fmt(num(s,"estimate_filtered_range"),3):"--",mono?orange_:green_);
   row(221,mono?"估算深度 m":"光轴深度 m",valid?fmt(num(s,"z"),3):mono?fmt(num(s,"estimate_z"),3):"--",white_);
   row(246,"水平偏差 px",pixel?fmt(num(s,"dx"),1):"--",white_);
