@@ -31,7 +31,7 @@ export B53_PREVIEW_TRANSPORT="${B53_PREVIEW_TRANSPORT:-shm}"
 [[ "$B53_VIEW" == rendered || "$B53_VIEW" == legacy ]] || { echo "B53_VIEW must be rendered or legacy"; exit 2; }
 render_preview=0
 old_geometry=1
-if [[ "${B54_LIVE:-0}" == 1 ]]; then old_geometry="${B54_OLD_GEOMETRY:-0}"; fi
+if [[ "${B54_LIVE:-0}" == 1 ]]; then old_geometry="${B54_OLD_GEOMETRY:-1}"; fi
 [[ "$old_geometry" == 0 || "$old_geometry" == 1 ]] || exit 2
 # Geometry is currently fed by the internal render worker. Headless RGB-D
 # still needs it, even though no image output or viewer is requested.
@@ -176,6 +176,7 @@ if [[ "$B53_SHOW_DEBUG" == 0 ]]; then
   echo "[B53] Headless mode; no viewer or SHM mailbox. Ctrl+C to stop."
 elif [[ "${B54_LIVE:-0}" == 1 ]]; then
   native_args=(-p "stride:=${B54_STRIDE:-4}")
+  if [[ "${B54_EXPERIMENTAL:-0}" == 1 || "$B53_MODE" == camera ]]; then native_args+=(-p experimental_geometry:=true); fi
   if [[ -n "$preview_path" ]]; then native_args+=(-p "preview_shm_path:=$preview_path"); fi
   if [[ "${B53_ASSUME_LEVEL:-0}" == 1 ]]; then native_args+=(-p assume_level:=true); fi
   if [[ -n "${B54_UP:-}" ]]; then native_args+=(-p "optical_up:=[${B54_UP}]"); fi

@@ -45,3 +45,6 @@ Use scripts/b54_camera.sh for every interactive iteration. Offline replay is opt
 
 ## 强制语言约束 / C++ runtime
 全部实时感知、融合、跟踪、可视化使用 C++17/CUDA。Python 仅离线评测/测试，ROS launch 配置除外。不再使用 Python 实时节点。见 B54_NATIVE_CPP.md。区域生长原生基线已接入，待完整编译与相机验证；IMU/TF、时序融合及正式决策仍未完成。
+
+## 实时回归纠正（优先于旧章节）
+默认恢复既有 B53 C++ Pose/Seg/Depth 融合、棱线、三维角点、尺寸、方向证据和实时上下画面。B54 区域生长仅显式实验模式，不抢占默认计算资源。原任务分析要求高频局部深度（现有网络/track ROI），低频独立全图补漏，互相验证而非替换。后续先保持已实测能力，再逐项加入局部候选、重力、时序及整塔结构；未经真实摄像头对照不得切换默认链路。所有实时模块 C++17/CUDA，Python仅离线测试与ROS启动配置。不要求用户反复回放作为实时调试前置。

@@ -11,8 +11,9 @@ export B53_CONSOLE_STATS="${B53_CONSOLE_STATS:-0}"
 export B53_ASSUME_LEVEL="${B53_ASSUME_LEVEL:-1}" B53_ASSUME_SPLIT_MODEL="${B53_ASSUME_SPLIT_MODEL:-1}"
 export B53_TARGET_UP="${B53_TARGET_UP:-RED_UP}"
 case "${B54_MODE:-dual}" in
-dual) export B53_MODE=box ;;
-geometry) export B53_MODE=camera ;;
-*) echo "B54_MODE must be dual or geometry" >&2; exit 2 ;;
+dual) export B53_MODE=box B54_OLD_GEOMETRY=1 B54_EXPERIMENTAL=0 ;;
+compare) export B53_MODE=box B54_OLD_GEOMETRY=1 B54_EXPERIMENTAL=1 ;;
+geometry) export B53_MODE=camera B54_OLD_GEOMETRY=0 B54_EXPERIMENTAL=1 ;;
+*) echo "B54_MODE must be dual, compare or geometry" >&2; exit 2 ;;
 esac
 exec bash scripts/b53_camera.sh
