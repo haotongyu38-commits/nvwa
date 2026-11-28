@@ -241,7 +241,8 @@ def _font(path, size):
 
 ZH_CLASS = {"0": "红色塔基", "1": "蓝色塔基", "2": "双色塔顶"}
 ZH_UP = {"RED_UP": "红色朝上", "BLUE_UP": "蓝色朝上", "MIXED": "双色朝上"}
-ZH_SOURCE = {"POSE+SEG+DEPTH": "双模型 + 深度", "SEG+DEPTH": "分割 + 深度",
+ZH_SOURCE = {"POSE+RGBD": "关键点+RGB-D补检", "RGBD_ONLY": "RGB-D独立补检",
+             "POSE+SEG+DEPTH": "双模型 + 深度", "SEG+DEPTH": "分割 + 深度",
              "POSE+SEG": "双模型", "SEG_ONLY": "仅分割", "POSE_ONLY": "仅关键点"}
 ZH_REASON = {
     "MIXED_FACE_REQUIRED": "缺少有效双色面",
@@ -356,11 +357,12 @@ def _render_chinese(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
         txt(24,318,"不沿用旧方向，不输出翻转建议",13,muted)
     txt(16,371,"03  物料与整塔候选",15,teal)
     if valid:
-        txt(16,392,"塔候选 %s  %s/3 %s %s | 合%s 拆%s" %
+        txt(16,392,"塔%s  %s/3 %s %s | 合%s 拆%s 补%s" %
             (summary.get("tower_candidates","0"),summary.get("tower_layers","0"),
              summary.get("tower_sequence",""),
              "推断" if summary.get("tower_inferred")=="true" else "",
-             summary.get("physical_merged","0"),summary.get("physical_split","0")),12,muted)
+             summary.get("physical_merged","0"),summary.get("physical_split","0"),
+             summary.get("rgbd_recovered_processed","0")),12,muted)
     ordered=sorted(rows,key=lambda r:(r.get("top_candidate")!="true",r.get("top_rejected")!="true"))
     # Six compact, two-line entries; important candidates first.
     for i,r in enumerate(ordered[:6]):
