@@ -47,8 +47,17 @@ class AuxOverlay {
    if(!p.detect||r->stamp>p.detect->stamp||(r->stamp==p.detect->stamp&&geo))p.detect=r;
    if(geo&&(!p.geometry||r->stamp>=p.geometry->stamp))p.geometry=r;
   }
-  if(p.detect&&p.geometry&&(p.detect->num("count")!=1||p.geometry->num("count")!=1||
-     p.detect->stamp-p.geometry->stamp>120000000LL))p.geometry.reset();
+  if(p.detect&&p.geometry){
+   // Never present an older metric for a different target. Preview association
+   // needs spatial agreement in addition to a short timestamp gap.
+   auto& d=*p.detect;auto& g=*p.geometry;
+   double x=d.num("b0_x1"),y=d.num("b0_y1"),xx=d.num("b0_x2"),yy=d.num("b0_y2");
+   double gx=g.num("b0_x1"),gy=g.num("b0_y1"),gxx=g.num("b0_x2"),gyy=g.num("b0_y2");
+   double inter=std::max(0.,std::min(xx,gxx)-std::max(x,gx))*std::max(0.,std::min(yy,gyy)-std::max(y,gy));
+   double uni=(xx-x)*(yy-y)+(gxx-gx)*(gyy-gy)-inter;
+   if(d.num("count")!=1||g.num("count")!=1||d.stamp-g.stamp>120000000LL||
+      (d.stamp!=g.stamp&&(!(uni>0)||!(inter/uni>=.5))))p.geometry.reset();
+  }
   return p;
  }
  void drawBox(ChineseText& f,cv::Mat& im,const cv::Rect& roi,const nvwa_trt::RawPreviewHeader& h,const Pair& p,bool logo){
@@ -90,9 +99,9 @@ class AuxOverlay {
    line(157,"距离 / 滤波 m",fmt(g.num(valid?"range":"estimate_range"),3)+" / "+fmt(g.num(valid?"frange":"estimate_filtered_range"),3));
    line(179,"水平 / 垂直偏差",fmt(g.num("dx"))+" / "+fmt(g.num("dy")));
    line(201,"测量帧延迟",fmt((h.stamp_ns-g.stamp)/1e6,0)+" ms");
-   line(223,"处理总耗时",fmt(g.num("infer_ms"),1)+" ms");
+   line(223,"几何 / 总耗时",fmt(g.num("geometry_ms"),1)+" / "+fmt(g.num("infer_ms"),1)+" ms");
    (void)est;
-  }else{put(f,im,d.num("count")==0?"未识别到目标":"测距独立计算中",12,y+143,16,muted);}
+  }else{put(f,im,d.get("error")=="true"?"推理异常 / 查看诊断":d.num("count")==0?"未识别到目标":"测距独立计算中",12,y+143,16,muted);}
  }
  Pair stone_result_,logo_result_;
 public:
