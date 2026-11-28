@@ -11,10 +11,12 @@ build)
     echo "Source the Isaac ROS overlay before building BR receiver." >&2
     exit 1
   fi
-  colcon build --symlink-install --packages-select nvwa_optical_tag
+  opencv_dir="$(python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["b54_optical_build"]["ros__parameters"]["opencv_dir"])' "$cfg")"
+  [[ -f "$opencv_dir/OpenCVConfig.cmake" ]] || { echo "Invalid OpenCV path in csv_demo.yaml: $opencv_dir" >&2; exit 1; }
+  colcon build --symlink-install --packages-select nvwa_optical_tag --cmake-args "-DOpenCV_DIR=$opencv_dir"
   source install/setup.bash
   prefix="$(ros2 pkg prefix nvwa_optical_tag)"
-  for exe in tr_csv_screen br_optical_receiver; do
+  for exe in tr_csv_screen br_optical_receiver br_apriltag_preview; do
     test -x "$prefix/lib/nvwa_optical_tag/$exe" || { echo "Missing $exe; check OpenCV aruco/highgui and Isaac interfaces." >&2; exit 1; }
   done
   ;;
