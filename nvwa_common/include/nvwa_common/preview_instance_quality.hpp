@@ -87,7 +87,7 @@ inline bool topExplainedByBaseMasks(const PoseBox& p,const std::vector<SegInstan
     covered+=std::any_of(bases.begin(),bases.end(),[&](size_t i){return segs[i].mask[k]!=0;});
     protected_top+=std::any_of(tops.begin(),tops.end(),[&](size_t i){return segs[i].mask[k]!=0;});
   }
-  return n>=64&&covered>=.85*n&&protected_top<.05*n;
+  return n>=64&&covered>=.90*n&&protected_top<.05*n;
 }
 // Weak material-color rejection for geometry display only. Low saturation
 // alone is not sufficient: require enough illuminated mask samples. No
