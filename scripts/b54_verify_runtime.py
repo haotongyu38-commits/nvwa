@@ -78,6 +78,7 @@ def main():
     rejected = {name: 0 for name in models}
     sessions = set()
     publishers = set()
+    endpoints = set()
     legacy = set()
 
     def on_msg(msg):
@@ -102,8 +103,9 @@ def main():
         deadline = time.monotonic() + duration
         while time.monotonic() < deadline:
             rclpy.spin_once(node, timeout_sec=.10)
-            publishers.update(full_name(e.node_name, e.node_namespace)
-                              for e in node.get_publishers_info_by_topic(TOPIC))
+            for e in node.get_publishers_info_by_topic(TOPIC):
+                publishers.add(full_name(e.node_name, e.node_namespace))
+                endpoints.add(bytes(e.endpoint_gid))
             legacy.update(full_name(n, ns) for n, ns in node.get_node_names_and_namespaces()
                           if n in LEGACY_NAMES)
         print(f"[B54] ROS domain={domain} expected publisher={expected}")
@@ -118,14 +120,15 @@ def main():
             print("[B54] Preflight graph clear (discovery snapshot; not a guarantee about other domains).")
             return 0
         print("[B54] Observed publishers: " + (", ".join(sorted(publishers)) or "none"))
-        ok = publishers == {expected} and len(sessions) == 1
+        print(f"[B54] Publisher endpoints observed={len(endpoints)} sessions={len(sessions)}")
+        ok = publishers == {expected} and len(endpoints) == 1 and len(sessions) == 1
         for name, records in samples.items():
             ordered = sorted(records.values(), key=lambda r: r[0])
             rows = [r[1] for r in ordered]
             counters = [int(r["gpu_count"]) for r in rows]
             rate = ((max(counters)-min(counters))/(ordered[-1][0]-ordered[0][0])
                     if len(ordered)>1 and ordered[-1][0]>ordered[0][0] else 0.)
-            passed = len(set(counters)) >= 2
+            passed = len(set(counters)) >= 2 and rejected[name] == 0
             ok = ok and passed and rejected[name] == 0
             print(f"[{name}] {'PASS' if passed else 'FAIL'} engine={models[name]}")
             print(f"  verified frames={len(rows)} rejected={rejected[name]} counter rate={rate:.1f} Hz")
