@@ -38,12 +38,14 @@ br)
   [[ "$ROS_DOMAIN_ID" != 22 ]] || { echo "BR camera domain must differ from TR demo domain 22"; exit 2; }
   ros2 pkg prefix isaac_ros_apriltag >/dev/null || { echo "Source your existing Isaac ROS overlay first."; exit 1; }
   prefix="$(ros2 pkg prefix nvwa_optical_tag)"
+  [[ "$(realpath "$prefix")" == "$(realpath "$PWD/install/nvwa_optical_tag")" || "$(realpath "$prefix")" == "$(realpath "$PWD/install")" ]] || { echo "[B54] Wrong optical workspace overlay: $prefix" >&2; exit 1; }
   for exe in br_optical_receiver br_apriltag_preview; do
     test -x "$prefix/lib/nvwa_optical_tag/$exe" || { echo "[B54] Missing $exe. Run: bash scripts/b54_optical_demo.sh build" >&2; exit 1; }
   done
   [[ "$B54_MODE" == dual || "$B54_MODE" == compare ]] || { echo "[B54] Joint SHM preview needs dual/compare; use --box-only for geometry." >&2; exit 2; }
   if [[ -n "${B54_STONE_ENGINE:-}" || -n "${B54_LOGO_ENGINE:-}" ]]; then
     [[ "${B53_SHOW_DEBUG:-0}" == 1 ]] || { echo "[B54] Auxiliary desktop requires debug.show: true." >&2; exit 2; }
+    [[ -n "${B54_AUX_SESSION:-}" ]] || { echo "[B54] Start enabled auxiliary models through b54_all_vision.sh." >&2; exit 2; }
   fi
   raw_preview_dir="$(mktemp -d /dev/shm/nvwa-optical.XXXXXXXX)"
   export B54_RAW_PREVIEW_SHM="$raw_preview_dir/rgb"
