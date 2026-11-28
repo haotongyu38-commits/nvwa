@@ -5,7 +5,13 @@ cd "$(dirname "$0")/.."
 # ROS 2 setup scripts may reference unset trace variables; source safely under nounset.
 set +u
 source /opt/ros/humble/setup.bash
-source install/setup.bash
+if [[ -n "${B53_INSTALL_SETUP:-}" ]]; then
+  source "$B53_INSTALL_SETUP"
+elif [[ -r install/setup.bash ]]; then
+  source install/setup.bash
+elif [[ "${B54_LIVE:-0}" != 1 || "${B53_MODE:-box}" != camera ]]; then
+  echo "Missing install/setup.bash" >&2; exit 1
+fi
 set -u
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-21}"
 
@@ -37,11 +43,16 @@ if [[ "$B53_MODE" == box ]]; then
   for f in "$pose" "$seg"; do
     test -r "$f" || { echo "[B53] Missing TensorRT engine: $f"; exit 1; }
   done
-  test -x install/nvwa_br_tensorrt/lib/nvwa_br_tensorrt/br_tensorrt_box_pipeline || {
+  prefix="$(ros2 pkg prefix nvwa_br_tensorrt)"
+  test -x "$prefix/lib/nvwa_br_tensorrt/br_tensorrt_box_pipeline" || {
     echo "[B53] Paired pipeline executable missing. Rebuild BR first."; exit 1;
   }
 fi
-python3 -c 'import cv2, numpy, rclpy; from nvwa_interfaces.msg import CuboidKeypoints'
+if [[ "${B54_LIVE:-0}" == 1 ]]; then
+  python3 -c 'import cv2, numpy, rclpy; from sensor_msgs.msg import Image, CameraInfo'
+else
+  python3 -c 'import cv2, numpy, rclpy; from nvwa_interfaces.msg import CuboidKeypoints'
+fi
 
 # Pose and Seg share one acquired frame and one CPU preprocessing result.
 # The D455 depth stream is intentionally disabled during Box-only validation:
@@ -158,6 +169,8 @@ fi
 # Exit and clean up if the camera, inference process, or GUI exits.
 if [[ "$B53_SHOW_DEBUG" == 0 ]]; then
   echo "[B53] Headless mode; no viewer or SHM mailbox. Ctrl+C to stop."
+elif [[ "${B54_LIVE:-0}" == 1 ]]; then
+  start viewer python3 -u scripts/b54_live_view.py "$preview_path"
 elif [[ "$render_preview" == 1 ]]; then
   if [[ -n "$preview_path" ]]; then
     start viewer python3 -u scripts/b53_shm_view.py "$preview_path"

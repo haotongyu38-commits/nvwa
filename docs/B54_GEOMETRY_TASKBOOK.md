@@ -39,3 +39,6 @@ D455：深度 FOV 87×58°、95 mm 基线、理想 0.6–6 m、4 m 规格 <2%、
 
 ## 第二阶段更新
 见 [B54_DEPTH_V2.md](B54_DEPTH_V2.md)。保留 V1 对照；V2 加入局部法向筛选、结构候选、逐帧指标及标注图。P0-02/04 有初步离线实现，尚未通过真实数据验收；P0-03、05及后续任务未完成。
+
+## Live-first update
+Use scripts/b54_camera.sh for every interactive iteration. Offline replay is optional regression evidence, not a prerequisite to view the camera. See B54_LIVE.md. Next priorities: organized local patch proposals including visible horizontal faces, measured gravity, then motion-compensated temporal evidence. Do not infer unseen top surface or fuse unrelated camera frames.
