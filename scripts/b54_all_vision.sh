@@ -33,8 +33,8 @@ for name in ("stone","logo"):
         continue
     for f in ("engine","onnx"):
         x=Path(a[f])
-        if not x.is_absolute() or x.suffix!="."+f: raise ValueError(f"{name}.{f}: absolute .{f} path required")
-        put(p+f.upper(),x)
+        if x.suffix!="."+f: raise ValueError(f"{name}.{f}: .{f} path required")
+        put(p+f.upper(),x.resolve())
     put(p+"HZ",float(a["max_infer_hz"]))
     put(p+"CONF",float(a["confidence"]))
     if name=="stone":
@@ -78,7 +78,7 @@ prepare(){
   [[ -n "$engine" ]] || return 0
   if [[ -s "$engine" ]]; then echo "[B54] $label engine: $engine"; return; fi
   [[ ! -e "$engine" ]] || { echo "[B54] Empty engine exists, refusing to overwrite: $engine" >&2; return 1; }
-  [[ -s "$onnx" ]] || { echo "[B54] $label model missing: $engine and $onnx" >&2; echo "[B54] Locate existing weights: bash scripts/b54_all_vision.sh models" >&2; echo "[B54] Set the actual engine/onnx paths in $cfg; .pt needs ONNX export first. To test other models only, set $label.enabled: false." >&2; return 1; }
+  [[ -s "$onnx" ]] || { echo "[B54] $label model missing: $engine and $onnx" >&2; echo "[B54] Locate existing weights: bash scripts/b54_all_vision.sh models" >&2; echo "[B54] Put best.pt in models/b54/$label and run: python scripts/b54_export_models.py $label. Alternatively set actual paths in $cfg, or disable this model." >&2; return 1; }
   t="$(find_trtexec)" || return 1
   mkdir -p -- "$(dirname "$engine")"
   temp="$(mktemp --suffix=.engine "$(dirname "$engine")/.b54-$label.XXXXXXXX")"
