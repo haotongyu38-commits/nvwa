@@ -448,7 +448,9 @@ private:
       const int stride=requested?requested:std::max(2,int(std::ceil(std::sqrt(double(std::max(0,x1-x0))*std::max(0,y1-y0)/1000.))));
       std::vector<cv::Point2d> uv,norm;std::vector<double> z;
       for(int y=y0;y<y1;y+=stride)for(int x=x0;x<x1;x+=stride){
-        if(!inst.mask[size_t(y)*im.width+x])continue;
+        const size_t q=size_t(y)*im.width+x;
+        if(!inst.mask[q]||(!requested&&(!inst.mask[q-1]||!inst.mask[q+1]||
+          !inst.mask[q-im.width]||!inst.mask[q+im.width])))continue;
         const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
         float v=0.;if(bytes==2){uint16_t raw;std::memcpy(&raw,ptr,2);v=float(raw)*.001f;}
         else std::memcpy(&v,ptr,4);
@@ -494,27 +496,15 @@ private:
         const_cast<uint8_t*>(inst.mask.data())),small_mask;
       cv::resize(full_mask,small_mask,color_clean.size(),0,0,cv::INTER_NEAREST);
       if(nvwa::previewBackgroundMask(hsv,small_mask)){++background;continue;}
-      const int stride=std::max(2,int(std::ceil(std::sqrt(double(x1-x0)*(y1-y0)/1000.))));
-      std::vector<cv::Point2d> pixels,norm;
-      std::vector<double> zs;
-      for(int y=y0;y<y1;y+=stride)for(int x=x0;x<x1;x+=stride){
-        const size_t q=size_t(y)*im.width+x;
-        if(!inst.mask[q]||!inst.mask[q-1]||!inst.mask[q+1]||
-           !inst.mask[q-im.width]||!inst.mask[q+im.width])continue;
-        const auto* p=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
-        float z=0.;
-        if(bytes==2){uint16_t v;std::memcpy(&v,p,2);z=float(v)*.001f;}
-        else std::memcpy(&z,p,4);
-        if(!std::isfinite(z)||z<.15f||z>4.f)continue;
-        pixels.emplace_back(x,y);zs.push_back(z);
-      }
-      if(pixels.size()<80||pixels.size()>1600)continue;
-      cv::undistortPoints(pixels,norm,K,D);
-      std::vector<Eigen::Vector3d> points;points.reserve(norm.size());
-      for(size_t q=0;q<norm.size();++q)
-        if(std::isfinite(norm[q].x)&&std::isfinite(norm[q].y))
-          points.emplace_back(norm[q].x*zs[q],norm[q].y*zs[q],zs[q]);
-      const auto measured=nvwa::measureVisibleEdges(points);
+      // Same sampling/erosion for prepass and normal fit. Reuse the
+      // measured geometry, rather than running RANSAC twice per mask.
+      const auto& hint=hints[si];
+      const auto samples=hint.measured?hint.samples:sample(inst,0);
+      if(samples.size()<80||samples.size()>1600)continue;
+      const auto points=nvwa::physicalCloud(samples);
+      std::vector<double> zs;zs.reserve(samples.size());
+      for(const auto& q:samples)zs.push_back(q.point.z());
+      const auto measured=hint.measured?*hint.measured:nvwa::measureVisibleEdges(points);
       if(!measured.plane_count)continue;
       measured_ok[si]=true;
       triples+=measured.orthogonal_triples;
@@ -839,7 +829,7 @@ private:
             if(!std::isfinite(k.x)||!std::isfinite(k.y)||!std::isfinite(k.confidence)||
                k.x<0||k.y<0||k.x>=im.width||k.y>=im.height)continue;
             const cv::Point at(int(std::lround(k.x*r.sx)),int(std::lround(k.y*r.sy)));
-            const bool solid=k.confidence>=.5f&&!uncertain_top;
+            const bool solid=k.confidence>=.5f&&has&&!uncertain_top;
             cv::circle(r.base,at,4,cv::Scalar(15,15,15),solid?-1:3,cv::LINE_AA);
             cv::circle(r.base,at,3,col,solid?-1:1,cv::LINE_AA);
           }
@@ -934,17 +924,35 @@ private:
         }
         std::vector<bool> used(layers.size(),false);
         size_t towers=0,best_layers=0;bool best_inferred=false;
-        for(size_t a=0;a<layers.size();++a){
-          if(layers[a].cls!=2||used[a])continue;
+        std::string best_sequence;
+        const auto supports=[&](size_t lower,size_t upper){
+          return lower!=upper&&nvwa::localLayerContact(layers[lower],layers[upper])&&
+            nvwa::physicalLayerContact(*weighted[candidates[lower]].cube,*weighted[candidates[upper]].cube);
+        };
+        // Prefer top-anchored chains. A two-base tower without an observed
+        // top is also a useful incomplete candidate (never a full tower).
+        std::vector<size_t> starts;
+        for(size_t i=0;i<layers.size();++i)if(layers[i].cls==2)starts.push_back(i);
+        for(size_t i=0;i<layers.size();++i)if(layers[i].cls<2)starts.push_back(i);
+        for(size_t a:starts){
+          if(used[a])continue;
+          if(layers[a].cls<2){
+            bool has_upper=false;
+            for(size_t j=0;j<layers.size();++j)if(supports(a,j)){has_upper=true;break;}
+            if(has_upper)continue;
+          }
           std::vector<size_t> chain{a};bool ambiguous=false;
-          for(int step=0;step<2;++step){
-            int match=-1;for(size_t j=0;j<layers.size();++j)
-              if(!used[j]&&std::find(chain.begin(),chain.end(),j)==chain.end()&&
-                nvwa::localLayerContact(layers[j],layers[chain.back()])&&
-                nvwa::physicalLayerContact(*weighted[candidates[j]].cube,*weighted[candidates[chain.back()]].cube)){
+          for(int step=0;step<(layers[a].cls==2?2:1);++step){
+            int match=-1;
+            for(size_t j=0;j<layers.size();++j)
+              if(!used[j]&&std::find(chain.begin(),chain.end(),j)==chain.end()&&supports(j,chain.back())){
                 if(match>=0){ambiguous=true;break;}match=int(j);
               }
             if(ambiguous||match<0)break;
+            // A shared lower-layer hypothesis cannot be assigned greedily.
+            for(size_t j=0;j<layers.size();++j)
+              if(j!=chain.back()&&supports(size_t(match),j)){ambiguous=true;break;}
+            if(ambiguous)break;
             chain.push_back(size_t(match));
           }
           if(ambiguous||chain.size()<2)continue;
@@ -954,7 +962,12 @@ private:
             const auto& b=weighted[candidates[j]].observation.box;
             x0=std::min(x0,b[0]);y0=std::min(y0,b[1]);x1=std::max(x1,b[2]);y1=std::max(y1,b[3]);
           }
-          if(chain.size()>best_layers){best_layers=chain.size();best_inferred=inferred;}
+          std::string sequence;
+          for(auto it=chain.rbegin();it!=chain.rend();++it){
+            if(!sequence.empty())sequence+="-";
+            sequence+=layers[*it].cls==0?"R":layers[*it].cls==1?"B":"T";
+          }
+          if(chain.size()>best_layers){best_layers=chain.size();best_inferred=inferred;best_sequence=sequence;}
           const cv::Scalar col(255,205,65);
           const cv::Point a0(std::clamp(int(x0*r.sx)-5,0,r.base.cols-1),std::clamp(int(y0*r.sy)-5,36,r.base.rows-1));
           const cv::Point b0(std::clamp(int(x1*r.sx)+5,0,r.base.cols-1),std::clamp(int(y1*r.sy)+5,36,r.base.rows-1));
@@ -968,12 +981,13 @@ private:
               else cv::line(r.base,q,end,col,2,cv::LINE_AA);
             }
           }
-          cv::putText(r.base,"T"+std::to_string(towers)+" "+std::to_string(chain.size())+"/"+std::to_string(nvwa::v3_material::full_layers)+(inferred?" INF":""),
+          cv::putText(r.base,"T"+std::to_string(towers)+" "+std::to_string(chain.size())+"/"+std::to_string(nvwa::v3_material::full_layers)+" "+sequence+(inferred?" INF":""),
             cv::Point(a0.x,std::max(48,a0.y-3)),cv::FONT_HERSHEY_SIMPLEX,.43,col,1,cv::LINE_AA);
         }
         add(task.status[0],"tower_candidates",std::to_string(towers));
         add(task.status[0],"tower_layers",std::to_string(best_layers));
         add(task.status[0],"tower_inferred",best_inferred?"true":"false");
+        add(task.status[0],"tower_sequence",best_sequence);
         for(size_t i=1;i<task.status.size();++i)
           if(get(task.status[i],"top_candidate")=="true")++top_count;
         const auto now=steadyNs();

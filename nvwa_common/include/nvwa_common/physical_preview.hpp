@@ -2,95 +2,16 @@
 #include <nvwa_common/physical_preview_rules.hpp>
 #include <nvwa_common/preview_top_orientation.hpp>
 #include <nvwa_common/preview_fusion.hpp>
-#include <nvwa_common/geometry.hpp>
-#include <nvwa_common/layer_geometry.hpp>
+#include <nvwa_common/physical_cad.hpp>
 #include <opencv2/imgproc.hpp>
 namespace nvwa {
 struct PhysicalSample {cv::Point pixel;Eigen::Vector3d point;};
-struct PhysicalHint {std::string source="RAW_MASK";bool inferred=false;};
-struct LocalCube {
-  Eigen::Vector3d center=Eigen::Vector3d::Zero();
-  Eigen::Matrix3d axes=Eigen::Matrix3d::Identity();
-  double edge=0.,coverage=0.;
+struct PhysicalHint {
+  std::string source="RAW_MASK";
   bool inferred=false;
-  std::array<Eigen::Vector3d,8> vertices()const {
-    auto v=cuboidCorners(edge);
-    for(auto& q:v)q=center+axes*(q-Eigen::Vector3d(0,0,edge*.5));
-    return v;
-  }
+  std::vector<PhysicalSample> samples;
+  std::optional<MeasuredCuboid> measured;
 };
-inline Eigen::Vector3d faceCenter(const FaceOutline& f){
-  return (f.corners[0]+f.corners[1]+f.corners[2]+f.corners[3])*.25;
-}
-inline bool supportedFace(const FaceOutline& f){
-  return std::count(f.side_supported.begin(),f.side_supported.end(),true)>=3&&
-    std::count(f.corner_supported.begin(),f.corner_supported.end(),true)>=2;
-}
-// Independent CAD proposal from observed face dimensions. Validate against
-// the same depth cloud; never turn a nominal vertex into a measured point.
-inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
-    const std::vector<Eigen::Vector3d>& cloud,double edge,bool partial,
-    const Eigen::Vector3d& up){
-  std::optional<LocalCube> best;
-  for(const auto& f:m.outlines){
-    if(!supportedFace(f))continue;
-    Eigen::Vector3d a=f.corners[1]-f.corners[0],b=f.corners[3]-f.corners[0];
-    const double an=a.norm(),bn=b.norm();
-    if(an<.045||bn<.045||std::abs(a.normalized().dot(b.normalized()))>.10)continue;
-    Eigen::Vector3d x=a.normalized(),y=b.normalized(),n=x.cross(y).normalized();
-    if(!n.allFinite())continue;
-    Eigen::Vector3d fc=faceCenter(f);
-    if(n.dot(fc)>0)n=-n;
-    if(std::abs(n.dot(fc.normalized()))<.22)continue;
-    bool inferred=false;
-    if(!(nearSize(an,edge)&&nearSize(bn,edge))){
-      if(!partial||std::abs(n.dot(up))>.30)continue;
-      const bool av=std::abs(x.dot(up))>.90,bv=std::abs(y.dot(up))>.90;
-      const double height=av?an:bn,width=av?bn:an;
-      if(av==bv||!nearSize(width,edge)||height<.06||height>edge+.02)continue;
-      const Eigen::Vector3d vertical=av?x:y;
-      const Eigen::Vector3d vup=vertical.dot(up)>0?vertical:Eigen::Vector3d(-vertical);
-      double hi=-INFINITY;for(const auto& pt:f.corners)hi=std::max(hi,pt.dot(vup));
-      bool anchored=false;
-      for(size_t k=0;k<4;++k)if(f.side_supported[k]&&
-        std::abs(f.corners[k].dot(vup)-hi)<.025&&
-        std::abs(f.corners[(k+1)%4].dot(vup)-hi)<.025)anchored=true;
-      if(!anchored)continue;
-      fc-=vup*((edge-height)*.5);inferred=true;
-    }
-    LocalCube q;q.edge=edge;q.inferred=inferred;
-    q.center=fc-n*(edge*.5);
-    q.axes.col(0)=x;q.axes.col(1)=y;q.axes.col(2)=x.cross(y).normalized();
-    size_t good=0;
-    for(const auto& pt:cloud){
-      const Eigen::Vector3d d=(q.axes.transpose()*(pt-q.center)).cwiseAbs();
-      if(d.maxCoeff()<=edge*.5+.025&&std::abs(d.maxCoeff()-edge*.5)<=.018)++good;
-    }
-    if(cloud.size()<80)continue;
-    q.coverage=double(good)/cloud.size();
-    if(q.coverage<.78)continue;
-    if(best&&(q.center-best->center).norm()>.055)return std::nullopt;
-    if(!best||q.coverage>best->coverage)best=q;
-  }
-  return best;
-}
-// Repository contact metric, in a level-assumed optical coordinate frame.
-inline Eigen::Isometry3d localCubeBottomPose(const LocalCube& q){
-  Eigen::Matrix3d level;level<<1,0,0,0,0,1,0,-1,0;
-  const Eigen::Matrix3d a=level*q.axes;
-  int k=0;for(int j=1;j<3;++j)if(std::abs(a(2,j))>std::abs(a(2,k)))k=j;
-  Eigen::Vector3d z=a.col(k);if(z.z()<0)z=-z;
-  Eigen::Vector3d x=a.col((k+1)%3);
-  Eigen::Isometry3d pose=Eigen::Isometry3d::Identity();
-  pose.linear().col(0)=x;pose.linear().col(1)=z.cross(x).normalized();pose.linear().col(2)=z;
-  pose.translation()=level*q.center-z*q.edge*.5;
-  return pose;
-}
-inline bool physicalLayerContact(const LocalCube& lower,const LocalCube& upper){
-  const auto contact=measureLayerContact(localCubeBottomPose(lower),lower.edge,
-    localCubeBottomPose(upper),upper.edge,.2618,.045,.65);
-  return contact&&contact->within_limits;
-}
 inline std::vector<Eigen::Vector3d> physicalCloud(const std::vector<PhysicalSample>& s){
   std::vector<Eigen::Vector3d> p;p.reserve(s.size());for(const auto& q:s)p.push_back(q.point);return p;
 }
@@ -120,14 +41,14 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
   const size_t n=seg.size();hints.resize(n);
   if(n>16||w<=0||h<=0||skip.size()!=n)return;
   const Eigen::Vector3d up(0,-1,0);
-  struct Part {int color=-1;std::vector<PhysicalSample> samples;MeasuredCuboid geom;};
+  struct Part {int color=-1;};
   std::vector<Part> parts(n);
   for(size_t i=0;i<n&&budget();++i){
     if(skip[i]||!validMergeBox(seg[i].box)||seg[i].mask.size()!=size_t(w)*h)continue;
     parts[i].color=materialColor(hsv,smallPhysicalMask(seg[i],w,h,rgb.size()));
     if(parts[i].color<0)continue;
-    parts[i].samples=sample(seg[i],0);
-    parts[i].geom=measureVisibleEdges(physicalCloud(parts[i].samples));
+    hints[i].samples=sample(seg[i],0);
+    hints[i].measured=measureVisibleEdges(physicalCloud(hints[i].samples));
   }
   // A red/blue pair must have compatible planes, true half dimensions,
   // a joined near-square face and an actual mixed-face color split.
@@ -135,7 +56,8 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     if(skip[i]||skip[j]||parts[i].color<0||parts[j].color<0||parts[i].color==parts[j].color)continue;
     if(mergeIntersection(seg[i].box,seg[j].box)>.45*std::min(mergeArea(seg[i].box),mergeArea(seg[j].box)))continue;
     bool adjacent=false;
-    for(const auto& a:parts[i].geom.outlines)for(const auto& b:parts[j].geom.outlines){
+    if(!hints[i].measured||!hints[j].measured)continue;
+    for(const auto& a:hints[i].measured->outlines)for(const auto& b:hints[j].measured->outlines){
       if(!supportedFace(a)||!supportedFace(b))continue;
       const Eigen::Vector3d ax=a.corners[1]-a.corners[0],ay=a.corners[3]-a.corners[0];
       const Eigen::Vector3d bx=b.corners[1]-b.corners[0],by=b.corners[3]-b.corners[0];
@@ -143,7 +65,7 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
       const double bw=std::max(bx.norm(),by.norm()),bh=std::min(bx.norm(),by.norm());
       const Eigen::Vector3d na=ax.cross(ay).normalized(),nb=bx.cross(by).normalized();
       if(!na.allFinite()||!nb.allFinite()||!nearSize(aw,v3_material::top_edge)||!nearSize(bw,v3_material::top_edge))continue;
-      const auto delta=faceCenter(b)-faceCenter(a);
+      const Eigen::Vector3d delta=faceCenter(b)-faceCenter(a);
       const Eigen::Vector3d axis=ax.norm()<ay.norm()?ax.normalized():ay.normalized();
       const Eigen::Vector3d across=na.cross(axis).normalized();
       const double angle=std::acos(std::clamp(std::abs(na.dot(nb)),0.,1.))*180./3.141592653589793;
@@ -157,7 +79,8 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     joined.box.score=std::min(seg[i].box.score,seg[j].box.score);
     joined.mask=seg[i].mask;for(size_t k=0;k<joined.mask.size();++k)joined.mask[k]|=seg[j].mask[k];
     physicalBounds(joined,w,h);
-    auto cloud=physicalCloud(sample(joined,0));auto geom=measureVisibleEdges(cloud);
+    auto joined_samples=sample(joined,0);
+    auto cloud=physicalCloud(joined_samples);auto geom=measureVisibleEdges(cloud);
     const auto cube=fitLocalCube(geom,cloud,v3_material::top_edge,false,up);if(!cube)continue;
     const auto mask=smallPhysicalMask(joined,w,h,rgb.size());
     bool mixed=false;
@@ -172,7 +95,7 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     // Do not count a duplicate whole-top mask or either constituent again.
     for(size_t k=0;k<n;++k)if(k!=i&&k!=j&&!skip[k]&&maskAgreement(joined,seg[k])>.80)skip[k]=true;
     skip[i]=skip[j]=true;seg.push_back(std::move(joined));skip.push_back(false);
-    hints.push_back({"MERGED_COLOR_HALVES",false});break;
+    hints.push_back({"MERGED_COLOR_HALVES",false,std::move(joined_samples),std::move(geom)});break;
   }
   if(!level)return;
   // Split same-colored tall masks at nominal 350 mm below the supported
@@ -184,7 +107,8 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     const bool clipped=box.y2>=h-6;
     std::optional<Eigen::Vector3d> vertical;
     double top=0.;
-    for(const auto& f:parts[i].geom.outlines){
+    if(!hints[i].measured)continue;
+    for(const auto& f:hints[i].measured->outlines){
       if(!supportedFace(f))continue;
       const Eigen::Vector3d a=f.corners[1]-f.corners[0],b=f.corners[3]-f.corners[0];
       if(a.norm()<.05||b.norm()<.05)continue;
@@ -220,14 +144,17 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     if(counts[0]<500||counts[1]<500||!budget())continue;
     physicalBounds(upper,w,h);physicalBounds(lower,w,h);
     if(!validMergeBox(upper.box)||!validMergeBox(lower.box))continue;
-    const auto uc=physicalCloud(sample(upper,0)),lc=physicalCloud(sample(lower,0));
-    const auto ug=measureVisibleEdges(uc),lg=measureVisibleEdges(lc);
+    auto us=sample(upper,0),ls=sample(lower,0);
+    const auto uc=physicalCloud(us),lc=physicalCloud(ls);
+    auto ug=measureVisibleEdges(uc),lg=measureVisibleEdges(lc);
     const auto uq=fitLocalCube(ug,uc,v3_material::base_edge,false,up);
     const auto lq=fitLocalCube(lg,lc,v3_material::base_edge,clipped,up);
     if(!uq||!lq||!physicalLayerContact(*lq,*uq)||!budget())continue;
     skip[i]=true;
-    seg.push_back(std::move(upper));skip.push_back(false);hints.push_back({"INFERRED_STACK_SPLIT",true});
-    seg.push_back(std::move(lower));skip.push_back(false);hints.push_back({"INFERRED_STACK_SPLIT",true});
+    seg.push_back(std::move(upper));skip.push_back(false);
+    hints.push_back({"INFERRED_STACK_SPLIT",true,std::move(us),std::move(ug)});
+    seg.push_back(std::move(lower));skip.push_back(false);
+    hints.push_back({"INFERRED_STACK_SPLIT",true,std::move(ls),std::move(lg)});
   }
 }
 }

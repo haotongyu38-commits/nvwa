@@ -350,9 +350,10 @@ def _render_chinese(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
         txt(24,318,"不沿用旧方向，不输出翻转建议",13,muted)
     txt(16,371,"03  物料与整塔候选",15,teal)
     if valid:
-        txt(16,392,"整塔 %s  层数 %s/3 %s | 合并 %s 拆分 %s" %
+        txt(16,392,"塔候选 %s  %s/3 %s %s | 合%s 拆%s" %
             (summary.get("tower_candidates","0"),summary.get("tower_layers","0"),
-             "含推断" if summary.get("tower_inferred")=="true" else "",
+             summary.get("tower_sequence",""),
+             "推断" if summary.get("tower_inferred")=="true" else "",
              summary.get("physical_merged","0"),summary.get("physical_split","0")),12,muted)
     ordered=sorted(rows,key=lambda r:(r.get("top_candidate")!="true",r.get("top_rejected")!="true"))
     # Six compact, two-line entries; important candidates first.
@@ -408,7 +409,7 @@ def _render_chinese(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
         txt(16,649,"另有 %d 个实例（优先显示塔顶及否决项）"%(len(ordered)-6),12,muted)
     draw.line((14,670,WIDTH-14,670),fill=line)
     txt(16,680,"上：原始 YOLO  下：单块几何  青色括号：整塔候选",12,muted)
-    txt(16,699,"I/虚线：尺寸推断  H：短暂保留  绿环：融合点  白标：交点",12,muted)
+    txt(16,699,"I/虚线：尺寸推断 H：短暂保留 绿环：融合点；未验平放",12,muted)
     return np.asarray(image)[:,:,::-1].copy()
 
 
