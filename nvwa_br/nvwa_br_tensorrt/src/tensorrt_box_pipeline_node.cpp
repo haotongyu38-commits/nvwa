@@ -494,7 +494,7 @@ private:
     // Run at camera rate if a model candidate is missing, otherwise
     // periodically to discover objects missed by both models.
     const auto tick=steadyNs();
-    if(segs.size()<16&&budget()&&(segs.empty()||unmatched_pose||tick>=next_recovery_ns_)){
+    if(segs.size()<16&&budget()&&(segs.empty()||unmatched_pose||tick<recovery_active_until_ns_||tick>=next_recovery_ns_)){
       scanned=true;next_recovery_ns_=tick+200000000LL;
       constexpr int step=8;
       const int gw=(int(im.width)+step-1)/step,gh=(int(im.height)+step-1)/step;
@@ -589,6 +589,25 @@ private:
                nvwa::nearSize((f.corners[3]-f.corners[0]).norm(),edge))full_face=true;
           }
           if(!full_face)continue;
+          // A 200 mm patch on a 350 mm surface is not sufficient.
+          // For the new recovery path require a genuine split-color face
+          // before accepting a TOP proposal, independently of Pose.
+          if(top){
+            const auto mask=nvwa::smallPhysicalMask(candidate,int(im.width),int(im.height),color_clean.size());
+            bool mixed=false;
+            for(const auto& f:measured.outlines){
+              if(!nvwa::supportedFace(f)||!nvwa::nearSize((f.corners[1]-f.corners[0]).norm(),edge)||
+                 !nvwa::nearSize((f.corners[3]-f.corners[0]).norm(),edge))continue;
+              std::array<cv::Point2f,4> uv;bool ok=true;
+              for(size_t k=0;k<4;++k){
+                auto q=project(f.corners[k]);if(!q){ok=false;break;}
+                uv[k]=cv::Point2f(float(q->x),float(q->y));
+              }
+              if(ok&&nvwa::previewMixedFace(color_clean,mask,uv).valid){mixed=true;break;}
+            }
+            if(!mixed)continue;
+          }
+          if(!budget())break;
           const bool guided=poseSupport(region);
           segs.push_back(std::move(candidate));merged_seg.push_back(false);
           hints.push_back({guided?"POSE_RGBD_RECOVERY":"RGBD_RECOVERY",false,std::move(samples),std::move(measured)});
@@ -596,6 +615,7 @@ private:
         }
       }
     }
+    if(recovery_count)recovery_active_until_ns_=steadyNs()+300000000LL;
     add(task.status[0],"rgbd_recovery_scan",scanned?"true":"false");
     add(task.status[0],"rgbd_recovery_count",std::to_string(recovery_count));
     add(task.status[0],"rgbd_pose_guided",std::to_string(pose_guided));
@@ -1654,7 +1674,7 @@ private:
   nvwa::AcquisitionCache<Image::ConstSharedPtr> depths_{8};
   nvwa::AcquisitionCache<sensor_msgs::msg::CameraInfo::ConstSharedPtr> infos_{8};
   int64_t rgbd_sync_ns_=12000000LL;
-  int64_t next_recovery_ns_=0;
+  int64_t next_recovery_ns_=0,recovery_active_until_ns_=0;
   rclcpp::CallbackGroup::SharedPtr depth_group_;
   rclcpp::Subscription<Image>::SharedPtr depth_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
