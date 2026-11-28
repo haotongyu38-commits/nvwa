@@ -6,8 +6,15 @@ cfg=configs/bringup/b54_aux_vision.yaml
 if [[ "$mode" == build ]]; then
   exec bash scripts/b54_optical_demo.sh build
 fi
-if [[ "$mode" != run && "$mode" != prepare ]]; then
-  echo "usage: bash scripts/b54_all_vision.sh [build|prepare|run]" >&2; exit 2
+if [[ "$mode" == rgb-build ]]; then
+  exec bash scripts/b54_build.sh
+fi
+if [[ "$mode" == models ]]; then
+  find /data/workspace -type f \( -name "*.pt" -o -name "*.onnx" -o -name "*.engine" \) 2>/dev/null | grep -Ei 'stone|mustika|logo|meic' || true
+  exit 0
+fi
+if [[ "$mode" != run && "$mode" != prepare && "$mode" != rgb ]]; then
+  echo "usage: bash scripts/b54_all_vision.sh [build|rgb-build|prepare|models|run|rgb]" >&2; exit 2
 fi
 values="$(python3 - "$cfg" <<'PY'
 import sys,yaml
@@ -30,11 +37,23 @@ for name in ("stone","logo"):
         put(p+f.upper(),x)
     put(p+"HZ",float(a["max_infer_hz"]))
     put(p+"CONF",float(a["confidence"]))
-    if name=="stone": put(p+"RADIUS_M",float(a["radius_m"]))
+    if name=="stone":
+        put(p+"RADIUS_M",float(a["radius_m"]))
+        silhouette=a.get("silhouette_refinement",True)
+        if type(silhouette) is not bool: raise ValueError("silhouette_refinement must be bool")
+        put(p+"SILHOUETTE",int(silhouette))
     else:
         put(p+"SIZE",a["size"])
         put(p+"KPT_CONF",float(a["keypoint_confidence"]))
 put("B54_AUX_BOX_MIN_FPS",float(c["performance"]["box_min_fps"]))
+rgb=c.get("rgb_camera",{})
+for k,d in (("image_topic","/br/rgb_only/image_raw"),("camera_info_topic","/br/rgb_only/camera_info")):
+    v=rgb.get(k,d)
+    if not isinstance(v,str) or not v.startswith("/") or any(ch.isspace() for ch in v): raise ValueError("invalid RGB topic: "+k)
+    put("B54_RGB_"+("IMAGE_TOPIC" if k=="image_topic" else "INFO_TOPIC"),v)
+domain=rgb.get("ros_domain_id",21)
+if type(domain) is not int or not 0<=domain<=232: raise ValueError("invalid RGB ROS domain")
+put("B54_RGB_DOMAIN",domain)
 PY
 )" || exit 2
 while IFS= read -r v; do [[ -z "$v" ]] || export "$v"; done <<< "$values"
@@ -55,7 +74,7 @@ prepare(){
   [[ -n "$engine" ]] || return 0
   if [[ -s "$engine" ]]; then echo "[B54] $label engine: $engine"; return; fi
   [[ ! -e "$engine" ]] || { echo "[B54] Empty engine exists, refusing to overwrite: $engine" >&2; return 1; }
-  [[ -s "$onnx" ]] || { echo "[B54] $label model missing: $engine and $onnx; configure $cfg" >&2; return 1; }
+  [[ -s "$onnx" ]] || { echo "[B54] $label model missing: $engine and $onnx" >&2; echo "[B54] Locate existing weights: bash scripts/b54_all_vision.sh models" >&2; echo "[B54] Set the actual engine/onnx paths in $cfg; .pt needs ONNX export first. To test other models only, set $label.enabled: false." >&2; return 1; }
   t="$(find_trtexec)" || return 1
   mkdir -p -- "$(dirname "$engine")"
   temp="$(mktemp --suffix=.engine "$(dirname "$engine")/.b54-$label.XXXXXXXX")"
@@ -74,4 +93,30 @@ set -u
 prefix="$(ros2 pkg prefix nvwa_br_tensorrt)"
 [[ -x "$prefix/lib/nvwa_br_tensorrt/br_b54_aux_check" ]] || { echo "[B54] Run: bash scripts/b54_all_vision.sh build" >&2; exit 1; }
 "$prefix/lib/nvwa_br_tensorrt/br_b54_aux_check"
+if [[ "$mode" == rgb ]]; then
+  export ROS_DOMAIN_ID="$B54_RGB_DOMAIN"
+  export B54_AUX_STANDALONE=1
+  for exe in br_b54_rgb_aux br_b54_aux_view; do
+    [[ -x "$prefix/lib/nvwa_br_tensorrt/$exe" ]] || { echo "[B54] Missing $exe; run rgb-build first." >&2; exit 1; }
+  done
+  raw_dir="$(mktemp -d /dev/shm/nvwa-rgb-aux.XXXXXXXX)"
+  export B54_RAW_PREVIEW_SHM="$raw_dir/rgb"
+  pids=()
+  cleanup(){
+    trap - EXIT INT TERM
+    for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
+    for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
+    rm -f -- "$B54_RAW_PREVIEW_SHM"
+    rmdir -- "$raw_dir" || true
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  echo "[B54] RGB-only: $B54_RGB_IMAGE_TOPIC + $B54_RGB_INFO_TOPIC | domain $ROS_DOMAIN_ID"
+  echo "[B54] Start exactly one external RGB camera driver publishing those topics."
+  "$prefix/lib/nvwa_br_tensorrt/br_b54_rgb_aux" & pids+=("$!")
+  "$prefix/lib/nvwa_br_tensorrt/br_b54_aux_view" & pids+=("$!")
+  rc=0; wait -n "${pids[@]}" || rc=$?; exit "$rc"
+fi
+unset B54_AUX_STANDALONE
 exec bash scripts/b54_camera.sh
