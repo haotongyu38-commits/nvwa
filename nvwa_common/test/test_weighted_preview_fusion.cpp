@@ -24,6 +24,19 @@ int main(){
   assert(weightedMaterial(2,.99,2,.99,0.,.9,-1,true,false).id==2);
   assert(weightedMaterial(2,.99,2,.99,0.,0.,-1,true,false).id==-1);
   assert(weightedMaterial(2,.99,2,.99,0.,1.,-1,true,true).id==-1);
+  // A supported 350 mm span plus pure color must reclassify even
+  // without a fully observable CAD cube or correct network class.
+  assert(baseSpanQuality(.35,.35,1,true,1)==.75);
+  assert(baseSpanQuality(.28,.30,1,true,0)==.60);
+  assert(baseSpanQuality(.10,.35,2,true,1)==.75);
+  assert(baseSpanQuality(.10,.35,1,true,1)==0.);
+  assert(baseSpanQuality(.70,.35,2,true,1)==0.);
+  assert(baseSpanQuality(.35,.41,2,true,1)==0.);
+  assert(baseSpanQuality(.35,.35,2,true,-1)==0.);
+  assert(baseSpanQuality(.35,.35,2,false,1)==0.);
+  assert(weightedMaterial(2,.99,2,.99,baseSpanQuality(.35,.35,1,true,1),0.,1,false,true).id==1);
+  assert(weightedMaterial(0,.99,0,.99,.75,0.,1,false,true).id==1);
+  assert(weightedMaterial(1,.99,2,.99,.75,0.,0,false,true).id==0);
   WeightedMaterialTracker tr;
   FusionObservation ob{{0,0,100,100},1.,top,false};
   assert(tr.update({ob},1000000000)[0].id==-1);

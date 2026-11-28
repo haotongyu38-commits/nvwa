@@ -19,6 +19,17 @@ inline int evidenceWinner(const FusionScores& s){
   for(int i=0;i<3;++i)if(i!=best)second=std::max(second,s[i]);
   return s[best]>=.58&&s[best]-second>=.12?best:-1;
 }
+// Class-only recovery from a supported long span, not a full CAD pose.
+// V3 has only two nominal material sizes. A single colored region with
+// a supported 260--400 mm span is incompatible with TOP200. Do not use
+// this fallback for oversized or ambiguous-color merged regions.
+inline double baseSpanQuality(double span,double outline,int planes,bool veto,int color){
+  if(!veto||(color!=0&&color!=1)||!std::isfinite(span)||!std::isfinite(outline)||
+     span>.40||outline>.40)return 0.;
+  const double s=std::max(span,planes>=2?outline:0.);
+  if(s<=.26||s>.40)return 0.;
+  return s>=.30?.75:.60;
+}
 // Compatibility scores, not calibrated probabilities. Depth base evidence
 // supports both base colors equally; pure color alone never proves size.
 inline WeightedClass weightedMaterial(int pose,double ps,int seg,double ss,
@@ -29,6 +40,12 @@ inline WeightedClass weightedMaterial(int pose,double ps,int seg,double ss,
     total+=w;for(int i=0;i<3;++i)out.scores[i]+=w*v[i];
   };
   const double base=evidenceQuality(base_quality),top=evidenceQuality(top_quality);
+  // With positive base-scale support, reliable pure RGB color resolves
+  // the remaining two V3 classes even if both network votes disagree.
+  if(veto_top&&base>=.60&&(color==0||color==1)&&!mixed){
+    out.id=color;out.scores[color]=1.;out.scores[1-color]=.45*base/(.45*base+.15);
+    out.support=.45*base+.15;return out;
+  }
   auto net=[&](int cls,double confidence,double weight){
     if(cls<0||cls>2)return;
     // A physically contradicted TOP vote cannot dilute valid BASE evidence.

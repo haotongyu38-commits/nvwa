@@ -895,14 +895,19 @@ private:
         }
       }
       // Positive base evidence is independent of a top-size veto.
-      const double base_quality=base_cube?base_cube->coverage:0.;
+      const double span_quality=oversized?0.:nvwa::baseSpanQuality(size.supported_span_m,size.outline_m,
+        measured.plane_count,size.rejects_top,material);
+      const double base_quality=std::max(base_cube?base_cube->coverage:0.,span_quality);
+      // Classification from a supported span does not manufacture CAD corners,
+      // a 3D center or a grasp pose. Those remain conditional on a real fit.
+      add(evidence,"base_evidence",base_cube?"CAD":span_quality>0.?"SIZE_COLOR_SPAN":"NONE");
       const bool reconstructed_top=hints[si].source=="MERGED_COLOR_HALVES"||recovery;
       const auto cls=nvwa::weightedMaterial(pose_class,pi>=0&&job.pose_ok?job.pose_boxes[size_t(pi)].score:0.,
         reconstructed_top?-1:b.class_id,reconstructed_top?0.:b.score,base_quality,top_quality,material,mixed_material,veto_top);
       add(evidence,"class_id",std::to_string(cls.id));
       add(evidence,"mixed_material",mixed_material?"true":"false");
       add(evidence,"raw_fused_class",std::to_string(cls.id));
-      add(evidence,"fusion_reason",cls.id<0?"WEIGHT_UNCERTAIN":"WEIGHTED");
+      add(evidence,"fusion_reason",cls.id<0?"WEIGHT_UNCERTAIN":(!base_cube&&span_quality>0.&&cls.id<2)?"SIZE_COLOR_RECLASSIFIED":"WEIGHTED");
       add(evidence,"fusion_scores",cv::format("%.2f/%.2f/%.2f",cls.scores[0],cls.scores[1],cls.scores[2]));
       add(evidence,"top_candidate",!veto_top&&(top||cls.id==2||mixed_material||oriented_top)?"true":"false");
       std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
