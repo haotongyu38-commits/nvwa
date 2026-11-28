@@ -34,6 +34,16 @@ class RuntimeAuditTest(unittest.TestCase):
                 self.assertEqual(rejection_reason(dict(self.record, **{key:value}), self.path), reason)
         self.assertIsNone(rejection_reason(self.record, self.path))
 
+    def test_admission_skip_is_not_gpu_success_or_integrity_error(self):
+        skip = dict(self.record, error="true", gpu_verified="false",
+                    error_code="GPU_ADMISSION_TIMEOUT", gpu_count="0", gpu_ms="0")
+        self.assertEqual(rejection_reason(skip, self.path), "admission_skip")
+        self.assertFalse(valid_record(skip, self.path))
+        self.assertEqual(rejection_reason(dict(skip, backend="CPU"), self.path), "backend_mismatch")
+        self.assertEqual(rejection_reason(dict(skip, engine_path="/wrong.engine"), self.path), "engine_mismatch")
+        self.assertEqual(rejection_reason(dict(skip, gpu_verified="true"), self.path), "runtime_error")
+        self.assertEqual(rejection_reason(dict(skip, error_code="INFERENCE_ERROR"), self.path), "runtime_error")
+
     def test_publisher_discovery_identity(self):
         expected = "/br_tensorrt_box_pipeline"
         unknown = "_NODE_NAMESPACE_UNKNOWN_/_NODE_NAME_UNKNOWN_"
