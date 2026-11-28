@@ -54,6 +54,19 @@ bash scripts/b54_all_vision.sh verify --seconds 20
 
 **第二次联合采样（用户提供日志）**：有效 Stone/Logo 检测记录分别 573/573，拒绝 18/17，成功计数速率 29.1 Hz；Box 双模型仍为 30 FPS。进入辅助流水线前图像年龄 P50/P95 约 33.98/37.47 ms，辅助流水线内部 P95 6.11/6.38 ms。拒绝原因尚未定位；验收器新增 rejection categories 与原始错误示例，不放宽验证条件。GPU 采样峰值利用率 97%，不能将峰值理解成持续饱和；未发现覆盖队列或成功样本中的 GPU 锁等待。下一步先采集拒绝原因，然后在单独相机测试中比较 RGB-only（depth/sync/align 全关）与原 RGB-D（全开）图像时间戳年龄。RealSense [ROS wrapper 文档](https://dev.realsenseai.com/docs/ros2-wrapper/) 及 [上游 D455 延迟讨论 #2843](https://github.com/realsenseai/realsense-ros/issues/2843) 说明对齐/点云滤波可能隐式要求同步；仅关闭 enable_sync 不保证解除等待。保留当前生产 RGB-D 配置与四模型架构，未改动时间戳或伪造深度；物理曝光延迟需独立测量。
 
+**用户补充的实机 A/B 结果**：完整 ROS C++ 编译通过（1min42s）；RTX 5070 Laptop / CUDA 12 / TRT 10.13 上 Graph active=true。Graph OFF 串行每轮 6.77 ms、Graph ON 串行 6.07 ms、Graph ON 并行 4.68 ms（相对首组减少约31%）；保留并行与 Graph 默认开启。该数据为用户提供的实验结果，非本补丁重新测试。
+
+**准入和相机时序诊断**：`performance.gpu_admission_ms: 10`（整数 0–20 ms，可修改后重启）只控制每模型 host flock 等待，不是 CUDA GPU 排队超时。Stone/Logo 锁路径不同；97% GPU 峰值不能证明锁超时，旧 18/17 拒绝仍需原始错误分类证实。显式 GPU_ADMISSION_TIMEOUT 单独统计 admission_skipped，不计作成功 GPU 证据；后端完整性与帧交付分开报告，任一失败仍返回非零。其他异常不忽略。保持原始时间戳与 RGB-D 配置。
+
+```bash
+bash scripts/b54_all_vision.sh verify --seconds 20
+bash scripts/b54_all_vision.sh camera-probe --seconds 20
+# ROS_DOMAIN_ID 按 b54_camera.yaml 设置（当前默认 21）
+ROS_DOMAIN_ID=21 ros2 param list /br/wrist | grep -E 'global_time|sync|align|queue'
+```
+
+探针订阅 CameraInfo 和可用的 RealSense metadata（不订阅全图）；输出 header 年龄、帧间隔、metadata 时钟域/原始字段，不将不同单位或时钟的字段直接相减。D400 Global Time 通常默认开启（[RealSense #2963](https://github.com/realsenseai/realsense-ros/issues/2963)），关闭时 wrapper 也可能映射硬件时间。重启后年龄稳定或变化均不足以判定真实曝光延迟。需相同配置/光照下重复采样、对照 RGB-only 与 RGB-D，必要时通过外部 LED/高速录像测量物理延迟。探针与本次 C++ 准入修改尚待实机复测。
+
 ### 已有验证及边界
 
 | 证据 | 结果 | 范围 |
