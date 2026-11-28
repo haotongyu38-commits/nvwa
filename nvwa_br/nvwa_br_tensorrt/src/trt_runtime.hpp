@@ -66,8 +66,8 @@ struct Engine {
     if(stream)cudaStreamDestroy(stream);
   }
   explicit Engine(const std::string& path,size_t channel_count=31,bool multiclass_detect=false,
-      const std::string& model="unknown"):channels(channel_count),model_name(model) {
-    if(multiclass_detect ? (channels<6||channels>20) : (channels!=31&&channels!=5))
+      const std::string& model="unknown",bool low_priority=false):channels(channel_count),model_name(model) {
+    if(multiclass_detect ? (channels<6||channels>20) : (channels!=31&&channels!=5&&channels!=32))
       throw std::invalid_argument("Unsupported raw tensor channel count");
     std::ifstream file(path,std::ios::binary|std::ios::ate);
     if(!file)throw std::runtime_error("Cannot open TensorRT engine: "+path);
@@ -126,7 +126,9 @@ struct Engine {
     if(!context->setTensorAddress(input_name.c_str(),input->pointer) ||
        !context->setTensorAddress(output_name.c_str(),output->pointer))
       throw std::runtime_error("setTensorAddress failed");
-    checkCuda(cudaStreamCreate(&stream),"cudaStreamCreate");
+    if(low_priority){int least=0,greatest=0;checkCuda(cudaDeviceGetStreamPriorityRange(&least,&greatest),"CUDA priority range");
+      checkCuda(cudaStreamCreateWithPriority(&stream,cudaStreamNonBlocking,least),"low priority auxiliary stream");}
+    else checkCuda(cudaStreamCreate(&stream),"cudaStreamCreate");
     checkCuda(cudaEventCreate(&gpu_start_event),"cudaEventCreate start");
     checkCuda(cudaEventCreate(&gpu_end_event),"cudaEventCreate end");
     size_t total_after=0;
