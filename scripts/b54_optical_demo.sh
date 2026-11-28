@@ -13,6 +13,9 @@ build)
   fi
   opencv_dir="$(python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["b54_optical_build"]["ros__parameters"]["opencv_dir"])' "$cfg")"
   [[ -f "$opencv_dir/OpenCVConfig.cmake" ]] || { echo "Invalid OpenCV path in csv_demo.yaml: $opencv_dir" >&2; exit 1; }
+  # Rebuild both the clean RGB SHM producer and optical consumer.
+  bash scripts/b54_build.sh
+  source install/setup.bash
   colcon build --symlink-install --packages-select nvwa_optical_tag --cmake-args "-DOpenCV_DIR=$opencv_dir" -DCMAKE_BUILD_TYPE=RelWithDebInfo
   source install/setup.bash
   prefix="$(ros2 pkg prefix nvwa_optical_tag)"
@@ -38,16 +41,21 @@ br)
   for exe in br_optical_receiver br_apriltag_preview; do
     test -x "$prefix/lib/nvwa_optical_tag/$exe" || { echo "[B54] Missing $exe. Run: bash scripts/b54_optical_demo.sh build" >&2; exit 1; }
   done
+  [[ "$B54_MODE" == dual || "$B54_MODE" == compare ]] || { echo "[B54] Joint SHM preview needs dual/compare; use --box-only for geometry." >&2; exit 2; }
+  raw_preview_dir="$(mktemp -d /dev/shm/nvwa-optical.XXXXXXXX)"
+  export B54_RAW_PREVIEW_SHM="$raw_preview_dir/rgb"
   pids=()
   cleanup(){
     trap - EXIT INT TERM
     for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
     wait || true
+    rm -f -- "$B54_RAW_PREVIEW_SHM"
+    rmdir -- "$raw_preview_dir" || true
   }
   trap cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  echo "[B54] JOINT BR: box + CUDA AprilTag + dedicated live preview (domain $ROS_DOMAIN_ID)"
+  echo "[B54] JOINT BR: box + CUDA AprilTag + shared-memory live preview (domain $ROS_DOMAIN_ID)"
   setsid bash scripts/b54_camera.sh --box-only "$camera_config" & pids+=("$!"); box_pid="$!"
   setsid ros2 launch "$PWD/scripts/b54_csv_tag.launch.py" & pids+=("$!"); optical_pid="$!"
   rc=0; ended=""; wait -n -p ended "${pids[@]}" || rc=$?
