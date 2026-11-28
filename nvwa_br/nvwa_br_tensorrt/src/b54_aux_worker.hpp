@@ -25,13 +25,13 @@ struct AuxInput {Image::ConstSharedPtr rgb,depth;Info::ConstSharedPtr info;};
 struct Config {
  std::string stone_engine,logo_engine,logo_size="small";
  bool standalone=false,silhouette=true;
- double stone_hz=20,logo_hz=20,stone_conf=.5,logo_conf=.8,kpt_conf=.65,radius=.105,box_min_fps=25.;
+ double stone_hz=30,logo_hz=30,stone_conf=.5,logo_conf=.8,kpt_conf=.65,radius=.105,box_min_fps=25.;
  static Config env(){
   Config c;auto str=[](const char* k,const std::string& d){const char* v=std::getenv(k);return v&&*v?std::string(v):d;};
   auto number=[&](const char* k,double d){return std::stod(str(k,std::to_string(d)));};
   c.standalone=str("B54_AUX_STANDALONE","0")=="1";c.silhouette=str("B54_STONE_SILHOUETTE","1")=="1";
   c.stone_engine=str("B54_STONE_ENGINE","");c.logo_engine=str("B54_LOGO_ENGINE","");c.logo_size=str("B54_LOGO_SIZE","small");
-  c.stone_hz=number("B54_STONE_HZ",20);c.logo_hz=number("B54_LOGO_HZ",20);
+  c.stone_hz=number("B54_STONE_HZ",30);c.logo_hz=number("B54_LOGO_HZ",30);
   c.stone_conf=number("B54_STONE_CONF",.5);c.logo_conf=number("B54_LOGO_CONF",.8);c.kpt_conf=number("B54_LOGO_KPT_CONF",.65);
   c.radius=number("B54_STONE_RADIUS_M",.105);c.box_min_fps=number("B54_AUX_BOX_MIN_FPS",25.);
   if(c.stone_engine.empty()&&c.logo_engine.empty())return c;
@@ -233,13 +233,13 @@ class Worker {
     std::unique_lock<std::mutex> l(mutex_);
     cv_.wait_for(l,std::chrono::milliseconds(10),[&]{return stop_||pending_;});
     if(stop_)return;
-    auto now=Clock::now();st=stone_&&now>=stone_due;lg=logo_&&now>=logo_due;
+    auto now=Clock::now();st=stone_&&now+std::chrono::milliseconds(2)>=stone_due;lg=logo_&&now+std::chrono::milliseconds(2)>=logo_due;
     if(!pending_||(!st&&!lg)){cv_.wait_for(l,std::chrono::milliseconds(4),[&]{return stop_;});continue;}
     im=std::move(pending_);
     // Degrade auxiliary rate rather than stop indefinitely on a box-rate dip.
     const auto interval=[&](double hz){return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1./(protect_?std::min(hz,8.):hz)));};
-    if(st)stone_due=now+interval(cfg_.stone_hz);
-    if(lg)logo_due=now+interval(cfg_.logo_hz);
+    if(st){auto step=interval(cfg_.stone_hz);stone_due=std::max(now,stone_due-step)+step;}
+    if(lg){auto step=interval(cfg_.logo_hz);logo_due=std::max(now,logo_due-step)+step;}
    }
    nvwa_trt::Letterboxed shared;const nvwa_trt::Letterboxed* data=nullptr;double pre=0;
    if(st&&lg&&stone_->width==logo_->width&&stone_->height==logo_->height){
