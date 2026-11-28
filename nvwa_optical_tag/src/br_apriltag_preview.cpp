@@ -15,6 +15,9 @@
 #include <sstream>
 #include <iomanip>
 #include <thread>
+#include <mutex>
+#include <deque>
+#include <exception>
 #include <cstdio>
 #include <std_msgs/msg/header.hpp>
 using Image=sensor_msgs::msg::Image;
@@ -70,7 +73,16 @@ static Range pnp(std::vector<cv::Point2f> pts,const Info& info,double edge){
 class Preview final:public rclcpp::Node{
  Cache<Image> images_;Cache<Info> infos_;Cache<Tags> tags_;
  rclcpp::Subscription<Image>::SharedPtr image_sub_;rclcpp::Subscription<Info>::SharedPtr info_sub_;rclcpp::Subscription<Tags>::SharedPtr tag_sub_;
- std::vector<nvwa::optical::CsvEntry> csv_;double edge_;bool measured_;int width_,hold_ms_;
+ std::vector<nvwa::optical::CsvEntry> csv_;double edge_;bool measured_;int width_,playout_ms_;
+ std::mutex cache_mutex_;
+ rclcpp::CallbackGroup::SharedPtr rgb_group_,meta_group_;
+ std::deque<Clock::time_point> rgb_rate_,tag_rate_,display_rate_;
+ bool camera_live_=false,detector_seen_=false,detector_live_=false;
+ double rgb_fps_=0.,tag_fps_=0.,display_fps_=0.;
+ Clock::time_point last_draw_{};Info::ConstSharedPtr shown_info_;
+ bool last_camera_live_=false,last_pair_live_=false;
+ static void tick(std::deque<Clock::time_point>& q,Clock::time_point now){q.push_back(now);while(!q.empty()&&now-q.front()>1s)q.pop_front();}
+ static double rate(std::deque<Clock::time_point>& q,Clock::time_point now){while(!q.empty()&&now-q.front()>1s)q.pop_front();return double(q.size());}
  Image::ConstSharedPtr shown_;Tags::ConstSharedPtr shown_tags_;Clock::time_point shown_received_{};
  cv::Mat raw_; // Always retain the last successfully decoded camera image.
  static constexpr const char* window_="BR - AprilTag Live";
@@ -97,42 +109,49 @@ class Preview final:public rclcpp::Node{
  void section(cv::Mat& im,int y,const std::string& name,const cv::Scalar& color){
   cv::rectangle(im,{12,y-19,4,22},color,cv::FILLED);text(im,name,{24,y},color,.65,2);
  }
- bool adopt(const Sample<Image>& sample,Tags::ConstSharedPtr tags){
-  if(shown_&&stamp(sample.msg->header)<stamp(shown_->header))return false;
-  if(!shown_||stamp(sample.msg->header)>stamp(shown_->header)){
-   cv::Mat decoded=bgr(*sample.msg);if(decoded.empty())return false;
-   raw_=std::move(decoded);shown_=sample.msg;shown_received_=sample.received;shown_tags_.reset();
-  }
-  if(tags)shown_tags_=tags;
-  return true;
- }
- void select(){
+ bool select(){
   const auto now=Clock::now();const int64_t last=shown_?stamp(shown_->header):0;
-  // Prefer a fresh exact image/detection pair, never regress acquisition time.
-  for(auto t=tags_.rbegin();t!=tags_.rend();++t){
-   if(t->first<last)break;
-   if(t->first==last&&shown_tags_&&now-shown_received_>=std::chrono::milliseconds(hold_ms_))break;
-   auto i=images_.find(t->first);if(i==images_.end()||!fresh(i->second.received)||!fresh(t->second.received))continue;
-   if(i->second.msg->header.frame_id.empty()||i->second.msg->header.frame_id!=t->second.msg->header.frame_id)continue;
-   if(adopt(i->second,t->second.msg))return;
+  Sample<Image> candidate{};Tags::ConstSharedPtr tag;Info::ConstSharedPtr info;
+  {
+   std::lock_guard<std::mutex> lock(cache_mutex_);
+   camera_live_=!images_.empty()&&fresh(images_.rbegin()->second.received);
+   detector_seen_=!tags_.empty();
+   detector_live_=detector_seen_&&fresh(tags_.rbegin()->second.received);
+   rgb_fps_=rate(rgb_rate_,now);tag_fps_=rate(tag_rate_,now);
+   // Fixed playout delay: advance on RGB alone, never wait for detections.
+   // Skip superseded frames rather than draining a stale FIFO.
+   if(camera_live_)for(auto i=images_.rbegin();i!=images_.rend();++i){
+    if(i->first<=last)break;
+    if(!fresh(i->second.received))continue;
+    if(now-i->second.received<std::chrono::milliseconds(playout_ms_))continue;
+    candidate=i->second;break;
+   }
+   const auto selected=candidate.msg?candidate.msg:shown_;
+   if(selected){
+    const auto s=stamp(selected->header);
+    auto t=tags_.find(s);
+    if(t!=tags_.end()&&fresh(t->second.received)&&!selected->header.frame_id.empty()&&
+       selected->header.frame_id==t->second.msg->header.frame_id)tag=t->second.msg;
+    auto i=infos_.find(s);
+    if(i!=infos_.end()){
+     auto m=i->second.msg;
+     if(m->header.frame_id==selected->header.frame_id&&m->width==selected->width&&m->height==selected->height&&
+        std::all_of(m->k.begin(),m->k.end(),[](double x){return std::isfinite(x);})&&m->k[0]>0&&m->k[4]>0)info=m;
+    }
+   }
+  } // No conversion, drawing, PnP or GUI calls under the ROS cache lock.
+  bool changed=false;
+  if(candidate.msg){
+   cv::Mat decoded=bgr(*candidate.msg);
+   if(!decoded.empty()){
+    raw_=std::move(decoded);shown_=candidate.msg;shown_received_=candidate.received;
+    shown_tags_=tag;shown_info_=info;tick(display_rate_,now);changed=true;
+   }
+  }else if(shown_){
+   if(tag&&tag!=shown_tags_){shown_tags_=tag;changed=true;}
+   if(info&&info!=shown_info_){shown_info_=info;changed=true;}
   }
-  // Keep a matched frame briefly to absorb detector/transport jitter.
-  // If the detector really stalls, resume raw video at a bounded playout delay.
-  if(shown_&&shown_tags_&&now-shown_received_<std::chrono::milliseconds(hold_ms_))return;
-  for(auto i=images_.rbegin();i!=images_.rend();++i){
-   if(i->first<=last)break;
-   if(!fresh(i->second.received))continue;
-   if(shown_&&now-i->second.received<70ms)continue;
-   if(adopt(i->second,{}))return;
-  }
- }
- Info::ConstSharedPtr calibration()const{
-  if(!shown_)return {};
-  auto i=infos_.find(stamp(shown_->header));if(i==infos_.end())return {};
-  auto m=i->second.msg;
-  if(m->header.frame_id!=shown_->header.frame_id||m->width!=shown_->width||m->height!=shown_->height||
-     !std::all_of(m->k.begin(),m->k.end(),[](double x){return std::isfinite(x);})||m->k[0]<=0||m->k[4]<=0)return {};
-  return m;
+  display_fps_=rate(display_rate_,now);return changed;
  }
  void payload(cv::Mat& canvas,const std::string& value){
   // Fixed-size region, pixel-width wrapping, independent from detection order.
@@ -155,21 +174,36 @@ public:
   auto tags=declare_parameter("detections_topic",std::string("/br/vision/tag_detections"));
   csv_=nvwa::optical::loadCsv(declare_parameter("csv_path",std::string("")));
   edge_=declare_parameter("fixed_tag_edge_m",.12);measured_=declare_parameter("fixed_tag_size_measured",false);
-  width_=declare_parameter("window_width",1120);hold_ms_=declare_parameter("matched_hold_ms",220);
-  if(!std::isfinite(edge_)||edge_<=0||width_<640||hold_ms_<80||hold_ms_>280)throw std::runtime_error("invalid preview configuration");
-  image_sub_=create_subscription<Image>(image,rclcpp::SensorDataQoS(),[this](Image::ConstSharedPtr m){store<Image>(images_,m);});
-  info_sub_=create_subscription<Info>(info,rclcpp::SensorDataQoS(),[this](Info::ConstSharedPtr m){store<Info>(infos_,m);});
-  tag_sub_=create_subscription<Tags>(tags,rclcpp::SensorDataQoS(),[this](Tags::ConstSharedPtr m){store<Tags>(tags_,m);});
+  width_=declare_parameter("window_width",1120);playout_ms_=declare_parameter("playout_delay_ms",100);
+  if(!std::isfinite(edge_)||edge_<=0||width_<640||playout_ms_<0||playout_ms_>200)throw std::runtime_error("invalid preview configuration");
+  rgb_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  meta_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  rclcpp::SubscriptionOptions rgb_opts,meta_opts;
+  rgb_opts.callback_group=rgb_group_;meta_opts.callback_group=meta_group_;
+  image_sub_=create_subscription<Image>(image,rclcpp::SensorDataQoS().keep_last(2),[this](Image::ConstSharedPtr m){
+   std::lock_guard<std::mutex> lock(cache_mutex_);store<Image>(images_,m);tick(rgb_rate_,Clock::now());
+  },rgb_opts);
+  info_sub_=create_subscription<Info>(info,rclcpp::SensorDataQoS().keep_last(4),[this](Info::ConstSharedPtr m){
+   std::lock_guard<std::mutex> lock(cache_mutex_);store<Info>(infos_,m);
+  },meta_opts);
+  tag_sub_=create_subscription<Tags>(tags,rclcpp::SensorDataQoS().keep_last(4),[this](Tags::ConstSharedPtr m){
+   std::lock_guard<std::mutex> lock(cache_mutex_);store<Tags>(tags_,m);tick(tag_rate_,Clock::now());
+  },meta_opts);
   const int x=declare_parameter("window_x",380),y=declare_parameter("window_y",80);
   cv::namedWindow(window_,cv::WINDOW_NORMAL);cv::resizeWindow(window_,width_,width_*H/W);
   if(x>=0&&y>=0){try{cv::moveWindow(window_,x,y);}catch(const cv::Exception&){}}
   RCLCPP_INFO(get_logger(),"BR AprilTag live window started; RGB=%s tags=%s",image.c_str(),tags.c_str());
  }
  bool render(){
-  select();
-  const bool camera_live=!images_.empty()&&fresh(images_.rbegin()->second.received);
+  const bool changed=select();
+  const bool camera_live=camera_live_;
   const bool pair_live=shown_&&shown_tags_&&fresh(shown_received_)&&camera_live;
-  const auto info=calibration();
+  const auto now=Clock::now();
+  if(!changed&&camera_live==last_camera_live_&&pair_live==last_pair_live_&&now-last_draw_<150ms){
+   const int key=cv::waitKey(1)&255;return key!='q'&&key!='Q'&&key!=27;
+  }
+  last_draw_=now;last_camera_live_=camera_live;last_pair_live_=pair_live;
+  const auto info=shown_info_;
   const auto tags=pair_live?shown_tags_:Tags::ConstSharedPtr{};
   cv::Mat im=raw_.clone();StaticView stat;DynamicView dyn;
   if(!im.empty()&&camera_live){
@@ -221,19 +255,20 @@ public:
   text(canvas,dyn.count>1?"MULTIPLE":dyn.id>=0?"ID "+std::to_string(dyn.id)+"  /  OBSERVED":pair_live?"NOT SEEN":"NO LIVE DATA",{16,424},dyn.id>=0?dynamic_:muted_,.49);
   if(dyn.id>=0)payload(canvas,dyn.text);
   text(canvas,"RGB / D455",{S+16,29},white_,.65,2);
+  text(canvas,"RX "+fmt(rgb_fps_,0)+" | TAG "+fmt(tag_fps_,0)+" | VIEW "+fmt(display_fps_,0)+" FPS",{S+16,46},muted_,.45);
   if(shown_){
    auto age=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-shown_received_).count();
    text(canvas,"Frame age "+std::to_string(age)+" ms",{W-230,29},muted_,.48);
   }
   if(!im.empty()){
-   const int aw=W-S-24,ah=H-90;double scale=std::min(double(aw)/im.cols,double(ah)/im.rows);
+   const int aw=W-S-24,ah=H-106;double scale=std::min(double(aw)/im.cols,double(ah)/im.rows);
    const int iw=std::max(1,cvRound(im.cols*scale)),ih=std::max(1,cvRound(im.rows*scale));
    cv::Mat resized;cv::resize(im,resized,{iw,ih},0,0,scale<1?cv::INTER_AREA:cv::INTER_LINEAR);
-   resized.copyTo(canvas(cv::Rect(S+12+(aw-iw)/2,44+(ah-ih)/2,iw,ih)));
+   resized.copyTo(canvas(cv::Rect(S+12+(aw-iw)/2,60+(ah-ih)/2,iw,ih)));
   }else text(canvas,"Waiting for first camera image",{S+120,H/2},muted_,.7);
   const std::string footer=!camera_live?"Camera paused - last RGB retained; measurements invalid":
      pair_live?"Exact acquisition match | Green: static | Orange: dynamic":
-     tags_.empty()?"Waiting for CUDA detector":!fresh(tags_.rbegin()->second.received)?"Detector stalled - raw video":"Waiting for matching RGB / detection stamps";
+     !detector_seen_?"Waiting for CUDA detector":!detector_live_?"Detector stalled - raw video":"Waiting for matching RGB / detection stamps";
   text(canvas,footer,{S+16,H-20},muted_,.46);
   cv::imshow(window_,canvas);const int key=cv::waitKey(1)&255;
   return key!='q'&&key!='Q'&&key!=27;
@@ -242,9 +277,22 @@ public:
 int main(int argc,char** argv){
  rclcpp::init(argc,argv);
  try{
-  auto n=std::make_shared<Preview>();rclcpp::executors::SingleThreadedExecutor exec;exec.add_node(n);
-  auto next=Clock::now();
-  while(rclcpp::ok()){exec.spin_some(8ms);if(!n->render())break;next+=33ms;if(next<Clock::now())next=Clock::now();std::this_thread::sleep_until(next);}
+  cv::setNumThreads(1);
+  auto n=std::make_shared<Preview>();
+  rclcpp::executors::MultiThreadedExecutor exec(rclcpp::ExecutorOptions(),2);
+  exec.add_node(n);
+  std::exception_ptr worker_error;
+  std::thread ros_worker([&]{
+   try{exec.spin();}catch(...){worker_error=std::current_exception();rclcpp::shutdown();}
+  });
+  auto stop=[&]{rclcpp::shutdown();exec.cancel();if(ros_worker.joinable())ros_worker.join();};
+  try{
+   auto next=Clock::now();
+   // HighGUI stays on the main thread; ROS reception never waits for it.
+   while(rclcpp::ok()){if(!n->render())break;next+=16ms;if(next<Clock::now())next=Clock::now();std::this_thread::sleep_until(next);}
+  }catch(...){stop();throw;}
+  stop();
+  if(worker_error)std::rethrow_exception(worker_error);
   cv::destroyAllWindows();
  }catch(const std::exception& e){fprintf(stderr,"BR AprilTag preview: %s\n",e.what());rclcpp::shutdown();return 1;}
  rclcpp::shutdown();return 0;
