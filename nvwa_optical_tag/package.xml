@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<package format="3">
+<name>nvwa_optical_tag</name><version>0.1.0</version><description>Local TR optical screen and BR advisory AprilTag observation</description>
+<maintainer email="nvwa@example.invalid">MEIC</maintainer><license>Apache-2.0</license>
+<buildtool_depend>ament_cmake</buildtool_depend><depend>rclcpp</depend><depend>std_msgs</depend>
+<depend>sensor_msgs</depend><depend>geometry_msgs</depend><depend>diagnostic_msgs</depend><depend>tf2</depend>
+<export><build_type>ament_cmake</build_type></export>
+</package>
