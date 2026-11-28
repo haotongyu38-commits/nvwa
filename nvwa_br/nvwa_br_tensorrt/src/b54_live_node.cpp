@@ -173,6 +173,54 @@ static std::string chineseSync(const std::string& s){
   if(s=="CALIB_INVALID")return "标定异常";
   return s=="--"?s:"未同步";
 }
+// Read-only task hint. Target color is explicit configuration, not
+// inferred from the box colors. Global flip readiness is deliberately
+// unchanged; per-track consensus alone cannot select a physical target.
+struct TaskHint {
+  std::string context="目标未设置", state="等待观测", next="请保持塔体在视野内";
+  cv::Scalar color{80,210,255};
+};
+static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
+                         const std::string& target,const std::string& requested_tower){
+  TaskHint h;
+  const bool target_ok=target=="RED_UP"||target=="BLUE_UP";
+  const std::string goal=target=="RED_UP"?"红面朝上":target=="BLUE_UP"?"蓝面朝上":"未设置";
+  h.context="目标："+goal+"  当前：未知";
+  if(!target_ok){h.state="未配置目标颜色";h.next="设置目标红上或蓝上";return h;}
+  if(experimental){h.state="实验模式 · 暂不判断";h.next="使用完整深度融合确认方向";return h;}
+  if(!evidence){h.state="等待有效深度";h.next="保持观察，暂不翻转";return h;}
+  const auto sync=field(evidence,"rgbd_sync");
+  if(sync!="EXACT"&&sync!="APPROX"){h.state="深度证据无效";h.next="检查深度与标定同步";return h;}
+  const Status* stable=nullptr;size_t tops=0,candidates=0;
+  for(size_t i=1;i<evidence->status.size();++i){
+    const auto& q=evidence->status[i];
+    if(field(q,"top_candidate")=="true")++candidates;
+    if(field(q,"class_id")=="2"){stable=&q;++tops;}
+  }
+  // B54 currently has no verified slot/target binding.
+  if(!requested_tower.empty()&&requested_tower!="0"){
+    h.state="目标塔尚未绑定";h.next="确认目标塔身份后再判断";return h;
+  }
+  if(tops>1||candidates>1){h.state="多塔顶 · 待选目标";h.next="各塔独立跟踪，不自动选塔";return h;}
+  if(!stable||tops!=1){
+    h.state="塔顶待确认";h.next=field(evidence,"tower_layers")=="2"?"检查第三层与双色证据":"继续观察塔顶尺寸与双色";
+    return h;
+  }
+  const auto up=field(*stable,"up","UNKNOWN"),local=field(*stable,"local_up","UNKNOWN");
+  const auto observed=up=="UNKNOWN"?local:up;
+  const std::string current=observed=="RED_UP"?"红上":observed=="BLUE_UP"?"蓝上":observed=="MIXED"?"双色上":"未知";
+  h.context="目标："+goal+"  当前："+current;
+  if(field(evidence,"flip_ready")!="true"||(up!="RED_UP"&&up!="BLUE_UP"&&up!="MIXED")){
+    h.state="等待方向确认";h.next="局部共识 "+field(*stable,"local_flip_frames","0")+"/5，暂不翻转";return h;
+  }
+  if(up==target){h.state="无需翻转";h.next="保持当前朝向，复核放平";h.color={110,220,110};}
+  else if(up=="MIXED"){h.state="需要调整塔顶";h.next="侧面朝上，调整至"+goal;h.color={70,125,255};}
+  else {h.state="需要翻转塔顶";h.next="颜色相反，翻转至"+goal;h.color={70,125,255};}
+  // No verified gravity/flatness or tower contact may be implied by color.
+  if(field(evidence,"tower_layers")!="3"||field(evidence,"tower_inferred")=="true")
+    h.next+="（先复核层位）";
+  return h;
+}
 static std::string shortNumber(const std::string& s){
   try{const double v=std::stod(s);if(std::isfinite(v))return cv::format("%.1f",v);}catch(...){}
   return "--";
@@ -212,6 +260,10 @@ int main(int argc,char** argv){
   try{chinese=std::make_unique<Text>();}
   catch(const std::exception& e){RCLCPP_ERROR(node->get_logger(),"%s",e.what());rclcpp::shutdown();return 1;}
   auto& text=*chinese;
+  const char* target_env=std::getenv("B53_TARGET_UP");
+  const std::string task_target=target_env?target_env:"";
+  const char* tower_env=std::getenv("B53_TARGET_TOWER");
+  const std::string task_tower=tower_env?tower_env:"";
   rclcpp::executors::SingleThreadedExecutor ex;ex.add_node(node);
   std::thread spin([&]{ex.spin();});
   try{
@@ -219,7 +271,7 @@ int main(int argc,char** argv){
     cv::Mat old,blank(360,640,CV_8UC3,cv::Scalar(12,18,24)),upper=blank.clone(),lower=blank.clone(),panel;
     uint64_t oldstamp=0,oldn=0,oldg=0;double fps=0,gfps=0;auto tick=Clock::now(),next=Clock::now();
     std::shared_ptr<Snapshot> last;Image::ConstSharedPtr rawlast;cv::Mat rawimg=blank.clone();
-    bool depth=false,all=false,compare=!path.empty(),seen=false,was_fresh=false;
+    bool depth=false,all=false,compare=!path.empty(),seen=false,was_fresh=false,was_task_fresh=false;
     while(rclcpp::ok()){
       const auto begin=Clock::now();mailbox.read(old,oldstamp);
       auto raw=node->raw();if(raw&&raw!=rawlast){try{cv::resize(rgbMat(*raw),rawimg,{640,360});}catch(...){rawimg=blank.clone();}rawlast=raw;}
@@ -240,8 +292,10 @@ int main(int argc,char** argv){
         old_compare?"B53 DEPTH FUSION / EDGES / CORNERS":experimental_view&&fresh?"EXPERIMENTAL GEOMETRY":raw?"LIVE RGB / NO GEOMETRY":"WAIT DEPTH PREVIEW",
         {8,20},17,{230,240,245});
       if(begin-tick>=1s){double dt=std::chrono::duration<double>(begin-tick).count();auto n=node->received.load(),g=node->done.load();fps=(n-oldn)/dt;gfps=(g-oldg)/dt;oldn=n;oldg=g;tick=begin;}
-      if(panel.empty()||begin>=next||fresh!=was_fresh){
-        auto stats=node->stats();auto evidence=node->task();
+      auto evidence=node->task();
+      if(panel.empty()||begin>=next||fresh!=was_fresh||bool(evidence)!=was_task_fresh){
+        was_task_fresh=bool(evidence);
+        auto stats=node->stats();
         was_fresh=fresh;
         next=begin+200ms;panel=cv::Mat(720,480,CV_8UC3,cv::Scalar(35,25,16));
         auto p=[&](int y,std::string zh,std::string en,int size=18,cv::Scalar c={230,240,245}){text.put(panel,zh,en,{18,y},size,c);};
@@ -296,6 +350,13 @@ int main(int argc,char** argv){
             "Matched "+std::to_string(node->matched.load())+" done "+std::to_string(node->done.load()),15);
           p(438,"当前无有效实验几何","No fresh experimental geometry",18,{80,210,255});
         }
+        // Use existing unused bottom space in the material card. Preserve
+        // all five material rows, window dimensions and image rendering.
+        const auto hint=taskHint(evidence,experimental_view,task_target,task_tower);
+        cv::line(panel,{22,592},{456,592},{78,66,50},1,cv::LINE_AA);
+        p(609,hint.context,hint.context,14,{185,190,195});
+        p(633,hint.state,hint.state,23,hint.color);
+        p(654,hint.next,hint.next,14,{230,240,245});
         if(node->experimental())p(676,"B 切换融合/实验  D 深度  A 平面  Q 退出","B fusion/exp D depth A planes Q quit",15);
         else p(676,"默认完整深度融合 · Q退出","FULL DEPTH FUSION / Q quit",15);
         p(701,"诊断证据独立时间戳 · 非执行授权","Independent diagnostic timestamps / no authority",15);
