@@ -59,6 +59,10 @@ public:
   }
   ChineseText(const ChineseText&)=delete;ChineseText& operator=(const ChineseText&)=delete;
   ~ChineseText(){if(face_)FT_Done_Face(face_);if(lib_)FT_Done_FreeType(lib_);}
+  cv::Size extent(const std::string& text,int size){
+    int width=0;for(size_t i=0;i<text.size();)width+=std::max(1,glyph(size,next(text,i)).advance);
+    return {width,size};
+  }
   void put(cv::Mat& img,const std::string& text,cv::Point at,int size,cv::Scalar c){
     if(img.type()!=CV_8UC3)return;int pen=at.x;
     for(size_t i=0;i<text.size();){

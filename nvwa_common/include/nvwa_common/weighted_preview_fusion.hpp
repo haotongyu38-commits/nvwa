@@ -107,9 +107,16 @@ public:
       bool unique()const{return i>=0&&a>=.5&&a-b>=.10;}
     };
     std::vector<Best> f(obs.size()),r(prev_.size());
+    std::vector<bool> contradiction(prev_.size(),false);
     for(size_t i=0;i<obs.size();++i)for(size_t j=0;j<prev_.size();++j){
       const auto& old=prev_[j];const auto& cur=obs[i];
       double s=similarity(cur,old.obs);
+      // A contradictory nearby object must retire the dormant identity, even
+      // if the size/class gate makes its association score zero.
+      if(boxOverlap(cur,old.obs)>=.40&&std::abs(cur.depth-old.obs.depth)<=.12&&
+         ((cur.edge>0.&&old.obs.edge>0.&&std::abs(cur.edge-old.obs.edge)>.03)||
+          (cur.cls.id>=0&&old.obs.cls.id>=0&&cur.cls.id!=old.obs.cls.id)||
+          (cur.veto_top&&old.obs.cls.id==2)))contradiction[j]=true;
       if(old.absent){
         // Reacquire an identity only with strong same-size 3D and image support.
         // No predicted observation, class or manipulation evidence is emitted.
@@ -146,7 +153,7 @@ public:
     // Missing evidence resets confirmation and display immediately.
     for(size_t j=0;j<prev_.size()&&next.size()<32;++j){
       auto t=prev_[j];
-      if(consumed[j]||r[j].a>=.5||!t.obs.has_center||t.obs.edge<=0.||
+      if(consumed[j]||contradiction[j]||r[j].a>=.5||!t.obs.has_center||t.obs.edge<=0.||
          now-t.seen>150000000LL||++t.absent>2)continue;
       t.id=-1;t.count=0;t.display_id=-1;t.miss=0;t.ema={};
       next.push_back(t);

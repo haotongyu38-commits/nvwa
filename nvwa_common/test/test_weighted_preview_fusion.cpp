@@ -51,6 +51,8 @@ int main(){
   auto tid=conflict.update({g},1000000000)[0].track;
   conflict.update({},1030000000);g.cls=base;g.veto_top=true;g.edge=.35;
   assert(conflict.update({g},1060000000)[0].track!=tid);
+  g.cls=top;g.veto_top=false;g.edge=.2;
+  assert(conflict.update({g},1090000000)[0].track!=tid);
   FlipStabilizer flip;
   for(int i=0;i<4;++i)assert(!flip.update(1,0,2.,1000000000LL+i*40000000LL).ready);
   assert(flip.update(1,0,3.,1160000000).ready);

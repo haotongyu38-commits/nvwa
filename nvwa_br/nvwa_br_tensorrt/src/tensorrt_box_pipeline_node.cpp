@@ -1,6 +1,7 @@
 #include "trt_runtime.hpp"
 #include "trt_seg_runtime.hpp"
 #include "preview_shm.hpp"
+#include "b54_chinese_text.hpp"
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
 #include <nvwa_common/preview_top_orientation.hpp>
@@ -41,6 +42,24 @@ using Status=diagnostic_msgs::msg::DiagnosticStatus;
 using nvwa_trt::Engine;
 using nvwa_trt::Letterboxed;
 
+// Text localization only. Each existing render worker owns its font cache.
+// The native viewer reports a missing Chinese font explicitly; the producer
+// keeps its original ASCII fallback so a missing font cannot stop perception.
+static b54::ChineseText* overlayFont(){
+  thread_local std::unique_ptr<b54::ChineseText> font=[](){
+    try{return std::make_unique<b54::ChineseText>();}catch(...){return std::unique_ptr<b54::ChineseText>{};}
+  }();
+  return font.get();
+}
+static void overlayText(cv::Mat& img,const std::string& zh,const std::string& ascii,
+    cv::Point at,double scale,cv::Scalar color,int thickness=1){
+  if(auto* f=overlayFont())f->put(img,zh,at,12,color);
+  else cv::putText(img,ascii,at,cv::FONT_HERSHEY_SIMPLEX,scale,color,thickness,cv::LINE_AA);
+}
+static cv::Size overlayExtent(const std::string& zh,const std::string& ascii,double scale,int* baseline=nullptr){
+  if(auto* f=overlayFont()){if(baseline)*baseline=3;return f->extent(zh,12);}
+  return cv::getTextSize(ascii,cv::FONT_HERSHEY_SIMPLEX,scale,1,baseline);
+}
 class BoxPipeline final:public rclcpp::Node {
   struct Job {
     uint64_t sequence=0;
@@ -797,7 +816,7 @@ private:
           direction=state.up=="RED_UP"?0:state.up=="BLUE_UP"?2:state.up=="MIXED"?1:-1;
           red_angle=state.red_angle;
           const cv::Point at(int(b.x1*sx),std::clamp(int(b.y1*sy)+18,12,display.rows-8));
-          cv::putText(display,state.up+"?",at,cv::FONT_HERSHEY_SIMPLEX,.42,white,1,cv::LINE_AA);
+          overlayText(display,(state.up=="RED_UP"?"红上?":state.up=="BLUE_UP"?"蓝上?":"双色上?"),state.up+"?",at,.42,white);
         }
       }
       // Positive base evidence is independent of a top-size veto.
@@ -877,8 +896,7 @@ private:
       }
       if(conflict){
         const cv::Point at(int(b.x1*sx),std::min(display.rows-24,int(b.y2*sy)));
-        cv::putText(display,"TOP REJECTED: SIZE",at,cv::FONT_HERSHEY_SIMPLEX,.4,black,3);
-        cv::putText(display,"TOP REJECTED: SIZE",at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1);
+        overlayText(display,"尺寸否决塔顶","TOP REJECTED: SIZE",at,.4,white);
       }
     }
     add(task.status[0],"background_skipped",std::to_string(background));
@@ -1054,11 +1072,12 @@ private:
             const cv::Point at(std::clamp(int(b[0]*r.sx),0,std::max(0,r.base.cols-110)),
               std::clamp(int(b[1]*r.sy)+13,47,r.base.rows-8));
             const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
-            const auto ts=cv::getTextSize(label,cv::FONT_HERSHEY_SIMPLEX,.36,1,nullptr);
+            const std::string zh=std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
+            const auto ts=overlayExtent(zh,label,.36);
             cv::rectangle(r.base,at+cv::Point(0,-ts.height-1),at+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
-            cv::putText(r.base,label,at,cv::FONT_HERSHEY_SIMPLEX,.36,
+            overlayText(r.base,zh,label,at,.36,
               st.id==0?cv::Scalar(65,65,255):st.id==1?cv::Scalar(255,255,0):
-              st.id==2?cv::Scalar(0,240,255):cv::Scalar(180,180,180),1,cv::LINE_AA);
+              st.id==2?cv::Scalar(0,240,255):cv::Scalar(180,180,180));
           }
           if(st.id==2&&w.direction>=0&&get(row,"top_candidate")=="true"){
             top_track=st.track;top_direction=w.direction;top_angle=w.red_angle;top_row=w.row;
@@ -1185,15 +1204,17 @@ private:
             });
           })));
         cv::rectangle(r.base,cv::Point(0,0),cv::Point(r.base.cols-1,18),cv::Scalar(15,15,15),-1);
-        cv::putText(r.base,"GEOMETRY | top reject "+std::to_string(size_rejected_pose)+
-          " | unresolved "+std::to_string(unresolved),cv::Point(5,13),
-          cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
+        overlayText(r.base,"深度几何 | 塔顶否决 "+std::to_string(size_rejected_pose)+" | 未决 "+std::to_string(unresolved),
+          "GEOMETRY | top reject "+std::to_string(size_rejected_pose)+" | unresolved "+std::to_string(unresolved),{5,13},.36,{255,255,255});
         const double ms=double(steadyNs()-begin)*1e-6;
         depth_preview_ms_=ms;
         if(!fresh(r.job->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
         cv::rectangle(r.base,cv::Point(0,19),cv::Point(r.base.cols-1,35),cv::Scalar(15,15,15),-1);
-        cv::putText(r.base,detail+cv::format(" %.1fms",ms),cv::Point(5,31),
-          cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
+        std::string zh_detail=detail;
+        if(detail=="D NO_SYNC")zh_detail="缺同步深度";else if(detail=="D NO_INFO_SYNC")zh_detail="缺同步标定";
+        else if(detail=="D PAIR_SKEW")zh_detail="时间冲突";else if(detail=="D GRID_INVALID")zh_detail="深度网格异常";
+        else if(detail=="D CALIB_INVALID")zh_detail="相机标定异常";
+        overlayText(r.base,zh_detail+cv::format(" %.1fms",ms),detail+cv::format(" %.1fms",ms),{5,31},.36,{255,255,255});
         {
           std::lock_guard<std::mutex> lock(geometry_mutex_);
           if(geometry_stop_)return;
@@ -1340,10 +1361,7 @@ private:
                 }
               };
               dashed(a,{b.x,a.y});dashed({b.x,a.y},b);dashed(b,{a.x,b.y});dashed({a.x,b.y},a);
-              cv::putText(display,"MERGED TOP",cv::Point(a.x,std::max(32,a.y-3)),
-                cv::FONT_HERSHEY_SIMPLEX,.42,ink,3);
-              cv::putText(display,"MERGED TOP",cv::Point(a.x,std::max(32,a.y-3)),
-                cv::FONT_HERSHEY_SIMPLEX,.42,gray,1);
+              overlayText(display,"合并塔顶","MERGED TOP",{a.x,std::max(32,a.y-3)},.42,gray);
               continue;
             }
             cv::rectangle(display,a,b,color,1,cv::LINE_AA);
@@ -1357,14 +1375,15 @@ private:
               (conflict[bi]?" !X":"")+(edge?" EDGE":"")+
               (seg_support?(job->seg_frame.strict_rejection.empty()?" S+":" Sp+"):" S-")+fusion_tag;
             int baseline=0;
-            const auto text_size=cv::getTextSize(tag,cv::FONT_HERSHEY_SIMPLEX,.4,1,&baseline);
+            const std::string zh_tag=std::string(display_class==0?"红块":display_class==1?"蓝块":display_class==2?"塔顶":"未知")+(pending_class?"?":"")+cv::format(" %.2f",box.score)+(conflict[bi]?" !X":"")+(edge?" 出画":"")+(seg_support?" S+":" S-")+fusion_tag;
+            const auto text_size=overlayExtent(zh_tag,tag,.4,&baseline);
             const cv::Point label_pos(std::clamp(a.x,0,std::max(0,w-text_size.width-2)),
               std::clamp(std::max(32,a.y-4)+int(label_row[bi])*14,0,std::max(0,h-5)));
             const cv::Point tl(label_pos.x,std::max(0,label_pos.y-text_size.height-2));
             const cv::Point br(std::min(w-1,label_pos.x+text_size.width+2),
               std::min(h-1,label_pos.y+baseline+1));
             cv::rectangle(display,tl,br,ink,-1);
-            cv::putText(display,tag,label_pos,cv::FONT_HERSHEY_SIMPLEX,.4,color,1,cv::LINE_AA);
+            overlayText(display,zh_tag,tag,label_pos,.4,color);
             for(size_t i=0;i<box.keypoints.size();++i) {
               const auto& k=box.keypoints[i];
               if(!std::isfinite(k.x)||!std::isfinite(k.y)||!std::isfinite(k.confidence)||
@@ -1422,10 +1441,9 @@ private:
           const auto banner=usable?cv::format("DEPTH %.1f FPS seq=%llu age=%.0fms",
             geometry_fps_.load(),static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):
             std::string("DEPTH SNAPSHOT WAITING / EXPIRED");
-          cv::putText(panel,banner,cv::Point(5,std::max(12,h-27)),
-            cv::FONT_HERSHEY_SIMPLEX,.38,cv::Scalar(255,255,255),1);
-          cv::putText(display,"LIVE RGB",cv::Point(5,std::max(12,h-7)),
-            cv::FONT_HERSHEY_SIMPLEX,.38,cv::Scalar(255,255,255),1);
+          const auto zh_banner=usable?cv::format("深度 %.1f FPS 序号=%llu 帧龄=%.0fms",geometry_fps_.load(),static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):std::string("等待深度结果 / 已过期");
+          overlayText(panel,zh_banner,banner,{5,std::max(12,h-27)},.38,{255,255,255});
+          overlayText(display,"实时 RGB","LIVE RGB",{5,std::max(12,h-7)},.38,{255,255,255});
           cv::Mat combined;cv::vconcat(display,panel,combined);display=std::move(combined);
         }
         if(!fresh(job->stamp_ns)){++render_dropped_;continue;}
