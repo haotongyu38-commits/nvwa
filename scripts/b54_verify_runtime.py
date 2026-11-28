@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import statistics
+import subprocess
 import sys
 import time
 
@@ -80,6 +81,13 @@ def main():
     publishers = set()
     endpoints = set()
     legacy = set()
+    box_samples = []
+    gpu_process = None
+
+    def on_box(msg):
+        for status in msg.status:
+            if status.name == 'br_tensorrt_box_pipeline':
+                box_samples.append({v.key: v.value for v in status.values})
 
     def on_msg(msg):
         for s in msg.status:
@@ -99,6 +107,14 @@ def main():
     try:
         sub = node.create_subscription(DiagnosticArray, TOPIC, on_msg,
             QoSProfile(depth=30, reliability=ReliabilityPolicy.BEST_EFFORT))
+        if not args.preflight and args.mode == 'verify':
+            box_sub = node.create_subscription(DiagnosticArray, '/br/diagnostics/box_pipeline_stats', on_box,
+                QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT))
+        if not args.preflight:
+            try:
+                gpu_process = subprocess.Popen(['nvidia-smi','--query-gpu=index,memory.used,memory.free,memory.total,utilization.gpu,temperature.gpu','--format=csv,noheader,nounits','-l','1'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            except OSError:
+                print('[B54] nvidia-smi unavailable; GPU memory sampling skipped')
         duration = 1.5 if args.preflight else max(2., min(30., args.seconds))
         deadline = time.monotonic() + duration
         while time.monotonic() < deadline:
@@ -135,11 +151,41 @@ def main():
             print("  p50/p95 ms: pre=" + metric(rows,"pre_ms") +
                   " TRT=" + metric(rows,"trt_ms") + " GPU stream=" + metric(rows,"gpu_ms") +
                   " lock wait=" + metric(rows,"gpu_wait_ms") + " decode=" + metric(rows,"decode_ms"))
+            print("  capture-to-detect=" + metric(rows,"acquisition_age_ms") + " queue=" + metric(rows,"detect_queue_ms") + " enqueue=" + metric(rows,"enqueue_ms"))
             if rows:
-                print("  load shedding=" + rows[-1].get("rate_limited","unknown"))
+                print("  load shedding=" + rows[-1].get("rate_limited","unknown") + " cuda_graph=" + rows[-1].get("cuda_graph","unknown"))
+                print("  dropped during sample: " + ", ".join(k+"="+str(int(rows[-1].get(k,"0"))-int(rows[0].get(k,"0"))) for k in ("input_overwritten","input_busy","detect_overwritten","geometry_overwritten")))
+        if args.mode == "verify":
+            if box_samples:
+                print("[Box] samples="+str(len(box_samples))+" camera/pose/seg FPS median/p95: "+ " / ".join(metric(box_samples,k) for k in ("camera_input_fps","pose_completed_fps","seg_completed_fps")))
+                print("[Box] Pose/Seg GPU lock wait median/p95 ms: "+metric(box_samples,"pose_gpu_wait_ms")+" / "+metric(box_samples,"seg_gpu_wait_ms"))
+                print("[Box] rolling wall P95 ms: Pose="+box_samples[-1].get("pose_wall_p95_ms","--")+" Seg="+box_samples[-1].get("seg_wall_p95_ms","--"))
+            else:
+                print("[Box] No live stats; four-model performance not verified")
+                ok=False
+        if gpu_process is not None:
+            gpu_process.terminate()
+            try:
+                output,_=gpu_process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                gpu_process.kill();output,_=gpu_process.communicate()
+            gpu_process=None
+            by_gpu={}
+            for line in output.splitlines():
+                try:
+                    idx,used,free,total,util,temp=map(int,line.split(","));by_gpu.setdefault(idx,[]).append((used,free,total,util,temp))
+                except ValueError:
+                    pass
+            for idx,values in sorted(by_gpu.items()):
+                print(f"[GPU {idx}] sampled={len(values)} peak used={max(v[0] for v in values)} MiB min free={min(v[1] for v in values)} MiB total={values[-1][2]} MiB peak util={max(v[3] for v in values)}% peak temp={max(v[4] for v in values)} C")
+            if not by_gpu: print("[GPU] No valid memory samples")
         print("[B54] " + ("LIVE_TENSORRT_VERIFIED" if ok else "LIVE_TENSORRT_NOT_VERIFIED"))
         return 0 if ok else 1
     finally:
+        if gpu_process is not None:
+            gpu_process.terminate()
+            try: gpu_process.communicate(timeout=2)
+            except subprocess.TimeoutExpired: gpu_process.kill();gpu_process.communicate()
         node.destroy_node()
         rclpy.shutdown()
 
