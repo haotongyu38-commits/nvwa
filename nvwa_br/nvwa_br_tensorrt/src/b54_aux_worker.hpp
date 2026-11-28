@@ -101,7 +101,7 @@ class Worker {
   field(s,"preview_only","true");field(s,"valid",g.valid?"true":"false");field(s,"filtered",filtered?"true":"false");
   field(s,"ambiguous",g.ambiguous?"true":"false");number(s,"width",im.width);number(s,"height",im.height);
   number(s,"count",candidates.size());number(s,"infer_ms",ms);
-  field(s,"stage",detection_only?"detect":"geometry");field(s,"backend","TensorRT");field(s,"error",timing&&!timing->error.empty()?"true":"false");
+  field(s,"stage",detection_only?"detect":"geometry");field(s,"backend","TensorRT");field(s,"rate_limited",protect_?"true":"false");field(s,"error",timing&&!timing->error.empty()?"true":"false");
   if(timing){number(s,"pre_ms",timing->pre_ms);number(s,"trt_ms",timing->trt_ms);number(s,"gpu_ms",timing->gpu_ms);number(s,"decode_ms",timing->decode_ms);number(s,"geometry_ms",timing->geometry_ms);number(s,"detect_hz",logo?logo_rate_.load():stone_rate_.load());}
   if(info){number(s,"cx",info->k[2]);number(s,"cy",info->k[5]);}
   for(size_t i=0;i<candidates.size();++i){
@@ -239,7 +239,7 @@ class Worker {
     if(!pending_||(!st&&!lg)){cv_.wait_for(l,std::chrono::milliseconds(4),[&]{return stop_;});continue;}
     im=std::move(pending_);
     // Degrade auxiliary rate rather than stop indefinitely on a box-rate dip.
-    const auto interval=[&](double hz){return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1./(protect_?std::min(hz,8.):hz)));};
+    const auto interval=[&](double hz){return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1./(protect_?std::min(hz,15.):hz)));};
     if(st){auto step=interval(cfg_.stone_hz);stone_due=std::max(now,stone_due-step)+step;}
     if(lg){auto step=interval(cfg_.logo_hz);logo_due=std::max(now,logo_due-step)+step;}
    }
