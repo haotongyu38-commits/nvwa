@@ -2,6 +2,7 @@
 import os
 import time
 import threading
+from functools import lru_cache
 import cv2
 import numpy as np
 
@@ -67,6 +68,8 @@ class TaskPanel:
         from nvwa_interfaces.msg import TowerState
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         self.node = node
+        if os.getenv("B53_DEBUG_LANG", "zh").lower() != "en" and not chinese_font_path():
+            node.get_logger().warn("B53 Chinese panel unavailable: install python3-pil and fonts-noto-cjk, or set B53_DEBUG_FONT. Using English fallback.")
         self.lock = threading.Lock()
         self.frame = None
         self.rx = 0.
@@ -115,7 +118,7 @@ class TaskPanel:
                             target, source, age, self.tower)
 
 
-def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
+def _render_english(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
                  target, source, age, tower):
     out = np.full((HEIGHT, WIDTH, 3), BG, np.uint8)
     def text(x, y, value, color=FG, scale=.46, thickness=1):
@@ -194,3 +197,222 @@ def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
     text(15,692,"Green ring: agreed Pose + mask-depth corner",MUTED,.43)
     text(15,710,"Orientation only; no tower structure or motion approval.",MUTED,.40)
     return out
+
+
+# Native C++ preview retains its compact ASCII labels and original pixels.
+# Only the 5 Hz Python sidebar uses Unicode; no extra image subscriptions.
+@lru_cache(maxsize=1)
+def chinese_font_path():
+    if os.getenv("B53_DEBUG_LANG", "zh").lower() == "en":
+        return None
+    try:
+        from PIL import ImageFont
+    except ImportError:
+        return None
+    paths = (
+        os.getenv("B53_DEBUG_FONT", ""),
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+        "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    )
+    for path in paths:
+        if not path:
+            continue
+        try:
+            ImageFont.truetype(path, 16)
+            return path
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+@lru_cache(maxsize=12)
+def _font(path, size):
+    from PIL import ImageFont
+    # Noto Sans CJK TTC uses SC at index 2 (JP, KR, SC, TC, HK).
+    index = 2 if path.endswith("NotoSansCJK-Regular.ttc") else 0
+    try:
+        return ImageFont.truetype(path, size, index=index)
+    except OSError:
+        return ImageFont.truetype(path, size)
+
+
+ZH_CLASS = {"0": "红色塔基", "1": "蓝色塔基", "2": "双色塔顶"}
+ZH_UP = {"RED_UP": "红色朝上", "BLUE_UP": "蓝色朝上", "MIXED": "双色朝上"}
+ZH_SOURCE = {"POSE+SEG+DEPTH": "双模型 + 深度", "SEG+DEPTH": "分割 + 深度",
+             "POSE+SEG": "双模型", "SEG_ONLY": "仅分割", "POSE_ONLY": "仅关键点"}
+ZH_REASON = {
+    "MIXED_FACE_REQUIRED": "缺少有效双色面",
+    "NO_SUPPORTED_COLOR_FACE": "缺少有效颜色面",
+    "UP_AXIS_UNCERTAIN": "朝上轴不确定",
+    "COLOR_AXIS_CONFLICT": "颜色方向冲突",
+    "ASSUMPTIONS_NOT_ENABLED": "水平/双色模型假设未启用",
+    "NO_COMPLETE_COLOR_FACE": "缺少完整颜色面",
+    "SIZE_CONFLICT": "尺寸冲突",
+    "FLIP_UNCERTAIN": "翻转方向不确定",
+    "NO_GEOMETRY": "缺少深度几何",
+    "NO_SEG": "缺少分割证据",
+    "WEIGHT_UNCERTAIN": "融合证据不足",
+    "CLASS_CONFLICT": "类别冲突",
+    "WEIGHTED": "加权融合",
+    "LOCAL_WEIGHTED_STABLE": "方向已稳定",
+    "LOCAL_COLOR_GEOMETRY_CANDIDATE": "局部方向候选",
+    "LOCAL_TILT_CANDIDATE": "局部倾斜候选",
+}
+
+
+def zh_decision(value):
+    if value.startswith("WAIT / CONSENSUS"):
+        return "等待多帧确认"
+    return {"MATCH / NO FLIP": "方向匹配 · 无需翻转",
+            "FLIP 90 DEG": "建议翻转 90°",
+            "FLIP 180 DEG": "建议翻转 180°",
+            "SET TARGET": "请设置目标方向",
+            "UNKNOWN / AMBIGUOUS": "证据不足 / 存在歧义",
+            "UNKNOWN": "方向未知"}.get(value, "方向未知")
+
+
+def _render_chinese(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
+                    target, source, age, tower, path):
+    from PIL import Image, ImageDraw
+    # Pillow works on RGB. Convert once after drawing the whole sidebar.
+    bg, surface, line = "#101923", "#1A2735", "#344658"
+    fg, muted, teal = "#EAF1F7", "#A6B7C9", "#66D4DE"
+    green, amber, red, blue = "#78DCA3", "#FFD071", "#FF8181", "#6FC8FF"
+    image = Image.new("RGB", (WIDTH, HEIGHT), bg)
+    draw = ImageDraw.Draw(image)
+
+    def txt(x, y, value, size=14, fill=fg, right=None):
+        value = str(value)
+        font = _font(path, size)
+        limit = (WIDTH-16 if right is None else right)-x
+        if draw.textlength(value, font=font) > limit:
+            while value and draw.textlength(value+"…", font=font) > limit:
+                value = value[:-1]
+            value += "…"
+        draw.text((x,y), value, font=font, fill=fill, anchor="lt")
+
+    def card(x0,y0,x1,y1,fill=surface):
+        draw.rounded_rectangle((x0,y0,x1,y1),radius=8,fill=fill)
+
+    def stat(k):
+        v=number(stats.get(k))
+        return "%.1f"%v if v>=0 else "--"
+
+    def fps(k):
+        v=number(stats.get(k))
+        return "%.1f"%v if v>=0 else "--"
+
+    def bar(x,y,w,frac,fill):
+        draw.rounded_rectangle((x,y,x+w,y+5),radius=2,fill=line)
+        length=int(w*max(0.,min(1.,number(frac,0.))))
+        if length>0:
+            draw.rectangle((x,y,x+length,y+5),fill=fill)
+
+    txt(14,12,"MEIC · 女娲视觉调试",23)
+    txt(16,42,"B53  /  只读诊断 · 不授权执行",13,muted)
+    txt(16,65,"01  实时性能",15,teal)
+    for i,(label,value) in enumerate((
+            ("相机接收",fps("intra_process_fps")),
+            ("关键点",fps("pose_completed_fps")),
+            ("实例分割",fps("seg_completed_fps")),
+            ("深度几何",fps("geometry_fps")))):
+        x=14+i*114
+        card(x,86,x+108,140)
+        txt(x+8,93,label,12,muted,x+105)
+        txt(x+8,112,value+" FPS",16,fg,x+105)
+    txt(16,149,"渲染 %s  接收 %.1f  显示 %.1f FPS" %
+        (stat("render_fps"),rx_fps,draw_fps),13)
+    txt(16,169,"预览 %s ms  双模型 %s ms  几何 %s ms" %
+        ("%.0f"%preview_age if np.isfinite(preview_age) else "--",
+         stat("paired_wall_ms"),stat("depth_preview_ms")),13,muted)
+    txt(16,189,"累计覆盖帧 %s" % stats.get("overwritten_pending_frames_total","--"),12,muted)
+    txt(16,213,"02  塔顶方向与翻转",15,teal)
+    card(14,234,WIDTH-14,359)
+    src={"MANUAL":"手动目标","NOT SET":"未设置","TARGET CONFLICT":"目标冲突"}.get(source,source)
+    if source.startswith("TOWER "):
+        src="塔位参考 "+source.split(" REF ")[0][6:]
+    txt(24,243,"目标：%s  |  %s" % (ZH_UP.get(target,"未确定"),src),14)
+    txt(24,263,"塔位 %s · 未绑定相机与塔位" % (tower or "--"),12,muted)
+    result=scene_decision(rows,summary,target) if valid else "STALE"
+    status=zh_decision(result) if valid else "等待新证据 / 已过期"
+    tint=green if result.startswith("MATCH") else amber
+    txt(24,283,status,22,tint)
+    if valid:
+        count=number(summary.get("flip_frames"),0)
+        txt(24,313,"方向确认 %s/5  |  稳定实例 %s" %
+            (summary.get("flip_frames","0"),summary.get("weighted_stable","?")),13)
+        bar(24,335,150,count/5,green if summary.get("flip_ready")=="true" else amber)
+        txt(190,332,"证据 %.0f ms · 未决 %s" % (age,summary.get("unresolved_top","?")),12,muted)
+    else:
+        txt(24,318,"不沿用旧方向，不输出翻转建议",13,muted)
+    txt(16,371,"03  实例融合证据",15,teal)
+    if valid:
+        txt(16,392,"双模型 %s  仅分割 %s  仅关键点 %s  尺寸否决 %s" %
+            (summary.get("paired_instances","?"),summary.get("seg_only","?"),
+             summary.get("pose_only","?"),summary.get("size_rejected_seg","?")),12,muted)
+    ordered=sorted(rows,key=lambda r:(r.get("top_candidate")!="true",r.get("top_rejected")!="true"))
+    # Six compact, two-line entries; important candidates first.
+    for i,r in enumerate(ordered[:6]):
+        y=411+i*39
+        cid=r.get("class_id")
+        raw=r.get("raw_fused_class",cid)
+        name=ZH_CLASS.get(cid,"待确认")
+        if cid not in ZH_CLASS and raw in ZH_CLASS:
+            name+="("+ZH_CLASS[raw]+")"
+        tint={"0":red,"1":blue,"2":amber}.get(cid,muted)
+        card(14,y,WIDTH-14,y+36)
+        draw.rectangle((14,y+5,17,y+31),fill=tint)
+        txt(23,y+3,"#%s  %s  |  %s  |  %s mm" %
+            (r.get("track_id",r.get("instance","?")),name,
+             ZH_SOURCE.get(r.get("source"),r.get("source","未知")),r.get("outline_mm","--")),13,tint)
+        if r.get("top_rejected")=="true":
+            key="outline_mm" if r.get("size_reject_reason")=="MULTI_PLANE_OUTLINE_GT_260MM" else "supported_span_mm"
+            detail="塔顶尺寸否决：%s mm"%r.get(key,"--")
+            detail_color=amber
+        elif r.get("top_candidate")=="true":
+            detail_color=muted
+            if r.get("up","UNKNOWN")!="UNKNOWN":
+                code,angle=decision(r,target)
+                detail=ZH_UP.get(r["up"],"未知")+" · "+zh_decision(code)
+                if angle>=0: detail+=" %.1f°"%angle
+                detail_color=green if code.startswith("MATCH") else amber
+            elif r.get("local_up"):
+                local=dict(r,up=r["local_up"],red_angle_deg=r.get("local_red_angle_deg"),
+                           blue_angle_deg=r.get("local_blue_angle_deg"),orientation_reason="LOCAL_WEIGHTED_STABLE")
+                code,angle=decision(local,target)
+                detail="仅局部："+zh_decision(code)
+                if angle>=0: detail+=" %.1f°"%angle
+                detail_color=amber
+            elif r.get("raw_up","UNKNOWN")!="UNKNOWN":
+                detail=ZH_UP.get(r["raw_up"],"未知")+" · 等待确认"
+            else:
+                detail="%s  红%s 蓝%s" % (
+                    ZH_REASON.get(r.get("orientation_reason"),"方向未确认"),
+                    r.get("red_fraction","--"),r.get("blue_fraction","--"))
+        else:
+            short=lambda v: {"0":"红","1":"蓝","2":"顶"}.get(v,"-")
+            detail="关键点%s 分割%s | 权重分%s | %s帧 · %s点" % (
+                short(r.get("pose_class")),short(r.get("seg_class")),
+                r.get("fusion_scores","--"),r.get("class_frames","0"),r.get("corner_pairs","0"))
+            detail_color=muted
+        txt(23,y+20,detail,12,detail_color)
+    if not ordered:
+        txt(23,423,"暂无有效实例证据",14,muted)
+    if len(ordered)>6:
+        txt(16,649,"另有 %d 个实例（优先显示塔顶及否决项）"%(len(ordered)-6),12,muted)
+    draw.line((14,670,WIDTH-14,670),fill=line)
+    txt(16,680,"上：原始 RGB / YOLO   下：深度几何与融合",12,muted)
+    txt(16,699,"绿环：融合点  紫十字：拟合角点  白标：几何交点",12,muted)
+    return np.asarray(image)[:,:,::-1].copy()
+
+
+def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
+                 target, source, age, tower):
+    args=(stats,rx_fps,draw_fps,preview_age,valid,summary,rows,target,source,age,tower)
+    path=chinese_font_path()
+    if path:
+        return _render_chinese(*args,path)
+    return _render_english(*args)
