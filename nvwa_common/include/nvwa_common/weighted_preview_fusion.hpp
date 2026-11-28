@@ -134,6 +134,8 @@ public:
       bool unique()const{return i>=0&&a>=.5&&a-b>=.10;}
     };
     std::vector<Best> f(obs.size()),r(prev_.size());
+    std::vector<double> affinities(obs.size()*prev_.size(),0.);
+    std::vector<Best> strong_f(obs.size()),strong_r(prev_.size());
     std::vector<bool> contradiction(prev_.size(),false);
     for(size_t i=0;i<obs.size();++i)for(size_t j=0;j<prev_.size();++j){
       const auto& old=prev_[j];const auto& cur=obs[i];
@@ -153,14 +155,39 @@ public:
            (cur.cls.id>=0&&old.obs.cls.id>=0&&cur.cls.id!=old.obs.cls.id)||
            (cur.veto_top&&old.obs.cls.id==2))s=0.;
       }
+      affinities[i*prev_.size()+j]=s;
+      const int prior=old.display_id>=0?old.display_id:old.obs.cls.id;
+      const int cls=cur.cls.id;
+      const bool physical=cls>=0&&cls<=2&&cur.has_center&&old.obs.has_center&&
+        cur.edge>0.&&old.obs.edge>0.&&std::abs(cur.edge-old.obs.edge)<=.03&&
+        cls==prior&&evidenceWinner(cur.cls.scores)==cls&&
+        (cls==2?cur.mixed&&!cur.veto_top:cur.observed_color==cls&&!cur.mixed);
+      if(physical&&s>=.80&&boxOverlap(cur,old.obs)>=.40){
+        strong_f[i].offer(int(j),s);strong_r[j].offer(int(i),s);
+      }
+    }
+    // ByteTrack-inspired cascade: reliable physical observations first,
+    // weak or ambiguous ones only compete for remaining identities.
+    // Preserve mutual uniqueness in each pass; no forced assignment.
+    std::vector<int> assigned(obs.size(),-1);
+    std::vector<bool> reserved(prev_.size(),false);
+    for(size_t i=0;i<obs.size();++i)if(strong_f[i].unique()){
+      const size_t j=size_t(strong_f[i].i);
+      if(strong_r[j].unique()&&strong_r[j].i==int(i)){
+        assigned[i]=int(j);reserved[j]=true;
+      }
+    }
+    for(size_t i=0;i<obs.size();++i)for(size_t j=0;j<prev_.size();++j){
+      if(assigned[i]>=0||reserved[j])continue;
+      const double s=affinities[i*prev_.size()+j];
       f[i].offer(int(j),s);r[j].offer(int(i),s);
     }
     std::vector<Track> next;next.reserve(obs.size()+prev_.size());
     std::vector<bool> consumed(prev_.size(),false);
     for(size_t i=0;i<obs.size();++i){
       const auto& v=obs[i];Track t;
-      const bool match=f[i].unique()&&r[size_t(f[i].i)].unique()&&r[size_t(f[i].i)].i==int(i);
-      if(match){const auto j=size_t(f[i].i);t=prev_[j];consumed[j]=true;}
+      const bool match=assigned[i]>=0||(f[i].unique()&&r[size_t(f[i].i)].unique()&&r[size_t(f[i].i)].i==int(i));
+      if(match){const auto j=size_t(assigned[i]>=0?assigned[i]:f[i].i);t=prev_[j];consumed[j]=true;}
       else {t.track=++next_;t.ema=v.cls.scores;}
       const int prior=t.display_id;
       const bool compatible=match&&!t.absent&&prior>=0&&v.has_center&&t.obs.has_center&&

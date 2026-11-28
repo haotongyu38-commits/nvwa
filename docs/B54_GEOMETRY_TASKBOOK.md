@@ -71,3 +71,7 @@ Use scripts/b54_camera.sh for every interactive iteration. Offline replay is opt
 
 ## 任务提示长期待确认：物理目标与方向补救
 实拍出现一座塔却显示多塔顶待选：旧提示把所有 top_candidate（含未核验 Pose/Seg）计作独立物理对象，并依赖全局唯一候选 flip_ready。新增 physical_top 只计本帧正向尺寸/双色分类；保留原全局门控不变。唯一物理塔顶当前方向可显示明确“初判”，逐track局部共识完成则显示“局部”建议；无方向时说明证据原因，真正多个物理塔顶仍不自动选目标。保留中文布局和原深度绘制，局部建议不代表机械臂执行或场地绑定。新增同帧 CAD 表面颜色补救：仅已通过200mm CAD、无尺寸否决时使用实际采样RGB-D点，面内两半各至少12点及覆盖网格，双色纯度与轴一致性验证，不能用纯色/空洞/未观测面推断方向。原测量方向证据冲突不由补救覆盖。当前重力仍为水平假设，完整编译及实拍待验证。
+
+## 蓝方任务目标与 YAML bringup
+实拍 30FPS、B-B-T 3/3、局部方向5/5、当前蓝上却建议翻转，根因是启动默认 RED_UP，并非蓝色识别错误。默认 configs/bringup/b54_camera.yaml 的 team_color: blue 生成 BLUE_UP；换红方只改 red。队伍不从底层颜色推断。target_tower=0 为单目标实验。启动器一次性安全解析 YAML、显式传入既有 IPC/DDS 启动，配置文件覆盖旧环境变量；不启动 Python 感知/GUI。保留 B53 原脚本默认值供历史对照。脚本 b54_build.sh 封装原编译命令。geometry.optical_up 只用于实验几何，默认主链仍是未校验水平假设。
+参考 ByteTrack (https://github.com/FoundationVision/ByteTrack) 两阶段关联思路，在原 C++ tracker 加入强物理证据优先匹配（同类别、尺寸、三维、像素重叠、无反证）；弱候选只能争剩余ID，仍保留双向唯一性，不引入新依赖、不用历史补造当前类别。PCL organized plane segmentation / integral image normals (https://pointclouds.org/documentation/tutorials/normal_estimation_using_integral_images.html) 适合作为后续补检法向优化参考；RealSense ROS IMU (https://github.com/realsenseai/realsense-ros) 需先完成采集坐标外参和静止/运动质量判定，未直接打开并伪造重力。GUI源码未修改，正式执行门控未改。

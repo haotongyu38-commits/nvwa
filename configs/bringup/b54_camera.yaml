@@ -1,0 +1,27 @@
+# B54 摄像头 bringup 配置。修改后重启，无需重新编译。
+# 己方颜色，不是塔基颜色。红方改 red；蓝方改 blue。
+team_color: blue
+target_tower: 0   # 0 = 单目标实验；1..8 需要正式槽位绑定
+mode: dual       # dual / compare / geometry
+ros_domain_id: 21
+transport: ipc   # ipc / dds
+camera:
+  color_profile: "1280x720x30"
+  depth_profile: "848x480x30"
+  fixed_fps: true
+models:
+  pose_engine: /data/workspace/nvwa_update/r9/runs/r9_pose_v1_5_ft/weights/best.engine
+  seg_engine: /data/workspace/nvwa_update/r9/runs/r9_seg_v1_5_ft/weights/best.engine
+  pose_confidence: 0.5
+  seg_confidence: 0.5
+  preprocess_threads: 4
+  max_frame_age_s: 0.25
+geometry:
+  assume_level: true       # 实验室水平假设，非实测重力
+  assume_split_model: true
+  sync_tolerance_ms: 12.0
+  experimental_stride: 4
+  optical_up: []           # 实验性几何用；未标定留空
+debug:
+  show: true
+  console_stats: false

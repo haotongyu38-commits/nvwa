@@ -1,0 +1,58 @@
+"""Startup configuration adapter ONLY; no image processing or runtime node."""
+import math
+import sys
+import yaml
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    def obj(data, keys):
+        if not isinstance(data, dict) or set(data) != set(keys):
+            raise ValueError("unexpected or missing YAML keys: " + str(keys))
+        return data
+    def choice(x, values):
+        if x not in values: raise ValueError(f"expected one of {values}, got {x}")
+        return x
+    def number(x, lo, hi, integer=False):
+        if type(x) not in (int, float) or (integer and type(x) is not int) or not math.isfinite(x) or not lo <= x <= hi:
+            raise ValueError(f"invalid number {x}, expected {lo}..{hi}")
+        return str(x if integer else float(x))
+    def flag(x):
+        if type(x) is not bool: raise ValueError("expected YAML boolean")
+        return "1" if x else "0"
+    def string(x):
+        if not isinstance(x,str) or not x or any(c in x for c in "\r\n\0"): raise ValueError("invalid string")
+        return x
+    import re
+    def profile(x):
+        if not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*x30",string(x)):
+            raise ValueError("camera profile must use 30 FPS (current sync contract)")
+        return x
+    obj(cfg, ["team_color","target_tower","mode","ros_domain_id","transport","camera","models","geometry","debug"])
+    c=obj(cfg["camera"],["color_profile","depth_profile","fixed_fps"])
+    m=obj(cfg["models"],["pose_engine","seg_engine","pose_confidence","seg_confidence","preprocess_threads","max_frame_age_s"])
+    g=obj(cfg["geometry"],["assume_level","assume_split_model","sync_tolerance_ms","experimental_stride","optical_up"])
+    v=obj(cfg["debug"],["show","console_stats"])
+    up=g["optical_up"]
+    if not isinstance(up,list) or len(up) not in (0,3): raise ValueError("optical_up must be [] or a 3-vector")
+    u=",".join(number(x,-1.,1.) for x in up)
+    if up and sum(x*x for x in up)<1e-8: raise ValueError("optical_up is zero")
+    team=choice(cfg["team_color"],["red","blue"])
+    return dict(B53_TARGET_UP=team.upper()+"_UP",B53_TARGET_TOWER=number(cfg["target_tower"],0,8,True),
+      B54_MODE=choice(cfg["mode"],["dual","compare","geometry"]),ROS_DOMAIN_ID=number(cfg["ros_domain_id"],0,232,True),
+      B53_TRANSPORT=choice(cfg["transport"],["ipc","dds"]),B53_COLOR_PROFILE=profile(c["color_profile"]),
+      B53_DEPTH_PROFILE=profile(c["depth_profile"]),B53_FIXED_CAMERA_FPS=flag(c["fixed_fps"]),
+      POSE_ENGINE=string(m["pose_engine"]),SEG_ENGINE=string(m["seg_engine"]),
+      B53_POSE_CONFIDENCE=number(m["pose_confidence"],.01,1.),B53_SEG_CONFIDENCE=number(m["seg_confidence"],.01,1.),
+      B53_PREPROCESS_THREADS=number(m["preprocess_threads"],1,16,True),B53_MAX_FRAME_AGE=number(m["max_frame_age_s"],.05,1.),
+      B53_ASSUME_LEVEL=flag(g["assume_level"]),B53_ASSUME_SPLIT_MODEL=flag(g["assume_split_model"]),
+      B53_SYNC_MS=number(g["sync_tolerance_ms"],0.,16.),B54_STRIDE=number(g["experimental_stride"],2,16,True),
+      B54_UP=u,B53_SHOW_DEBUG=flag(v["show"]),B53_CONSOLE_STATS=flag(v["console_stats"]))
+
+if __name__ == "__main__":
+    try:
+        result=read(sys.argv[1])
+        for k,v in result.items(): print(f"{k}={v}")
+    except (OSError,ValueError,TypeError,yaml.YAMLError) as e:
+        print(f"[B54] Invalid bringup config: {e}",file=sys.stderr)
+        sys.exit(2)

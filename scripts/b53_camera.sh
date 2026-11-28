@@ -65,13 +65,13 @@ fi
 camera_args=(
   camera_namespace:=br camera_name:=wrist
   enable_color:=true enable_infra:=false
-  enable_sync:=false rgb_camera.color_profile:=1280x720x30
+  enable_sync:=false rgb_camera.color_profile:="${B53_COLOR_PROFILE:-1280x720x30}"
   enable_depth:=false align_depth.enable:=false
 )
 if [[ "${B53_ENABLE_DEPTH:-0}" == "1" ]]; then
   camera_args+=(
     enable_depth:=true enable_sync:=true align_depth.enable:=true
-    depth_module.depth_profile:=848x480x30
+    depth_module.depth_profile:="${B53_DEPTH_PROFILE:-848x480x30}"
   )
 fi
 
@@ -123,7 +123,10 @@ if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
   echo "[B53] Transport: intra-process, shared C++ container"
   start composed ros2 launch nvwa_br_tensorrt b53_composed.launch.py \
     pose_engine_path:="$pose" seg_engine_path:="$seg" \
-    enable_depth:="${B53_ENABLE_DEPTH:-0}" old_geometry:="$old_geometry" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}" render_preview:="$render_preview" preview_shm_path:="$preview_path"
+    enable_depth:="${B53_ENABLE_DEPTH:-0}" old_geometry:="$old_geometry" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}" render_preview:="$render_preview" preview_shm_path:="$preview_path" \
+    color_profile:="${B53_COLOR_PROFILE:-1280x720x30}" depth_profile:="${B53_DEPTH_PROFILE:-848x480x30}" \
+    pose_confidence:="${B53_POSE_CONFIDENCE:-0.5}" seg_confidence:="${B53_SEG_CONFIDENCE:-0.5}" \
+    max_frame_age_s:="${B53_MAX_FRAME_AGE:-0.25}" rgbd_sync_tolerance_ms:="${B53_SYNC_MS:-12.0}"
 else
   echo "[B53] Transport: separate ROS processes"
   start camera ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
@@ -145,9 +148,10 @@ start inference ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p debug_image_topic:=/br/vision/debug/image \
   -p pose_engine_path:="$pose" \
   -p seg_engine_path:="$seg" \
-  -p pose_confidence:=0.5 \
-  -p seg_confidence:=0.5 \
-  -p max_frame_age_s:=0.25 \
+  -p pose_confidence:="${B53_POSE_CONFIDENCE:-0.5}" \
+  -p seg_confidence:="${B53_SEG_CONFIDENCE:-0.5}" \
+  -p max_frame_age_s:="${B53_MAX_FRAME_AGE:-0.25}" \
+  -p rgbd_sync_tolerance_ms:="${B53_SYNC_MS:-12.0}" \
   -p preprocess_threads:=${B53_PREPROCESS_THREADS:-4} \
   -p publish_debug_image:=false \
   -p depth_preview:=$([[ "${B53_ENABLE_DEPTH:-0}" == 1 && "$old_geometry" == 1 ]] && echo true || echo false) \

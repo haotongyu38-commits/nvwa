@@ -117,6 +117,20 @@ int main(){
   states=per_track.update({{22,2,178.},{22,2,178.}},4320000000LL);
   assert(!states[0].ready&&!states[1].ready);
   states=per_track.update({{22,2,178.}},4360000000LL);assert(states[0].count==1);
+  // A nearby unknown proposal must not steal a confirmed physical TOP ID.
+  WeightedMaterialTracker cascade;
+  g.cls=top;g.mixed=true;g.edge=.2;g.has_center=true;g.veto_top=false;
+  const auto target_track=cascade.update({g},5000000000LL)[0].track;
+  cascade.update({g},5040000000LL);assert(cascade.update({g},5080000000LL)[0].id==2);
+  auto noise=g;noise.cls={};noise.mixed=false;noise.center[0]=.003;
+  auto real=g;real.center[0]=.009;
+  auto pair=cascade.update({noise,real},5120000000LL);
+  assert(pair[1].track==target_track&&pair[1].id==2&&pair[0].track!=target_track);
+  // Two equally plausible physical objects still must not claim the same ID.
+  WeightedMaterialTracker duplicate;
+  const auto original=duplicate.update({g},6000000000LL)[0].track;
+  pair=duplicate.update({g,g},6040000000LL);
+  assert(pair[0].track!=original&&pair[1].track!=original&&pair[0].track!=pair[1].track);
   FlipStabilizer flip;
   for(int i=0;i<4;++i)assert(!flip.update(1,0,2.,1000000000LL+i*40000000LL).ready);
   assert(flip.update(1,0,3.,1160000000).ready);
