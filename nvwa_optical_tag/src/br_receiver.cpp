@@ -28,7 +28,7 @@ class Receiver final:public rclcpp::Node{
  std::vector<int64_t> order_;
  std::map<int64_t,Info::ConstSharedPtr> infos_;Tags::ConstSharedPtr pending_;
  int64_t last_=0,matched_=0;Clock::time_point received_{},matched_wall_{};nvwa::optical::Consensus consensus_;
- bool active_=false,demo_=false;
+ bool active_=false,demo_=false,console_stats_=false;
  std::vector<nvwa::optical::CsvEntry> csv_;nvwa::optical::CsvConsensus csv_consensus_;
  std::string last_demo_text_,last_demo_fixed_;Clock::time_point last_demo_log_{};
  rclcpp::Subscription<Tags>::SharedPtr tags_;rclcpp::Subscription<Info>::SharedPtr info_;
@@ -40,13 +40,13 @@ class Receiver final:public rclcpp::Node{
  void report(const std_msgs::msg::Header& h,const std::string& fixed,const std::string& dynamic,
    double dx=0.,double dy=0.,double rms=-1.){
   Diag a;a.header=h;diagnostic_msgs::msg::DiagnosticStatus s;s.name="br/optical_tag";s.hardware_id=frame_;
-  s.level=(fixed=="POSE_VALID"||dynamic=="VALID")?0:1;s.message=dynamic;
+  s.level=(fixed=="POSE_VALID"||dynamic=="VALID"||dynamic=="CSV_DEMO_VALID")?0:1;s.message=dynamic;
   auto put=[&](const std::string& k,const std::string& v){diagnostic_msgs::msg::KeyValue q;q.key=k;q.value=v;s.values.push_back(q);};
   put("fixed",fixed);put("dynamic",dynamic);put("pixel_dx",std::to_string(dx));put("pixel_dy",std::to_string(dy));
   put("reprojection_px",std::to_string(rms));put("advisory_only","true");put("execution_authorized","false");
   put("csv_demo",demo_?"true":"false");
   a.status.push_back(s);diagnostics_->publish(a);
-  if(demo_&&(fixed!=last_demo_fixed_||Clock::now()-last_demo_log_>=1s)){
+  if(demo_&&console_stats_&&(fixed!=last_demo_fixed_||Clock::now()-last_demo_log_>=1s)){
    RCLCPP_INFO(get_logger(),"FIXED ID90: %s | dx=%.1f px dy=%.1f px | %s",fixed.c_str(),dx,dy,dynamic.c_str());
    last_demo_fixed_=fixed;last_demo_log_=Clock::now();
   }
@@ -56,7 +56,7 @@ class Receiver final:public rclcpp::Node{
  }
  void demoOut(int id){
   const auto* e=nvwa::optical::lookup(csv_,id);std_msgs::msg::String out;out.data=e?e->text:"";strings_->publish(out);
-  if(out.data!=last_demo_text_){if(e)RCLCPP_INFO(get_logger(),"[CSV DEMO] ID=%d | %s",id,e->text.c_str());else RCLCPP_INFO(get_logger(),"[CSV DEMO] no valid dynamic tag");last_demo_text_=out.data;}
+  if(console_stats_&&out.data!=last_demo_text_){if(e)RCLCPP_INFO(get_logger(),"[CSV DEMO] ID=%d | %s",id,e->text.c_str());else RCLCPP_INFO(get_logger(),"[CSV DEMO] no valid dynamic tag");last_demo_text_=out.data;}
  }
  void invalid(const std::string& reason){
   consensus_.clear();csv_consensus_.clear();pending_.reset();active_=false;matched_=0;if(demo_)demoOut(-1);else stringOut({});std_msgs::msg::Header h;h.frame_id=frame_;h.stamp=now();report(h,reason,reason);
@@ -132,6 +132,7 @@ public:
   order_=declare_parameter<std::vector<int64_t>>("corner_order",std::vector<int64_t>{0,1,2,3});auto o=order_;std::sort(o.begin(),o.end());
   auto topic=declare_parameter("detections_topic",std::string("/tag_detections")),camera=declare_parameter("camera_info_topic",std::string("/camera_info"));
   demo_=declare_parameter("csv_demo",false);
+  console_stats_=declare_parameter("console_stats",false);
   const auto csv_path=declare_parameter("csv_path",std::string(""));
   if(demo_){csv_=nvwa::optical::loadCsv(csv_path);calibrated_=false;}
   if((frame_.empty()&&!demo_)||width_<3||height_<3||!std::isfinite(edge_)||edge_<=0||o!=std::vector<int64_t>{0,1,2,3})throw std::runtime_error("invalid fixed tag configuration");
