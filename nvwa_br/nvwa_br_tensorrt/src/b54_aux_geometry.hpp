@@ -1,0 +1,132 @@
+#pragma once
+// Preview-only geometry. All measurements are in the source camera optical frame.
+#include <nvwa_common/ball.hpp>
+#include <opencv2/calib3d.hpp>
+#include <opencv2/imgproc.hpp>
+#include <array>
+#include <limits>
+#include <algorithm>
+#include <vector>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <cstring>
+#include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+#include "meic_vision_servo/pose_pnp.hpp"
+namespace b54aux {
+using Image=sensor_msgs::msg::Image;
+using Info=sensor_msgs::msg::CameraInfo;
+inline int64_t stamp(const std_msgs::msg::Header& h){return int64_t(h.stamp.sec)*1000000000LL+h.stamp.nanosec;}
+inline bool calibration(const Info& m,const Image& im){
+ return m.header.frame_id==im.header.frame_id&&m.width==im.width&&m.height==im.height&&
+  m.binning_x<=1&&m.binning_y<=1&&!m.roi.x_offset&&!m.roi.y_offset&&
+  (!m.roi.width||m.roi.width==m.width)&&(!m.roi.height||m.roi.height==m.height)&&
+  (m.distortion_model=="plumb_bob"||m.distortion_model=="rational_polynomial")&&
+  (m.d.empty()||m.d.size()==4||m.d.size()==5||m.d.size()==8||m.d.size()==12||m.d.size()==14)&&
+  std::all_of(m.k.begin(),m.k.end(),[](double x){return std::isfinite(x);})&&
+  std::all_of(m.d.begin(),m.d.end(),[](double x){return std::isfinite(x);})&&
+  m.k[0]>1&&m.k[4]>1&&m.k[1]==0&&m.k[3]==0&&m.k[6]==0&&m.k[7]==0&&m.k[8]==1;
+}
+inline cv::Mat K(const Info& i){return cv::Mat(3,3,CV_64F,const_cast<double*>(i.k.data())).clone();}
+inline cv::Mat D(const Info& i){return i.d.empty()?cv::Mat():cv::Mat(i.d,true).reshape(1,1);}
+struct Geometry {bool valid=false,ambiguous=false;cv::Vec3d xyz{};double rms=0,coverage=0;std::string reason="无有效测量";};
+// Original MEIC paperlogo_small/big point tables, integration/w1 7b176a05.
+// Model coordinates are centimeters, converted once to meters. Origin is (0,0,0).
+inline std::vector<cv::Point3f> logoPoints(const std::string& size){
+ const std::array<cv::Point2d,9> small{{{-2.3,3.9},{2.2,3.8},{-4.,.6},{4.2,.3},{-3.4,-1.6},{3.15,-1.55},{-1.45,-3.7},{1.61,-4.55},{.55,.45}}};
+ const std::array<cv::Point2d,9> big{{{-5.,7.},{4.8,7.},{-8.95,-1.5},{9.3,-1.2},{-7.4,-3.7},{7.,-3.6},{-3.2,-8.3},{3.5,-8.},{1.2,.7}}};
+ if(size!="small"&&size!="big")throw std::invalid_argument("logo size must be small or big");
+ std::vector<cv::Point3f> p;for(auto v:size=="small"?small:big)p.emplace_back(v.x*.01,v.y*.01,0);return p;
+}
+inline Geometry logoPnP(const std::vector<meic_vision_servo::Point2>& uv,const Info& info,const std::vector<cv::Point3f>& model){
+ Geometry out;meic_vision_servo::Intrinsics k{info.k[0],info.k[4],info.k[2],info.k[5],int(info.width),int(info.height)};
+ meic_vision_servo::PosePnpConfig cfg;cfg.min_points=6;cfg.min_inliers=6;cfg.max_rms_px=3.;cfg.ambiguity_range_tolerance_m=.01;
+ auto r=meic_vision_servo::solve_logo_pnp_planar(uv,model,{0,0,0},k,D(info),cfg);
+ if(!r.valid){out.reason=r.reason;return out;}
+ out.valid=true;out.xyz=r.tvec;out.rms=r.rms_px;out.ambiguous=r.tilt_ambiguous;out.reason="九点平面 PnP";return out;
+}
+// Known-radius sphere fit on aligned optical-Z, using distortion-corrected
+// rays rather than full-image rectification or a fictitious planar PnP.
+inline Geometry stoneFit(const Image& d,const Info& info,const cv::Rect2f& box,double radius){
+ Geometry out;out.reason="深度球面证据不足";
+ const int bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
+ if(!bytes||d.is_bigendian||d.width!=info.width||d.height!=info.height||d.header.frame_id!=info.header.frame_id||
+    d.step<size_t(d.width)*bytes||d.data.size()<size_t(d.step)*d.height||box.width<16||box.height<16||
+    box.x<0||box.y<0||box.x+box.width>=d.width||box.y+box.height>=d.height)return out;
+ const double u=box.x+box.width/2,v=box.y+box.height/2,rx=box.width/2,ry=box.height/2;
+ int step=std::max(1,int(std::ceil(std::sqrt(box.area()/1500.))));
+ std::vector<cv::Point2f> uv;std::vector<double> z,central;
+ for(int y=int(std::ceil(box.y));y<=int(std::floor(box.y+box.height));y+=step)
+  for(int x=int(std::ceil(box.x));x<=int(std::floor(box.x+box.width));x+=step){
+   double q=std::pow((x-u)/rx,2)+std::pow((y-v)/ry,2);if(q>.86*.86)continue;
+   const auto* p=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;double m=0;
+   if(bytes==2){uint16_t a;std::memcpy(&a,p,2);m=a*.001;}else{float a;std::memcpy(&a,p,4);m=a;}
+   if(!std::isfinite(m)||m<.15||m>8.)continue;
+   uv.emplace_back(x,y);z.push_back(m);if(q<=.12)central.push_back(m);
+  }
+ if(uv.size()<80||central.size()<12)return out;
+ auto mid=central.begin()+central.size()/2;std::nth_element(central.begin(),mid,central.end());double front=*mid;
+ uv.emplace_back(u,v);std::vector<cv::Point2f> rays;cv::undistortPoints(uv,rays,K(info),D(info));
+ Eigen::Vector3d ray(rays.back().x,rays.back().y,1),seed=ray*front+radius*ray.normalized();
+ std::vector<Eigen::Vector3d> pts;std::vector<Eigen::Vector3d> support;std::vector<double> measured;
+ for(size_t i=0;i<z.size();++i){Eigen::Vector3d a(rays[i].x,rays[i].y,1),p=a*z[i];
+  support.push_back(a);measured.push_back(z[i]);
+  if(std::abs(z[i]-front)<=2*radius&&std::abs((p-seed).norm()-radius)<=radius*.45)pts.push_back(p);
+ }
+ if(pts.size()<80)return out;
+ auto fit=nvwa::fitSphere(pts,radius,seed,15);
+ if(!fit.valid||(fit.center-seed).norm()>radius*.6)return out;
+ std::vector<Eigen::Vector3d> inliers;for(auto p:pts)if(std::abs((p-fit.center).norm()-radius)<=.012)inliers.push_back(p);
+ if(inliers.size()<80||double(inliers.size())/pts.size()<.75)return out;
+ fit=nvwa::fitSphere(inliers,radius,fit.center,15);
+ if(!fit.valid||!fit.center.allFinite()||fit.center.z()<=radius+.05||fit.condition>20||fit.residual_rmse>.012)return out;
+ std::array<int,4> expected{},good{};int samples=0,matched=0,blocked=0;double sq=0;
+ for(size_t i=0;i<support.size();++i){
+  const auto& a=support[i];double aa=a.squaredNorm(),bb=a.dot(fit.center),cc=fit.center.squaredNorm()-radius*radius,disc=bb*bb-aa*cc;
+  if(disc<aa*radius*radius*.12)continue;
+  double pred=(bb-std::sqrt(disc))/aa;if(pred<=.05)continue;
+  int quadrant=(uv[i].x>=u?1:0)+(uv[i].y>=v?2:0);++expected[quadrant];++samples;
+  double e=measured[i]-pred;if(e<-.012)++blocked;
+  if(std::abs(e)<=.012){++good[quadrant];++matched;sq+=e*e;}
+ }
+ if(samples<80||matched<80||double(matched)/samples<.8||double(blocked)/samples>.05)return out;
+ for(int i=0;i<4;++i)if(expected[i]<10||double(good[i])/expected[i]<.65)return out;
+ // Verify projected center and extent against detector bbox using distorted
+ // projections of tangent rays sampled around the fitted sphere.
+ Eigen::Vector3d c=fit.center,n=c.normalized();
+ if(c.norm()<=radius)return out;
+ Eigen::Vector3d a=n.unitOrthogonal(),b=n.cross(a);
+ double alpha=std::asin(radius/c.norm());
+ std::vector<cv::Point3f> tangents;
+ for(int i=0;i<48;++i){double t=6.283185307179586*i/48;
+  Eigen::Vector3d q=std::cos(alpha)*n+std::sin(alpha)*(std::cos(t)*a+std::sin(t)*b);
+  tangents.emplace_back(q.x(),q.y(),q.z());}
+ std::vector<cv::Point2f> silhouette;cv::projectPoints(tangents,cv::Vec3d{},cv::Vec3d{},K(info),D(info),silhouette);
+ auto pred=cv::boundingRect(silhouette);double pu=pred.x+pred.width*.5,pv=pred.y+pred.height*.5;
+ if(std::abs(pu-u)>rx*.25||std::abs(pv-v)>ry*.25||pred.width/box.width<.8||pred.width/box.width>1.4||pred.height/box.height<.8||pred.height/box.height>1.4)return out;
+ out.valid=true;out.xyz={c.x(),c.y(),c.z()};out.rms=std::sqrt(sq/matched);out.coverage=double(matched)/samples;out.reason="RGB-D 球心候选";return out;
+}
+// 3 independent constant-velocity Kalman axes. Reset on target loss,
+// acquisition discontinuity or a large jump; no predicted-only valid result.
+class Kalman3 {
+ struct Axis {double x=0,v=0,p=1,q=0,r=1;};std::array<Axis,3> a_{};
+ int64_t last_=0;std::string frame_;
+public:
+ void reset(){last_=0;frame_.clear();}
+ cv::Vec3d update(const cv::Vec3d& z,int64_t ns,const std::string& frame,double sigma){
+  double dt=(ns-last_)*1e-9;cv::Vec3d prediction{};
+  for(int i=0;i<3;++i)prediction[i]=a_[i].x+a_[i].v*dt;
+  if(!last_||frame!=frame_||dt<=0||dt>.7||cv::norm(z-prediction)>.25){
+   for(int i=0;i<3;++i)a_[i]={z[i],0.,sigma*sigma,0.,.25};
+  }else for(int i=0;i<3;++i){
+   auto& a=a_[i];double s2=.8*.8,d2=dt*dt;
+   a.x+=a.v*dt;double p=a.p+2*dt*a.q+d2*a.r+s2*d2*d2/4;
+   double q=a.q+dt*a.r+s2*d2*dt/2,r=a.r+s2*d2,den=p+sigma*sigma;
+   double k=p/den,l=q/den,e=z[i]-a.x;a.x+=k*e;a.v+=l*e;
+   a.p=(1-k)*p;a.q=(1-k)*q;a.r=std::max(1e-9,r-l*q);
+  }
+  last_=ns;frame_=frame;return {a_[0].x,a_[1].x,a_[2].x};
+ }
+};
+}
