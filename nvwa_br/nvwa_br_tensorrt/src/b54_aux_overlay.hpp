@@ -86,7 +86,7 @@ class AuxOverlay {
   if(!(logo?logo_:stone_)){put(f,im,"未启用",12,y+25,16,muted);return;}
   if(!p.detect){put(f,im,"等待检测 / 结果过期",12,y+25,16,muted);return;}
   const auto& d=*p.detect;
-  line(25,"检测频率",fmt(d.num("detect_hz"))+" Hz");
+  line(25,"检测频率",fmt(d.num("detect_hz"))+" Hz"+(d.get("rate_limited")=="true"?" · 降载":""));
   line(47,"显卡 / 推理",fmt(d.num("gpu_ms"),2)+" / "+fmt(d.num("trt_ms"),2)+" ms");
   line(69,"预处理 / 解码",fmt(d.num("pre_ms"),2)+" / "+fmt(d.num("decode_ms"),2)+" ms");
   line(91,"目标数 / 置信",fmt(d.num("count"),0)+" / "+fmt(d.num("b0_score"),2));
