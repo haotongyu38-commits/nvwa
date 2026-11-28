@@ -1,5 +1,5 @@
 #pragma once
-// Local, debug-only BGR8 preview. One writer, one reader; never blocks on a
+// Local, debug-only BGR8 preview. One writer, multiple readers; never blocks on a
 // busy peer. Acquisition metadata is preserved separately from display size.
 #include <cstdint>
 #include <cstring>
