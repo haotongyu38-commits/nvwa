@@ -322,3 +322,7 @@ Yifu Zhang et al., **ByteTrack: Multi-Object Tracking by Associating Every Detec
 ## 固定定位与 TR 动态光学状态（B54 增量）
 
 见 [nvwa_optical_tag/README.md](nvwa_optical_tag/README.md)。复用上传的 Isaac ROS CUDA AprilTag 原始 typed 消息；固定 ID 90 独立对齐、动态 ID 200–519 状态/库存及心跳，保留原库存码 100–163。C++ sender/receiver，TJC/Nextion 适配器需实物确认，默认串口与未经标定的位姿输出关闭。未修改原 B54 摄像头/调试窗口。TR 任务完成事件接入和屏幕实测尚待验证，只有光学只读建议，不是控制权限。
+
+### 无下位机 AprilTag + 箱体识别联调
+
+构建 `nvwa_optical_tag` 后，BR 运行 `bash scripts/b54_optical_demo.sh br`，另一终端 TR 运行 `bash scripts/b54_optical_demo.sh tr`。同一台机可测试，TR 独立域22，BR 复用 D455。原 CSV 顺序每10秒换码，固定 ID90 不变；终端输出原字符串和固定码像素偏移。见 [联调说明](nvwa_optical_tag/README.md#无下位机原-csv-双码联调)。CSV 仅联调，不执行字符串里的 CMD。

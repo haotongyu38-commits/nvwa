@@ -46,3 +46,6 @@ python3 nvwa_optical_tag/tools/generate_assets.py
 使用上传工程的 OpenCV DICT_APRILTAG_36h11 资源生成方式与 Isaac ROS 原生检测消息；不移植其 Python 运行桥。C++ 协议/时序为本工程新增。OpenCV IPPE 位姿与 ROS2 rclcpp；未部署实际串口屏，未完成 ROS 构建、固定码外参或 C 线世界模型消费。所有输出只读。
 
 TR 当前 OpenVINO 节点只发布 /tr/vision/detections，并无已确认任务完成/STM32 ACK 接口。本包的 /tr/local/optical_state 是明确的本机接入边界，尚未自动连接真实完成事件。ROS 2 消息接收方要求使用独立 DDS 域，屏幕通信仅在 TR 本地。新增启动脚本只启动对应节点，不启动第二个相机或 detector。BR 连续收到无匹配 CameraInfo 的新检测也不能延长旧的已匹配观测有效期。
+
+## 无下位机：原 CSV 双码联调
+从用户提供的 april_ws 原样保存 config/messages.csv（ID 0、1、2、3，含带逗号的 quoted payload），可编辑其两列、按行序循环。TR OpenCV C++ 窗口同时显示固定 ID90 与当前动态 ID，每10秒切换一次，不调用串口、不需要 STM32。BR 与现有 B54 箱体识别同时启动，Isaac CUDA detector 复用 D455 彩色图和 CameraInfo，无第二个驱动。运行 `bash scripts/b54_optical_demo.sh br`、另一终端 `bash scripts/b54_optical_demo.sh tr`。配置在 config/csv_demo.yaml；TR 独立域22，BR 读取原 bringup 域。BR 终端打印完整原 CSV 字符串与固定码像素偏移；只发 /br/vision/optical_demo_string，不发布正式状态，不执行 CMD=GO/STOP。CSV 测试不要求心跳，只要求同帧有效识别共识；正式 sender/receiver 的心跳与位姿门控保持不变。测试屏上固定码尺寸未实测，故本模式禁用 PnP，仅做像素对齐。BR 必须先 source 已安装 Isaac ROS overlay，OpenCV aruco/highgui 可用才构建 TR 窗口。相机配置分辨率变更时同步修改 csv_demo.yaml。无 GUI 修改或实机验收声明。

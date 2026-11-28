@@ -1,0 +1,18 @@
+# Local screen-only test; no serial device, no controller.
+# CSV path is resolved to nvwa_optical_tag/config/messages.csv by launch/script.
+tr_csv_screen:
+  ros__parameters:
+    hold_seconds: 10
+    tag_edge_px: 240
+    fullscreen: false
+br_optical_receiver:
+  ros__parameters:
+    csv_demo: true
+    detections_topic: /br/vision/tag_detections
+    camera_info_topic: /br/wrist/color/camera_info
+    optical_frame: "" # test only: exact same nonempty acquisition frame as CameraInfo
+    image_width: 1280
+    image_height: 720
+    fixed_tag_edge_m: 0.12
+    fixed_pose_calibrated: false
+    corner_order: [0, 1, 2, 3]
