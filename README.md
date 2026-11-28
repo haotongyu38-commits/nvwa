@@ -19,7 +19,36 @@ bash scripts/b54_camera.sh
 
 已经编译时，只需 `bash scripts/b54_camera.sh`。编辑 [configs/bringup/b54_camera.yaml](configs/bringup/b54_camera.yaml) 管理参数，默认 `team_color: blue`；换红方改为 `red`，重启即可。塔顶目标颜色由己方颜色决定，不能从塔基颜色推断。默认 `mode: dual` 保留原高精度深度融合；`compare` 为显式对照；`geometry` 为实验性独立几何。启动不强制运行离线测试。Python 仅用于 B54 启动配置解析、ROS launch、导出和离线工具，实时推理、几何、融合、跟踪、中文 GUI 均为 C++17（TensorRT/CUDA GPU 推理）。
 
-当前配置的 Pose/Seg engine 路径仍指向开发机 `nvwa_update/r9` 的现有产物；B53 启动器在启动硬件前检查文件可读性，但 YAML 解析器只校验路径字符串，尚未做存在性检查。跨机器部署须配置实际可读、兼容目标 GPU/TensorRT 的 engine；推荐后续将模型独立部署至项目 models 目录、保存 SHA256 和导出元数据，不修改冻结的 legacy 仓库。本次文档更新不移动文件、不改变配置。
+当前默认模型路径已改为仓库内 `models/b54/`；权重为本地部署产物，Git 不自动下载。启动器检查文件可读性和辅助模型的真实 TRT 推理，跨机器需使用兼容 GPU/TensorRT 的 engine。
+
+### B54 低延迟联合视觉（Stone / MEIC / AprilTag）
+
+```bash
+bash scripts/b54_all_vision.sh build
+bash scripts/b54_all_vision.sh
+# 独立终端，采样 20 秒；不打开相机、不终止已有视觉节点
+bash scripts/b54_all_vision.sh verify --seconds 20
+# 普通 RGB 相机：run 改为 rgb，verify 改为 verify-rgb
+```
+
+- 模型统一放在 `models/b54/{box_pose,box_seg,stone,logo}/best.engine`，保持原来的静态 batch=1 FP16 Engine；不需要重新导出。
+- Box 保留独立窗口；Stone/Logo/AprilTag 只有一个共享 RGB 预览窗口。普通 RGB 模式只有一个 Stone/Logo 窗口。
+- 同尺寸模型共享一次 CPU letterbox/CHW；两个模型使用独立 TensorRT context、non-blocking CUDA stream、各自最新一帧邮箱。几何工作线程不阻塞检测。
+- `performance.fast_gpu: true` 启用持久页锁定主机缓冲、固定地址 CUDA Graph，启动预热；Graph 不支持时使用原生 enqueueV3，不回退 CPU。GPU 竞争较大时，`performance.parallel_inference: false` 可做串行对照。两个选项位于 `configs/bringup/b54_aux_vision.yaml`。30 Hz 模式按相机来帧触发，箱体低于配置阈值仍有 15 Hz 辅助降载保护。
+- 预览新 RGB 或新检测结果到达时刷新，不人为延迟视频；辅助框最大滞后 50 ms，检测/几何保留原始采集时间戳，不将旧测量冒充当前帧。显示次数可高于唯一相机帧数。
+- 五色石只画框，输出相机光学坐标系 X/Y/Z 和距离；球体无固定三维特征对应时不用虚假的四角 PnP，而采用 RGB-D 球面/单目切线锥/已知球径估距。Logo 9 个真实索引点固定不同颜色，使用 PnP 原点投影；PnP 失败时尝试标定后的平面单应投影，仅输出像素中心与主点偏差，不输出假距离。若只剩框中心则明确标记。
+- `verify` 采样四模型频率、TRT/GPU Stream/锁等待、采集时间戳至检测耗时、队列等待、覆盖计数以及 GPU 显存峰值/最小余量。两个 GUI 显示调用耗时（imshow + waitKey）均可见；并不代表真实屏幕呈现时间。实际相机 30 Hz，不以重复绘制冒充更高识别帧率。
+
+**开源与技术参考（采用设计原则，未直接复制实现）**
+
+| 参考 | 对应改动 |
+| --- | --- |
+| [NVIDIA TensorRT 开源 trtexec](https://github.com/NVIDIA/TensorRT/tree/main/samples/trtexec) / [TensorRT 10 性能优化](https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/performance/optimization.html) | 静态 CUDA Graph、独立执行上下文和 Stream、以实测决定并行策略 |
+| [CUDA Best Practices](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html) | 持久页锁定缓冲、异步传输、避免重复同步 |
+| [ROS image_pipeline / image_view](https://github.com/ros-perception/image_pipeline) | 图像接收和 GUI 独立、最新画面显示 |
+| [Isaac ROS Image Pipeline](https://github.com/NVIDIA-ISAAC-ROS/isaac_ros_image_pipeline) / [Humble NITROS](https://developer.nvidia.com/blog/boosting-custom-ros-graphs-using-nvidia-isaac-transport-for-ros/) | 减少跨节点图像复制；本分支保留现有 Humble IPC/SHM，未强制升级 ROS/CUDA 或迁移 NITROS |
+
+用户提供的优化前截图显示 Stone/Logo 约 30–32 Hz，GPU 调用波动约 2–10 ms、显示调用约 6 ms、帧关联滞后 0–33 ms；这是瞬时现场截图，不是 P95 或新版性能结果。本轮的完整 ROS 2 编译、Graph 实机兼容性、并行/串行 A/B 和四模型联合实测尚未验收。建议同一场景稳定运行后分别采样，目标：四个模型各自接近 30 Hz，降低采集→检测 P95 和覆盖数，不能牺牲箱体帧率或显存余量来换取辅助加速。
 
 ### 已有验证及边界
 
