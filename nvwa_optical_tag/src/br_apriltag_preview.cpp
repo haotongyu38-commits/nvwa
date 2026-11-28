@@ -2,6 +2,8 @@
 #include "csv_demo.hpp"
 #include "latest_mailbox.hpp"
 #include "b54_chinese_text.hpp"
+#include "raw_preview_shm.hpp"
+#include <cstdlib>
 #include <atomic>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
@@ -83,16 +85,17 @@ struct Observation{
  int width=0,height=0;std::string payload;
 };
 class Preview final:public rclcpp::Node{
- LatestMailbox<Sample<Image>> rgb_;
+ std::unique_ptr<nvwa_trt::RawPreviewShm> raw_shm_;
  LatestMailbox<Sample<Tags>> detections_;
  LatestMailbox<Observation> observations_;
+ std::mutex observations_mutex_;
+ std::map<int64_t,std::shared_ptr<const Observation>> observation_cache_;
  LatestMailbox<cv::Mat> display_;
  Cache<Info> infos_;
  std::mutex info_mutex_;
  std::atomic<uint64_t> rgb_count_{0},tag_count_{0},render_count_{0},gui_count_{0};
  std::atomic<bool> stop_{false};
- rclcpp::CallbackGroup::SharedPtr rgb_group_,meta_group_;
- rclcpp::Subscription<Image>::SharedPtr image_sub_;
+ rclcpp::CallbackGroup::SharedPtr meta_group_;
  rclcpp::Subscription<Info>::SharedPtr info_sub_;
  rclcpp::Subscription<Tags>::SharedPtr tag_sub_;
  std::vector<nvwa::optical::CsvEntry> csv_;
@@ -157,24 +160,25 @@ class Preview final:public rclcpp::Node{
   }
   if(!row.empty()&&y<=545)put(f,panel,row,16,y,16,white_);
  }
- bool drawRgb(const Image& m,cv::Mat& area,cv::Rect& roi){
-  int channels=m.encoding=="mono8"?1:(m.encoding=="rgb8"||m.encoding=="bgr8"?3:0);
-  if(!channels||!m.width||!m.height||size_t(m.step)<size_t(m.width)*channels||
-     m.data.size()<size_t(m.step)*m.height)return false;
-  cv::Mat src(int(m.height),int(m.width),channels==1?CV_8UC1:CV_8UC3,
-      const_cast<unsigned char*>(m.data.data()),m.step);
-  const double s=std::min(double(area.cols)/m.width,double(area.rows)/m.height);
-  int w=std::max(1,cvRound(m.width*s)),h=std::max(1,cvRound(m.height*s));
-  roi={ (area.cols-w)/2,(area.rows-h)/2,w,h };
-  cv::Mat dst=area(roi);
-  // Resize before color conversion. Never clone an entire 720p source frame.
-  if(m.encoding=="bgr8")cv::resize(src,dst,dst.size(),0,0,cv::INTER_LINEAR);
-  else{cv::Mat small;cv::resize(src,small,dst.size(),0,0,cv::INTER_LINEAR);
-   cv::cvtColor(small,dst,channels==1?cv::COLOR_GRAY2BGR:cv::COLOR_RGB2BGR);}
-  return true;
+ bool drawRgb(nvwa_trt::RawPreviewFrame& m,cv::Mat& area,cv::Rect& roi){
+  const auto& h=m.header;
+  cv::Mat src(int(h.height),int(h.width),CV_8UC3,m.pixels.data());
+  const double s=std::min(double(area.cols)/h.width,double(area.rows)/h.height);
+  int w=std::max(1,cvRound(h.width*s)),height=std::max(1,cvRound(h.height*s));
+  roi={(area.cols-w)/2,(area.rows-height)/2,w,height};
+  cv::Mat dst=area(roi);cv::resize(src,dst,dst.size(),0,0,cv::INTER_LINEAR);return true;
  }
- void drawShapes(b54::ChineseText& f,cv::Mat& im,const cv::Rect& roi,const Image& image,const Observation& o,bool exact){
-  auto p=[&](cv::Point2f q){return cv::Point(roi.x+cvRound(q.x*roi.width/image.width),roi.y+cvRound(q.y*roi.height/image.height));};
+ std::shared_ptr<const Observation> selectObservation(int64_t stamp_ns,const std::string& frame){
+  std::lock_guard<std::mutex> lock(observations_mutex_);
+  auto it=observation_cache_.upper_bound(stamp_ns);
+  while(it!=observation_cache_.begin()){
+   --it;if(stamp_ns-it->first>300000000LL)break;
+   if(it->second->frame==frame)return it->second;
+  }
+  return {};
+ }
+ void drawShapes(b54::ChineseText& f,cv::Mat& im,const cv::Rect& roi,const nvwa_trt::RawPreviewHeader& image,const Observation& o,bool exact){
+  auto p=[&](cv::Point2f q){return cv::Point(roi.x+cvRound(q.x*roi.width/image.source_width),roi.y+cvRound(q.y*roi.height/image.source_height));};
   if(o.offset){cv::drawMarker(im,p(o.principal),white_,cv::MARKER_CROSS,20,2,cv::LINE_AA);
    cv::line(im,p(o.principal),p(o.center),green_,1,cv::LINE_AA);}
   for(const auto& shape:o.shapes){
@@ -195,20 +199,18 @@ class Preview final:public rclcpp::Node{
  }
 public:
  Preview():Node("br_apriltag_preview"){
-  auto image=declare_parameter("image_topic",std::string("/br/wrist/color/image_raw"));
+  const char* path=std::getenv("B54_RAW_PREVIEW_SHM");
+  if(!path||!*path)throw std::runtime_error("Start BR via b54_camera.sh: shared raw preview path missing");
+  raw_shm_=std::make_unique<nvwa_trt::RawPreviewShm>(path,false);
   auto info=declare_parameter("camera_info_topic",std::string("/br/wrist/color/camera_info"));
   auto tags=declare_parameter("detections_topic",std::string("/br/vision/tag_detections"));
   csv_=nvwa::optical::loadCsv(declare_parameter("csv_path",std::string("")));
   edge_=declare_parameter("fixed_tag_edge_m",.12);measured_=declare_parameter("fixed_tag_size_measured",false);
   width_=declare_parameter("window_width",1120);overlay_ms_=declare_parameter("max_preview_overlay_lag_ms",100);
   if(!std::isfinite(edge_)||edge_<=0||width_<640||overlay_ms_<0||overlay_ms_>150)throw std::runtime_error("invalid preview configuration");
-  rgb_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   meta_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-  rclcpp::SubscriptionOptions rgb_opts,meta_opts;
-  rgb_opts.callback_group=rgb_group_;meta_opts.callback_group=meta_group_;
-  image_sub_=create_subscription<Image>(image,rclcpp::SensorDataQoS().keep_last(1),[this](Image::ConstSharedPtr m){
-   if(stamp(m->header)>0){rgb_.publish({m,Clock::now()});++rgb_count_;}
-  },rgb_opts);
+  rclcpp::SubscriptionOptions meta_opts;
+  meta_opts.callback_group=meta_group_;
   info_sub_=create_subscription<Info>(info,rclcpp::SensorDataQoS().keep_last(4),[this](Info::ConstSharedPtr m){
    std::lock_guard<std::mutex> lock(info_mutex_);store<Info>(infos_,m);
   },meta_opts);
@@ -232,31 +234,38 @@ public:
    auto info=exactInfo(*s.value->msg);
    if(s.version==done&&(!info||had_info))continue;
    auto out=analyze(*s.value,info);done=s.version;had_info=bool(info);
-   observations_.publish(std::move(out));
+   auto snapshot=std::make_shared<const Observation>(std::move(out));
+   {std::lock_guard<std::mutex> lock(observations_mutex_);
+    observation_cache_[snapshot->stamp_ns]=snapshot;
+    while(observation_cache_.size()>16)observation_cache_.erase(observation_cache_.begin());}
+   observations_.publish(*snapshot);
   }
  }
  void renderLoop(){
   b54::ChineseText font; // worker-local glyph cache, no font work in GUI thread
   cv::Mat video(H-106,W-S-24,CV_8UC3,cv::Scalar(13,16,20)),panel(H,S,CV_8UC3,bg_);
-  cv::Rect roi;Image::ConstSharedPtr shown;Clock::time_point arrival{};
-  uint64_t last=0,panel_obs=0;bool previous_live=false,previous_valid=false;
+  cv::Rect roi;nvwa_trt::RawPreviewFrame raw;nvwa_trt::RawPreviewHeader shown{};Clock::time_point arrival{};
+  uint64_t panel_obs=0;bool previous_live=false,previous_valid=false;
   auto last_panel=Clock::time_point{},rate_time=Clock::now();
   uint64_t r0=0,t0=0,d0=0,g0=0;double rf=0,tf=0,df=0,gf=0;
   while(running()){
-   auto s=rgb_.wait_after(last,33ms);auto now=Clock::now();
-   bool new_frame=s.value&&s.version!=last;
+   std::this_thread::sleep_for(8ms);
+   bool new_frame=raw_shm_->read(raw);auto now=Clock::now();
    if(new_frame){
-    last=s.version;
-    cv::Mat next(video.size(),video.type(),cv::Scalar(13,16,20));cv::Rect box;
-    if(drawRgb(*s.value->msg,next,box)){video=std::move(next);roi=box;shown=s.value->msg;arrival=s.value->received;}
-    else new_frame=false;
+    const auto published=nvwa_trt::rawMonotonicNs();
+    if(published<raw.header.published_ns||published-raw.header.published_ns>300000000ULL)new_frame=false;
+    else{
+     video.setTo(cv::Scalar(13,16,20));
+     drawRgb(raw,video,roi);shown=raw.header;
+     arrival=now-std::chrono::nanoseconds(published-raw.header.published_ns);++rgb_count_;
+    }
    }
-   const bool live=shown&&fresh(arrival);
-   auto obs=observations_.latest();auto o=obs.value;
-   const bool same=shown&&o&&fresh(o->received)&&!o->frame.empty()&&o->frame==shown->header.frame_id;
-   int64_t lag=same?stamp(shown->header)-o->stamp_ns:-1;
+   const bool live=shown.sequence&&fresh(arrival);
+   auto obs=observations_.latest();auto o=shown.sequence?selectObservation(shown.stamp_ns,shown.frame):nullptr;
+   const bool same=shown.sequence&&o&&fresh(o->received)&&!o->frame.empty()&&o->frame==shown.frame;
+   int64_t lag=same?shown.stamp_ns-o->stamp_ns:-1;
    const bool valid=live&&same&&lag>=0&&lag<=300000000LL&&
-       (!o->width||(int(shown->width)==o->width&&int(shown->height)==o->height));
+       (!o->width||(int(shown.source_width)==o->width&&int(shown.source_height)==o->height));
    const bool overlay=valid&&lag<=int64_t(overlay_ms_)*1000000LL;
    const bool exact=overlay&&lag==0;
    const double elapsed=std::chrono::duration<double>(now-rate_time).count();
@@ -270,7 +279,7 @@ public:
    if(!new_frame&&!panel_dirty&&!observation_changed)continue;
    if(panel_dirty){
     panel.setTo(bg_);put(font,panel,"光学通信 · BR",16,32,24,white_);
-    put(font,panel,!shown?"等待相机":!live?"相机断流 · 保留画面":valid?"相机在线 · 检测有效":"相机在线 · 等待检测",16,57,16,valid?green_:muted_);
+    put(font,panel,!shown.sequence?"等待共享画面":!live?"相机断流 · 保留画面":valid?"相机在线 · 检测有效":"相机在线 · 等待检测",16,57,16,valid?green_:muted_);
     cv::line(panel,{12,70},{S-12,70},{65,70,78},1);
     section(font,panel,98,"静态码 / 90",green_);
     bool fixed=valid&&o->fixed_count==1&&std::any_of(o->shapes.begin(),o->shapes.end(),[](const TagShape& s){return s.fixed;});
@@ -296,10 +305,10 @@ public:
    cv::Mat canvas(H,W,CV_8UC3,cv::Scalar(13,16,20));panel.copyTo(canvas(cv::Rect(0,0,S,H)));
    cv::Rect area(S+12,60,video.cols,video.rows);video.copyTo(canvas(area));
    cv::Mat image_area=canvas(area);
-   if(overlay)drawShapes(font,image_area,roi,*shown,*o,exact);
-   put(font,canvas,"D455 实时画面",S+16,28,21,white_);
+   if(overlay)drawShapes(font,image_area,roi,shown,*o,exact);
+   put(font,canvas,"D455 共享内存画面",S+16,28,21,white_);
    put(font,canvas,"接收 "+fmt(rf,0)+"  检测 "+fmt(tf,0)+"  渲染 "+fmt(df,0)+"  显示 "+fmt(gf,0)+" 帧/秒",S+16,49,15,muted_);
-   if(!shown)put(font,canvas,"等待第一帧",S+200,H/2,22,muted_);
+   if(!shown.sequence)put(font,canvas,"等待共享内存画面",S+200,H/2,22,muted_);
    const std::string footer=!live?"相机暂无新帧，测量失效":overlay?(exact?"同帧检测":"预览框滞后 "+std::to_string(lag/1000000)+" 毫秒，测量来自原检测帧"):valid?"检测与画面不同步，不绘制旧框":"视频独立播放，等待检测结果";
    put(font,canvas,footer,S+16,H-20,15,muted_);
    display_.publish(std::move(canvas));++render_count_;
@@ -321,7 +330,7 @@ int main(int argc,char** argv){
  try{
   cv::setNumThreads(1);
   auto n=std::make_shared<Preview>();
-  rclcpp::executors::MultiThreadedExecutor exec(rclcpp::ExecutorOptions(),2);
+  rclcpp::executors::SingleThreadedExecutor exec;
   exec.add_node(n);
   std::mutex error_mutex;std::exception_ptr error;std::vector<std::thread> workers;
   auto launch=[&](auto fn){workers.emplace_back([&,fn]{
