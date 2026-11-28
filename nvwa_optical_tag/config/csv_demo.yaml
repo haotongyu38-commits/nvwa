@@ -23,7 +23,9 @@ br_optical_receiver:
 br_apriltag_preview:
   ros__parameters:
     image_topic: /br/wrist/color/image_raw
-    window_width: 960
+    window_width: 820
+    window_x: 780
+    window_y: 80
     # Set true only after measuring the black tag edge on the physical screen.
     # The numeric size is inherited from br_optical_receiver.fixed_tag_edge_m.
     fixed_tag_size_measured: false
