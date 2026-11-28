@@ -318,3 +318,7 @@ Yifu Zhang et al., **ByteTrack: Multi-Object Tracking by Associating Every Detec
 - [V5.0 完成度审计](docs/V5_GAP_AUDIT_20261124.md)
 - [视觉运行手册](docs/BR_VISION_CHAIN_RUNBOOK.md)
 - [全部设计说明](docs/ARCHITECTURE.md)
+
+## 固定定位与 TR 动态光学状态（B54 增量）
+
+见 [nvwa_optical_tag/README.md](nvwa_optical_tag/README.md)。复用上传的 Isaac ROS CUDA AprilTag 原始 typed 消息；固定 ID 90 独立对齐、动态 ID 200–519 状态/库存及心跳，保留原库存码 100–163。C++ sender/receiver，TJC/Nextion 适配器需实物确认，默认串口与未经标定的位姿输出关闭。未修改原 B54 摄像头/调试窗口。TR 任务完成事件接入和屏幕实测尚待验证，只有光学只读建议，不是控制权限。

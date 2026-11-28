@@ -12,6 +12,10 @@
 #include <chrono>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <std_msgs/msg/header.hpp>
+#include <tf2/LinearMath/Quaternion.h>
 using namespace std::chrono_literals;
 using Tags=isaac_ros_apriltag_interfaces::msg::AprilTagDetectionArray;
 using Info=sensor_msgs::msg::CameraInfo;
@@ -22,7 +26,7 @@ class Receiver final:public rclcpp::Node{
  std::string frame_;int width_,height_;double edge_;bool calibrated_;
  std::vector<int64_t> order_;
  std::map<int64_t,Info::ConstSharedPtr> infos_;Tags::ConstSharedPtr pending_;
- int64_t last_=0;Clock::time_point received_{};nvwa::optical::Consensus consensus_;
+ int64_t last_=0,matched_=0;Clock::time_point received_{},matched_wall_{};nvwa::optical::Consensus consensus_;
  bool active_=false;
  rclcpp::Subscription<Tags>::SharedPtr tags_;rclcpp::Subscription<Info>::SharedPtr info_;
  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr strings_;
@@ -43,7 +47,7 @@ class Receiver final:public rclcpp::Node{
   std_msgs::msg::String o;o.data=s?nvwa::optical::payload(*s)+";VALID=1;ADVISORY=1":"STATE=UNKNOWN;VALID=0;ADVISORY=1";strings_->publish(o);
  }
  void invalid(const std::string& reason){
-  consensus_.clear();pending_.reset();active_=false;stringOut({});std_msgs::msg::Header h;h.frame_id=frame_;h.stamp=now();report(h,reason,reason);
+  consensus_.clear();pending_.reset();active_=false;matched_=0;stringOut({});std_msgs::msg::Header h;h.frame_id=frame_;h.stamp=now();report(h,reason,reason);
  }
  bool quad(const std::vector<cv::Point2f>& p)const{
   if(p.size()!=4)return false;
@@ -79,7 +83,7 @@ class Receiver final:public rclcpp::Node{
  void match(){
   if(!pending_)return;auto s=ns(pending_->header);auto it=infos_.find(s);
   if(!fresh(s)){invalid("EXPIRED");return;}if(it==infos_.end())return;
-  auto msg=std::move(pending_);const auto& info=*it->second;
+  auto msg=std::move(pending_);const auto& info=*it->second;matched_=s;matched_wall_=Clock::now();
   int fixed=0,dynamic=0,id=-1;std::vector<cv::Point2f> points;
   for(const auto& item:msg->detections){
    if(item.family!="tag36h11")continue;int tag=int(item.id);
@@ -104,7 +108,7 @@ public:
  Receiver():Node("br_optical_receiver"){
   frame_=declare_parameter("optical_frame",std::string("camera"));width_=declare_parameter("image_width",320);height_=declare_parameter("image_height",240);
   edge_=declare_parameter("fixed_tag_edge_m",.12);calibrated_=declare_parameter("fixed_pose_calibrated",false);
-  order_=declare_parameter<std::vector<int64_t>>("corner_order",{0,1,2,3});auto o=order_;std::sort(o.begin(),o.end());
+  order_=declare_parameter<std::vector<int64_t>>("corner_order",std::vector<int64_t>{0,1,2,3});auto o=order_;std::sort(o.begin(),o.end());
   auto topic=declare_parameter("detections_topic",std::string("/tag_detections")),camera=declare_parameter("camera_info_topic",std::string("/camera_info"));
   if(frame_.empty()||width_<3||height_<3||!std::isfinite(edge_)||edge_<=0||o!=std::vector<int64_t>{0,1,2,3})throw std::runtime_error("invalid fixed tag configuration");
   strings_=create_publisher<std_msgs::msg::String>("/br/vision/optical_state_string",10);
@@ -117,8 +121,16 @@ public:
   tags_=create_subscription<Tags>(topic,rclcpp::SensorDataQoS(),[this](Tags::ConstSharedPtr m){
     auto s=ns(m->header);if(m->header.frame_id!=frame_||!fresh(s)||s<=last_){invalid("WRONG_FRAME_OR_STAMP");return;}
     last_=s;received_=Clock::now();if(m->detections.empty()){invalid("NO_TAG");return;}
+    // A superseded unmatched acquisition is a missing evidence frame.
+    if(pending_){consensus_.clear();stringOut({});}
     pending_=m;match();});
-  timer_=create_wall_timer(20ms,[this]{if((active_||pending_)&&(!fresh(last_)||Clock::now()-received_>=300ms))invalid("EXPIRED");});
+  timer_=create_wall_timer(20ms,[this]{
+    if((active_||pending_)&&(!fresh(last_)||Clock::now()-received_>=300ms)){invalid("EXPIRED");return;}
+    if(active_&&(!fresh(matched_)||Clock::now()-matched_wall_>=300ms)){
+      invalid("MATCHED_CAMERA_INFO_EXPIRED");return;
+    }
+    if(pending_&&!active_&&Clock::now()-received_>=300ms)invalid("CAMERA_INFO_TIMEOUT");
+  });
  }
 };
 int main(int argc,char** argv){rclcpp::init(argc,argv);try{rclcpp::spin(std::make_shared<Receiver>());}catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());rclcpp::shutdown();return 1;}rclcpp::shutdown();}

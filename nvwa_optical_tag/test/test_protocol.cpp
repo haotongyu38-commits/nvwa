@@ -14,6 +14,9 @@ int main(){
  assert(c.current(t+250000000));assert(!c.current(t+500000000));
  c.clear();for(int i=0;i<20;++i)assert(!c.observe(encode(s,0),t+i*100000000LL));
  c.clear();c.observe(encode(s,0),t);c.observe(encode(s,0),t+100000000);assert(c.observe(encode(s,1),t+200000000));
+ for(int i=3;i<17;++i)assert(c.observe(encode(s,1),t+i*100000000LL));
+ assert(!c.observe(encode(s,1),t+1700000000LL)); // frozen screen despite fresh camera frames
+ c.clear();c.observe(encode(s,0),t);c.observe(encode(s,0),t+100000000);assert(c.observe(encode(s,1),t+200000000));
  assert(!c.observe(encode({5,1,0,1},0),t+300000000));assert(!c.observe(encode(s,1),t+300000000));
  std::cout<<"PASS optical protocol 320 IDs and freshness\n";
 }

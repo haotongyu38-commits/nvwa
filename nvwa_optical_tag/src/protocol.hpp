@@ -3,17 +3,17 @@
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <vector>
+#include <cstddef>
 namespace nvwa::optical {
 constexpr int fixed_id=90, first_id=200,last_id=519;
 inline constexpr std::array<const char*,8> stages={"IDLE","COLLECTING","CARRYING","AT_TRANSFER","PLACED","COMPLETED","FAULT","STONE_READY"};
 struct State {int stage=0,red=0,blue=0,top=0;};
 inline bool valid(const State& s){return s.stage>=0&&s.stage<8&&s.red>=0&&s.red<=3&&s.blue>=0&&s.blue<=3&&s.top>=0&&s.top<=3&&s.red+s.blue+s.top<=3;}
 inline bool same(const State& a,const State& b){return a.stage==b.stage&&a.red==b.red&&a.blue==b.blue&&a.top==b.top;}
-inline std::vector<State> inventory(){std::vector<State> r;for(int a=0;a<=3;++a)for(int b=0;b<=3-a;++b)for(int c=0;c<=3-a-b;++c)r.push_back({0,a,b,c});return r;}
+inline constexpr std::array<State,20> inventory(){std::array<State,20> r{};std::size_t i=0;for(int a=0;a<=3;++a)for(int b=0;b<=3-a;++b)for(int c=0;c<=3-a-b;++c)r[i++]={0,a,b,c};return r;}
 inline int encode(const State& s,int phase){
  if(!valid(s)||(phase!=0&&phase!=1))return -1;
- const auto inv=inventory();for(size_t i=0;i<inv.size();++i)if(inv[i].red==s.red&&inv[i].blue==s.blue&&inv[i].top==s.top)return first_id+2*(20*s.stage+int(i))+phase;
+ const auto inv=inventory();for(std::size_t i=0;i<inv.size();++i)if(inv[i].red==s.red&&inv[i].blue==s.blue&&inv[i].top==s.top)return first_id+2*(20*s.stage+int(i))+phase;
  return -1;
 }
 struct Decoded {State state;int phase;};

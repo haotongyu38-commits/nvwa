@@ -44,3 +44,5 @@ python3 nvwa_optical_tag/tools/generate_assets.py
 
 ## 代码来源和边界
 使用上传工程的 OpenCV DICT_APRILTAG_36h11 资源生成方式与 Isaac ROS 原生检测消息；不移植其 Python 运行桥。C++ 协议/时序为本工程新增。OpenCV IPPE 位姿与 ROS2 rclcpp；未部署实际串口屏，未完成 ROS 构建、固定码外参或 C 线世界模型消费。所有输出只读。
+
+TR 当前 OpenVINO 节点只发布 /tr/vision/detections，并无已确认任务完成/STM32 ACK 接口。本包的 /tr/local/optical_state 是明确的本机接入边界，尚未自动连接真实完成事件。ROS 2 消息接收方要求使用独立 DDS 域，屏幕通信仅在 TR 本地。新增启动脚本只启动对应节点，不启动第二个相机或 detector。BR 连续收到无匹配 CameraInfo 的新检测也不能延长旧的已匹配观测有效期。
