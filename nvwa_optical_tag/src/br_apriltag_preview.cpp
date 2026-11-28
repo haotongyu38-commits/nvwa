@@ -249,7 +249,7 @@ public:
   const int canvas_w=aux_->active()?W:W-A;
   cv::Mat video(H-106,canvas_w-S-(aux_->active()?A:0)-24,CV_8UC3,cv::Scalar(13,16,20)),panel(H,S,CV_8UC3,bg_),aux_panel(H,A,CV_8UC3,bg_);
   cv::Rect roi;nvwa_trt::RawPreviewFrame raw;nvwa_trt::RawPreviewHeader shown{};Clock::time_point arrival{};
-  uint64_t panel_obs=0;bool previous_live=false,previous_valid=false;
+  bool previous_live=false,previous_valid=false;
   auto last_panel=Clock::time_point{},rate_time=Clock::now();
   uint64_t r0=0,t0=0,d0=0,g0=0;double rf=0,tf=0,df=0,gf=0;
   while(running()){
@@ -265,7 +265,7 @@ public:
     }
    }
    const bool live=shown.sequence&&fresh(arrival);
-   auto obs=observations_.latest();auto o=shown.sequence?selectObservation(shown.stamp_ns,shown.frame):nullptr;
+   auto o=shown.sequence?selectObservation(shown.stamp_ns,shown.frame):nullptr;
    const bool same=shown.sequence&&o&&fresh(o->received)&&!o->frame.empty()&&o->frame==shown.frame;
    int64_t lag=same?shown.stamp_ns-o->stamp_ns:-1;
    const bool valid=live&&same&&lag>=0&&lag<=300000000LL&&
@@ -279,7 +279,6 @@ public:
     r0=r;t0=t;d0=d;g0=g;rate_time=now;
    }
    const bool panel_dirty=now-last_panel>=100ms||live!=previous_live||valid!=previous_valid;
-   const bool observation_changed=obs.version!=panel_obs;
    // Draw at most once for each camera frame, plus a 10 Hz stale/status update.
    if(!new_frame&&!panel_dirty)continue;
    aux_->snapshot(shown,live);
@@ -308,7 +307,6 @@ public:
     if(aux_->active())aux_->panel(font,aux_panel,shown);
     last_panel=now;previous_live=live;previous_valid=valid;
    }
-   panel_obs=obs.version;
    cv::Mat canvas(H,canvas_w,CV_8UC3,cv::Scalar(13,16,20));panel.copyTo(canvas(cv::Rect(0,0,S,H)));
    if(aux_->active())aux_panel.copyTo(canvas(cv::Rect(canvas_w-A,0,A,H)));
    cv::Rect area(S+12,60,video.cols,video.rows);video.copyTo(canvas(area));
