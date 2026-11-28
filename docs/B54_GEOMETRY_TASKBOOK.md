@@ -48,3 +48,6 @@ Use scripts/b54_camera.sh for every interactive iteration. Offline replay is opt
 
 ## 实时回归纠正（优先于旧章节）
 默认恢复既有 B53 C++ Pose/Seg/Depth 融合、棱线、三维角点、尺寸、方向证据和实时上下画面。B54 区域生长仅显式实验模式，不抢占默认计算资源。原任务分析要求高频局部深度（现有网络/track ROI），低频独立全图补漏，互相验证而非替换。后续先保持已实测能力，再逐项加入局部候选、重力、时序及整塔结构；未经真实摄像头对照不得切换默认链路。所有实时模块 C++17/CUDA，Python仅离线测试与ROS启动配置。不要求用户反复回放作为实时调试前置。
+
+## 局部优先、补检不抢占主链路
+本轮将原有补检移到正常 Seg/重建实例的完整几何处理之后，只使用剩余24ms预算（补检启动软上限7ms，单次拟合不可抢占）。高频局部 ROI 由未关联 Pose 或最近150ms的三维 track 提示生成；最多2个轮转ROI，默认4像素步长，拒绝触及ROI边缘的人工裁切。全图仍独立每200ms至多一次、8像素步长，优先保证周期性搜索机会，每帧最多接受一个候选。补检仍走原有测量/CAD/双色证据和融合，已处理主实例的关联不改写。新增诊断字段 primary_geometry_ms、primary_processed、rgbd_recovery_local_scans、rgbd_recovery_ms、rgbd_recovery_skipped。历史框仅候选提示，不代表当前存在或运动预测。尚无TF运动补偿，固定光学坐标下短时近似，实拍耗时/召回待验收。保持GUI、启动脚本和棱角求交源码不变。

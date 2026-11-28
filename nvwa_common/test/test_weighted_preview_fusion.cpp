@@ -42,6 +42,8 @@ int main(){
   const auto first=coast.update({g},1000000000)[0].track;
   coast.update({g},1030000000);assert(coast.update({g},1060000000)[0].id==2);
   assert(coast.update({},1090000000).empty());
+  assert(coast.recoveryBoxes(1100000000).size()==1);
+  assert(coast.recoveryBoxes(1300000000).empty());
   const auto reacquired=coast.update({g},1120000000)[0];
   assert(reacquired.track==first&&reacquired.id==-1&&reacquired.count==1&&reacquired.display_id==-1);
   coast.update({g},1150000000);assert(coast.update({g},1180000000)[0].id==2);

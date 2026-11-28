@@ -96,6 +96,14 @@ class WeightedMaterialTracker {
   }
 public:
   void reset(){prev_.clear();last_=0;}
+  // ROI hints only: never publish these as current observations. Optical frame
+  // coordinates are short-lived and not a world-frame motion prediction.
+  std::vector<std::array<double,4>> recoveryBoxes(int64_t now)const{
+    std::vector<std::array<double,4>> out;
+    if(last_<=0||now<last_||now-last_>120000000LL)return out;
+    for(const auto& t:prev_)if(t.obs.has_center&&t.obs.edge>0.&&t.seen>0&&now-t.seen<=150000000LL&&t.obs.cls.id>=0&&out.size()<8)out.push_back(t.obs.box);
+    return out;
+  }
   std::vector<StableMaterial> update(const std::vector<FusionObservation>& obs,int64_t now){
     if(last_<=0||now<=last_||now-last_>120000000LL)reset();
     last_=now;

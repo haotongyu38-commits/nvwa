@@ -501,22 +501,69 @@ private:
     const auto budget=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<18000000LL;};
     nvwa::rebuildPhysicalMasks(job.seg_frame.instances,merged_seg,hints,int(im.width),int(im.height),
       color_clean,hsv,level_assumed_,split_assumed_,sample,project,budget);
-    // Preserve original network instances. Recover only uncovered RGB-D
-    // regions; never manufacture a Seg class or confidence.
     auto& segs=job.seg_frame.instances;
+    const size_t primary_count=segs.size();
     const auto initial=nvwa::fusePreviewInstances(job.pose_boxes,segs,merged_pose,merged_seg,int(im.width),int(im.height));
-    bool unmatched_pose=false;
-    if(job.pose_ok)for(size_t i=0;i<job.pose_boxes.size();++i)
-      if(!merged_pose[i]&&initial.pose_to_seg[i]<0)unmatched_pose=true;
-    size_t recovery_count=0,pose_guided=0;
+    auto fused=initial;
+    association=fused.pose_to_seg;
+    // Primary reconstruction/geometry is processed before optional recovery.
+    add(task.status[0],"physical_merged",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.source=="MERGED_COLOR_HALVES";})));
+    add(task.status[0],"physical_split",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.inferred;})));
+    auto recover=[&](){
+    size_t recovery_count=0,pose_guided=0,local_scans=0;
     bool scanned=false;
-    // Run at camera rate if a model candidate is missing, otherwise
-    // periodically to discover objects missed by both models.
     const auto tick=steadyNs();
-    if(segs.size()<16&&budget()&&(segs.empty()||unmatched_pose||tick<recovery_active_until_ns_||tick>=next_recovery_ns_)){
-      scanned=true;next_recovery_ns_=tick+200000000LL;
-      constexpr int step=8;
-      const int gw=(int(im.width)+step-1)/step,gh=(int(im.height)+step-1)/step;
+    const auto recovery_start=tick;
+    // Primary geometry has already completed. Supplement only in the
+    // remaining frame budget. The individual fit is not preemptible.
+    const auto recoveryBudget=[&](){return fresh(job.stamp_ns)&&
+      steadyNs()-work_start<24000000LL&&steadyNs()-recovery_start<7000000LL;};
+    std::vector<cv::Rect> rois;
+    auto offer=[&](const std::array<double,4>& b){
+      if(!std::all_of(b.begin(),b.end(),[](double x){return std::isfinite(x);})||
+         b[2]<=b[0]||b[3]<=b[1])return;
+      nvwa::PoseBox q;q.x1=float(b[0]);q.y1=float(b[1]);q.x2=float(b[2]);q.y2=float(b[3]);
+      if(!nvwa::validMergeBox(q))return;
+      // A present mask is not a missing instance; do not cut it into
+      // another material. Original reconstruction handles those cases.
+      for(size_t j=0;j<segs.size();++j)
+        if(!merged_seg[j]&&nvwa::bboxIoU(q,segs[j].box)>=.40)return;
+      const double px=std::max(16.,.16*(b[2]-b[0])),py=std::max(16.,.16*(b[3]-b[1]));
+      const int x0=int(std::clamp(std::floor(b[0]-px),0.,double(im.width)));
+      const int y0=int(std::clamp(std::floor(b[1]-py),0.,double(im.height)));
+      const int x1=int(std::clamp(std::ceil(b[2]+px),0.,double(im.width)));
+      const int y1=int(std::clamp(std::ceil(b[3]+py),0.,double(im.height)));
+      cv::Rect roi(x0,y0,x1-x0,y1-y0);
+      if(roi.width<20||roi.height<20||roi.area()>int(im.width*im.height*.5))return;
+      for(const auto& p:rois){const double a=(p&roi).area();
+        if(a>.65*std::min(p.area(),roi.area()))return;}
+      if(rois.size()<12)rois.push_back(roi);
+    };
+    if(job.pose_ok)for(size_t i=0;i<job.pose_boxes.size();++i){
+      if(merged_pose[i]||initial.pose_to_seg[i]>=0)continue;
+      const auto& b=job.pose_boxes[i];offer({b.x1,b.y1,b.x2,b.y2});
+    }
+    for(const auto& b:weighted_tracker_.recoveryBoxes(tick))offer(b);
+    // Round robin across local hints so a failing first ROI cannot own
+    // every frame. Global search has its own 5 Hz deadline, independent
+    // of unmatched Pose detections.
+    if(!rois.empty()){
+      const size_t offset=recovery_roi_cursor_++%rois.size();
+      std::rotate(rois.begin(),rois.begin()+offset,rois.end());
+      if(rois.size()>2)rois.resize(2);
+    }
+    const bool global_due=tick>=next_recovery_ns_;
+    const cv::Rect full(0,0,int(im.width),int(im.height));
+    // Global scan gets a turn when due, rather than being permanently
+    // starved by repeatedly failing local hints.
+    if(global_due)rois.insert(rois.begin(),full);
+    if(segs.size()<16)for(const auto& roi:rois){
+      if(recovery_count>=1||!recoveryBudget())break;
+      const bool global=roi==full;
+      if(global){scanned=true;next_recovery_ns_=steadyNs()+200000000LL;}
+      else ++local_scans;
+      const int step=global?8:std::max(4,(std::max(roi.width,roi.height)+255)/256);
+      const int gw=(roi.width+step-1)/step,gh=(roi.height+step-1)/step;
       if(gw<=256&&gh<=256){
         std::vector<nvwa::RecoveryCell> grid(size_t(gw)*gh);
         auto colorAt=[&](int x,int y){
@@ -532,16 +579,16 @@ private:
           return value;
         };
         for(int y=0;y<gh;++y)for(int x=0;x<gw;++x){
-          const int u=std::min(int(im.width)-1,x*step+step/2);
-          const int v=std::min(int(im.height)-1,y*step+step/2);
+          const int u=std::min(roi.x+roi.width-1,roi.x+x*step+step/2);
+          const int v=std::min(roi.y+roi.height-1,roi.y+y*step+step/2);
           grid[size_t(y)*gw+x]={depthAt(u,v),colorAt(u,v)};
         }
         auto regions=nvwa::rgbdRecoveryRegions(grid,gw,gh);
         auto boxOf=[&](const nvwa::RecoveryRegion& region){
           nvwa::PoseBox b;b.class_id=-1;b.score=0.f;
-          b.x1=float(region.x0*step);b.y1=float(region.y0*step);
-          b.x2=float(std::min(int(im.width),(region.x1+1)*step));
-          b.y2=float(std::min(int(im.height),(region.y1+1)*step));return b;
+          b.x1=float(roi.x+region.x0*step);b.y1=float(roi.y+region.y0*step);
+          b.x2=float(std::min(roi.x+roi.width,roi.x+(region.x1+1)*step));
+          b.y2=float(std::min(roi.y+roi.height,roi.y+(region.y1+1)*step));return b;
         };
         auto poseSupport=[&](const nvwa::RecoveryRegion& region){
           if(!job.pose_ok)return false;
@@ -555,7 +602,9 @@ private:
           return poseSupport(a)>poseSupport(b);
         });
         for(const auto& region:regions){
-          if(recovery_count>=3||!budget())break;
+          if(recovery_count>=1||!recoveryBudget())break;
+          // A local crop boundary is not a measured material boundary.
+          if(!global&&(region.x0==0||region.y0==0||region.x1==gw-1||region.y1==gh-1))continue;
           const auto b=boxOf(region);
           bool overlap=false;
           // Never create a second physical candidate by erasing part of
@@ -565,8 +614,8 @@ private:
             if(nvwa::mergeIntersection(b,segs[i].box)<=0.)continue;
             size_t covered=0;
             for(int cell:region.cells){
-              const int x=std::min(int(im.width)-1,(cell%gw)*step+step/2);
-              const int y=std::min(int(im.height)-1,(cell/gw)*step+step/2);
+              const int x=std::min(roi.x+roi.width-1,roi.x+(cell%gw)*step+step/2);
+              const int y=std::min(roi.y+roi.height-1,roi.y+(cell/gw)*step+step/2);
               covered+=segs[i].mask[size_t(y)*im.width+x]!=0;
             }
             if(double(covered)>=.15*region.cells.size()){overlap=true;break;}
@@ -577,18 +626,18 @@ private:
           // Refine within cells on the native depth grid. The coarse
           // cell only proposes an ROI, not a measured filled rectangle.
           for(int cell:region.cells){
-            const int x0=(cell%gw)*step,y0=(cell/gw)*step;
-            for(int y=y0;y<std::min(int(im.height),y0+step);++y)
-              for(int x=x0;x<std::min(int(im.width),x0+step);++x){
+            const int x0=roi.x+(cell%gw)*step,y0=roi.y+(cell/gw)*step;
+            for(int y=y0;y<std::min(roi.y+roi.height,y0+step);++y)
+              for(int x=x0;x<std::min(roi.x+roi.width,x0+step);++x){
                 const float z=depthAt(x,y);
                 if(std::isfinite(z)&&z>=.15f&&z<=4.f&&std::abs(z-grid[cell].depth)<=.035f&&colorAt(x,y))
                   candidate.mask[size_t(y)*im.width+x]=1;
               }
           }
           nvwa::physicalBounds(candidate,int(im.width),int(im.height));
-          if(!nvwa::validMergeBox(candidate.box)||!budget())continue;
+          if(!nvwa::validMergeBox(candidate.box)||!recoveryBudget())continue;
           auto samples=sample(candidate,0);
-          if(samples.size()<80||samples.size()>1600||!budget())continue;
+          if(samples.size()<80||samples.size()>1600||!recoveryBudget())continue;
           const auto cloud=nvwa::physicalCloud(samples);
           auto measured=nvwa::measureVisibleEdges(cloud);
           const Eigen::Vector3d up(0,-1,0);
@@ -596,7 +645,7 @@ private:
           // proposals: require a full supported square, no cropped fit.
           const auto base=nvwa::fitLocalCube(measured,cloud,nvwa::v3_material::base_edge,false,up);
           const auto top=nvwa::fitLocalCube(measured,cloud,nvwa::v3_material::top_edge,false,up);
-          if(bool(base)==bool(top)||!budget())continue;
+          if(bool(base)==bool(top)||!recoveryBudget())continue;
           // Do not certify a 200 mm colored patch on a larger plane.
           // Require all four measured face sides plus color structure or
           // later orientation evidence; nominal CAD remains a proposal.
@@ -626,7 +675,7 @@ private:
             }
             if(!mixed)continue;
           }
-          if(!budget())break;
+          if(!recoveryBudget())break;
           const bool guided=poseSupport(region);
           segs.push_back(std::move(candidate));merged_seg.push_back(false);
           hints.push_back({guided?"POSE_RGBD_RECOVERY":"RGBD_RECOVERY",false,std::move(samples),std::move(measured)});
@@ -634,20 +683,41 @@ private:
         }
       }
     }
-    if(recovery_count)recovery_active_until_ns_=steadyNs()+300000000LL;
+    add(task.status[0],"rgbd_recovery_local_scans",std::to_string(local_scans));
     add(task.status[0],"rgbd_recovery_scan",scanned?"true":"false");
+    add(task.status[0],"rgbd_recovery_ms",cv::format("%.1f",(steadyNs()-recovery_start)*1e-6));
     add(task.status[0],"rgbd_recovery_count",std::to_string(recovery_count));
     add(task.status[0],"rgbd_pose_guided",std::to_string(pose_guided));
     add(task.status[0],"rgbd_independent",std::to_string(recovery_count-pose_guided));
-    rejected.resize(job.seg_frame.instances.size(),false);measured_ok.resize(rejected.size(),false);
-    add(task.status[0],"physical_merged",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.source=="MERGED_COLOR_HALVES";})));
-    add(task.status[0],"physical_split",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.inferred;})));
-    const auto fused=nvwa::fusePreviewInstances(job.pose_boxes,job.seg_frame.instances,
-      merged_pose,merged_seg,int(im.width),int(im.height));
-    association=fused.pose_to_seg;
-    // Try reconstructed regions first; preserve stable original indices.
-    std::vector<size_t> order;for(size_t i=0;i<hints.size();++i)if(hints[i].source!="RAW_MASK")order.push_back(i);
-    for(size_t i=0;i<hints.size();++i)if(hints[i].source=="RAW_MASK")order.push_back(i);
+
+    };
+    for(int phase=0;phase<2;++phase){
+    if(phase==1){
+      add(task.status[0],"primary_geometry_ms",cv::format("%.1f",(steadyNs()-work_start)*1e-6));
+      add(task.status[0],"primary_processed",std::to_string(processed));
+      if(processed>=8||!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL){
+        add(task.status[0],"rgbd_recovery_skipped","PRIMARY_BUDGET");break;
+      }
+      recover();
+      if(segs.size()==primary_count)break;
+      rejected.resize(segs.size(),false);measured_ok.resize(segs.size(),false);
+      // Never change an association that has already contributed primary
+      // geometry. Only previously unmatched Pose boxes may attach to recovery.
+      auto skip_pose=merged_pose;auto skip_seg=merged_seg;
+      for(size_t i=0;i<initial.pose_to_seg.size();++i)if(initial.pose_to_seg[i]>=0)skip_pose[i]=true;
+      for(size_t i=0;i<primary_count;++i)skip_seg[i]=true;
+      const auto extra=nvwa::fusePreviewInstances(job.pose_boxes,segs,skip_pose,skip_seg,int(im.width),int(im.height));
+      fused.seg_to_pose.resize(segs.size(),-1);
+      for(size_t i=0;i<extra.pose_to_seg.size();++i)if(extra.pose_to_seg[i]>=int(primary_count)){
+        fused.pose_to_seg[i]=extra.pose_to_seg[i];fused.seg_to_pose[size_t(extra.pose_to_seg[i])]=int(i);
+      }
+      association=fused.pose_to_seg;
+    }
+    std::vector<size_t> order;
+    if(phase==0){
+      for(size_t i=0;i<primary_count;++i)if(hints[i].source!="RAW_MASK")order.push_back(i);
+      for(size_t i=0;i<primary_count;++i)if(hints[i].source=="RAW_MASK")order.push_back(i);
+    }else for(size_t i=primary_count;i<segs.size();++i)order.push_back(i);
     // Limit the debug work per frame. No depth processing in GPU workers.
     for(size_t si:order){
       const auto& inst=job.seg_frame.instances[si];
@@ -899,6 +969,7 @@ private:
         overlayText(display,"尺寸否决塔顶","TOP REJECTED: SIZE",at,.4,white);
       }
     }
+    } // primary and optional recovery phases
     add(task.status[0],"background_skipped",std::to_string(background));
     add(task.status[0],"orthogonal_triples",std::to_string(triples));
     add(task.status[0],"edge_corners",std::to_string(edge_corners));
@@ -1041,7 +1112,8 @@ private:
           add(e,"orientation_reason","NO_SEG");task.status.push_back(std::move(e));
         }
         // Update on each geometry acquisition, not each GUI refresh or
-        // diagnostic publication. Missing instances drop out immediately.
+        // diagnostic publication. Missing instances emit no current evidence;
+        // a bounded dormant identity may supply a future ROI hint only.
         if(!fresh(r.job->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
         std::vector<nvwa::FusionObservation> observations;
         for(const auto& w:weighted)observations.push_back(w.observation);
@@ -1694,7 +1766,8 @@ private:
   nvwa::AcquisitionCache<Image::ConstSharedPtr> depths_{8};
   nvwa::AcquisitionCache<sensor_msgs::msg::CameraInfo::ConstSharedPtr> infos_{8};
   int64_t rgbd_sync_ns_=12000000LL;
-  int64_t next_recovery_ns_=0,recovery_active_until_ns_=0;
+  int64_t next_recovery_ns_=0;
+  size_t recovery_roi_cursor_=0;
   rclcpp::CallbackGroup::SharedPtr depth_group_;
   rclcpp::Subscription<Image>::SharedPtr depth_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
