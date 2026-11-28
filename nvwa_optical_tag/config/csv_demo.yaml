@@ -26,7 +26,7 @@ br_apriltag_preview:
     window_width: 1120
     window_x: 380
     window_y: 80
-    playout_delay_ms: 100 # fixed RGB playback delay for exact tag association; never waits for detector
+    max_preview_overlay_lag_ms: 100 # display-only lag cap; never delays RGB or authorizes motion
     # Set true only after measuring the black tag edge on the physical screen.
     # The numeric size is inherited from br_optical_receiver.fixed_tag_edge_m.
     fixed_tag_size_measured: false
