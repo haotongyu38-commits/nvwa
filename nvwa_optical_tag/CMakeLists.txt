@@ -41,7 +41,7 @@ if(isaac_ros_apriltag_interfaces_FOUND)
   if(OpenCV_FOUND)
     find_package(Freetype REQUIRED)
     add_executable(br_apriltag_preview src/br_apriltag_preview.cpp)
-    ament_target_dependencies(br_apriltag_preview rclcpp std_msgs sensor_msgs isaac_ros_apriltag_interfaces)
+    ament_target_dependencies(br_apriltag_preview rclcpp std_msgs sensor_msgs diagnostic_msgs isaac_ros_apriltag_interfaces)
     target_include_directories(br_apriltag_preview PRIVATE ${OpenCV_INCLUDE_DIRS}
       ${CMAKE_CURRENT_SOURCE_DIR}/../nvwa_br/nvwa_br_tensorrt/src)
     target_link_libraries(br_apriltag_preview ${OpenCV_LIBS} Freetype::Freetype Threads::Threads)
