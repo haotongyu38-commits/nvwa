@@ -117,6 +117,7 @@ class Worker {
   }
   field(s,"metric_source",g.valid?(logo?"logo_pnp":"sphere_rgbd"):estimate.valid?(logo?"logo_partial_pnp":estimate.reason=="单目轮廓估距"?"sphere_contour":"sphere_bbox"):"none");
   field(s,"estimate_valid",estimate.valid?"true":"false");
+  if(logo&&candidates.size()==1){number(s,"visible_kpts",std::count_if(candidates.front().uv.begin(),candidates.front().uv.end(),[](const auto& p){return std::isfinite(p.x)&&std::isfinite(p.y);}));}
   if(estimate.valid){number(s,"estimate_range",cv::norm(estimate.xyz));number(s,"estimate_z",estimate.xyz[2]);
    number(s,"estimate_x",estimate.xyz[0]);number(s,"estimate_y",estimate.xyz[1]);
    if(mono_filter_valid)number(s,"estimate_filtered_range",cv::norm(mono_filtered));
@@ -128,11 +129,14 @@ class Worker {
     double u=(b.x1+b.x2)*.5,v=(b.y1+b.y2)*.5,cx=info?info->k[2]:(im.width-1)*.5,cy=info?info->k[5]:(im.height-1)*.5;
     if(!g.valid&&estimate.valid&&info){std::vector<cv::Point3d> xyz{{estimate.xyz[0],estimate.xyz[1],estimate.xyz[2]}};std::vector<cv::Point2d> px;
      try{cv::projectPoints(xyz,cv::Vec3d{},cv::Vec3d{},K(*info),D(*info),px);if(!px.empty()&&std::isfinite(px[0].x)&&std::isfinite(px[0].y)){u=px[0].x;v=px[0].y;}}catch(const cv::Exception&){}}
-    if(!g.valid){field(s,"pixel_reference",info?"principal_point":"image_center");number(s,"cx",cx);number(s,"cy",cy);number(s,"u",u);number(s,"v",v);number(s,"dx",u-cx);number(s,"dy",v-cy);}
+    std::string center_source="bbox";
+    if(!g.valid&&estimate.valid&&info)center_source=logo?"partial_pnp":"sphere_projection";
+    else if(logo&&!g.valid&&info&&!detection_only){try{cv::Point2d center;if(logoPixelCenter(candidates.front().uv,*info,logo_points_,center)){u=center.x;v=center.y;center_source="logo_homography";}}catch(const cv::Exception&){}}
+    if(!g.valid){field(s,"center_source",center_source);field(s,"pixel_reference",info?"principal_point":"image_center");number(s,"cx",cx);number(s,"cy",cy);number(s,"u",u);number(s,"v",v);number(s,"dx",u-cx);number(s,"dy",v-cy);}
    }
   }
   if(g.valid){
-   field(s,"pixel_reference","principal_point");
+   field(s,"pixel_reference","principal_point");field(s,"center_source",logo?"logo_pnp":"sphere_projection");
    number(s,"x",g.xyz[0]);number(s,"y",g.xyz[1]);number(s,"z",g.xyz[2]);number(s,"range",cv::norm(g.xyz));
    number(s,"rms",g.rms);number(s,"coverage",g.coverage);
    if(filtered){number(s,"fx",smooth[0]);number(s,"fy",smooth[1]);number(s,"fz",smooth[2]);number(s,"frange",cv::norm(smooth));}
@@ -142,6 +146,7 @@ class Worker {
     catch(const cv::Exception&){}
    }
   }
+  field(s,"measurement_reason",reason);
   out.status.push_back(std::move(s));pub_->publish(out);
  }
  void process(Job job,bool logo){
@@ -289,7 +294,7 @@ public:
   if(!cfg_.stone_engine.empty())stone_=std::make_unique<nvwa_trt::Engine>(cfg_.stone_engine,5,false,"stone_aux",false,cfg_.fast_gpu);
   if(!cfg_.logo_engine.empty()){logo_points_=logoPoints(cfg_.logo_size);logo_=std::make_unique<nvwa_trt::Engine>(cfg_.logo_engine,32,false,"logo_aux",false,cfg_.fast_gpu);}
   for(const auto& entry:{std::make_pair(stone_.get(),&cfg_.stone_engine),std::make_pair(logo_.get(),&cfg_.logo_engine)})if(entry.first){
-   if(cfg_.fast_gpu){std::vector<float> zero(size_t(3)*entry.first->width*entry.first->height);entry.first->infer(zero,1000,"/tmp/nvwa_gpu0.aux.inference.lock");}
+   if(cfg_.fast_gpu){std::vector<float> zero(size_t(3)*entry.first->width*entry.first->height);entry.first->infer(zero,1000,entry.first==stone_.get()?"/tmp/nvwa_gpu0.stone_aux.inference.lock":"/tmp/nvwa_gpu0.logo_aux.inference.lock");}
    std::cerr<<"[B54] AUX_RUNTIME backend=TensorRT model="<<entry.first->model_name<<" engine="<<*entry.second<<" input="<<entry.first->width<<"x"<<entry.first->height<<" channels="<<entry.first->channels<<" session="<<cfg_.session<<"\n";
   }
  }
