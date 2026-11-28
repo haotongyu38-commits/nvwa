@@ -873,7 +873,28 @@ private:
       bool oriented_top=false,mixed_material=false;
       int direction=-1;double red_angle=-1.;
       if((top||top_quality>0.)&&!veto_top){
-        const auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_,small_mask);
+        auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_,small_mask);
+        // A fragmented/eroded outline can miss the split although the same
+        // current depth samples already support a valid top CAD. Recover
+        // color from the actual sampled pixels, not an extrapolated rectangle.
+        if(top_cube&&!state.mixed_material&&
+           (state.reason=="MIXED_FACE_REQUIRED"||state.reason=="NO_SUPPORTED_COLOR_FACE"||
+            state.reason=="NO_COMPLETE_COLOR_FACE")){
+          std::vector<nvwa::ColoredDepthPoint> colored;colored.reserve(samples.size());
+          for(const auto& q:samples){
+            const int x=int(std::lround(q.pixel.x*sx)),y=int(std::lround(q.pixel.y*sy));
+            if(x<0||y<0||x>=hsv.cols||y>=hsv.rows||!small_mask.at<uint8_t>(y,x))continue;
+            const auto h=hsv.at<cv::Vec3b>(y,x),v=color_clean.at<cv::Vec3b>(y,x);
+            int color=-1;
+            if((h[0]<=18||h[0]>=165)&&h[1]>=65&&h[2]>=50)color=0;
+            else if((h[0]>=90&&h[0]<=140&&h[1]>=60&&h[2]>=45)||
+                    (h[0]>=100&&h[0]<=140&&h[1]>=35&&h[2]>=45&&
+                     int(v[0])-int(v[2])>=12&&int(v[0])-int(v[1])>=8))color=1;
+            colored.push_back({q.point,color});
+          }
+          const auto fallback=nvwa::previewCadSplitOrientation(*top_cube,colored,level_assumed_,split_assumed_);
+          if(fallback.mixed_material)state=fallback;
+        }
         evidence.values.pop_back();add(evidence,"up",state.up);
         add(evidence,"orientation_reason",state.reason);
         add(evidence,"red_angle_deg",cv::format("%.1f",state.red_angle));
@@ -912,6 +933,7 @@ private:
       add(evidence,"fusion_reason",cls.id<0?"WEIGHT_UNCERTAIN":(!base_cube&&span_quality>0.&&cls.id<2)?"SIZE_COLOR_RECLASSIFIED":"WEIGHTED");
       add(evidence,"fusion_scores",cv::format("%.2f/%.2f/%.2f",cls.scores[0],cls.scores[1],cls.scores[2]));
       add(evidence,"top_candidate",!veto_top&&(top||cls.id==2||mixed_material||oriented_top)?"true":"false");
+      add(evidence,"physical_top",cls.id==2&&mixed_material&&!veto_top?"true":"false");
       std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
       observation.observed_color=material;observation.mixed=mixed_material;
@@ -1285,6 +1307,12 @@ private:
           auto& row=task.status[weighted[i].row];const auto& state=local_states[i];
           add(row,"local_flip_frames",std::to_string(state.count));
           local_max_frames=std::max(local_max_frames,state.count);
+          // Current positive physical identity plus direction is a local
+          // observation even before the global/temporal task gate is ready.
+          if(flip_observations[i].track){
+            const int dir=weighted[i].direction;
+            add(row,"current_local_up",dir==0?"RED_UP":dir==2?"BLUE_UP":"MIXED");
+          }
           if(!state.ready||stable[i].id!=2)continue;
           ++local_ready_count;
           const int dir=weighted[i].direction;
@@ -1295,6 +1323,8 @@ private:
         }
         add(task.status[0],"local_flip_ready_count",std::to_string(local_ready_count));
         add(task.status[0],"local_flip_max_frames",std::to_string(local_max_frames));
+        add(task.status[0],"physical_top_count",std::to_string(std::count_if(weighted.begin(),weighted.end(),
+          [](const auto& w){return w.observation.cls.id==2&&w.observation.mixed&&!w.observation.veto_top;})));
         const auto flip=flip_stabilizer_.update(top_count==1&&unresolved==0&&stable_tops==1?top_track:0,
           top_direction,top_angle,now);
         if(flip.ready&&top_row>0){

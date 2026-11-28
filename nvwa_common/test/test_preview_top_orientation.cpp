@@ -114,6 +114,28 @@ int main(){
   view.rowRange(0,100).setTo(cv::Scalar(255,0,0));
   direct=previewTopOrientation(pair,view,persp,true,true,support);
   assert(direct.mixed_material&&direct.up=="UNKNOWN"&&direct.reason=="DIRECT_COLOR_CONFLICT");
+  // Actual colored depth support: complete two-color face, no rectangle
+  // needed. Pure color and sparse support cannot create TOP direction.
+  LocalCube cube;cube.center=Eigen::Vector3d(0,0,1.1);cube.edge=.2;cube.coverage=.95;
+  std::vector<ColoredDepthPoint> pts;
+  for(int y=0;y<16;++y)for(int x=0;x<16;++x){
+    const double u=-.09+.012*x,v=-.09+.012*y;
+    pts.push_back({Eigen::Vector3d(u,v,1.),v<0?0:1});
+  }
+  auto cad=previewCadSplitOrientation(cube,pts,true,true);
+  assert(cad.mixed_material&&cad.up=="RED_UP"&&cad.reason=="CAD_DEPTH_COLOR_AXIS");
+  for(auto& q:pts)q.color=1-q.color;
+  cad=previewCadSplitOrientation(cube,pts,true,true);
+  assert(cad.mixed_material&&cad.up=="BLUE_UP");
+  assert(previewCadSplitOrientation(cube,pts,false,true).up=="UNKNOWN");
+  auto partial=pts;partial.erase(std::remove_if(partial.begin(),partial.end(),[](const auto& q){return q.point.y()>.04;}),partial.end());
+  // Remove both outer strips of the lower half to fail coverage.
+  partial.erase(std::remove_if(partial.begin(),partial.end(),[](const auto& q){return q.point.y()>0.;}),partial.end());
+  assert(!previewCadSplitOrientation(cube,partial,true,true).mixed_material);
+  for(auto& q:pts)q.color=0;
+  assert(!previewCadSplitOrientation(cube,pts,true,true).mixed_material);
+  cube.edge=.35;
+  assert(!previewCadSplitOrientation(cube,pts,true,true).mixed_material);
   measured.longest_m=.30;
   assert(previewTopOrientation(measured,image,project,true,true).up=="UNKNOWN");
   std::cout<<"PASS local preview orientation fixtures\n";

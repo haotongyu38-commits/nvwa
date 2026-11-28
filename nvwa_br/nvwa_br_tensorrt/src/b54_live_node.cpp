@@ -191,34 +191,50 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
   if(!evidence){h.state="等待有效深度";h.next="保持观察，暂不翻转";return h;}
   const auto sync=field(evidence,"rgbd_sync");
   if(sync!="EXACT"&&sync!="APPROX"){h.state="深度证据无效";h.next="检查深度与标定同步";return h;}
-  const Status* stable=nullptr;size_t tops=0,candidates=0;
+  const Status* physical=nullptr;size_t tops=0,candidates=0;
   for(size_t i=1;i<evidence->status.size();++i){
     const auto& q=evidence->status[i];
     if(field(q,"top_candidate")=="true")++candidates;
-    if(field(q,"class_id")=="2"){stable=&q;++tops;}
+    if(field(q,"physical_top")=="true"){physical=&q;++tops;}
   }
-  // B54 currently has no verified slot/target binding.
   if(!requested_tower.empty()&&requested_tower!="0"){
     h.state="目标塔尚未绑定";h.next="确认目标塔身份后再判断";return h;
   }
-  if(tops>1||candidates>1){h.state="多塔顶 · 待选目标";h.next="各塔独立跟踪，不自动选塔";return h;}
-  if(!stable||tops!=1){
-    h.state="塔顶待确认";h.next=field(evidence,"tower_layers")=="2"?"检查第三层与双色证据":"继续观察塔顶尺寸与双色";
+  // Network-only proposals are not additional physical tops. They still
+  // block the stricter global gate, not this single-object advisory.
+  if(tops>1){h.state="多个已识别塔顶";h.next="各塔独立跟踪，不自动选塔";return h;}
+  if(!physical){
+    h.state=candidates?"塔顶缺双色或尺寸证据":"未检测到塔顶";
+    h.next=candidates?"调整观察位置，查看红蓝分界":"保持塔体在视野内";
     return h;
   }
-  const auto up=field(*stable,"up","UNKNOWN"),local=field(*stable,"local_up","UNKNOWN");
-  const auto observed=up=="UNKNOWN"?local:up;
+  auto valid=[](const std::string& x){return x=="RED_UP"||x=="BLUE_UP"||x=="MIXED";};
+  const auto up=field(*physical,"up","UNKNOWN"),local=field(*physical,"local_up","UNKNOWN");
+  const auto raw=field(*physical,"current_local_up","UNKNOWN");
+  const auto observed=valid(up)?up:valid(local)?local:raw;
   const std::string current=observed=="RED_UP"?"红上":observed=="BLUE_UP"?"蓝上":observed=="MIXED"?"双色上":"未知";
   h.context="目标："+goal+"  当前："+current;
-  if(field(evidence,"flip_ready")!="true"||(up!="RED_UP"&&up!="BLUE_UP"&&up!="MIXED")){
-    h.state="等待方向确认";h.next="局部共识 "+field(*stable,"local_flip_frames","0")+"/5，暂不翻转";return h;
+  if(!valid(observed)){
+    h.state="塔顶已识别 · 方向未知";
+    const auto why=field(*physical,"orientation_reason");
+    h.next=why=="UP_AXIS_UNCERTAIN"?"颜色轴倾斜，观察另一可见侧面":
+      why=="COLOR_AXIS_CONFLICT"||why=="DIRECT_COLOR_CONFLICT"?"颜色证据冲突，重新观测":
+      why=="ASSUMPTIONS_NOT_ENABLED"?"缺重力或双色模型配置":"未取得有效双色方向";
+    return h;
   }
-  if(up==target){h.state="无需翻转";h.next="保持当前朝向，复核放平";h.color={110,220,110};}
-  else if(up=="MIXED"){h.state="需要调整塔顶";h.next="侧面朝上，调整至"+goal;h.color={70,125,255};}
-  else {h.state="需要翻转塔顶";h.next="颜色相反，翻转至"+goal;h.color={70,125,255};}
-  // No verified gravity/flatness or tower contact may be implied by color.
-  if(field(evidence,"tower_layers")!="3"||field(evidence,"tower_inferred")=="true")
-    h.next+="（先复核层位）";
+  const bool confirmed=valid(up)&&field(evidence,"flip_ready")=="true";
+  const bool local_ready=valid(local);
+  const std::string prefix=confirmed?"":local_ready?"局部：":"初判：";
+  if(observed==target){h.state=prefix+"无需翻转";h.color={110,220,110};}
+  else if(observed=="MIXED"){h.state=prefix+"需要调整塔顶";h.color={70,125,255};}
+  else {h.state=prefix+"需要翻转塔顶";h.color={70,125,255};}
+  if(!confirmed&&!local_ready){
+    h.color={80,210,255};
+    h.next="方向共识 "+field(*physical,"local_flip_frames","0")+"/5，继续观测";
+  }else if(observed==target)h.next="保持朝向，复核放平";
+  else h.next="调整至"+goal+"，先复核层位";
+  // This remains a local advisory, never a target binding or permission.
+  if(!confirmed&&local_ready)h.next+="（局部）";
   return h;
 }
 static std::string shortNumber(const std::string& s){
@@ -316,7 +332,7 @@ int main(int argc,char** argv){
           p(333,"D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms","D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms",15);
           if(evidence){
             p(438,"塔 "+field(evidence,"tower_candidates")+"  "+field(evidence,"tower_layers")+"/3 "+field(evidence,"tower_sequence")+"  稳定 "+field(evidence,"weighted_stable"),"Towers "+field(evidence,"tower_candidates")+" "+field(evidence,"tower_layers")+"/3 "+field(evidence,"tower_sequence")+" stable "+field(evidence,"weighted_stable"),15);
-            p(461,"方向共识 "+field(evidence,"flip_frames")+"/5  未决 "+field(evidence,"unresolved_top"),"Flip consensus "+field(evidence,"flip_frames")+"/5 unresolved "+field(evidence,"unresolved_top"),15);
+            p(461,"局部方向 "+field(evidence,"local_flip_max_frames","0")+"/5  未决 "+field(evidence,"unresolved_top"),"Flip consensus "+field(evidence,"flip_frames")+"/5 unresolved "+field(evidence,"unresolved_top"),15);
             int row=0;
             for(size_t i=1;i<evidence->status.size()&&row<5;++i){
               const auto& q=evidence->status[i];if(q.name.rfind("b53/instance/",0)!=0)continue;
