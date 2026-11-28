@@ -285,7 +285,11 @@ int main(int argc,char** argv){
   std::thread ros_worker([&]{
    try{exec.spin();}catch(...){worker_error=std::current_exception();rclcpp::shutdown();}
   });
-  auto stop=[&]{rclcpp::shutdown();exec.cancel();if(ros_worker.joinable())ros_worker.join();};
+  auto stop=[&]{
+   try{exec.cancel();}catch(const std::exception&){}
+   rclcpp::shutdown();
+   if(ros_worker.joinable())ros_worker.join();
+  };
   try{
    auto next=Clock::now();
    // HighGUI stays on the main thread; ROS reception never waits for it.
