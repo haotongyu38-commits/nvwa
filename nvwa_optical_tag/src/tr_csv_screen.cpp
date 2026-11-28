@@ -24,6 +24,7 @@ int main(int argc,char** argv){
   const std::string window="TR - Fixed + CSV AprilTag";
   cv::namedWindow(window,full?cv::WINDOW_NORMAL:cv::WINDOW_AUTOSIZE);
   if(full)cv::setWindowProperty(window,cv::WND_PROP_FULLSCREEN,cv::WINDOW_FULLSCREEN);
+  RCLCPP_INFO(n->get_logger(),"Live AprilTag screen: Q/Esc or Ctrl-C to exit");
   auto start=Clock::now();std::size_t shown=entries.size();cv::Mat dynamic;
   for(;rclcpp::ok();){
    const auto elapsed=std::chrono::duration_cast<std::chrono::seconds>(Clock::now()-start).count();
@@ -46,7 +47,10 @@ int main(int argc,char** argv){
    }
    if(y<h-8)cv::putText(img,line,{20,y},cv::FONT_HERSHEY_SIMPLEX,.47,white,1,cv::LINE_AA);
    cv::imshow(window,img);const int key=cv::waitKey(30)&255;
-   if(key=='q'||key==27||cv::getWindowProperty(window,cv::WND_PROP_VISIBLE)<1)break;
+   // GTK/other HighGUI backends may return -1 for WND_PROP_VISIBLE,
+   // including while the window is being realized. Do not interpret that
+   // as a close request: keep displaying until Q, Escape or ROS shutdown.
+   if(key=='q'||key=='Q'||key==27)break;
   }
   cv::destroyAllWindows();
  }catch(const std::exception& e){fprintf(stderr,"TR CSV: %s\n",e.what());rclcpp::shutdown();return 1;}
