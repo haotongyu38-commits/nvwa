@@ -3,7 +3,7 @@ stone:
   enabled: true
   engine: models/b54/stone/best.engine
   onnx: models/b54/stone/best.onnx
-  max_infer_hz: 5.0
+  max_infer_hz: 30.0
   confidence: 0.50
   silhouette_refinement: true
   radius_m: 0.105   # V3 nominal radius; measure actual inflated ball for precision
@@ -14,11 +14,11 @@ logo:
   engine: models/b54/logo/best.engine
   onnx: models/b54/logo/best.onnx
   size: small       # paperlogo_small; big uses original 18.25 cm point table
-  max_infer_hz: 5.0
+  max_infer_hz: 30.0
   confidence: 0.80
   keypoint_confidence: 0.65
 performance:
-  box_min_fps: 25.0 # pause auxiliary inference below measured input/Pose/Seg rate
+  box_min_fps: 25.0 # auxiliary rate drops to 8 Hz, never fully pauses on a box-rate dip
 
 # rgb mode uses an already running calibrated ROS 2 RGB camera driver.
 # Only these two topics are needed; no RealSense/Isaac/box engines.
