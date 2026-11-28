@@ -62,6 +62,11 @@ if(NVWA_BUILD_TENSORRT)
       /usr/local/lib
       /usr/local/lib64
     REQUIRED)
+  add_executable(br_b54_aux_check src/b54_aux_check.cpp)
+  target_include_directories(br_b54_aux_check PRIVATE ${TENSORRT_INCLUDE_DIR})
+  ament_target_dependencies(br_b54_aux_check rclcpp sensor_msgs nvwa_common)
+  target_link_libraries(br_b54_aux_check ${TENSORRT_LIBRARY} CUDA::cudart Threads::Threads ${OpenCV_LIBS} Eigen3::Eigen)
+  install(TARGETS br_b54_aux_check DESTINATION lib/${PROJECT_NAME})
   add_executable(br_tensorrt_box_pipeline src/tensorrt_box_pipeline_node.cpp src/logo_pnp_core/pose_pnp.cpp)
   target_include_directories(br_tensorrt_box_pipeline PRIVATE ${TENSORRT_INCLUDE_DIR} src/logo_pnp_core)
   ament_target_dependencies(br_tensorrt_box_pipeline rclcpp sensor_msgs diagnostic_msgs nvwa_interfaces nvwa_common)
