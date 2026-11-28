@@ -227,7 +227,8 @@ public:
   uint64_t done=0;bool had_info=false;
   while(running()){
    // Wait for a new tag or for CameraInfo to arrive; never touch RGB or GUI.
-   auto s=detections_.wait_after(done,15ms);if(!s.value||!fresh(s.value->received))continue;
+   auto s=detections_.wait_after(done,15ms);if(!s.value)continue;
+   if(!fresh(s.value->received)){done=s.version;had_info=false;continue;}
    auto info=exactInfo(*s.value->msg);
    if(s.version==done&&(!info||had_info))continue;
    auto out=analyze(*s.value,info);done=s.version;had_info=bool(info);
