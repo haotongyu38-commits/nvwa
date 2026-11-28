@@ -10,6 +10,7 @@ struct PreviewTop {
   size_t color_faces=0;
   double red_fraction=0.,blue_fraction=0.;
   size_t tested_faces=0;
+  bool mixed_material=false; // identity evidence independent of gravity/direction
 };
 // Independent preview-only mixed-face fallback. Use the same perspective
 // geometry as main, but tolerate realistic orange-red/cyan and missing pixels.
@@ -77,7 +78,7 @@ template<class Project>
 PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& bgr,
     Project project,bool level_assumed,bool split_assumed,const cv::Mat& mask=cv::Mat()){
   PreviewTop out;
-  if(!level_assumed||!split_assumed){out.reason="ASSUMPTIONS_NOT_ENABLED";return out;}
+  if(!split_assumed){out.reason="ASSUMPTIONS_NOT_ENABLED";return out;}
   if(measured.exceeds_top||measured.longest_m>.24){out.reason="SIZE_CONFLICT";return out;}
   Eigen::Vector3d red=Eigen::Vector3d::Zero();
    bool mixed=false;
@@ -90,7 +91,7 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
     if(!complete&&mask.empty())continue;
     const Eigen::Vector3d a=f.corners[1]-f.corners[0],b=f.corners[3]-f.corners[0];
     // Complete-ish 200 mm face candidate; not proof of size.
-    if(a.norm()<.14||a.norm()>.235||b.norm()<.14||b.norm()>.235)continue;
+    if(!nearSize(a.norm(),v3_material::top_edge)||!nearSize(b.norm(),v3_material::top_edge))continue;
     std::array<cv::Point2f,4> uv;
     bool good=true;
     for(size_t i=0;i<4;++i){
@@ -139,6 +140,8 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
   }
   // Pure single faces could be a cropped 350 mm base. Require mixed evidence.
   if(!mixed){out.reason=out.tested_faces?"MIXED_FACE_REQUIRED":"NO_SUPPORTED_COLOR_FACE";return out;}
+  out.mixed_material=true;
+  if(!level_assumed){out.reason="ASSUMPTIONS_NOT_ENABLED";return out;}
   // Direct measured red-axis angle; no arbitrary face-index ordering.
   // Optical -Y remains an explicit uncalibrated level assumption.
   const Eigen::Vector3d up(0,-1,0);

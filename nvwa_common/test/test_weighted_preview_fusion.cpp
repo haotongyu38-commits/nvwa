@@ -11,6 +11,19 @@ int main(){
   assert(weightedMaterial(0,.99,0,.99,0.,0.,0,false,false).id==-1);
   assert(weightedMaterial(2,.99,2,.99,0.,0.,-1,false,false).id==-1);
   assert(weightedMaterial(2,.99,2,.99,1.,0.,-1,false,true).id==-1);
+  // A high-confidence TOP vote on a pure-color cropped square is not proof.
+  assert(weightedMaterial(2,.99,2,.99,0.,1.,0,false,false).id==-1);
+  assert(weightedMaterial(2,.99,2,.99,0.,1.,1,false,false).id==-1);
+  assert(weightedMaterial(2,.99,2,.99,0.,1.,-1,false,false).id==-1);
+  // Size veto must not dilute valid red/blue BASE votes, even near the
+  // previous 0.75 quality discontinuity. Color is still needed to disambiguate.
+  assert(weightedMaterial(2,.99,2,.99,.74,0.,0,false,true).id==0);
+  assert(weightedMaterial(2,.99,2,.99,.74,0.,1,false,true).id==1);
+  assert(weightedMaterial(2,.99,2,.99,.74,0.,-1,false,true).id==-1);
+  assert(weightedMaterial(2,.99,2,.99,0.,0.,0,false,true).id==-1);
+  assert(weightedMaterial(2,.99,2,.99,0.,.9,-1,true,false).id==2);
+  assert(weightedMaterial(2,.99,2,.99,0.,0.,-1,true,false).id==-1);
+  assert(weightedMaterial(2,.99,2,.99,0.,1.,-1,true,true).id==-1);
   WeightedMaterialTracker tr;
   FusionObservation ob{{0,0,100,100},1.,top,false};
   assert(tr.update({ob},1000000000)[0].id==-1);

@@ -31,7 +31,10 @@ inline WeightedClass weightedMaterial(int pose,double ps,int seg,double ss,
   const double base=evidenceQuality(base_quality),top=evidenceQuality(top_quality);
   auto net=[&](int cls,double confidence,double weight){
     if(cls<0||cls>2)return;
-    if((cls==2&&veto_top&&base>=.75)||(cls!=2&&mixed&&top>=.75&&!veto_top))weight*=.35;
+    // A physically contradicted TOP vote cannot dilute valid BASE evidence.
+    // Keep raw network output unchanged; this is compatibility fusion only.
+    if(cls==2&&veto_top)return;
+    if(cls!=2&&mixed&&top>=.75&&!veto_top)weight*=.35;
     FusionScores v{};v[cls]=1.;vote(weight*evidenceQuality(confidence),v);
   };
   net(pose,ps,.15);net(seg,ss,.25);
@@ -39,13 +42,16 @@ inline WeightedClass weightedMaterial(int pose,double ps,int seg,double ss,
     const double q=std::max(base,top);
     vote(.45*q,{base/q,base/q,top/q});
   }
-  if(mixed&&!veto_top)vote(.15,{0.,0.,1.});
+  if(mixed&&top>0.&&!veto_top)vote(.15,{0.,0.,1.});
   else if(base>0.&&(color==0||color==1)){
     FusionScores v{};v[color]=1.;vote(.15,v);
   }
   if(total<=0.)return out;
   for(auto& s:out.scores)s/=total;
-  if(veto_top||top<=0.)out.scores[2]=0.;
+  // A square visible subset of a 350 mm box may measure 200 mm.
+  // For V3, require independent split-face evidence before confirming TOP.
+  // A pure visible TOP face remains an unresolved candidate, not a BASE.
+  if(veto_top||top<=0.||!mixed)out.scores[2]=0.;
   if(base<=0.)out.scores[0]=out.scores[1]=0.;
   out.support=total;
   // No measured size support: leave as a raw model candidate.

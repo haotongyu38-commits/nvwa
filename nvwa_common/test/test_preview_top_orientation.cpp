@@ -21,9 +21,12 @@ int main(){
   image.setTo(cv::Scalar(255,0,0));image.rowRange(100,200).setTo(cv::Scalar(0,0,255));
   a=previewTopOrientation(measured,image,project,true,true);
   assert(a.up=="BLUE_UP"&&a.red_angle>179.9&&a.blue_angle<.01);
-  assert(previewTopOrientation(measured,image,project,false,true).up=="UNKNOWN");
+  const auto no_gravity=previewTopOrientation(measured,image,project,false,true);
+  assert(no_gravity.up=="UNKNOWN"&&no_gravity.mixed_material);
+  assert(!previewTopOrientation(measured,image,project,true,false).mixed_material);
   image.setTo(cv::Scalar(255,0,0));
-  assert(previewTopOrientation(measured,image,project,true,true).up=="UNKNOWN");
+  const auto pure=previewTopOrientation(measured,image,project,true,true);
+  assert(pure.up=="UNKNOWN"&&!pure.mixed_material);
   // Orange-red/cyan under simulated white balance, partially supported face.
   cv::Mat hsv(200,200,CV_8UC3,cv::Scalar(92,180,150));
   hsv.rowRange(0,100).setTo(cv::Scalar(16,180,180));
@@ -51,6 +54,16 @@ int main(){
   image.setTo(cv::Scalar(255,0,0));image.rowRange(0,100).setTo(cv::Scalar(0,0,255));
   a=previewTopOrientation(measured,image,project,true,true);
   assert(a.up=="RED_UP"&&a.reason=="LOCAL_TILT_CANDIDATE"&&std::abs(a.red_angle-10)<.1);
+  // Identity does not depend on up-axis quantization.
+  measured.outlines[0]=f;
+  const Eigen::AngleAxisd tilted(30.*3.141592653589793/180.,Eigen::Vector3d::UnitZ());
+  for(auto& q:measured.outlines[0].corners)q=tilted*q;
+  // Draw the split in the projected face's own frame.
+  image.setTo(cv::Scalar(255,0,0));
+  for(int y=0;y<image.rows;++y)for(int x=0;x<image.cols;++x)
+    if(-.5*(x-100)+std::sqrt(3.)*.5*(y-100)<0)image.at<cv::Vec3b>(y,x)=cv::Vec3b(0,0,255);
+  a=previewTopOrientation(measured,image,project,true,true);
+  assert(a.mixed_material&&a.up=="UNKNOWN"&&a.reason=="UP_AXIS_UNCERTAIN");
   measured.longest_m=.30;
   assert(previewTopOrientation(measured,image,project,true,true).up=="UNKNOWN");
   std::cout<<"PASS local preview orientation fixtures\n";

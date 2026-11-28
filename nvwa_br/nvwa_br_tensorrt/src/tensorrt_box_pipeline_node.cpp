@@ -776,7 +776,7 @@ private:
       add(evidence,"cad_coverage",cube?cv::format("%.2f",cube->coverage):"--");
       add(evidence,"top_rejected",top&&veto_top?"true":"false");
       add(evidence,"up","UNKNOWN");
-      bool oriented_top=false;
+      bool oriented_top=false,mixed_material=false;
       int direction=-1;double red_angle=-1.;
       if((top||top_quality>0.)&&!veto_top){
         const auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_,small_mask);
@@ -788,13 +788,14 @@ private:
         add(evidence,"tested_faces",std::to_string(state.tested_faces));
         add(evidence,"red_fraction",cv::format("%.2f",state.red_fraction));
         add(evidence,"blue_fraction",cv::format("%.2f",state.blue_fraction));
+        mixed_material=state.mixed_material;
+        // Classification may have valid color/size evidence even when
+        // gravity or the direction angle is not observable.
+        if(mixed_material)top_quality=std::max(top_quality,.8);
         if(state.up!="UNKNOWN"){
           oriented_top=true;
           direction=state.up=="RED_UP"?0:state.up=="BLUE_UP"?2:state.up=="MIXED"?1:-1;
           red_angle=state.red_angle;
-          // Orientation is backed by a near-200 mm mixed face even if
-          // its incomplete boundary could not independently certify size.
-          top_quality=std::max(top_quality,.8);
           const cv::Point at(int(b.x1*sx),std::clamp(int(b.y1*sy)+18,12,display.rows-8));
           cv::putText(display,state.up+"?",at,cv::FONT_HERSHEY_SIMPLEX,.42,white,1,cv::LINE_AA);
         }
@@ -803,12 +804,13 @@ private:
       const double base_quality=base_cube?base_cube->coverage:0.;
       const bool reconstructed_top=hints[si].source=="MERGED_COLOR_HALVES"||recovery;
       const auto cls=nvwa::weightedMaterial(pose_class,pi>=0&&job.pose_ok?job.pose_boxes[size_t(pi)].score:0.,
-        reconstructed_top?-1:b.class_id,reconstructed_top?0.:b.score,base_quality,top_quality,material,oriented_top,veto_top);
+        reconstructed_top?-1:b.class_id,reconstructed_top?0.:b.score,base_quality,top_quality,material,mixed_material,veto_top);
       add(evidence,"class_id",std::to_string(cls.id));
+      add(evidence,"mixed_material",mixed_material?"true":"false");
       add(evidence,"raw_fused_class",std::to_string(cls.id));
       add(evidence,"fusion_reason",cls.id<0?"WEIGHT_UNCERTAIN":"WEIGHTED");
       add(evidence,"fusion_scores",cv::format("%.2f/%.2f/%.2f",cls.scores[0],cls.scores[1],cls.scores[2]));
-      add(evidence,"top_candidate",!veto_top&&(top||cls.id==2||oriented_top)?"true":"false");
+      add(evidence,"top_candidate",!veto_top&&(top||cls.id==2||mixed_material||oriented_top)?"true":"false");
       std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
       if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;observation.edge=cube->edge;}
