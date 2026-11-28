@@ -64,6 +64,31 @@ int main(){
     if(-.5*(x-100)+std::sqrt(3.)*.5*(y-100)<0)image.at<cv::Vec3b>(y,x)=cv::Vec3b(0,0,255);
   a=previewTopOrientation(measured,image,project,true,true);
   assert(a.mixed_material&&a.up=="UNKNOWN"&&a.reason=="UP_AXIS_UNCERTAIN");
+  // A visible top face agrees with the split front face. Perspective
+  // projection includes depth, so the horizontal face has real image area.
+  MeasuredCuboid pair;pair.longest_m=.20;
+  FaceOutline front=f;
+  front.corners={Eigen::Vector3d(-.1,.1,1.),Eigen::Vector3d(.1,.1,1.),
+    Eigen::Vector3d(.1,.3,1.),Eigen::Vector3d(-.1,.3,1.)};
+  // Camera looks from above this object (positive optical y).
+  FaceOutline cap=f;
+  cap.corners={Eigen::Vector3d(-.1,.1,1.),Eigen::Vector3d(.1,.1,1.),
+    Eigen::Vector3d(.1,.1,1.2),Eigen::Vector3d(-.1,.1,1.2)};
+  pair.outlines={front,cap};
+  auto persp=[](const Eigen::Vector3d& p)->std::optional<cv::Point>{
+    return cv::Point(int(std::lround(100+800*p.x()/p.z())),int(std::lround(20+800*p.y()/p.z())));
+  };
+  cv::Mat view(300,220,CV_8UC3,cv::Scalar(255,0,0)),support(300,220,CV_8UC1,cv::Scalar(1));
+  view.rowRange(0,180).setTo(cv::Scalar(0,0,255));
+  auto direct=previewTopOrientation(pair,view,persp,true,true,support);
+  assert(direct.mixed_material&&direct.up=="RED_UP"&&direct.local_horizontal_candidate&&direct.local_direct_color=="RED_UP");
+  pair.outlines={cap};
+  direct=previewTopOrientation(pair,view,persp,true,true,support);
+  assert(!direct.mixed_material&&direct.up=="UNKNOWN"&&!direct.local_horizontal_candidate);
+  pair.outlines={front,cap};
+  view.rowRange(0,100).setTo(cv::Scalar(255,0,0));
+  direct=previewTopOrientation(pair,view,persp,true,true,support);
+  assert(direct.mixed_material&&direct.up=="UNKNOWN"&&direct.reason=="DIRECT_COLOR_CONFLICT");
   measured.longest_m=.30;
   assert(previewTopOrientation(measured,image,project,true,true).up=="UNKNOWN");
   std::cout<<"PASS local preview orientation fixtures\n";

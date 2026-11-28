@@ -11,6 +11,8 @@ struct PreviewTop {
   double red_fraction=0.,blue_fraction=0.;
   size_t tested_faces=0;
   bool mixed_material=false; // identity evidence independent of gravity/direction
+  bool local_horizontal_candidate=false;
+  std::string local_direct_color="UNKNOWN"; // not map-verified DIRECT_TOP_FACE
 };
 // Independent preview-only mixed-face fallback. Use the same perspective
 // geometry as main, but tolerate realistic orange-red/cyan and missing pixels.
@@ -81,7 +83,8 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
   if(!split_assumed){out.reason="ASSUMPTIONS_NOT_ENABLED";return out;}
   if(measured.exceeds_top||measured.longest_m>.24){out.reason="SIZE_CONFLICT";return out;}
   Eigen::Vector3d red=Eigen::Vector3d::Zero();
-   bool mixed=false;
+  bool mixed=false;
+  int direct=-1; // 0 red, 1 mixed, 2 blue; -2 conflicting visible top faces
   for(const auto& f:measured.outlines){
     const bool complete=std::all_of(f.side_supported.begin(),f.side_supported.end(),[](bool x){return x;})&&
        std::all_of(f.corner_supported.begin(),f.corner_supported.end(),[](bool x){return x;});
@@ -132,7 +135,21 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
       else if(state.orientation=="RED_TOP")axis=-y;
       is_mixed=axis.norm()>.9;
     }
-    // Only a supported mixed face establishes direction; a cropped pure face is not enough.
+    // An actual upward-facing, complete near-200 mm face supplies separate
+    // local evidence. Require the instance mask to cover the rectified face
+    // interior, so a neighboring surface cannot supply its color.
+    if(level_assumed&&complete&&outward.y()<=-std::cos(5.*3.141592653589793/180.)&&!mask.empty()){
+      const std::array<cv::Point2f,4> dest{{{0,0},{63,0},{63,63},{0,63}}};
+      cv::Mat warped;
+      cv::warpPerspective(mask,warped,cv::getPerspectiveTransform(uv.data(),dest.data()),{64,64},cv::INTER_NEAREST);
+      if(cv::countNonZero(warped(cv::Rect(6,6,52,52)))>=.90*52*52){
+        const int face_color=is_mixed?1:state.orientation=="RED_UP"&&state.red_fraction>=.85&&state.blue_fraction<=.05?0:
+          state.orientation=="BLUE_UP"&&state.blue_fraction>=.85&&state.red_fraction<=.05?2:-1;
+        if(face_color>=0){if(direct==-1)direct=face_color;else if(direct!=face_color)direct=-2;}
+      }
+    }
+    // Only a supported mixed face establishes material identity; a pure
+    // horizontal face alone could be a cropped base or an unrelated surface.
     if(axis.norm()<.9||!is_mixed)continue;
     if(out.color_faces&&red.dot(axis)<.95){out.reason="COLOR_AXIS_CONFLICT";return out;}
     if(!out.color_faces)red=axis;
@@ -149,6 +166,11 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
   out.blue_angle=180.-out.red_angle;
   const int dir=colorAxisDirection(out.red_angle);
   if(dir<0){out.reason="UP_AXIS_UNCERTAIN";return out;}
+  if(direct==-2||(direct>=0&&direct!=dir)){out.reason="DIRECT_COLOR_CONFLICT";return out;}
+  if(direct>=0){
+    out.local_horizontal_candidate=true;
+    out.local_direct_color=direct==0?"RED_UP":direct==2?"BLUE_UP":"MIXED";
+  }
   out.up=dir==0?"RED_UP":dir==2?"BLUE_UP":"MIXED";
   out.reason="LOCAL_TILT_CANDIDATE";return out;
 }

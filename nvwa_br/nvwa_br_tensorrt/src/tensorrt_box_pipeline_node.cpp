@@ -882,6 +882,8 @@ private:
         add(evidence,"tested_faces",std::to_string(state.tested_faces));
         add(evidence,"red_fraction",cv::format("%.2f",state.red_fraction));
         add(evidence,"blue_fraction",cv::format("%.2f",state.blue_fraction));
+        add(evidence,"local_horizontal_candidate",state.local_horizontal_candidate?"true":"false");
+        add(evidence,"local_direct_color",state.local_direct_color);
         mixed_material=state.mixed_material;
         // Classification may have valid color/size evidence even when
         // gravity or the direction angle is not observable.

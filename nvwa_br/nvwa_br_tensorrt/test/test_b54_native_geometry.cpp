@@ -23,5 +23,24 @@ int main(){
   for(const auto& p:c.patches)clipped|=p.kind==3&&p.clipped&&p.inferred;
   assert(clipped);
   z.setTo(0);auto empty=detect(z,{},K,D,up,3);assert(empty.patches.empty()&&empty.towers.empty());
+  // A horizontal top patch contributes the same nominal block as its
+  // vertical face. Deliberately nonsensical in-plane lo/hi must not leak in.
+  Patch lower;lower.kind=3;lower.count=2;lower.center=V(0,.35,1.);
+  lower.normal=V(0,0,-1);lower.lo=-.70;lower.hi=0.;lower.inferred=true;
+  lower.box={200,150,210,420};
+  Patch face;face.kind=1;face.count=1;face.center=V(0,-.20,1.175);
+  face.normal=up;face.horizontal=true;face.width=face.height=.20;
+  face.lo=99.;face.hi=100.;face.red=.96;face.box={255,35,100,50};
+  Result probe;probe.patches={lower,face};assemble(probe,up);
+  assert(probe.towers.size()==1&&probe.towers[0].layers==3&&probe.towers[0].inferred);
+  assert(probe.towers[0].horizontal_top_candidate&&probe.towers[0].direct_color_candidate==0);
+  Patch side=face;side.horizontal=false;side.normal=V(0,0,-1);
+  side.center=V(0,-.1,1.075);side.lo=0;side.hi=.2;side.direction=0;
+  probe.patches.push_back(side);assemble(probe,up);
+  assert(probe.towers.size()==1&&probe.towers[0].layers==3&&probe.towers[0].direction==0);
+  face.normal=-up;probe.patches={lower,face};assemble(probe,up);
+  assert(probe.towers.size()==1&&probe.towers[0].layers==2&&!probe.towers[0].horizontal_top_candidate);
+  face.normal=up;face.center.x()=.4;probe.patches={lower,face};assemble(probe,up);
+  assert(probe.towers.size()==1&&probe.towers[0].layers==2);
   std::cout<<"PASS B54 native organized geometry fixtures\n";
 }

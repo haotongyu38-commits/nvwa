@@ -18,7 +18,7 @@ struct Patch {
   double width=0,height=0,lo=0,hi=0,residual=0,red=0,blue=0;
   int count=0,kind=0,color=-1,direction=-1; bool clipped=false,inferred=false,horizontal=false;
 };
-struct Tower {cv::Rect box;int layers=0;bool inferred=false;int direction=-1;};
+struct Tower {cv::Rect box;int layers=0;bool inferred=false;int direction=-1;bool horizontal_top_candidate=false;int direct_color_candidate=-1;};
 struct Result {std::vector<Patch> patches;std::vector<Tower> towers;double valid=0,usable=0;int components=0;};
 inline bool near(double x,double y,double t){return std::abs(x-y)<=t;}
 struct DSU {
@@ -31,23 +31,44 @@ inline double quant(std::vector<double> a,double q){
   const size_t i=size_t(q*(a.size()-1));std::nth_element(a.begin(),a.begin()+i,a.end());return a[i];
 }
 inline void assemble(Result& out,const V& up){
-  struct Block {V center;double lo,hi,edge;int layers,dir;cv::Rect box;bool inf;};
+  out.towers.clear();
+  struct Block {V center;double lo,hi,edge;int layers,dir;cv::Rect box;bool inf;bool horizontal_top=false;int direct_color=-1;};
   std::vector<Block> blocks;
   for(const auto& p:out.patches){
-    if(p.kind<1||p.horizontal)continue;
+    if(p.kind<1||!p.center.allFinite()||!p.normal.allFinite())continue;
+    // A horizontal face's in-plane dimensions are NOT height coordinates.
+    // Only an upward-facing, complete 200 mm patch may propose a top block.
+    // Its underside/center are nominal hypotheses, not measured faces.
+    if(p.horizontal&&(p.kind!=1||p.clipped||p.normal.dot(up)<.94))continue;
     const double edge=p.kind==1?nvwa::v3_material::top_edge:nvwa::v3_material::base_edge;
-    V c=p.center-p.normal*(edge*.5);c-=up*c.dot(up);
-    const double lo=p.clipped&&p.inferred?p.hi-edge*p.count:p.lo;
+    const double hi=p.horizontal?p.center.dot(up):p.hi;
+    const double lo=p.horizontal?hi-edge:p.clipped&&p.inferred?hi-edge*p.count:p.lo;
+    V c=p.center;
+    if(!p.horizontal)c-=p.normal*(edge*.5);
+    c-=up*c.dot(up);
+    const bool direct=p.horizontal&&p.normal.dot(up)>=std::cos(5.*3.141592653589793/180.)&&p.residual<=.012;
+    const int direct_color=direct?(p.red>=.85&&p.blue<=.05?0:p.blue>=.85&&p.red<=.05?2:-1):-1;
     bool dupe=false;
-    for(auto& b:blocks)if(near(b.edge,edge,.001)&&b.layers==p.count&&(b.center-c).norm()<.07&&near(b.hi,p.hi,.045)&&near(b.lo,lo,.065)){
-      b.box|=p.box;b.inf|=p.inferred;if(b.dir==-1)b.dir=p.direction;else if(b.dir>=0&&p.direction>=0&&b.dir!=p.direction)b.dir=-2;dupe=true;break;
+    // Prefer side+top corroboration only when exactly one existing block matches.
+    size_t matches=0,index=0;
+    for(size_t i=0;i<blocks.size();++i){const auto& b=blocks[i];
+      if(near(b.edge,edge,.001)&&b.layers==p.count&&(b.center-c).norm()<.07&&near(b.hi,hi,.045)&&near(b.lo,lo,.065)){++matches;index=i;}
     }
-    if(!dupe)blocks.push_back({c,lo,p.hi,edge,p.count,p.direction,p.box,p.inferred||p.count>1});
+    if(matches==1){
+      auto& b=blocks[index];b.box|=p.box;b.inf|=p.inferred;
+      if(b.dir==-1)b.dir=p.direction;else if(b.dir>=0&&p.direction>=0&&b.dir!=p.direction)b.dir=-2;
+      b.horizontal_top|=direct;
+      if(b.direct_color==-1)b.direct_color=direct_color;
+      else if(b.direct_color>=0&&direct_color>=0&&b.direct_color!=direct_color)b.direct_color=-2;
+      if(b.direct_color>=0&&b.dir>=0&&b.direct_color!=b.dir)b.dir=-2;
+      dupe=true;
+    }
+    if(!dupe&&matches==0)blocks.push_back({c,lo,hi,edge,p.count,p.direction,p.box,p.horizontal||p.inferred||p.count>1,direct,direct_color});
   }
   auto contact=[&](size_t a,size_t b){return a!=b&&blocks[a].edge>.3&&near(blocks[a].hi,blocks[b].lo,.065)&&(blocks[a].center-blocks[b].center).norm()<=.10;};
   for(size_t i=0;i<blocks.size();++i){
     bool upper=false;for(size_t j=0;j<blocks.size();++j)upper|=contact(i,j);if(upper)continue;
-    const auto& b=blocks[i];Tower t{b.box,b.layers,b.inf,b.dir};
+    const auto& b=blocks[i];Tower t{b.box,b.layers,b.inf,b.dir,b.horizontal_top,b.direct_color};
     size_t current=i;bool ambiguous=false;int bases=b.edge>.3?b.layers:0;
     while(t.layers<3){
       std::vector<size_t> matches;
@@ -101,16 +122,22 @@ inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,co
     if(x+2<gw&&!ok(i+1)&&compatible(i,i+2,.10))ds.join(i,i+2);
     if(y+2<gh&&!ok(i+gw)&&compatible(i,i+2*gw,.10))ds.join(i,i+2*gw);
   }
-  std::vector<std::vector<int>> components(N);
-  for(int i=0;i<N;++i)if(ok(i)&&n[i].allFinite())components[ds.root(i)].push_back(i);
+  // Counting sort of valid indices by DSU root: contiguous storage, no
+  // per-component heap allocation or vector object for each sampled pixel.
+  std::vector<int> roots(N,-1),offsets(N+1,0);
+  for(int i=0;i<N;++i)if(ok(i)&&n[i].allFinite()){roots[i]=ds.root(i);++offsets[roots[i]+1];}
+  std::partial_sum(offsets.begin(),offsets.end(),offsets.begin());
+  std::vector<int> cursor=offsets,indices(offsets.back());
+  for(int i=0;i<N;++i)if(roots[i]>=0)indices[cursor[roots[i]]++]=i;
   cv::Mat hsv;
   if(!bgr.empty()&&bgr.size()==depth.size()&&bgr.type()==CV_8UC3)cv::cvtColor(bgr,hsv,cv::COLOR_BGR2HSV);
-  for(const auto& ids:components){
-    if(ids.size()<30)continue;
+  for(int root=0;root<N;++root){
+    const int first=offsets[root],last=offsets[root+1],count=last-first;
+    if(count<30)continue;
     ++out.components;
-    V c=V::Zero();for(int i:ids)c+=p[i];c/=double(ids.size());
-    Eigen::Matrix3d cov=Eigen::Matrix3d::Zero();for(int i:ids){V v=p[i]-c;cov.noalias()+=v*v.transpose();}
-    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov/double(ids.size()));
+    V c=V::Zero();for(int k=first;k<last;++k)c+=p[indices[k]];c/=double(count);
+    Eigen::Matrix3d cov=Eigen::Matrix3d::Zero();for(int k=first;k<last;++k){V v=p[indices[k]]-c;cov.noalias()+=v*v.transpose();}
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov/double(count));
     if(eig.info()!=Eigen::Success||eig.eigenvalues()[1]<1e-5)continue;
     V normal=eig.eigenvectors().col(0);if(normal.dot(c)>0)normal=-normal;
     if(std::sqrt(std::max(0.,eig.eigenvalues()[0]))>.018)continue;
@@ -120,7 +147,7 @@ inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,co
     V vertical=horizontal?V(normal.cross(axis).normalized()):up;
     std::vector<double> aa,bb;std::vector<cv::Point> px;std::vector<cv::Point2f> planepts;
     V cr=V::Zero(),cb=V::Zero();int nr=0,nb=0;
-    for(int i:ids){
+    for(int k=first;k<last;++k){const int i=indices[k];
       if(std::abs((p[i]-c).dot(normal))>.018)continue;
       const int x=i%gw*stride,y=i/gw*stride;const double a=p[i].dot(axis),b=p[i].dot(vertical);
       aa.push_back(a);bb.push_back(b);px.emplace_back(x,y);
@@ -138,7 +165,9 @@ inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,co
     const double a0=quant(aa,.01),a1=quant(aa,.99),b0=quant(bb,.01),b1=quant(bb,.99);
     q.width=a1-a0;q.height=b1-b0;q.lo=b0;q.hi=b1;
     q.center=c+axis*((a0+a1)*.5-c.dot(axis))+vertical*((b0+b1)*.5-c.dot(vertical));
-    if(horizontal){const auto rect=cv::minAreaRect(planepts);q.width=rect.size.width;q.height=rect.size.height;}
+    if(horizontal){const auto rect=cv::minAreaRect(planepts);q.width=rect.size.width;q.height=rect.size.height;
+      q.lo=q.hi=q.center.dot(up); // actual optical up-coordinate, not in-plane extent
+    }
     if(std::min(q.width,q.height)<.08||q.width>.80||q.height>1.05)continue;
     q.box=cv::boundingRect(px);cv::convexHull(px,q.hull);
     const bool left=q.box.x<=stride,top=q.box.y<=stride,right=q.box.br().x>=w-2*stride,bottom=q.box.br().y>=h-2*stride;
