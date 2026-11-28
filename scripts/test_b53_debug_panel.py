@@ -7,7 +7,7 @@ assert decision(r,"BLUE_UP")[0]=="FLIP 180 DEG"
 assert decision(dict(r,up="MIXED",red_angle_deg="90"),"RED_UP")[0]=="FLIP 90 DEG"
 assert scene_decision([r],{"unresolved_top":"0","flip_ready":"true"},"RED_UP")=="MATCH / NO FLIP"
 assert scene_decision([r],{"unresolved_top":"0","flip_ready":"false","flip_frames":"3"},"RED_UP").startswith("WAIT")
-assert scene_decision([r,r],{"unresolved_top":"0"},"RED_UP").startswith("UNKNOWN")
+assert scene_decision([r,r],{"unresolved_top":"0","local_flip_ready":"true"},"RED_UP").startswith("UNKNOWN")
 assert scene_decision([r],{"unresolved_top":"1"},"RED_UP").startswith("UNKNOWN")
 for ok in (True,False):
     panel=render_panel({},30.,30.,20.,ok,{"unresolved_top":"0"},[r],"RED_UP","MANUAL",100.,0)

@@ -35,6 +35,14 @@ int main(){
   assert(a.up=="RED_UP");
   mask.rowRange(0,100).setTo(0);
   assert(previewTopOrientation(measured,image,project,true,true,mask).up=="UNKNOWN");
+  // Desaturated blue inside a known mask is accepted only with a split.
+  measured.outlines[0]=f;
+  mask.setTo(1);image.setTo(cv::Scalar(120,97,101));
+  image.rowRange(0,100).setTo(cv::Scalar(60,5,240));
+  a=previewTopOrientation(measured,image,project,true,true,mask);
+  assert(a.up=="RED_UP");
+  image.rowRange(100,200).setTo(cv::Scalar(110,110,110));
+  assert(previewTopOrientation(measured,image,project,true,true,mask).up=="UNKNOWN");
   // A 10 degree image-plane roll: local preview may infer direction,
   // but the main API still requires its original 5 degree tolerance.
   measured.outlines[0]=f;

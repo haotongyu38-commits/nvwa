@@ -169,7 +169,12 @@ def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
             text(28,y+15,"TOP REJECTED: size %s mm"%r.get("supported_span_mm","?"),AMBER,.40)
         elif r.get("top_candidate")=="true":
             result,angle=decision(r,target)
-            if r.get("up","UNKNOWN")=="UNKNOWN":
+            if r.get("up","UNKNOWN")=="UNKNOWN" and r.get("local_up"):
+                local=dict(r,up=r["local_up"],red_angle_deg=r.get("local_red_angle_deg"),
+                           blue_angle_deg=r.get("local_blue_angle_deg"),orientation_reason="LOCAL_WEIGHTED_STABLE")
+                result,angle=decision(local,target)
+                text(28,y+15,"LOCAL ONLY: %s %s"%(result,"%.1f deg"%angle if angle>=0 else ""),AMBER,.38)
+            elif r.get("up","UNKNOWN")=="UNKNOWN":
                 raw=r.get("raw_up","UNKNOWN")
                 text(28,y+15,"%s R%s B%s | C%s" % (
                     raw+" pending" if raw!="UNKNOWN" else r.get("orientation_reason","?"),
