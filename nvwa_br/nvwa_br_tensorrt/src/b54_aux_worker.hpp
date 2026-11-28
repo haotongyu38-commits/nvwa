@@ -225,9 +225,9 @@ class Worker {
     job.pre_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();shared=&owned;}
    else{job.pre_ms=shared_ms;job.pre_shared=true;}
    if(!fresh(*im))return;
-   auto t=Clock::now();auto raw=engine->infer(shared->chw,2,logo?"/tmp/nvwa_gpu0.logo_aux.inference.lock":"/tmp/nvwa_gpu0.stone_aux.inference.lock");
+   auto t=Clock::now();const auto* raw=engine->inferView(shared->chw,2,logo?"/tmp/nvwa_gpu0.logo_aux.inference.lock":"/tmp/nvwa_gpu0.stone_aux.inference.lock");
    job.trt_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();job.gpu_ms=engine->last_gpu_stream_ms.load();job.gpu_count=engine->gpu_inference_count.load();job.wait_ms=engine->last_gpu_wait_ms.load();job.enqueue_ms=engine->last_enqueue_ms.load();job.graph=engine->graph_active.load();
-   t=Clock::now();job.candidates=decode({raw.data(),engine->anchors,engine->channels,engine->channels_first},shared->info,im->width,im->height,
+   t=Clock::now();job.candidates=decode({raw,engine->anchors,engine->channels,engine->channels_first},shared->info,im->width,im->height,
        logo?cfg_.logo_conf:cfg_.stone_conf,cfg_.kpt_conf,logo);
    job.decode_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();
    if(!fresh(*im))return;
