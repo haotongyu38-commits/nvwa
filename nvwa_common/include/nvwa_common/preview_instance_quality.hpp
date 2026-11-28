@@ -36,6 +36,59 @@ inline std::vector<bool> duplicatePreviewMasks(const std::vector<SegInstance>& s
   }
   return dup;
 }
+// RGB hint for an independent network preview. 2 means two colors,
+// NOT a 200 mm material classification. Pure color is not size proof.
+inline int previewRegionColor(const cv::Mat& hsv,const PoseBox& box,int w,int h,
+    const std::vector<uint8_t>* mask=nullptr){
+  if(hsv.type()!=CV_8UC3||hsv.empty()||!validMergeBox(box)||w<=0||h<=0||
+     (mask&&mask->size()!=size_t(w)*h))return -1;
+  const double sx=double(hsv.cols)/w,sy=double(hsv.rows)/h;
+  const int x0=int(std::clamp(std::floor(box.x1*sx),0.,double(hsv.cols))),
+    x1=int(std::clamp(std::ceil(box.x2*sx),0.,double(hsv.cols))),
+    y0=int(std::clamp(std::floor(box.y1*sy),0.,double(hsv.rows))),
+    y1=int(std::clamp(std::ceil(box.y2*sy),0.,double(hsv.rows)));
+  if(x1-x0<6||y1-y0<6)return -1;
+  const int step=std::max(1,int(std::ceil(std::sqrt(double(x1-x0)*(y1-y0)/900.))));
+  int n=0,r=0,b=0;
+  for(int y=y0;y<y1;y+=step)for(int x=x0;x<x1;x+=step){
+    if(mask){
+      const int u=std::min(w-1,int(x/sx)),v=std::min(h-1,int(y/sy));
+      if(!(*mask)[size_t(v)*w+u])continue;
+    }
+    ++n;const auto p=hsv.at<cv::Vec3b>(y,x);
+    if(p[1]<65||p[2]<50)continue;
+    if(p[0]<=18||p[0]>=165)++r;
+    else if(p[0]>=90&&p[0]<=140)++b;
+  }
+  if(n<32)return -1;
+  if(r>=.65*n&&b<=.10*n)return 0;
+  if(b>=.65*n&&r<=.10*n)return 1;
+  if(r>=.20*n&&b>=.20*n&&r+b>=.70*n)return 2;
+  return -1;
+}
+// An unassociated TOP proposal may be a duplicate of one or several
+// positively measured base masks. Test actual same-acquisition pixels,
+// never bounding-box union alone. Any substantial positive top support
+// prevents suppression. No raw inference or physical identity is modified.
+inline bool topExplainedByBaseMasks(const PoseBox& p,const std::vector<SegInstance>& segs,
+    const std::vector<size_t>& bases,const std::vector<size_t>& tops,int w,int h){
+  if(p.class_id!=2||!validMergeBox(p)||w<=0||h<=0||bases.empty())return false;
+  auto valid=[&](size_t i){return i<segs.size()&&segs[i].mask.size()==size_t(w)*h;};
+  if(!std::all_of(bases.begin(),bases.end(),valid)||!std::all_of(tops.begin(),tops.end(),valid))return false;
+  const int x0=int(std::clamp(std::floor(double(p.x1)),0.,double(w))),
+    x1=int(std::clamp(std::ceil(double(p.x2)),0.,double(w))),
+    y0=int(std::clamp(std::floor(double(p.y1)),0.,double(h))),
+    y1=int(std::clamp(std::ceil(double(p.y2)),0.,double(h)));
+  if(x1-x0<8||y1-y0<8||double(x1-x0)*(y1-y0)<.90*mergeArea(p))return false;
+  const int step=std::max(1,int(std::ceil(std::sqrt(double(x1-x0)*(y1-y0)/900.))));
+  int n=0,covered=0,protected_top=0;
+  for(int y=y0;y<y1;y+=step)for(int x=x0;x<x1;x+=step){
+    const auto k=size_t(y)*w+x;++n;
+    covered+=std::any_of(bases.begin(),bases.end(),[&](size_t i){return segs[i].mask[k]!=0;});
+    protected_top+=std::any_of(tops.begin(),tops.end(),[&](size_t i){return segs[i].mask[k]!=0;});
+  }
+  return n>=64&&covered>=.85*n&&protected_top<.05*n;
+}
 // Weak material-color rejection for geometry display only. Low saturation
 // alone is not sufficient: require enough illuminated mask samples. No
 // rejection of unassociated raw Pose or authorization of remaining tops.

@@ -408,6 +408,7 @@ private:
     double red_angle=-1.;
     std::optional<nvwa::LocalCube> cube;
     bool inferred=false;
+    size_t seg_index=0;
   };
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
@@ -938,7 +939,7 @@ private:
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
       observation.observed_color=material;observation.mixed=mixed_material;
       if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;observation.edge=cube->edge;}
-      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred});
+      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si});
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -1088,10 +1089,23 @@ private:
         const auto& segs=r.job->seg_frame.instances;
         for(size_t i=0;i<segs.size();++i)
           if(segs[i].box.class_id==2&&!r.merged_seg[i]&&!accounted(i))++unresolved;
+        std::vector<size_t> positive_bases,positive_tops;
+        for(const auto& w:weighted){
+          const auto& o=w.observation;
+          if(o.cls.id>=0&&o.cls.id<2&&o.veto_top&&o.observed_color==o.cls.id&&!o.mixed)
+            positive_bases.push_back(w.seg_index);
+          if(o.cls.id==2&&o.mixed&&!o.veto_top)positive_tops.push_back(w.seg_index);
+        }
+        std::vector<bool> explained_pose(r.job->pose_boxes.size(),false);
+        for(size_t i=0;i<explained_pose.size();++i)
+          if(!r.merged_pose[i]&&association[i]<0)
+            explained_pose[i]=nvwa::topExplainedByBaseMasks(r.job->pose_boxes[i],segs,positive_bases,positive_tops,int(im.width),int(im.height));
+        add(task.status[0],"pose_top_explained_by_base",std::to_string(std::count(explained_pose.begin(),explained_pose.end(),true)));
         size_t size_rejected_pose=0;
         for(size_t i=0;i<r.job->pose_boxes.size();++i){
           const auto& p=r.job->pose_boxes[i];
           if(r.merged_pose[i])continue;
+          if(explained_pose[i]){++size_rejected_pose;continue;}
           const int match=association[i];
           const bool has=match>=0&&accounted(size_t(match));
           if(p.class_id==2){
@@ -1137,7 +1151,7 @@ private:
           task.status.push_back(std::move(e));
         }
         for(size_t i=0;i<r.job->pose_boxes.size();++i){
-          if(r.merged_pose[i]||association[i]>=0)continue;
+          if(r.merged_pose[i]||association[i]>=0||explained_pose[i])continue;
           ++pose_only;const auto& b=r.job->pose_boxes[i];
           Status e;e.name="b53/pose/"+std::to_string(i);e.hardware_id=im.header.frame_id;
           e.level=Status::WARN;e.message="NO_SEG";
@@ -1428,6 +1442,8 @@ private:
           for(size_t i=0;i<job->pose_boxes.size();++i)
             merged_pose[i]=nvwa::mergedTopCandidate(job->pose_boxes[i],instances,int(im.width),int(im.height));
         }
+        cv::Mat preview_hsv;
+        if(valid&&job->pose_ok)cv::cvtColor(display,preview_hsv,cv::COLOR_BGR2HSV);
         nvwa::PreviewFusion preview_fusion;
         std::vector<int> stable_classes(job->pose_boxes.size(),-1);
         if(valid&&job->pose_ok&&job->seg_ok){
@@ -1495,10 +1511,17 @@ private:
             if(edge)++edge_boxes;
             const int paired_seg=bi<preview_fusion.pose_to_seg.size()?preview_fusion.pose_to_seg[bi]:-1;
             const int stable_class=bi<stable_classes.size()?stable_classes[bi]:-1;
-            const bool pending_class=(paired_seg>=0&&stable_class<0)||
-              (box.class_id==2&&paired_seg<0);
+            const auto* support_mask=paired_seg>=0&&size_t(paired_seg)<instances.size()?&instances[size_t(paired_seg)].mask:nullptr;
+            const int rgb_hint=nvwa::previewRegionColor(preview_hsv,box,int(im.width),int(im.height),support_mask);
             const int display_class=stable_class>=0?stable_class:box.class_id;
-            const cv::Scalar color=pending_class?cv::Scalar(175,175,175):classColor(display_class);
+            const bool pending_class=(paired_seg>=0&&stable_class<0)||
+              (box.class_id==2&&paired_seg<0)||
+              (display_class==2&&(rgb_hint==0||rgb_hint==1))||
+              (display_class>=0&&display_class<2&&rgb_hint>=0&&rgb_hint!=display_class);
+            // Color hints are provisional; never advertise a pure visible
+            // face as a confirmed BASE or an unpaired TOP as a real top.
+            const cv::Scalar color=pending_class?(rgb_hint==0||rgb_hint==1?classColor(rgb_hint):
+              cv::Scalar(175,175,175)):classColor(display_class);
             const cv::Point a(px(box.x1),py(box.y1)),b(px(box.x2),py(box.y2));
             if(merged_pose[bi]){
               const cv::Scalar gray(170,170,170);
@@ -1515,7 +1538,7 @@ private:
             }
             cv::rectangle(display,a,b,color,1,cv::LINE_AA);
             std::string name=display_class>=0&&display_class<3?names[display_class]:"unknown";
-            if(pending_class)name+="?";
+            if(pending_class)name=rgb_hint==0?"RED REGION?":rgb_hint==1?"BLUE REGION?":rgb_hint==2?"TWO COLOR?":"MODEL CANDIDATE?";
             const bool seg_support=paired_seg>=0&&size_t(paired_seg)<instances.size()&&
               instances[size_t(paired_seg)].box.class_id==box.class_id;
             const std::string fusion_tag=paired_seg<0?"":
@@ -1524,7 +1547,9 @@ private:
               (conflict[bi]?" !X":"")+(edge?" EDGE":"")+
               (seg_support?(job->seg_frame.strict_rejection.empty()?" S+":" Sp+"):" S-")+fusion_tag;
             int baseline=0;
-            const std::string zh_tag=std::string(display_class==0?"红块":display_class==1?"蓝块":display_class==2?"塔顶":"未知")+(pending_class?"?":"")+cv::format(" %.2f",box.score)+(conflict[bi]?" !X":"")+(edge?" 出画":"")+(seg_support?" S+":" S-")+fusion_tag;
+            const std::string zh_name=pending_class?(rgb_hint==0?"红色候选":rgb_hint==1?"蓝色候选":rgb_hint==2?"双色候选":"网络候选"):
+              (display_class==0?"红块":display_class==1?"蓝块":display_class==2?"塔顶":"未知");
+            const std::string zh_tag=zh_name+cv::format(" %.2f",box.score)+(conflict[bi]?" !X":"")+(edge?" 出画":"")+(seg_support?" S+":" S-")+fusion_tag;
             const auto text_size=overlayExtent(zh_tag,tag,.4,&baseline);
             const cv::Point label_pos(std::clamp(a.x,0,std::max(0,w-text_size.width-2)),
               std::clamp(std::max(32,a.y-4)+int(label_row[bi])*14,0,std::max(0,h-5)));
