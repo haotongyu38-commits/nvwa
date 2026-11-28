@@ -23,18 +23,21 @@ using Diag=diagnostic_msgs::msg::DiagnosticArray;
 using Status=diagnostic_msgs::msg::DiagnosticStatus;
 struct AuxInput {Image::ConstSharedPtr rgb,depth;Info::ConstSharedPtr info;};
 struct Config {
- std::string stone_engine,logo_engine,logo_size="small";
+ std::string stone_engine,logo_engine,logo_size="small",session;
  bool standalone=false,silhouette=true;
  double stone_hz=30,logo_hz=30,stone_conf=.5,logo_conf=.8,kpt_conf=.65,radius=.105,box_min_fps=25.;
  static Config env(){
   Config c;auto str=[](const char* k,const std::string& d){const char* v=std::getenv(k);return v&&*v?std::string(v):d;};
   auto number=[&](const char* k,double d){return std::stod(str(k,std::to_string(d)));};
   c.standalone=str("B54_AUX_STANDALONE","0")=="1";c.silhouette=str("B54_STONE_SILHOUETTE","1")=="1";
+  c.session=str("B54_AUX_SESSION","");
   c.stone_engine=str("B54_STONE_ENGINE","");c.logo_engine=str("B54_LOGO_ENGINE","");c.logo_size=str("B54_LOGO_SIZE","small");
   c.stone_hz=number("B54_STONE_HZ",30);c.logo_hz=number("B54_LOGO_HZ",30);
   c.stone_conf=number("B54_STONE_CONF",.5);c.logo_conf=number("B54_LOGO_CONF",.8);c.kpt_conf=number("B54_LOGO_KPT_CONF",.65);
   c.radius=number("B54_STONE_RADIUS_M",.105);c.box_min_fps=number("B54_AUX_BOX_MIN_FPS",25.);
   if(c.stone_engine.empty()&&c.logo_engine.empty())return c;
+  for(const auto& p:{c.stone_engine,c.logo_engine})if(!p.empty()&&(p.size()<7||p.substr(p.size()-7)!=".engine"))throw std::invalid_argument("B54 auxiliary inference requires .engine; CPU/ONNX fallback is forbidden");
+  if(c.session.empty())throw std::invalid_argument("B54 auxiliary session missing; use scripts/b54_all_vision.sh");
   for(auto hz:{c.stone_hz,c.logo_hz})if(!std::isfinite(hz)||hz<.5||hz>30.)throw std::invalid_argument("aux inference rate must be 0.5..30 Hz");
   for(auto p:{c.stone_conf,c.logo_conf,c.kpt_conf})if(!std::isfinite(p)||p<=0||p>1.)throw std::invalid_argument("aux confidence must be in (0,1]");
   if(!std::isfinite(c.radius)||c.radius<.1035||c.radius>.1065||!std::isfinite(c.box_min_fps)||c.box_min_fps<5||c.box_min_fps>30)
@@ -83,7 +86,7 @@ class Worker {
  std::mutex mutex_;std::condition_variable cv_;Image::ConstSharedPtr pending_;
  bool stop_=false;std::thread thread_;
  std::atomic<bool> protect_{false};int stable_box_samples_=0;
- struct Job {Image::ConstSharedPtr im;std::vector<Candidate> candidates;std::string error;double pre_ms=0,trt_ms=0,gpu_ms=0,decode_ms=0,geometry_ms=0;Clock::time_point begin;bool pre_shared=false;};
+ struct Job {Image::ConstSharedPtr im;std::vector<Candidate> candidates;std::string error;double pre_ms=0,trt_ms=0,gpu_ms=0,decode_ms=0,geometry_ms=0;Clock::time_point begin;bool pre_shared=false;uint64_t gpu_count=0;double wait_ms=0;};
  struct GeometrySlot {std::mutex mutex;std::condition_variable cv;std::unique_ptr<Job> pending;bool stop=false;std::thread worker;};
  GeometrySlot stone_geo_,logo_geo_;
  std::atomic<double> stone_rate_{0},logo_rate_{0};
@@ -101,8 +104,8 @@ class Worker {
   field(s,"preview_only","true");field(s,"valid",g.valid?"true":"false");field(s,"filtered",filtered?"true":"false");
   field(s,"ambiguous",g.ambiguous?"true":"false");number(s,"width",im.width);number(s,"height",im.height);
   number(s,"count",candidates.size());number(s,"infer_ms",ms);
-  field(s,"stage",detection_only?"detect":"geometry");field(s,"backend","TensorRT");field(s,"rate_limited",protect_?"true":"false");field(s,"error",timing&&!timing->error.empty()?"true":"false");
-  if(timing){number(s,"pre_ms",timing->pre_ms);number(s,"trt_ms",timing->trt_ms);number(s,"gpu_ms",timing->gpu_ms);number(s,"decode_ms",timing->decode_ms);number(s,"geometry_ms",timing->geometry_ms);number(s,"detect_hz",logo?logo_rate_.load():stone_rate_.load());}
+  field(s,"stage",detection_only?"detect":"geometry");field(s,"backend","TensorRT");field(s,"session",cfg_.session);field(s,"engine_path",logo?cfg_.logo_engine:cfg_.stone_engine);field(s,"gpu_verified",timing&&timing->gpu_count>0&&timing->error.empty()?"true":"false");field(s,"rate_limited",protect_?"true":"false");field(s,"error",timing&&!timing->error.empty()?"true":"false");
+  if(timing){field(s,"gpu_count",std::to_string(timing->gpu_count));number(s,"gpu_wait_ms",timing->wait_ms);number(s,"pre_ms",timing->pre_ms);number(s,"trt_ms",timing->trt_ms);number(s,"gpu_ms",timing->gpu_ms);number(s,"decode_ms",timing->decode_ms);number(s,"geometry_ms",timing->geometry_ms);number(s,"detect_hz",logo?logo_rate_.load():stone_rate_.load());}
   if(info){number(s,"cx",info->k[2]);number(s,"cy",info->k[5]);}
   for(size_t i=0;i<candidates.size();++i){
    auto& b=candidates[i].box;auto p="b"+std::to_string(i)+"_";
@@ -210,7 +213,7 @@ class Worker {
    else{job.pre_ms=shared_ms;job.pre_shared=true;}
    if(!fresh(*im))return;
    auto t=Clock::now();auto raw=engine->infer(shared->chw,2,"/tmp/nvwa_gpu0.aux.inference.lock");
-   job.trt_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();job.gpu_ms=engine->last_gpu_stream_ms.load();
+   job.trt_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();job.gpu_ms=engine->last_gpu_stream_ms.load();job.gpu_count=engine->gpu_inference_count.load();job.wait_ms=engine->last_gpu_wait_ms.load();
    t=Clock::now();job.candidates=decode({raw.data(),engine->anchors,engine->channels,engine->channels_first},shared->info,im->width,im->height,
        logo?cfg_.logo_conf:cfg_.stone_conf,cfg_.kpt_conf,logo);
    job.decode_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();
@@ -240,8 +243,11 @@ class Worker {
     im=std::move(pending_);
     // Degrade auxiliary rate rather than stop indefinitely on a box-rate dip.
     const auto interval=[&](double hz){return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1./(protect_?std::min(hz,15.):hz)));};
-    if(st){auto step=interval(cfg_.stone_hz);stone_due=std::max(now,stone_due-step)+step;}
-    if(lg){auto step=interval(cfg_.logo_hz);logo_due=std::max(now,logo_due-step)+step;}
+    // Advance on the existing cadence, not completion time. Avoid losing every
+    // other 30 Hz camera frame to small arrival jitter; never replay missed jobs.
+    auto advance=[&](Clock::time_point& due,double hz){auto step=interval(hz);due+=step;if(due<=now)due=now+step;};
+    if(st)advance(stone_due,cfg_.stone_hz);
+    if(lg)advance(logo_due,cfg_.logo_hz);
    }
    nvwa_trt::Letterboxed shared;const nvwa_trt::Letterboxed* data=nullptr;double pre=0;
    if(st&&lg&&stone_->width==logo_->width&&stone_->height==logo_->height){
@@ -260,6 +266,9 @@ public:
   if(cfg_.standalone)protect_=false;
   if(!cfg_.stone_engine.empty())stone_=std::make_unique<nvwa_trt::Engine>(cfg_.stone_engine,5,false,"stone_aux",true);
   if(!cfg_.logo_engine.empty()){logo_points_=logoPoints(cfg_.logo_size);logo_=std::make_unique<nvwa_trt::Engine>(cfg_.logo_engine,32,false,"logo_aux",true);}
+  for(const auto& entry:{std::make_pair(stone_.get(),&cfg_.stone_engine),std::make_pair(logo_.get(),&cfg_.logo_engine)})if(entry.first){
+   std::cerr<<"[B54] AUX_RUNTIME backend=TensorRT model="<<entry.first->model_name<<" engine="<<*entry.second<<" input="<<entry.first->width<<"x"<<entry.first->height<<" channels="<<entry.first->channels<<" session="<<cfg_.session<<"\n";
+  }
  }
  ~Worker(){shutdown();}
  void start(){if(stone_)stone_geo_.worker=std::thread([this]{geometryLoop(false);});if(logo_)logo_geo_.worker=std::thread([this]{geometryLoop(true);});thread_=std::thread([this]{loop();});}
