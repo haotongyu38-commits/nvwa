@@ -1,7 +1,7 @@
 #include "trt_runtime.hpp"
 #include "trt_seg_runtime.hpp"
 #include "preview_shm.hpp"
-#include "raw_preview_shm.hpp"
+#include "b54_raw_preview_producer.hpp"
 #include "b54_aux_worker.hpp"
 #include "b54_chinese_text.hpp"
 #include <nvwa_common/measured_cuboid_edges.hpp>
@@ -113,11 +113,10 @@ public:
       if(!preview_path.empty())preview_shm_=std::make_unique<nvwa_trt::PreviewShm>(preview_path);
       else preview_pub_=create_publisher<Image>("/br/vision/debug/rendered",rclcpp::SensorDataQoS().keep_last(1));
     }
-    // Export the already-resized clean RGB, before any box annotations.
-    // The optical viewer never subscribes to the full-resolution RGB topic.
+    // Independent raw preview producer: no inference/render dependency.
     if(const char* p=std::getenv("B54_RAW_PREVIEW_SHM");p&&*p){
-      if(!render)throw std::runtime_error("Optical raw preview requires box render worker");
-      optical_raw_shm_=std::make_unique<nvwa_trt::RawPreviewShm>(p,true);
+      optical_raw_shm_=std::make_unique<b54::RawPreviewProducer>(p);
+      optical_raw_shm_->start();
     }
     render_enabled_=render;
     image_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -184,6 +183,7 @@ public:
 
   ~BoxPipeline() override {
     if(aux_)aux_->shutdown();
+    if(optical_raw_shm_)optical_raw_shm_->shutdown();
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stopping_=true;
@@ -295,6 +295,7 @@ private:
       pending_=image;
     }
     dispatch_cv_.notify_one();
+    if(optical_raw_shm_)optical_raw_shm_->submit(image);
     if(aux_)aux_->submit(std::move(image));
   }
 
@@ -1449,8 +1450,6 @@ private:
         cv::Mat display;
         cv::resize(raw,display,cv::Size(w,h),0,0,cv::INTER_AREA);
         if(im.encoding=="rgb8")cv::cvtColor(display,display,cv::COLOR_RGB2BGR);
-        if(optical_raw_shm_&&fresh(job->stamp_ns)&&display.isContinuous())
-          optical_raw_shm_->write(display.data,display.cols,display.rows,im.width,im.height,job->stamp_ns,im.header.frame_id);
         const bool valid=fresh(job->stamp_ns);
         // Debug visualization only: never change class IDs, scores, or ROS outputs.
         const auto classColor=[](int id)->cv::Scalar {
@@ -1813,6 +1812,7 @@ private:
     last_rendered_=rendered;
     put("render_dropped_total",render_dropped_.load());put("render_errors_total",render_errors_.load());
     put("preview_busy_total",preview_busy_.load());
+    if(optical_raw_shm_){put("raw_preview_written",optical_raw_shm_->written());put("raw_preview_dropped",optical_raw_shm_->dropped());put("raw_preview_errors",optical_raw_shm_->errors());}
     put("depth_preview_ms",depth_preview_ms_.load());
     const auto geo_done=geometry_completed_.load();
     geometry_fps_=elapsed>0?double(geo_done-last_geometry_completed_)/elapsed:0.;
@@ -1915,7 +1915,7 @@ private:
   std::atomic<double> geometry_fps_{0};
   std::atomic<uint64_t> geometry_completed_{0},geometry_skipped_{0},geometry_expired_{0},geometry_errors_{0};
   std::unique_ptr<nvwa_trt::PreviewShm> preview_shm_;
-  std::unique_ptr<nvwa_trt::RawPreviewShm> optical_raw_shm_;
+  std::unique_ptr<b54::RawPreviewProducer> optical_raw_shm_;
   std::unique_ptr<b54aux::Worker> aux_;
   std::atomic<uint64_t> preview_busy_{0},seg_no_subscriber_total_{0};
   rclcpp::TimerBase::SharedPtr stats_timer_;
