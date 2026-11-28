@@ -1,6 +1,7 @@
 #include "trt_runtime.hpp"
 #include "trt_seg_runtime.hpp"
 #include "preview_shm.hpp"
+#include "raw_preview_shm.hpp"
 #include "b54_chinese_text.hpp"
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
@@ -110,6 +111,12 @@ public:
     if(render&&preview_output_enabled_) {
       if(!preview_path.empty())preview_shm_=std::make_unique<nvwa_trt::PreviewShm>(preview_path);
       else preview_pub_=create_publisher<Image>("/br/vision/debug/rendered",rclcpp::SensorDataQoS().keep_last(1));
+    }
+    // Export the already-resized clean RGB, before any box annotations.
+    // The optical viewer never subscribes to the full-resolution RGB topic.
+    if(const char* p=std::getenv("B54_RAW_PREVIEW_SHM");p&&*p){
+      if(!render)throw std::runtime_error("Optical raw preview requires box render worker");
+      optical_raw_shm_=std::make_unique<nvwa_trt::RawPreviewShm>(p,true);
     }
     render_enabled_=render;
     image_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -1423,6 +1430,8 @@ private:
         cv::Mat display;
         cv::resize(raw,display,cv::Size(w,h),0,0,cv::INTER_AREA);
         if(im.encoding=="rgb8")cv::cvtColor(display,display,cv::COLOR_RGB2BGR);
+        if(optical_raw_shm_&&fresh(job->stamp_ns)&&display.isContinuous())
+          optical_raw_shm_->write(display.data,display.cols,display.rows,im.width,im.height,job->stamp_ns,im.header.frame_id);
         const bool valid=fresh(job->stamp_ns);
         // Debug visualization only: never change class IDs, scores, or ROS outputs.
         const auto classColor=[](int id)->cv::Scalar {
@@ -1886,6 +1895,7 @@ private:
   std::atomic<double> geometry_fps_{0};
   std::atomic<uint64_t> geometry_completed_{0},geometry_skipped_{0},geometry_expired_{0},geometry_errors_{0};
   std::unique_ptr<nvwa_trt::PreviewShm> preview_shm_;
+  std::unique_ptr<nvwa_trt::RawPreviewShm> optical_raw_shm_;
   std::atomic<uint64_t> preview_busy_{0},seg_no_subscriber_total_{0};
   rclcpp::TimerBase::SharedPtr stats_timer_;
 };
