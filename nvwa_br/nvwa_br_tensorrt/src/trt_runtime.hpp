@@ -169,7 +169,12 @@ struct Engine {
       bool enqueued=context->enqueueV3(stream);
       cudaGraph_t graph=nullptr;auto end=cudaStreamEndCapture(stream,&graph);
       if(enqueued&&end==cudaSuccess&&graph){
+        // CUDA 12 removed the old error-node/log-buffer overload.
+#if CUDART_VERSION >= 12000
+        auto made=cudaGraphInstantiate(&graph_exec,graph,0ULL);
+#else
         auto made=cudaGraphInstantiate(&graph_exec,graph,nullptr,nullptr,0);
+#endif
         if(made==cudaSuccess)graph_active=true;
         else if(graph_exec){cudaGraphExecDestroy(graph_exec);graph_exec=nullptr;}
       }
