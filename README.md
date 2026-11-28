@@ -326,3 +326,5 @@ Yifu Zhang et al., **ByteTrack: Multi-Object Tracking by Associating Every Detec
 ### 无下位机 AprilTag + 箱体识别联调
 
 构建 `nvwa_optical_tag` 后，BR 运行 `bash scripts/b54_optical_demo.sh br`，另一终端 TR 运行 `bash scripts/b54_optical_demo.sh tr`。同一台机可测试，TR 独立域22，BR 复用 D455。原 CSV 顺序每10秒换码，固定 ID90 不变；终端输出原字符串和固定码像素偏移。见 [联调说明](nvwa_optical_tag/README.md#无下位机原-csv-双码联调)。CSV 仅联调，不执行字符串里的 CMD。
+
+首次联调可用 `bash scripts/b54_optical_demo.sh build` 编译新增模块（需先加载现有 Isaac ROS 环境）。

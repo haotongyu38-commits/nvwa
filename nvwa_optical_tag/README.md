@@ -49,3 +49,5 @@ TR 当前 OpenVINO 节点只发布 /tr/vision/detections，并无已确认任务
 
 ## 无下位机：原 CSV 双码联调
 从用户提供的 april_ws 原样保存 config/messages.csv（ID 0、1、2、3，含带逗号的 quoted payload），可编辑其两列、按行序循环。TR OpenCV C++ 窗口同时显示固定 ID90 与当前动态 ID，每10秒切换一次，不调用串口、不需要 STM32。BR 与现有 B54 箱体识别同时启动，Isaac CUDA detector 复用 D455 彩色图和 CameraInfo，无第二个驱动。运行 `bash scripts/b54_optical_demo.sh br`、另一终端 `bash scripts/b54_optical_demo.sh tr`。配置在 config/csv_demo.yaml；TR 独立域22，BR 读取原 bringup 域。BR 终端打印完整原 CSV 字符串与固定码像素偏移；只发 /br/vision/optical_demo_string，不发布正式状态，不执行 CMD=GO/STOP。CSV 测试不要求心跳，只要求同帧有效识别共识；正式 sender/receiver 的心跳与位姿门控保持不变。测试屏上固定码尺寸未实测，故本模式禁用 PnP，仅做像素对齐。BR 必须先 source 已安装 Isaac ROS overlay，OpenCV aruco/highgui 可用才构建 TR 窗口。相机配置分辨率变更时同步修改 csv_demo.yaml。无 GUI 修改或实机验收声明。
+
+首次联调（现有 B54 箱体工程已编译且 Isaac ROS 环境已 source）：`bash scripts/b54_optical_demo.sh build`。以后仅启动 br 与 tr，无需反复编译。诊断独立为 `/br/diagnostics/optical_demo`；正式串口模式继续使用 `/br/diagnostics/optical_tag`。本模式不提供屏幕存活心跳，固定码仅像素对齐，不发布位姿或控制；同机测试仍需真实 D455 拍摄屏幕，而不是 DDS 直接传输 CSV 字符串。

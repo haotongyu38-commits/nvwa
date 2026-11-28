@@ -137,7 +137,7 @@ public:
   if((frame_.empty()&&!demo_)||width_<3||height_<3||!std::isfinite(edge_)||edge_<=0||o!=std::vector<int64_t>{0,1,2,3})throw std::runtime_error("invalid fixed tag configuration");
   strings_=create_publisher<std_msgs::msg::String>(demo_?"/br/vision/optical_demo_string":"/br/vision/optical_state_string",10);
   poses_=create_publisher<geometry_msgs::msg::PoseStamped>("/br/vision/tr_fixed_tag_pose",rclcpp::SensorDataQoS());
-  diagnostics_=create_publisher<Diag>("/br/diagnostics/optical_tag",10);
+  diagnostics_=create_publisher<Diag>(demo_?"/br/diagnostics/optical_demo":"/br/diagnostics/optical_tag",10);
   info_=create_subscription<Info>(camera,rclcpp::SensorDataQoS(),[this](Info::ConstSharedPtr m){
     auto s=ns(m->header);if(m->header.frame_id.empty()||(!frame_.empty()&&m->header.frame_id!=frame_)||m->width!=unsigned(width_)||m->height!=unsigned(height_)||!fresh(s)||
     !std::all_of(m->k.begin(),m->k.end(),[](double x){return std::isfinite(x);})||m->k[0]<=0||m->k[4]<=0){infos_.clear();invalid("INVALID_CAMERA_INFO");return;}

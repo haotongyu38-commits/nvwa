@@ -22,7 +22,7 @@ int main(int argc,char** argv){
     cv::copyMakeBorder(m,m,border,border,border,border,cv::BORDER_CONSTANT,255);return m;};
   const auto fixed=tag(nvwa::optical::fixed_id);
   const std::string window="TR - Fixed + CSV AprilTag";
-  cv::namedWindow(window,cv::WINDOW_AUTOSIZE);
+  cv::namedWindow(window,full?cv::WINDOW_NORMAL:cv::WINDOW_AUTOSIZE);
   if(full)cv::setWindowProperty(window,cv::WND_PROP_FULLSCREEN,cv::WINDOW_FULLSCREEN);
   auto start=Clock::now();std::size_t shown=entries.size();cv::Mat dynamic;
   for(;rclcpp::ok();){
