@@ -13,7 +13,7 @@ build)
   fi
   opencv_dir="$(python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["b54_optical_build"]["ros__parameters"]["opencv_dir"])' "$cfg")"
   [[ -f "$opencv_dir/OpenCVConfig.cmake" ]] || { echo "Invalid OpenCV path in csv_demo.yaml: $opencv_dir" >&2; exit 1; }
-  colcon build --symlink-install --packages-select nvwa_optical_tag --cmake-args "-DOpenCV_DIR=$opencv_dir"
+  colcon build --symlink-install --packages-select nvwa_optical_tag --cmake-args "-DOpenCV_DIR=$opencv_dir" -DCMAKE_BUILD_TYPE=RelWithDebInfo
   source install/setup.bash
   prefix="$(ros2 pkg prefix nvwa_optical_tag)"
   for exe in tr_csv_screen br_optical_receiver br_apriltag_preview; do
