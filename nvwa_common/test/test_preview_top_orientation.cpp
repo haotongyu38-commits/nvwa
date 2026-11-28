@@ -82,6 +82,31 @@ int main(){
   view.rowRange(0,180).setTo(cv::Scalar(0,0,255));
   auto direct=previewTopOrientation(pair,view,persp,true,true,support);
   assert(direct.mixed_material&&direct.up=="RED_UP"&&direct.local_horizontal_candidate&&direct.local_direct_color=="RED_UP");
+  // This physically visible cap has incidence ~0.09, below the old 0.25 gate.
+  // Keep the side-only inference when the grazing cap lacks mask evidence.
+  auto no_mask=previewTopOrientation(pair,view,persp,true,true);
+  assert(no_mask.mixed_material&&no_mask.up=="RED_UP"&&!no_mask.local_horizontal_candidate);
+  auto sparse=support.clone();sparse.rowRange(80,105).setTo(0);
+  auto no_cap_support=previewTopOrientation(pair,view,persp,true,true,sparse);
+  assert(!no_cap_support.local_horizontal_candidate);
+  // Corner order does not decide which side faces the camera.
+  FaceOutline reversed=cap;
+  std::reverse(reversed.corners.begin(),reversed.corners.end());
+  pair.outlines={front,reversed};
+  auto reverse_order=previewTopOrientation(pair,view,persp,true,true,support);
+  assert(reverse_order.up=="RED_UP"&&reverse_order.local_horizontal_candidate);
+  // A face seen from underneath must not be used as direct top color.
+  FaceOutline underside=cap;
+  for(auto& q:underside.corners)q.y()=-.1;
+  auto underside_project=[](const Eigen::Vector3d& p)->std::optional<cv::Point>{
+    return cv::Point(int(std::lround(100+800*p.x()/p.z())),int(std::lround(100+800*p.y()/p.z())));
+  };
+  cv::Mat underside_view(400,220,CV_8UC3,cv::Scalar(255,0,0));
+  underside_view.rowRange(0,260).setTo(cv::Scalar(0,0,255));
+  cv::Mat underside_support(400,220,CV_8UC1,cv::Scalar(1));
+  pair.outlines={front,underside};
+  auto below=previewTopOrientation(pair,underside_view,underside_project,true,true,underside_support);
+  assert(below.up=="RED_UP"&&!below.local_horizontal_candidate);
   pair.outlines={cap};
   direct=previewTopOrientation(pair,view,persp,true,true,support);
   assert(!direct.mixed_material&&direct.up=="UNKNOWN"&&!direct.local_horizontal_candidate);

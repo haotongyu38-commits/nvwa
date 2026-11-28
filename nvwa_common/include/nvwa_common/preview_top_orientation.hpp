@@ -122,8 +122,17 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
     }
     Eigen::Vector3d x=a.normalized(),z=x.cross(b).normalized(),y=z.cross(x).normalized();
     const Eigen::Vector3d center=(f.corners[0]+f.corners[1]+f.corners[2]+f.corners[3])/4.;
-    if(!z.allFinite()||center.norm()<.1||std::abs(z.dot(center.normalized()))<.25)continue;
-    const Eigen::Vector3d outward=z.dot(center)<0?z:Eigen::Vector3d(-z);
+    if(!z.allFinite()||!center.allFinite()||center.norm()<.1)continue;
+    const double incidence=z.dot(center.normalized());
+    const Eigen::Vector3d outward=incidence<0?z:Eigen::Vector3d(-z);
+    // Low-elevation cameras can see a genuine horizontal top at grazing
+    // incidence. Only a complete, masked, upward-facing patch can bypass
+    // the old side-face incidence gate. Both color estimators already
+    // require a convex projection with area >=100 pixels squared.
+    const bool valid_mask=!mask.empty()&&mask.type()==CV_8UC1&&mask.size()==bgr.size();
+    const bool grazing_top=level_assumed&&complete&&valid_mask&&
+      outward.y()<=-std::cos(5.*3.141592653589793/180.)&&std::abs(incidence)>1e-6;
+    if(std::abs(incidence)<.25&&!grazing_top)continue;
     Eigen::Vector3d axis=Eigen::Vector3d::Zero();
     bool is_mixed=false;
     if(state.orientation=="RED_UP")axis=outward;
@@ -138,7 +147,7 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
     // An actual upward-facing, complete near-200 mm face supplies separate
     // local evidence. Require the instance mask to cover the rectified face
     // interior, so a neighboring surface cannot supply its color.
-    if(level_assumed&&complete&&outward.y()<=-std::cos(5.*3.141592653589793/180.)&&!mask.empty()){
+    if(level_assumed&&complete&&outward.y()<=-std::cos(5.*3.141592653589793/180.)&&valid_mask){
       const std::array<cv::Point2f,4> dest{{{0,0},{63,0},{63,63},{0,63}}};
       cv::Mat warped;
       cv::warpPerspective(mask,warped,cv::getPerspectiveTransform(uv.data(),dest.data()),{64,64},cv::INTER_NEAREST);

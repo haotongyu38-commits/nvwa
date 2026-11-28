@@ -23,6 +23,13 @@ if(BUILD_TESTING)
     target_compile_options(nvwa_${name}_tests PRIVATE -UNDEBUG)
     add_test(NAME nvwa_${name}_tests COMMAND nvwa_${name}_tests)
   endforeach()
+  # The color/geometry preview test uses OpenCV; register it in CTest
+  # so the existing ROS2 CI actually runs its assertions.
+  add_executable(nvwa_preview_top_orientation_tests test/test_preview_top_orientation.cpp)
+  target_link_libraries(nvwa_preview_top_orientation_tests PRIVATE nvwa_common_core ${OpenCV_LIBS})
+  target_include_directories(nvwa_preview_top_orientation_tests PRIVATE ${OpenCV_INCLUDE_DIRS})
+  target_compile_options(nvwa_preview_top_orientation_tests PRIVATE -UNDEBUG)
+  add_test(NAME nvwa_preview_top_orientation_tests COMMAND nvwa_preview_top_orientation_tests)
   add_executable(nvwa_gpu_execution_gate_tests test/test_gpu_execution_gate.cpp)
   target_link_libraries(nvwa_gpu_execution_gate_tests PRIVATE nvwa_common_core Threads::Threads)
   target_compile_options(nvwa_gpu_execution_gate_tests PRIVATE -UNDEBUG)
