@@ -62,8 +62,8 @@ inline Geometry stoneFit(const Image& d,const Info& info,const cv::Rect2f& box,d
    double q=std::pow((x-u)/rx,2)+std::pow((y-v)/ry,2);if(q>.86*.86)continue;
    const auto* p=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;double m=0;
    if(bytes==2){uint16_t a;std::memcpy(&a,p,2);m=a*.001;}else{float a;std::memcpy(&a,p,4);m=a;}
-   if(!std::isfinite(m)||m<.15||m>8.)continue;
-   uv.emplace_back(x,y);z.push_back(m);if(q<=.12)central.push_back(m);
+   if(!std::isfinite(m)||m<.15||m>8.)m=std::numeric_limits<double>::quiet_NaN();
+   uv.emplace_back(x,y);z.push_back(m);if(q<=.12&&std::isfinite(m))central.push_back(m);
   }
  if(uv.size()<80||central.size()<12)return out;
  auto mid=central.begin()+central.size()/2;std::nth_element(central.begin(),mid,central.end());double front=*mid;
@@ -72,7 +72,7 @@ inline Geometry stoneFit(const Image& d,const Info& info,const cv::Rect2f& box,d
  std::vector<Eigen::Vector3d> pts;std::vector<Eigen::Vector3d> support;std::vector<double> measured;
  for(size_t i=0;i<z.size();++i){Eigen::Vector3d a(rays[i].x,rays[i].y,1),p=a*z[i];
   support.push_back(a);measured.push_back(z[i]);
-  if(std::abs(z[i]-front)<=2*radius&&std::abs((p-seed).norm()-radius)<=radius*.45)pts.push_back(p);
+  if(std::isfinite(z[i])&&std::abs(z[i]-front)<=2*radius&&std::abs((p-seed).norm()-radius)<=radius*.45)pts.push_back(p);
  }
  if(pts.size()<80)return out;
  auto fit=nvwa::fitSphere(pts,radius,seed,15);
@@ -87,6 +87,7 @@ inline Geometry stoneFit(const Image& d,const Info& info,const cv::Rect2f& box,d
   if(disc<aa*radius*radius*.12)continue;
   double pred=(bb-std::sqrt(disc))/aa;if(pred<=.05)continue;
   int quadrant=(uv[i].x>=u?1:0)+(uv[i].y>=v?2:0);++expected[quadrant];++samples;
+  if(!std::isfinite(measured[i]))continue; // Missing depth counts as unsupported, never as an inlier.
   double e=measured[i]-pred;if(e<-.012)++blocked;
   if(std::abs(e)<=.012){++good[quadrant];++matched;sq+=e*e;}
  }
@@ -106,6 +107,22 @@ inline Geometry stoneFit(const Image& d,const Info& info,const cv::Rect2f& box,d
  auto pred=cv::boundingRect(silhouette);double pu=pred.x+pred.width*.5,pv=pred.y+pred.height*.5;
  if(std::abs(pu-u)>rx*.25||std::abs(pv-v)>ry*.25||pred.width/box.width<.8||pred.width/box.width>1.4||pred.height/box.height<.8||pred.height/box.height>1.4)return out;
  out.valid=true;out.xyz={c.x(),c.y(),c.z()};out.rms=std::sqrt(sq/matched);out.coverage=double(matched)/samples;out.reason="RGB-D 球心候选";return out;
+}
+// Independent monocular size estimate. A sphere has tangent rays, NOT four
+// planar correspondences. Distortion-corrected edge midpoints approximate its
+// angular extents; this diagnostic never sets verified RGB-D geometry valid.
+inline Geometry stoneAngularEstimate(const Info& info,const cv::Rect2f& box,double radius){
+ Geometry out;out.reason="单目球径估算";
+ if(box.width<16||box.height<16||box.x<0||box.y<0||box.x+box.width>=info.width||box.y+box.height>=info.height)return out;
+ float u=box.x+box.width*.5f,v=box.y+box.height*.5f;
+ std::vector<cv::Point2f> px{{box.x,v},{box.x+box.width,v},{u,box.y},{u,box.y+box.height}},r;
+ cv::undistortPoints(px,r,K(info),D(info));if(r.size()!=4)return out;
+ double x1=std::atan(r[0].x),x2=std::atan(r[1].x),y1=std::atan(r[2].y),y2=std::atan(r[3].y);
+ double hx=(x2-x1)*.5,hy=(y2-y1)*.5,mx=(x1+x2)*.5,my=(y1+y2)*.5;
+ if(hx<.001||hy<.001||hx>1.2||hy>1.2)return out;
+ double zx=radius*std::cos(mx)/std::sin(hx),zy=radius*std::cos(my)/std::sin(hy),z=(zx+zy)*.5;
+ if(!std::isfinite(z)||z<=radius||std::abs(zx-zy)>.25*z)return out;
+ out.xyz={z*std::tan(mx),z*std::tan(my),z};out.valid=std::isfinite(cv::norm(out.xyz));return out;
 }
 // 3 independent constant-velocity Kalman axes. Reset on target loss,
 // acquisition discontinuity or a large jump; no predicted-only valid result.
