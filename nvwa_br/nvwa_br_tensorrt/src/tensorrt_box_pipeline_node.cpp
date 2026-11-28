@@ -2,6 +2,7 @@
 #include "trt_seg_runtime.hpp"
 #include "preview_shm.hpp"
 #include "raw_preview_shm.hpp"
+#include "b54_aux_worker.hpp"
 #include "b54_chinese_text.hpp"
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
@@ -154,6 +155,22 @@ public:
           infos_.insert(frame,stamp,std::move(m));
         },dopt);
     }
+    const auto aux_config=b54aux::Config::env();
+    if(!aux_config.stone_engine.empty()||!aux_config.logo_engine.empty()){
+      if(!depth_preview_||!render)throw std::runtime_error("B54 auxiliary vision requires existing RGB-D caches in dual/compare mode");
+      auto pub=create_publisher<Array>("/br/diagnostics/b54_aux_preview",rclcpp::SensorDataQoS().keep_last(2));
+      aux_=std::make_unique<b54aux::Worker>(aux_config,pub,[this](Image::ConstSharedPtr rgb){
+        b54aux::AuxInput out;out.rgb=rgb;const auto stamp=stampNs(*rgb);
+        std::lock_guard<std::mutex> l(depth_mutex_);
+        const auto* d=depths_.nearest(rgb->header.frame_id,stamp,rgbd_sync_ns_);
+        const auto* k=infos_.nearest(rgb->header.frame_id,stamp,rgbd_sync_ns_);
+        if(k)out.info=k->value;
+        if(d&&k&&std::abs(d->stamp_ns-k->stamp_ns)<=rgbd_sync_ns_)out.depth=d->value;
+        return out;
+      },[this]{return now().nanoseconds();});
+      aux_->start();
+      RCLCPP_INFO(get_logger(),"Auxiliary Stone/Logo worker shares BoxPipeline input; no additional RGB DDS subscription");
+    }
     stats_timer_=create_wall_timer(std::chrono::seconds(1),[this]{publishStats();});
 
     dispatcher_=std::thread([this]{dispatchLoop();});
@@ -166,6 +183,7 @@ public:
   }
 
   ~BoxPipeline() override {
+    if(aux_)aux_->shutdown();
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stopping_=true;
@@ -274,9 +292,10 @@ private:
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if(pending_)++overwritten_;
-      pending_=std::move(image);
+      pending_=image;
     }
     dispatch_cv_.notify_one();
+    if(aux_)aux_->submit(std::move(image));
   }
 
   void dispatchLoop() {
@@ -1779,6 +1798,7 @@ private:
     const auto paired_rate=elapsed>0?double(paired-last_paired_)/elapsed:0.;
     const auto pose_rate=elapsed>0?double(pose_done-last_pose_completed_)/elapsed:0.;
     const auto seg_rate=elapsed>0?double(seg_done-last_seg_completed_)/elapsed:0.;
+    if(aux_&&elapsed>0)aux_->boxRate(std::min({input_rate,pose_rate,seg_rate}));
     last_stats_ns_=now_steady;last_received_=received;last_paired_=paired;
     last_pose_completed_=pose_done;last_seg_completed_=seg_done;
     Array out;out.header.stamp=now();
@@ -1896,6 +1916,7 @@ private:
   std::atomic<uint64_t> geometry_completed_{0},geometry_skipped_{0},geometry_expired_{0},geometry_errors_{0};
   std::unique_ptr<nvwa_trt::PreviewShm> preview_shm_;
   std::unique_ptr<nvwa_trt::RawPreviewShm> optical_raw_shm_;
+  std::unique_ptr<b54aux::Worker> aux_;
   std::atomic<uint64_t> preview_busy_{0},seg_no_subscriber_total_{0};
   rclcpp::TimerBase::SharedPtr stats_timer_;
 };
