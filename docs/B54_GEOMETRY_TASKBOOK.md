@@ -1,0 +1,38 @@
+# NVWA B54 视觉重构任务书（V3 规则驱动，2026-11-28）
+## 目标与边界
+B53-chatgpt-vision 固定对照 56bf590；B54-slot-geometry 独立开发，禁止强推/改 main。保留原 TensorRT、SHM、GUI 与现有正式 ROS 接口；新算法先离线、只读诊断。禁止把假设当作实测、把未知当空槽、把物料类别当成得分或控制授权。相机主要平视，腕相机不可旋转，不要求俯视、绕塔、看背面。实验室无正式场地时走自由几何模式。固定槽位需真实地图与采集时 TF；field/field_geometry.yaml 当前空模板，注释八塔位，十塔位说法未核实，不填虚构坐标。
+
+## 已核实约束
+V3 物料定义 10–12、3.5.1–8、8.1.2、13.2：塔基/中段 350 mm，塔顶 200 mm，建塔处 500 mm，标准三层 900 mm。制造公差 ±5%（332.5–367.5、190–210 mm），与传感器误差分开。塔顶放平和顶面单色独立于物料身份；散落、夹持、违规堆叠仍可识别。350+200=550 mm 是异常结构假设，不能直接断言计分。槽内物料越界也可能出现，不能一概排除。完整支撑、边界余量、机器人是否脱离需单独证据；得分由 C 线规则判断。TR 观测仅被动状态提示，遵守 V3 11.11 及已有 V6 边界，不扩大通信权限。
+
+D455：深度 FOV 87×58°、95 mm 基线、理想 0.6–6 m、4 m 规格 <2%、全局快门、BMI055。原生 Min-Z 1280×720=520 mm、848×480=350 mm、640×480=320 mm、640×360=260 mm。当前 B53 脚本 RGB1280×720@30、深度848×480@30；对齐深度网格不是原生分辨率。不得把 4 m 规格平方外推当成测量保证。实际 fx/fy 与畸变用 CameraInfo，网络输入查 engine metadata（历史 960）。5°误差在 1 m 约87 mm，重力须通过实际标定 TF/IMU 静稳观测/地面交叉验证，目标 1°待实测。不得假设最大机器人高度就是相机高度。水平观察的覆盖由安装高度、距离、内参和俯仰确定；不要求机械改装。固定观测位是可选的 C 线策略。
+硬件记录：x86 Ubuntu22.04/Humble、RTX5070 Laptop（用户此前环境，若更换以 nvidia-smi 为准）、CUDA12.6、TRT10.13.2.6。Isaac ROS 3.2 官方 x86 Ampere+、8GB+、CUDA12.6+；并不保证 Blackwell/实际 TensorRT ABI。FoundationPose 转换要求至少7.5GB空闲显存（3.2文档）；后续版本教程7GB运行峰值不能套用本机。仅离线对照，禁止现在迁移系统或安装大型依赖。
+来源：
+- V3.pdf（用户规则文档，未复制进 Git）
+- https://www.realsenseai.com/products/real-sense-depth-camera-d455f/
+- https://www.intelrealsense.com/wp-content/uploads/2024/10/Intel-RealSense-D400-Series-Datasheet-October-2024.pdf 表4-11
+- https://nvidia-isaac-ros.github.io/v/release-3.2/getting_started/index.html
+- https://nvidia-isaac-ros.github.io/v/release-3.2/repositories_and_packages/isaac_ros_pose_estimation/isaac_ros_foundationpose/index.html
+
+## 任务顺序与验收
+| ID | 任务 | 验收 |
+|---|---|---|
+| P0-01 | 固定录制数据真值与评测 | 复用 bag，按场景/距离/俯仰/有效深度率分组；真值按独立采集段标注，不把连续帧随机拆 train/test；输出 P/R、层数准确率、方向混淆矩阵、拒识率、ID切换、延迟 |
+| P0-02 | 纯深度基线 | 关闭 Pose/Seg，几何平面和结构候选仍可运行；比较 B53 同一 bag |
+| P0-03 | 重力与标定 | 采集时间 TF、IMU 静态重力与地面校验；缺失时降级，不能假装水平 |
+| P0-04 | 结构优先 | 垂直侧面与截面宽度联合，200/350/700/900/550 mm 假设；双色顶不拆、同色基可推断拆层、并排宽体不能冒充顶；制造公差与测量置信区间分离 |
+| P0-05 | 颜色/方向 | 真实实物验证红蓝侧面与纯色顶面映射；红上/蓝上/双色朝上/倾斜/未知独立状态；局部自适应颜色；不假设顶面可见 |
+| P0-06 | 部分观测 | 预测三层与直接观测分开；视野外保留历史并衰减；反证撤销；不凭局部红色证明完整底层 |
+| P0-07 | Pose/Seg 辅助 | 原始1280图 ROI 只在合适时裁切，映射关键点与内参；独立几何不依赖网络；消融 Geometry/Pose/Seg/All |
+| P0-08 | 槽位世界模型 | 实测地图、采集 TF、3D 占用与侧面高度带；槽位 ID、层级、状态、颜色、占用体、边界余量、观测时间和协方差；遮挡不是空 |
+| P0-09 | 近距位姿 | 正常堆叠重力约束 x/y/yaw；夹持、歪斜、散落完整6DoF，双色语义对称限制；Min-Z 失效时不沿用过期位姿执行 |
+| P1-01 | 传递区 | BR 自主观察真实物料、完整入区与可达证据 |
+| P1-02 | 五色石、基座 | 复用已有模块；规则尺寸和真值验收 |
+| P1-03 | C线接口及双相机 | SlotState/物料候选/禁入体/事件正式定义、来源和 TTL，任务层独立审批；双相机互不饥饿 |
+优先保留 B53 速度优势，实时目标 30 FPS 但不得伪报离线性能。先量化再改模型；按 case_04 类硬负样本真实标注，采集段隔离。建议 0.6/0.8/1.0/1.5/2/3m 各10s，单次固定场景、测距及相机姿态单独记录。75 mm 是标称居中余量而非算法容差，边界误差应明显低于实际剩余安全余量。成功率、保护法则与收益优先级由 C 线按规则和实测节拍决定。
+
+## 第一阶段实际实现
+新增 scripts/b54_depth_core.py 与 scripts/b54_depth_baseline.py；从 B53 sqlite3 bag 只读离线抽样，输出逐帧 JSONL、CSV、summary.json。无 YOLO、无 ROS 节点、无控制器；仅用 Humble 消息反序列化。按 frame/stamp 查最近 CameraInfo（12ms），严格图像尺寸/内参/畸变验证。默认只统计深度质量；需用户明确提供光学坐标系 up 向量，或用 --assume-level 明确实验室假设才能运行垂直平面 RANSAC。固定种子，12mm点到面门限，像素连通拆分，1–99%分位宽高。350/700/200仅是尺寸候选，不是物料身份或全塔确认。像素 ROI 可用于诊断，但不是真实槽位。当前 .35–4m 处理区间为848×480实验初值，valid_fraction 统计所有正有限值，usable_fraction 另记；有效率不等于正确率。尚未实现姿态自动标定、层间接触、RGB颜色、整塔组合、持续跟踪、实时 C++ 接入。平面合并、遮挡与背景误候选需后续回放修正。没有读取用户真实 bag，不宣称准确率提高。
+测试：cd scripts && OPENBLAS_NUM_THREADS=1 python3 -m unittest -v test_b54_depth_core
+回放：source /opt/ros/humble/setup.bash；OPENBLAS_NUM_THREADS=1 python3 scripts/b54_depth_baseline.py /data/workspace/nvwa_test_data/tower_test_01 --out /data/workspace/nvwa_test_data/b54_run_01 --assume-level
+若相机不水平，去掉 --assume-level 先统计质量，或提供测量 --up X Y Z。不要把相机俯仰角凭空填入。默认每5帧抽样、最多120帧，--every 1 可逐帧；--roi X0 Y0 X1 Y1 可统计目标ROI有效率。输出路径必须不存在。当前不支持 MCAP；不会修改 bag 或启动摄像头。合成测试三项实际通过；ROS bag 读取与实机数据未测试。
