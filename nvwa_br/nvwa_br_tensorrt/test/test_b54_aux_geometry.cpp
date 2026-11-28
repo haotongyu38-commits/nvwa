@@ -25,6 +25,18 @@ int main(){
  assert(s.valid&&cv::norm(s.xyz-truth)<.005);
  auto approx=stoneAngularEstimate(info,bbox,radius);
  assert(approx.valid&&cv::norm(approx.xyz-truth)<.015);
+ // Synthetic RGB silhouette from the same rendered tangent geometry.
+ Image rgb;rgb.width=depth.width;rgb.height=depth.height;rgb.encoding="bgr8";rgb.step=rgb.width*3;
+ rgb.data.resize(size_t(rgb.step)*rgb.height,15);
+ for(unsigned y=0;y<depth.height;++y)for(unsigned x=0;x<depth.width;++x){
+  float z=0;std::memcpy(&z,depth.data.data()+size_t(y)*depth.step+x*4,4);
+  if(z>0)for(int k=0;k<3;++k)rgb.data[size_t(y)*rgb.step+x*3+k]=220;
+ }
+ auto contour=stoneSilhouetteEstimate(rgb,info,bbox,radius,approx);
+ assert(contour.valid&&cv::norm(contour.xyz-truth)<.03);
+ std::fill(rgb.data.begin(),rgb.data.end(),15);
+ assert(!stoneSilhouetteEstimate(rgb,info,bbox,radius,approx).valid);
+
  for(unsigned y=0;y<depth.height;++y)for(unsigned x=0;x<depth.width/2;++x){
   float zero=0;std::memcpy(depth.data.data()+size_t(y)*depth.step+x*4,&zero,4);
  }
@@ -37,7 +49,7 @@ int main(){
   for(auto p:uv)points.push_back({p.x,p.y});
   auto fit=logoPnP(points,info,model);
   assert(fit.valid&&cv::norm(fit.xyz-tvec)<.015);
-  points.resize(3);assert(!logoPnP(points,info,model).valid);
+  points.resize(3);assert(!logoPnP(points,info,model).valid);assert(!logoPartialPnP(points,info,model).valid);
  }
  Kalman3 filter;cv::Vec3d p(0,0,.8);
  assert(cv::norm(filter.update(p,1000000000LL,"camera",.02)-p)<1e-8);
