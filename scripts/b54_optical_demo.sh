@@ -42,6 +42,14 @@ br)
     test -x "$prefix/lib/nvwa_optical_tag/$exe" || { echo "[B54] Missing $exe. Run: bash scripts/b54_optical_demo.sh build" >&2; exit 1; }
   done
   [[ "$B54_MODE" == dual || "$B54_MODE" == compare ]] || { echo "[B54] Joint SHM preview needs dual/compare; use --box-only for geometry." >&2; exit 2; }
+  aux_enabled=0
+  if [[ -n "${B54_STONE_ENGINE:-}" || -n "${B54_LOGO_ENGINE:-}" ]]; then
+    aux_enabled=1
+    [[ "$B54_MODE" == dual || "$B54_MODE" == compare ]] || { echo "[B54] Auxiliary vision needs dual/compare." >&2; exit 2; }
+    [[ "${B53_SHOW_DEBUG:-0}" == 1 ]] || { echo "[B54] Auxiliary desktop requires debug.show: true." >&2; exit 2; }
+    br_prefix="$(ros2 pkg prefix nvwa_br_tensorrt)"
+    test -x "$br_prefix/lib/nvwa_br_tensorrt/br_b54_aux_view" || { echo "[B54] Missing auxiliary viewer. Run b54_all_vision.sh build." >&2; exit 1; }
+  fi
   raw_preview_dir="$(mktemp -d /dev/shm/nvwa-optical.XXXXXXXX)"
   export B54_RAW_PREVIEW_SHM="$raw_preview_dir/rgb"
   pids=()
@@ -58,6 +66,10 @@ br)
   echo "[B54] JOINT BR: box + CUDA AprilTag + shared-memory live preview (domain $ROS_DOMAIN_ID)"
   setsid bash scripts/b54_camera.sh --box-only "$camera_config" & pids+=("$!"); box_pid="$!"
   setsid ros2 launch "$PWD/scripts/b54_csv_tag.launch.py" & pids+=("$!"); optical_pid="$!"
+  if [[ "$aux_enabled" == 1 ]]; then
+    setsid ros2 run nvwa_br_tensorrt br_b54_aux_view & pids+=("$!")
+    echo "[B54] Stone/Logo windows use the same shared-memory RGB stream."
+  fi
   rc=0; ended=""; wait -n -p ended "${pids[@]}" || rc=$?
   if [[ "$ended" == "$optical_pid" ]]; then echo "[B54] AprilTag launch exited (status $rc)." >&2
   elif [[ "$ended" == "$box_pid" ]]; then echo "[B54] Box launch exited (status $rc)." >&2; fi
