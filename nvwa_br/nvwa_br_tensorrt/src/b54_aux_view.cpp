@@ -74,29 +74,31 @@ class View{
   // Preserve full upstream reason in ROS diagnostics, concise Chinese on GUI.
   if(s=="九点平面 PnP"||s=="RGB-D 球心候选"||s=="未识别到目标"||s=="多个候选，暂不绑定唯一测量"||
      s=="缺少匹配的相机内参"||s=="缺少同采集深度"||s=="深度球面证据不足"||s=="箱体优先，辅助推理暂缓"||
-     s=="GPU 忙，跳过本帧"||s=="检测结果已过期"||s=="测量不合法")return s;
+     s=="GPU 忙，跳过本帧"||s=="检测结果已过期"||s=="测量不合法"||s=="单目轮廓估距"||s=="单目球径估算")return s;
   return "几何或推理未通过";
  }
  void drawPanel(const std::shared_ptr<const Result>& r,bool live){
   panel_.setTo(bg_);const auto col=logo_?orange_:green_;
   text(panel_,logo_?"MEIC 标志定位":"五色石定位",14,30,24,col);
-  text(panel_,logo_?"九点 PnP · 只读预览":"YOLO11 · RGB-D 球心",14,55,16,muted_);
+  text(panel_,logo_?"九点 PnP · 只读预览":"YOLO11 · 多方案测距",14,55,16,muted_);
   cv::line(panel_,{12,66},{S-12,66},{65,70,78},1);
   if(!live){text(panel_,"相机断流，测量失效",14,95,17,orange_);return;}
   if(!r){text(panel_,"相机在线，等待检测",14,95,17,muted_);return;}
   const auto& s=r->status;bool valid=value(s,"valid")=="true",filtered=valid&&value(s,"filtered")=="true";
+  bool mono=!logo_&&!valid&&value(s,"estimate_valid")=="true";
+  bool pixel=value(s,"pixel_reference")!="--";
   text(panel_,reason(s.message),14,94,16,valid?green_:orange_);
   row(121,"候选数量",fmt(num(s,"count"),0),white_);
   row(146,"置信度",fmt(num(s,"b0_score"),2),white_);
-  row(171,"原始距离 m",valid?fmt(num(s,"range"),3):"--",white_);
-  row(196,"滤波距离 m",filtered?fmt(num(s,"frange"),3):"--",green_);
-  row(221,"光轴深度 m",valid?fmt(num(s,"z"),3):"--",white_);
-  row(246,"水平偏差 px",valid?fmt(num(s,"dx"),1):"--",white_);
-  row(271,"垂直偏差 px",valid?fmt(num(s,"dy"),1):"--",white_);
+  row(171,mono?"单目估距 m":"原始距离 m",valid?fmt(num(s,"range"),3):mono?fmt(num(s,"estimate_range"),3):"--",mono?orange_:white_);
+  row(196,mono?"估距滤波 m":"滤波距离 m",filtered?fmt(num(s,"frange"),3):mono?fmt(num(s,"estimate_filtered_range"),3):"--",mono?orange_:green_);
+  row(221,mono?"估算深度 m":"光轴深度 m",valid?fmt(num(s,"z"),3):mono?fmt(num(s,"estimate_z"),3):"--",white_);
+  row(246,"水平偏差 px",pixel?fmt(num(s,"dx"),1):"--",white_);
+  row(271,"垂直偏差 px",pixel?fmt(num(s,"dy"),1):"--",white_);
   row(296,logo_?"重投影 px":"球面残差 mm",valid?fmt(num(s,"rms")*(logo_?1:1000),2):"--",white_);
   row(321,logo_?"倾角二义性":"深度支持率",valid?(logo_?(value(s,"ambiguous")=="true"?"有":"无"):fmt(num(s,"coverage")*100,1)+"%"):"--",white_);
   row(346,"处理耗时 ms",fmt(num(s,"infer_ms"),1),muted_);
-  if(!logo_)row(369,"单目估算 m",fmt(num(s,"estimate_range"),3),muted_);
+  if(pixel)row(369,"偏差参考",value(s,"pixel_reference")=="image_center"?"画面中心":"相机主点",muted_);
   text(panel_,"滤波仅用于显示，不授权运动",14,396,15,muted_);
  }
 public:
@@ -133,14 +135,14 @@ public:
     }
     double cx=num(s,"cx"),cy=num(s,"cy"),u=num(s,"u"),v=num(s,"v");
     if(std::isfinite(cx)&&std::isfinite(cy))cv::drawMarker(dest,point(cx,cy),white_,cv::MARKER_CROSS,20,1,cv::LINE_AA);
-    if(value(s,"valid")=="true"&&std::isfinite(u)&&std::isfinite(v)){
+    if(value(s,"pixel_reference")!="--"&&std::isfinite(u)&&std::isfinite(v)){
      cv::drawMarker(dest,point(u,v),col,cv::MARKER_CROSS,20,2,cv::LINE_AA);
      if(std::isfinite(cx)&&std::isfinite(cy))cv::line(dest,point(cx,cy),point(u,v),col,1,cv::LINE_AA);
     }
    }
    text(canvas_,!live?"相机断流 · 保留上一帧":r?"图像与检测相差 "+fmt(double(lag)/1e6,0)+" 毫秒":"视频独立播放",S+12,H-9,15,muted_);
   }else text(canvas_,"等待共享内存画面",S+165,H/2,22,muted_);
-  text(canvas_,"D455 · 共享内存预览",S+12,19,16,white_);
+  text(canvas_,"相机 · 共享内存预览",S+12,19,16,white_);
   cv::imshow(title_,canvas_);
  }
 };
