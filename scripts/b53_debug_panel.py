@@ -166,7 +166,8 @@ def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
         text(15,y,"#%s %s | %s | %s mm" % (
             r.get("track_id",r.get("instance","?")),name,r.get("source","?"),r.get("outline_mm","?")),color,.43)
         if r.get("top_rejected")=="true":
-            text(28,y+15,"TOP REJECTED: size %s mm"%r.get("supported_span_mm","?"),AMBER,.40)
+            key="outline_mm" if r.get("size_reject_reason")=="MULTI_PLANE_OUTLINE_GT_260MM" else "supported_span_mm"
+            text(28,y+15,"TOP REJECTED: size %s mm"%r.get(key,"?"),AMBER,.40)
         elif r.get("top_candidate")=="true":
             result,angle=decision(r,target)
             if r.get("up","UNKNOWN")=="UNKNOWN" and r.get("local_up"):

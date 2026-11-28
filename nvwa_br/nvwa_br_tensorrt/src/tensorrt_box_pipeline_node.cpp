@@ -680,6 +680,9 @@ private:
   // Geometry gets a bounded, rate-limited slot. It never waits on or blocks
   // inference or the live renderer. Snapshot retains its own matching RGB.
   void geometryLoop(){
+    const auto reset_consensus=[&](){
+      weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();
+    };
     for(;;){
       std::optional<GeometryRequest> request;
       {
@@ -690,7 +693,7 @@ private:
       }
       try {
         auto& r=*request;
-        if(!fresh(r.job->stamp_ns)){++geometry_expired_;continue;}
+        if(!fresh(r.job->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
         const auto begin=steadyNs();
         Array task;task.header=r.job->image->header;
         Status summary;summary.name="b53/frame";summary.hardware_id=task.header.frame_id;
@@ -792,6 +795,7 @@ private:
         }
         // Update on each geometry acquisition, not each GUI refresh or
         // diagnostic publication. Missing instances drop out immediately.
+        if(!fresh(r.job->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
         std::vector<nvwa::FusionObservation> observations;
         for(const auto& w:weighted)observations.push_back(w.observation);
         const auto stable=weighted_tracker_.update(observations,steadyNs());
@@ -874,7 +878,7 @@ private:
           cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
         const double ms=double(steadyNs()-begin)*1e-6;
         depth_preview_ms_=ms;
-        if(!fresh(r.job->stamp_ns)){++geometry_expired_;continue;}
+        if(!fresh(r.job->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
         cv::rectangle(r.base,cv::Point(0,19),cv::Point(r.base.cols-1,35),cv::Scalar(15,15,15),-1);
         cv::putText(r.base,detail+cv::format(" %.1fms",ms),cv::Point(5,31),
           cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
@@ -892,7 +896,7 @@ private:
           task_pub_->publish(task);
         }
       }catch(const std::exception& e){
-        ++geometry_errors_;
+        reset_consensus();++geometry_errors_;
         RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"Depth preview: %s",e.what());
       }
     }
