@@ -328,7 +328,13 @@ def _render_chinese(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
     txt(16,169,"预览 %s ms  双模型 %s ms  几何 %s ms" %
         ("%.0f"%preview_age if np.isfinite(preview_age) else "--",
          stat("paired_wall_ms"),stat("depth_preview_ms")),13,muted)
-    txt(16,189,"累计覆盖帧 %s" % stats.get("overwritten_pending_frames_total","--"),12,muted)
+    sync={"EXACT":"精确","APPROX":"近邻","NO_DEPTH":"缺深度","NO_INFO":"缺标定",
+          "PAIR_SKEW":"时间冲突","GRID_INVALID":"网格错误","CALIB_INVALID":"标定错误"}.get(
+              summary.get("rgbd_sync"),"--") if valid else "--"
+    txt(16,189,"同步 %s  D %s / K %s ms  覆盖帧 %s" %
+        (sync,summary.get("rgbd_depth_delta_ms","--") if valid else "--",
+         summary.get("rgbd_info_delta_ms","--") if valid else "--",
+         stats.get("overwritten_pending_frames_total","--")),12,muted)
     txt(16,213,"02  塔顶方向与翻转",15,teal)
     card(14,234,WIDTH-14,359)
     src={"MANUAL":"手动目标","NOT SET":"未设置","TARGET CONFLICT":"目标冲突"}.get(source,source)

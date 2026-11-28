@@ -10,6 +10,7 @@
 #include <nvwa_common/weighted_preview_fusion.hpp>
 #include <nvwa_common/preview_class_stability.hpp>
 #include <nvwa_common/physical_preview.hpp>
+#include <nvwa_common/acquisition_cache.hpp>
 #include <cstdlib>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <opencv2/calib3d.hpp>
@@ -103,6 +104,10 @@ public:
     level_assumed_=declare_parameter<bool>("preview_assume_level",envFlag("B53_ASSUME_LEVEL"));
     split_assumed_=declare_parameter<bool>("preview_assume_split_model",envFlag("B53_ASSUME_SPLIT_MODEL"));
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
+    const double sync_ms=declare_parameter<double>("rgbd_sync_tolerance_ms",12.);
+    if(!std::isfinite(sync_ms)||sync_ms<0.||sync_ms>16.)
+      throw std::invalid_argument("rgbd_sync_tolerance_ms must be 0..16 (30 FPS)");
+    rgbd_sync_ns_=int64_t(sync_ms*1000000.);
     if(depth_preview_&&render) {
       depth_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
       rclcpp::SubscriptionOptions dopt;dopt.callback_group=depth_group_;
@@ -111,12 +116,15 @@ public:
       depth_sub_=create_subscription<Image>(depth_topic,rclcpp::SensorDataQoS().keep_last(4),
         [this](Image::ConstSharedPtr m){
           std::lock_guard<std::mutex> l(depth_mutex_);
-          depths_.push_back(std::move(m));if(depths_.size()>8)depths_.pop_front();
+          const auto frame=m->header.frame_id;const auto stamp=stampNs(*m);
+          depths_.insert(frame,stamp,std::move(m));
         },dopt);
       info_sub_=create_subscription<sensor_msgs::msg::CameraInfo>(info_topic,rclcpp::SensorDataQoS().keep_last(4),
         [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m){
           std::lock_guard<std::mutex> l(depth_mutex_);
-          infos_.push_back(std::move(m));if(infos_.size()>8)infos_.pop_front();
+          const auto frame=m->header.frame_id;
+          const auto stamp=int64_t(m->header.stamp.sec)*1000000000LL+m->header.stamp.nanosec;
+          infos_.insert(frame,stamp,std::move(m));
         },dopt);
     }
     stats_timer_=create_wall_timer(std::chrono::seconds(1),[this]{publishStats();});
@@ -389,19 +397,24 @@ private:
     // Recompute association after local physical-mask reconstruction.
     Image::ConstSharedPtr depth;
     sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
-    int64_t nearest=1000000000LL;
+    int64_t depth_delta=0,info_delta=0;
     {
       std::lock_guard<std::mutex> l(depth_mutex_);
-      for(const auto& d:depths_)if(d&&d->header.frame_id==im.header.frame_id){
-        const auto delta=std::abs(stampNs(*d)-job.stamp_ns);
-        nearest=std::min(nearest,delta);
-        if(delta==0)depth=d;
-      }
-      for(const auto& i:infos_)if(i&&i->header.frame_id==im.header.frame_id&&
-          i->header.stamp==im.header.stamp)info=i;
+      const auto* de=depths_.nearest(im.header.frame_id,job.stamp_ns,rgbd_sync_ns_);
+      const auto* ce=infos_.nearest(im.header.frame_id,job.stamp_ns,rgbd_sync_ns_);
+      if(de){depth=de->value;depth_delta=de->stamp_ns-job.stamp_ns;}
+      if(ce){info=ce->value;info_delta=ce->stamp_ns-job.stamp_ns;}
     }
-    if(!depth)return "D NO_SYNC "+std::to_string(nearest/1000000)+"ms";
-    if(!info)return "D NO_INFO_SYNC";
+    auto& summary=task.status[0];
+    add(summary,"rgbd_sync_limit_ms",cv::format("%.1f",rgbd_sync_ns_*1e-6));
+    add(summary,"rgbd_depth_delta_ms",depth?cv::format("%.2f",depth_delta*1e-6):"--");
+    add(summary,"rgbd_info_delta_ms",info?cv::format("%.2f",info_delta*1e-6):"--");
+    if(!depth){add(summary,"rgbd_sync","NO_DEPTH");return "D NO_SYNC";}
+    if(!info){add(summary,"rgbd_sync","NO_INFO");return "D NO_INFO_SYNC";}
+    // All three timestamps must belong to one bounded acquisition window.
+    if(std::abs(depth_delta-info_delta)>rgbd_sync_ns_){
+      add(summary,"rgbd_sync","PAIR_SKEW");return "D PAIR_SKEW";
+    }
     const auto& d=*depth;const auto& k=info->k;
     const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
     if(!bytes||d.is_bigendian||d.width!=im.width||d.height!=im.height||
@@ -410,11 +423,12 @@ private:
        !std::all_of(k.begin(),k.end(),[](double x){return std::isfinite(x);})||
        k[0]<=0||k[4]<=0||k[1]!=0||k[3]!=0||k[6]!=0||k[7]!=0||k[8]!=1||
        info->binning_x>1||info->binning_y>1||info->roi.x_offset||info->roi.y_offset)
-      return "D GRID_INVALID";
+      {add(summary,"rgbd_sync","GRID_INVALID");return "D GRID_INVALID";}
     if((info->distortion_model!="plumb_bob"&&info->distortion_model!="rational_polynomial")||
        !std::all_of(info->d.begin(),info->d.end(),[](double x){return std::isfinite(x);})||
        (!info->d.empty()&&info->d.size()!=(info->distortion_model=="plumb_bob"?5u:8u)))
-      return "D CALIB_INVALID";
+      {add(summary,"rgbd_sync","CALIB_INVALID");return "D CALIB_INVALID";}
+    add(summary,"rgbd_sync",depth_delta==0&&info_delta==0?"EXACT":"APPROX");
     cv::Mat K(3,3,CV_64F,const_cast<double*>(k.data()));
     cv::Mat D=info->d.empty()?cv::Mat():cv::Mat(info->d,true);
     if(!job.seg_ok||job.seg_frame.instances.empty())return "D NO_MASK";
@@ -1514,8 +1528,9 @@ private:
   rclcpp::Publisher<Array>::SharedPtr task_pub_;
   int64_t next_task_ns_=0;
   std::mutex depth_mutex_;
-  std::deque<Image::ConstSharedPtr> depths_;
-  std::deque<sensor_msgs::msg::CameraInfo::ConstSharedPtr> infos_;
+  nvwa::AcquisitionCache<Image::ConstSharedPtr> depths_{8};
+  nvwa::AcquisitionCache<sensor_msgs::msg::CameraInfo::ConstSharedPtr> infos_{8};
+  int64_t rgbd_sync_ns_=12000000LL;
   rclcpp::CallbackGroup::SharedPtr depth_group_;
   rclcpp::Subscription<Image>::SharedPtr depth_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
