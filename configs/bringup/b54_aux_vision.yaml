@@ -23,6 +23,8 @@ performance:
 # rgb mode uses an already running calibrated ROS 2 RGB camera driver.
 # Only these two topics are needed; no RealSense/Isaac/box engines.
 rgb_camera:
+  driver: external # external or v4l2 (optional ROS Humble driver)
+  v4l2_params: configs/bringup/b54_rgb_v4l2.yaml
   image_topic: /br/rgb_only/image_raw
   camera_info_topic: /br/rgb_only/camera_info
   ros_domain_id: 21
