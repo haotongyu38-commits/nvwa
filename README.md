@@ -4,6 +4,34 @@
 
 本仓库使用一套公共算法源码、两台独立机器人小电脑。**BR（建筑机器人）**是 NVIDIA GPU 机器，安装 MID360、RGB-D（可选择 Azure Kinect + D455 或单 RGB-D + 多 USB）并负责 MEIC LOGO PnP、八塔、导航和修复；**TR（运输机器人）**是 Intel 小电脑，使用 OpenVINO 做本地视觉辅助，遥控器始终优先。两车之间不建立无线/网络数据链路或 DDS bridge。2026-11-15 官方规则问答允许 BR 将 TR 的灯光变化及二维码作为可感知环境变化；本项目仅做被动光学状态观察，不传任务、目标塔、动作或优先级指令，BR 始终自主决策。见 docs/V6_VISUAL_COORDINATION_TASK.md。
 
+## 0. B54 视觉开发分支（2026-11-28）
+
+本节记录 `B54-slot-geometry` 截至 `d7861a62` 的视觉开发状态，不代表 main、A、C 或正式比赛系统已经集成同等能力。默认运行路径是原有 B53 C++ RGB-D 高精度融合的增量增强版；B54 独立有组织点云分割仍为实验/对照路径。**详细第三方依赖、开源算法出处、实际使用位置及许可证见 [第 9 节](#9-开源项目第三方依赖与算法出处)。**
+
+### B54 实机快速启动
+
+```bash
+cd /data/workspace/nvwa_b54
+git pull --ff-only
+bash scripts/b54_build.sh
+bash scripts/b54_camera.sh
+```
+
+已经编译时，只需 `bash scripts/b54_camera.sh`。编辑 [configs/bringup/b54_camera.yaml](configs/bringup/b54_camera.yaml) 管理参数，默认 `team_color: blue`；换红方改为 `red`，重启即可。塔顶目标颜色由己方颜色决定，不能从塔基颜色推断。默认 `mode: dual` 保留原高精度深度融合；`compare` 为显式对照；`geometry` 为实验性独立几何。启动不强制运行离线测试。Python 仅用于 B54 启动配置解析、ROS launch、导出和离线工具，实时推理、几何、融合、跟踪、中文 GUI 均为 C++17（TensorRT/CUDA GPU 推理）。
+
+当前配置的 Pose/Seg engine 路径仍指向开发机 `nvwa_update/r9` 的现有产物；B53 启动器在启动硬件前检查文件可读性，但 YAML 解析器只校验路径字符串，尚未做存在性检查。跨机器部署须配置实际可读、兼容目标 GPU/TensorRT 的 engine；推荐后续将模型独立部署至项目 models 目录、保存 SHA256 和导出元数据，不修改冻结的 legacy 仓库。本次文档更新不移动文件、不改变配置。
+
+### 已有验证及边界
+
+| 证据 | 结果 | 范围 |
+| --- | --- | --- |
+| 用户实拍（2026-11-28，更新目标颜色前） | RGB/Pose/Seg/深度融合各 30 FPS；深度计算显示 10.3 ms；B-B-T 3/3；局部方向 5/5，蓝上 | 单场景截图，非全场景准确率或延迟分布 |
+| 用户提供的独立代码审查（截至 d7861a62） | native geometry、preview top orientation、weighted fusion、physical rules 四组 C++ 测试 PASS；bringup 配置 3 例 PASS | x86 / OpenCV 4.5.4 / CPU，转述审查结果，非本次重新运行 |
+| 审查者合成探针 | 水平顶面参与装配：3 层，htop=1，红/蓝 dcolor=0/2 | 合成数据，不是正式 DIRECT_TOP_FACE |
+| 审查者合成基准 | 60 组件场景约 2.86 ms/frame（约 350 FPS） | 独立几何核，非完整双模型链路 |
+
+历史 Python 回放 P95 约 215 ms 与独立 C++ 合成基准并非同一工作负载，不能直接据此计算整机加速倍数。当前仍缺真实重力/TF 验证、正式世界模型证据接线、长时多视角跟踪及实机操作闭环。局部翻转建议始终只读，不是机械臂执行授权。以下原始全仓库状态说明保留；其中对 BR GPU 尚未验收的描述指完整系统/全面验收，不否定上述 B54 单场景实拍。
+
 ## 1. 当前实现范围（务必先读）
 
 | 组件 | 源码状态 | 不能误认为已验证的事情 |
@@ -175,7 +203,107 @@ ros2 topic list | grep -E '^/br/|^/tr/'
 
 **目前仍需实现/验证**：①现场传感器 SDK 驱动 + 手眼标定 + 实测误差；②真实全层三维证据生产者（现有检查器不能代替测量）；③完整 BehaviorTree.CPP 自定义节点集与修塔、建塔、取放球调度；④Point-LIO、多特征全局定位、Nav2 地形和唯一控制仲裁；⑤真实 STM32 ReceiveData 布局与安全停机；⑥八塔整齐/错位和整场 rosbag 回归。这些项目不能因为有目录就标记为完成。
 
+## 9. 开源项目、第三方依赖与算法出处
+
+### 9.1 归属和使用状态
+
+NVWA 是面向 ROBOCON 女娲补天任务的机器人上位机工程。以下清单按当前 B54 分支的构建文件、源码、启动脚本与已记录的技术调研整理。尊重上游作者和许可证，避免将通用算法、第三方框架或未完成的调研称为本项目原创成果。
+
+- **直接使用**：当前代码链接库、调用外部工具或启动厂商/ROS 节点；不等于所有硬件配置已验收。
+- **可选/独立链路**：仓库有对应接口或构建目标，但不一定运行于默认 B54 摄像头模式。
+- **算法借鉴**：参考论文或开源实现的思想，在 NVWA C++ 中实现任务专用逻辑；不宣称移植了完整上游代码。
+- **调研参考**：仅评估可行性，尚未接入或未在本分支证明接入；不得计入现有功能。
+
+### 9.2 实际使用的视觉、计算与运行依赖
+
+| 项目及上游 | 使用状态 / 技术用途 | 本仓库位置 | 许可证及注意事项 |
+| --- | --- | --- | --- |
+| [ROS 2 Humble](https://docs.ros.org/en/humble/) / [rclcpp](https://github.com/ros2/rclcpp) / [common_interfaces](https://github.com/ros2/common_interfaces) | 直接使用：C++ 节点、组件容器、图像与 CameraInfo、诊断、话题、QoS、进程内传输、action | nvwa_interfaces、nvwa_br、nvwa_tr；b53_composed.launch.py | ROS 2 生态各包许可证分别核查；rclcpp 等主要包 Apache-2.0 |
+| [OpenCV](https://github.com/opencv/opencv) | 直接使用：RGB/BGR/HSV、掩膜、图像变换、轮廓、投影、PnP、重投影、调试画面和 HighGUI | nvwa_br_tensorrt、nvwa_br_pose_fusion、nvwa_field_tools、nvwa_tr_openvino；preview_top_orientation.hpp | [4.5.0 及以上 Apache-2.0](https://opencv.org/license/)，旧版本及第三方模块另核 |
+| [Eigen](https://gitlab.com/libeigen/eigen) | 直接使用：向量矩阵、协方差、自伴特征分解、三维法向、旋转、平面交点、CAD 几何 | nvwa_common/include/nvwa_common/、b54_geometry.hpp、nvwa_br_world、nvwa_br_pose_fusion | 主要 MPL-2.0，部分文件其他许可，见 [上游说明](https://eigen.tuxfamily.org/index.php?title=Main_Page#License) |
+| [FreeType](https://freetype.org/) | 直接使用：原生中文字体字形渲染及缓存，非 Python/Pillow 实时渲染 | b54_chinese_text.hpp、b54_live_node.cpp、tensorrt_box_pipeline_node.cpp；CMake Freetype::Freetype | [FreeType License 或 GPLv2](https://freetype.org/license.html)，按实际发行方式核查 |
+| [Noto CJK](https://github.com/notofonts/noto-cjk) / 系统 CJK 字体 | 直接使用本机字体（按存在情况选择）：中文诊断、任务提示；不随仓库打包字体 | b54_chinese_text.hpp | Noto CJK SIL OFL-1.1；其他候选字体各自许可，不统一归类 |
+| [RealSense ROS](https://github.com/realsenseai/realsense-ros) / [librealsense](https://github.com/realsenseai/librealsense) | D455 外部驱动：RGB、深度、Depth→Color 对齐及内参；IPC 组件或独立 ROS 进程 | scripts/b53_camera.sh、b53_composed.launch.py、configs/cameras/ | 上游 Apache-2.0；固件及设备条款另核。IMU 重力尚未真正接入主融合 |
+| [Ultralytics YOLO](https://github.com/ultralytics/ultralytics) | BR Pose/Seg、TR Detect 的模型与导出工具；实时 C++ 解码、关联和融合由本项目实现，不依赖 Ultralytics Python 推理进程 | scripts/export_br_fp16.sh、export_br_logo_fp16.sh、export_tr_openvino.sh；yolo_pose_decode.hpp；models/ | [AGPL-3.0 或 Enterprise 授权](https://www.ultralytics.com/license)；模型权重、训练数据及再分发分别核查，导出 engine 不自动解除许可义务 |
+| [NVIDIA TensorRT](https://github.com/NVIDIA/TensorRT) | 直接使用 GPU 推理 SDK：engine 反序列化、binding/I/O 校验、推理执行；双 YOLO 共享输入、独立结果 | nvwa_br_tensorrt/CMakeLists.txt、src/tensorrt_box_pipeline_node.cpp、src/tensorrt_pose_node.cpp、src/tensorrt_seg_node.cpp | GitHub 仓库含开源组件，但实际 libnvinfer SDK 并非整体开源；[SDK 条款](https://docs.nvidia.com/deeplearning/tensorrt/latest/reference/sla.html) |
+| [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-toolkit) | GPU 设备内存、数据传输、流及 TensorRT 执行基础；CMake 链接 CUDA::cudart | nvwa_br_tensorrt/CMakeLists.txt、TensorRT 节点 | [CUDA SDK EULA](https://docs.nvidia.com/cuda/eula/)，区分开源组件与专有 SDK；不声称 CUDA 整体开源 |
+| [OpenVINO](https://github.com/openvinotoolkit/openvino) | TR 独立可选 Intel 推理后端，C++ Runtime / IR 模型；不是 B54 BR 默认链路 | nvwa_tr/nvwa_tr_openvino、scripts/export_tr_openvino.sh | Apache-2.0；实际插件/模型条款另核 |
+| [yaml-cpp](https://github.com/jbeder/yaml-cpp) | C++ 世界模型、场地规则与相机配置 | nvwa_br_world、nvwa_br_camera_flex、nvwa_field_tools 的构建/包声明 | MIT |
+| [PyYAML](https://github.com/yaml/pyyaml) | B54 启动前一次性 `safe_load`、类型和范围校验；不进入实时感知线程 | scripts/b54_bringup_config.py、scripts/test_b54_bringup_config.py | MIT |
+| [CMake / CTest](https://cmake.org/) / [ament_cmake](https://github.com/ament/ament_cmake) / [colcon](https://github.com/colcon/colcon-core) | 构建、测试注册、ROS 2 workspace 安装 | CMakeLists.txt、scripts/b54_build.sh、.github/workflows/ | CMake BSD-3-Clause；ament_cmake、colcon-core Apache-2.0 |
+| [rosbag2](https://github.com/ros2/rosbag2) | 离线 RGB-D 数据记录和回放评估，不是实时启动前置 | scripts/b54_depth_baseline.py 等离线工具，docs/B54_DEPTH_V2.md | Apache-2.0；具体存储插件另核 |
+| Linux POSIX / C++ 标准库 | 原生线程、互斥、共享内存映射、进程生命周期、V4L2/termios；不是额外第三方视觉算法 | preview_shm.hpp、b54_live_node.cpp、nvwa_usb_camera、nvwa_br_usart | 系统及编译工具链分别遵守各自许可 |
+
+说明：TensorRT 版本、CUDA 版本、具体 OpenCV/Eigen 包版本以部署机器和构建日志为准；不能从源码声明推断所有依赖已锁定到某个版本。C++17、Eigen、OpenCV 运算不等同于所有几何计算已 GPU 化。仓库声明的 Apache-2.0 不替代第三方许可证。
+
+### 9.3 视觉算法出处与 NVWA 实际改造
+
+下列路径相对仓库根目录。公共算法头文件目录缩写为 `nvwa_common/include/nvwa_common/`，BR TensorRT 目录为 `nvwa_br/nvwa_br_tensorrt/src/`。经典数学方法为通用技术，不声称直接复制某个开源库的实现。
+
+| 方法 / 参考 | NVWA 实际用法及区别 | 实现位置 |
+| --- | --- | --- |
+| [ByteTrack](https://github.com/FoundationVision/ByteTrack)，ECCV 2022 | **算法借鉴，已实现**：两阶段关联。优先匹配同类、尺寸、三维中心和投影重合的强物理目标；弱/未知候选只能竞争剩余 ID。保留每阶段双向唯一性及全矩阵竞争检查。没有引入 ByteTrack Python、原版 Kalman/Hungarian 或完整 MOT 管线 | [weighted_preview_fusion.hpp](nvwa_common/include/nvwa_common/weighted_preview_fusion.hpp)、[test_weighted_preview_fusion.cpp](nvwa_common/test/test_weighted_preview_fusion.cpp)，提交 08df7a5 / d7861a6 |
+| [PCL OrganizedMultiPlaneSegmentation](https://pointclouds.org/documentation/classpcl_1_1_organized_multi_plane_segmentation.html) / [PCL RegionGrowing](https://pointclouds.org/documentation/tutorials/region_growing_segmentation.html) | 有组织点云、局部法向、连通平面的研究参考；当前实验核为自有 C++ 邻接并查集 + 局部平面精修，取消全局 top-N 平面竞争。没有链接 PCL 或移植其完整实现 | [b54_geometry.hpp](nvwa_br/nvwa_br_tensorrt/src/b54_geometry.hpp)、test/test_b54_native_geometry.cpp |
+| [PCL IntegralImageNormalEstimation](https://pointclouds.org/documentation/tutorials/normal_estimation_using_integral_images.html) | 调研参考：未来低成本法向估计与深度断裂处理。当前实验核实际使用邻域有限差分，不是 PCL 积分图实现 | b54_geometry.hpp |
+| RANSAC（Fischler & Bolles, 1981）、PCA/最小二乘平面拟合 | 原主链路用实际深度样本提取支持平面、验证相互正交、拟合可见棱线及三平面交点；实验核用 Eigen 特征分解精修局部平面。保留实测、推断、退化区别 | measured_cuboid_edges.hpp、plane_geometry.hpp、physical_cad.hpp、b54_geometry.hpp |
+| [OpenCV calib3d / solvePnP](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html) | 八关键点重投影、候选位姿及深度一致性；纯色立方体仅允许合法几何对称置换，双色方向不是任意置换 | pose_hypothesis.hpp、pose_fusion.hpp、multi_camera_pose.hpp、nvwa_br_pose_fusion |
+| 固定尺寸 CAD / 点面距离与覆盖率 | 使用 V3 的 350mm 塔基、200mm 塔顶先验，检查当前样本与名义立方体表面的相容性，局部缺失不伪造测量；不等同 FoundationPose | physical_cad.hpp、physical_preview_rules.hpp、preview_size_evidence.hpp |
+| RGB 颜色与物理证据融合 | HSV、颜色掩膜、可见双色分界、同帧 CAD 表面采样；尺寸否决后结合正向尺寸及颜色重新分类；直接顶面和侧面轴交叉验证，冲突降级；不是从底层颜色推断队伍 | preview_fusion.hpp、weighted_preview_fusion.hpp、preview_top_orientation.hpp、physical_preview.hpp |
+| ROI / 连通域补检 | 原主链路先完成局部深度几何，剩余预算用未关联 Pose 与短时 track ROI 补检，低频全图搜索候选仍进入相同几何和颜色核验；不是独立实验查看器直接覆盖主结果 | rgbd_recovery_regions.hpp、tensorrt_box_pipeline_node.cpp |
+| 有界时序关联与共识 | 三维中心/尺寸/投影重合、短时身份保持、逐 track 方向共识；缺失或反证不得继续输出当前确认。不是 TSDF、占据栅格或全局因子图 | weighted_preview_fusion.hpp、tower_tracks.hpp、vision_frame_tracker.hpp |
+| 塔结构与层接触 | V3 物理尺寸、同色双层分割、双色半面合并、水平面真实高度、接触与支撑验证；当前 B54 输出只读结构候选 | physical_preview_rules.hpp、physical_preview.hpp、physical_cad.hpp、b54_geometry.hpp、tensorrt_box_pipeline_node.cpp |
+| 多相机调度 / 时间同步 | 有界 acquisition cache、最新帧优先、独立推理与几何工作、近邻时间戳门、SHM 双画面 | acquisition_cache.hpp、fair_camera_scheduler.hpp、tensorrt_box_pipeline_node.cpp、preview_shm.hpp |
+
+#### ByteTrack 论文引用
+
+Yifu Zhang et al., **ByteTrack: Multi-Object Tracking by Associating Every Detection Box**, ECCV 2022. [论文（arXiv:2110.06864）](https://arxiv.org/abs/2110.06864) · [官方源码](https://github.com/FoundationVision/ByteTrack) · [MIT License](https://github.com/FoundationVision/ByteTrack/blob/main/LICENSE)。
+
+本项目使用两阶段数据关联思想，不直接引入原版追踪器或其模型。区别是优先级由独立物理证据决定，而非仅由检测置信度决定；关联仍要求双向唯一、尺寸兼容，且不使用缺失观测授权操作。
+
+#### PCL 与有组织点云参考
+
+[Point Cloud Library](https://github.com/PointCloudLibrary/pcl)（BSD-3-Clause）提供成熟的点云邻域、法向和分割工具。当前 B54 实验代码由 NVWA 实现，不以 PCL 为运行依赖：抽样组织网格 → 有效深度与邻接法向 → 并查集连通分组 → 连续索引计数排序 → PCA 平面精修 → 尺寸/颜色/塔结构候选。水平面以 `up.dot(center)` 作为高度，不能把平面内坐标误作世界高度。其局部颜色与法向证据不等于正式世界层 `DIRECT_TOP_FACE`。
+
+### 9.4 导航、行为树与其他机器人模块
+
+| 项目 | 真实使用范围 / 状态 | 代码或配置位置 |
+| --- | --- | --- |
+| [tf2 / geometry2](https://github.com/ros2/geometry2)（BSD 类及各包许可） | 正式世界模型、双相机与位姿转换接口；采集时刻 TF 必须有效，不使用未验证外参授权操作 | nvwa_br_world、nvwa_br_pose_fusion |
+| [Nav2](https://github.com/ros-navigation/navigation2)（Apache-2.0） | 现有 action 接口、控制权与取消 ACK；实际导航/地形适配和整车验收另行验证 | nvwa_br_mission/src/nav2_owner.cpp、launch/br_nav2_owner.launch.xml、docs/NAV2_OWNERSHIP.md |
+| [BehaviorTree.CPP](https://github.com/BehaviorTree/BehaviorTree.CPP)（MIT） | **可选 v3**：修塔执行器及 main mission shadow，构建时检查 behaviortree_cpp_v3，不冒充 v4 已迁移 | nvwa_br_repair_bt/CMakeLists.txt、src/repair_executor.cpp、src/main_mission_shadow.cpp、trees/ |
+| [AprilTag](https://github.com/AprilRobotics/apriltag)（BSD-2-Clause） / [Isaac ROS AprilTag](https://github.com/NVIDIA-ISAAC-ROS/isaac_ros_apriltag)（按具体上游包许可） | 外部既有检测器与 BR 只读观察接口；仓库的库存观察器消费 /tag_detections 等视觉数据，不是重新实现检测器。独立历史 Python 工具不属于 B54 摄像头实时 C++ 链路 | nvwa_br/nvwa_br_tr_observer/README.md、scripts/br_isaac_tag_observer.py、scripts/br_isaac_tag.launch.py |
+| [Azure Kinect Sensor SDK](https://github.com/microsoft/Azure-Kinect-Sensor-SDK) | 厂商 SDK/外部驱动参考；CameraFlex 接收已发布图像，不是设备驱动；当前 B54 默认只使用 D455 | configs/cameras/br_dual_rgbd.yaml、nvwa_br_camera_flex、docs/CALIBRATION_AZURE_D455.md |
+| [Point-LIO](https://github.com/hku-mars/Point-LIO)、[small_gicp](https://github.com/koide3/small_gicp)、[Livox ROS Driver 2](https://github.com/Livox-SDK/livox_ros_driver2) | A 线/导航环境的算法和传感器驱动参考，不能据此宣称 B54 分支包含已验收的完整定位实现或当前摄像头运行依赖 | README 导航状态、A/C 线单独维护；此分支不记录未核验的 A 线 commit |
+
+### 9.5 已调研但尚未引入的方案
+
+下表是候选技术路线，**不是已安装依赖、现有成果或硬件兼容性承诺**。若后续采用，须注明实际版本、源文件、许可和真实对照实验；优先在已有主链路上增量验证，不引入不必要的大型依赖。
+
+| 领域 | 开源项目或研究参考 | 计划用途 / 当前边界 |
+| --- | --- | --- |
+| 点云几何 | [Open3D](https://github.com/isl-org/Open3D)、[PCL](https://github.com/PointCloudLibrary/pcl)、[TEASER++](https://github.com/MIT-SPARK/TEASER-plusplus) | 平面 patch、鲁棒配准；当前不作为 B54 核心链接依赖 |
+| 6DoF 位姿 | [FoundationPose](https://github.com/NVlabs/FoundationPose)、[Isaac ROS Pose Estimation](https://github.com/NVIDIA-ISAAC-ROS/isaac_ros_pose_estimation) | 近距离精修/离线对照；未接入默认主循环，版本、GPU/显存与许可须另行验证 |
+| 空间时序融合 | [OctoMap](https://github.com/OctoMap/octomap)、[Voxblox](https://github.com/ethz-asl/voxblox)、[nvblox](https://github.com/nvidia-isaac/nvblox) | 概率占据、TSDF、遮挡和空闲区分；当前短时跟踪不等同上述体素融合 |
+| 槽位高度图 | [grid_map](https://github.com/ANYbotics/grid_map)、[elevation_mapping_cupy](https://github.com/leggedrobotics/elevation_mapping_cupy) | 固定槽位高度图与层数；尚未接入 B54 正式世界模型 |
+| 重力和相机/IMU 标定 | [OpenVINS](https://github.com/rpng/open_vins)、[Kalibr](https://github.com/ethz-asl/kalibr)、[robot_localization](https://github.com/cra-ros-pkg/robot_localization) | 真实重力、外参及运动质量校验；默认仍为未校验水平假设 |
+| 鲁棒优化 | [Ceres Solver](https://github.com/ceres-solver/ceres-solver)、[GTSAM](https://github.com/borglab/gtsam) | 尺寸先验、测量噪声和层接触优化；未引入因子图运行依赖 |
+| 检测/分割与自动标注 | [RT-DETR](https://github.com/lyuwenyu/RT-DETR)、[MMDetection / RTMDet](https://github.com/open-mmlab/mmdetection)、[SAM 2](https://github.com/facebookresearch/sam2)、[NanoSAM](https://github.com/NVIDIA-AI-IOT/nanosam) | 对照模型与困难样本辅助标注；默认仍使用现有 YOLO 模型 |
+| 合成数据及评测 | [Blender](https://www.blender.org/)、[BlenderProc](https://github.com/DLR-RM/BlenderProc)、[Kubric](https://github.com/google-research/kubric)、[BOP Toolkit](https://github.com/thodan/bop_toolkit)、[CVAT](https://github.com/cvat-ai/cvat) | R9 历史合成数据来自 Blender 工作流；其余为调研方向，未宣称 B54 已完成 BOP 数据格式或评测平台集成 |
+
+### 9.6 许可、归属与复现要求
+
+1. 仓库多个 ROS 包的 package.xml 声明 Apache-2.0；本清单不替代正式 LICENSE/NOTICE 文件或完整软件物料清单（SBOM）。
+2. 直接复制上游源码时保留其版权、许可证与 NOTICE；注明上游 commit/tag、文件路径、修改范围。算法借鉴注明论文/项目，不误称完整移植。
+3. Ultralytics 代码及权重、TensorRT/CUDA SDK、第三方模型、训练素材、字体应分别核验授权，不能用项目自身许可统一覆盖。NVIDIA 开源仓库与专有 SDK 二进制分开记录。
+4. 构建与部署记录应包含操作系统、ROS 发行版、GPU、CUDA/TRT/OpenCV/Eigen 版本、模型来源、训练数据版本、模型 SHA256 和实际 I/O 规格。模型不应因 README 更新而被复制、重新授权或公开。
+5. 现有独立测试和实拍记录按 9.1 的状态分类维护。任何后续算法采用都需要同场景对照、拒识与误检统计、P95 延迟及真实可观测性边界；合成通过不能替代实车测试。
+6. 本次清单为可追溯的源码级依赖/算法索引，尚非锁定所有传递依赖、历史模型数据和独立 A/C 工作区的完整许可证审计。需分发时另行生成实际构建环境的 SBOM 和第三方声明。
+
 ## 文档索引
+
+- [B54 YAML 启动配置](configs/bringup/b54_camera.yaml)
+- [B54 算法任务书](docs/B54_GEOMETRY_TASKBOOK.md)
+- [B54 原生 C++ 历史开发说明（早期默认配置已被后续提交覆盖）](docs/B54_NATIVE_CPP.md)
 
 - [Azure Kinect + D455 详细标定](docs/CALIBRATION_AZURE_D455.md)
 - [八塔实测证据链](docs/TOWER_EVIDENCE_PIPELINE.md)
