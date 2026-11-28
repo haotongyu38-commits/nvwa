@@ -27,13 +27,17 @@ tr)
   exec ros2 run nvwa_optical_tag tr_csv_screen --ros-args --params-file "$cfg" -p csv_path:="$csv"
   ;;
 br)
-  # Use same domain as the camera, configured in existing B54 YAML.
-  values="$(python3 scripts/b54_bringup_config.py configs/bringup/b54_camera.yaml)"
+  # One shared config for camera and optical launch, including custom paths.
+  camera_config="$(realpath -- "${2:-configs/bringup/b54_camera.yaml}")"
+  export B54_CAMERA_CONFIG="$camera_config"
+  values="$(python3 scripts/b54_bringup_config.py "$camera_config")" || exit 2
   while IFS= read -r v; do [[ -n "$v" ]] && export "$v"; done <<< "$values"
   [[ "$ROS_DOMAIN_ID" != 22 ]] || { echo "BR camera domain must differ from TR demo domain 22"; exit 2; }
   ros2 pkg prefix isaac_ros_apriltag >/dev/null || { echo "Source your existing Isaac ROS overlay first."; exit 1; }
   prefix="$(ros2 pkg prefix nvwa_optical_tag)"
-  test -x "$prefix/lib/nvwa_optical_tag/br_optical_receiver" || { echo "Rebuild optical package with Isaac ROS interfaces sourced."; exit 1; }
+  for exe in br_optical_receiver br_apriltag_preview; do
+    test -x "$prefix/lib/nvwa_optical_tag/$exe" || { echo "[B54] Missing $exe. Run: bash scripts/b54_optical_demo.sh build" >&2; exit 1; }
+  done
   pids=()
   cleanup(){
     trap - EXIT INT TERM
@@ -43,9 +47,13 @@ br)
   trap cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  setsid bash scripts/b54_camera.sh & pids+=("$!")
-  setsid ros2 launch "$PWD/scripts/b54_csv_tag.launch.py" & pids+=("$!")
-  rc=0; wait -n "${pids[@]}" || rc=$?; exit "$rc"
+  echo "[B54] JOINT BR: box + CUDA AprilTag + dedicated live preview (domain $ROS_DOMAIN_ID)"
+  setsid bash scripts/b54_camera.sh --box-only "$camera_config" & pids+=("$!"); box_pid="$!"
+  setsid ros2 launch "$PWD/scripts/b54_csv_tag.launch.py" & pids+=("$!"); optical_pid="$!"
+  rc=0; ended=""; wait -n -p ended "${pids[@]}" || rc=$?
+  if [[ "$ended" == "$optical_pid" ]]; then echo "[B54] AprilTag launch exited (status $rc)." >&2
+  elif [[ "$ended" == "$box_pid" ]]; then echo "[B54] Box launch exited (status $rc)." >&2; fi
+  exit "$rc"
   ;;
 *) echo "usage: bash scripts/b54_optical_demo.sh build|br|tr";exit 2;;
 esac
