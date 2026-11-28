@@ -137,6 +137,7 @@ public:
     std::vector<double> affinities(obs.size()*prev_.size(),0.);
     std::vector<Best> strong_f(obs.size()),strong_r(prev_.size());
     std::vector<bool> contradiction(prev_.size(),false);
+    std::vector<double> competing(prev_.size(),0.);
     for(size_t i=0;i<obs.size();++i)for(size_t j=0;j<prev_.size();++j){
       const auto& old=prev_[j];const auto& cur=obs[i];
       double s=similarity(cur,old.obs);
@@ -156,6 +157,7 @@ public:
            (cur.veto_top&&old.obs.cls.id==2))s=0.;
       }
       affinities[i*prev_.size()+j]=s;
+      competing[j]=std::max(competing[j],s);
       const int prior=old.display_id>=0?old.display_id:old.obs.cls.id;
       const int cls=cur.cls.id;
       const bool physical=cls>=0&&cls<=2&&cur.has_center&&old.obs.has_center&&
@@ -228,7 +230,7 @@ public:
     // Missing evidence resets confirmation and display immediately.
     for(size_t j=0;j<prev_.size()&&next.size()<32;++j){
       auto t=prev_[j];
-      if(consumed[j]||contradiction[j]||r[j].a>=.5||!t.obs.has_center||t.obs.edge<=0.||
+      if(consumed[j]||contradiction[j]||competing[j]>=.5||!t.obs.has_center||t.obs.edge<=0.||
          now-t.seen>150000000LL||++t.absent>2)continue;
       t.id=-1;t.count=0;t.display_id=-1;t.miss=0;t.ema={};
       next.push_back(t);

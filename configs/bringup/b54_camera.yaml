@@ -19,7 +19,7 @@ models:
 geometry:
   assume_level: true       # 实验室水平假设，非实测重力
   assume_split_model: true
-  sync_tolerance_ms: 12.0
+  sync_tolerance_ms: 12.0   # 主融合；实验查看器仍固定12ms
   experimental_stride: 4
   optical_up: []           # 实验性几何用；未标定留空
 debug:
