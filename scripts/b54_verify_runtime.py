@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only B54 startup/runtime audit. Never kills processes or opens a camera."""
 import argparse
+from collections import Counter
 import math
 import os
 from pathlib import Path
@@ -42,19 +43,35 @@ def settings(mode):
               for name in ("stone", "logo") if cfg[name]["enabled"]}
     return domain, expected, models
 
-def valid_record(data, path):
-    if (data.get("backend") != "TensorRT" or data.get("gpu_verified") != "true"
-            or data.get("error") == "true" or not data.get("session")
-            or data.get("stage") != "detect" or data.get("preview_only") != "true"):
-        return False
+def rejection_reason(data, path):
+    # Keep the strict original predicate, but distinguish failure categories.
+    if data.get("backend") != "TensorRT":
+        return "backend_mismatch"
+    if data.get("stage") != "detect" or data.get("preview_only") != "true":
+        return "record_contract"
+    if not data.get("session"):
+        return "missing_session"
     if data.get("engine_path") != path:
-        return False
+        return "engine_mismatch"
+    if data.get("error") == "true":
+        return "runtime_error"
+    if data.get("gpu_verified") != "true":
+        return "gpu_not_verified"
     try:
-        count = int(data["gpu_count"])
+        if int(data["gpu_count"]) <= 0:
+            return "invalid_gpu_count"
+    except (ValueError, KeyError, TypeError):
+        return "invalid_gpu_count"
+    try:
         gpu = float(data["gpu_ms"])
-        return count > 0 and math.isfinite(gpu) and gpu > 0
-    except (ValueError, KeyError):
-        return False
+        if not math.isfinite(gpu) or gpu <= 0:
+            return "invalid_gpu_timing"
+    except (ValueError, KeyError, TypeError):
+        return "invalid_gpu_timing"
+    return None
+
+def valid_record(data, path):
+    return rejection_reason(data, path) is None
 
 def metric(rows, name):
     values = []
@@ -88,6 +105,8 @@ def main():
     node = rclpy.create_node("b54_runtime_audit_" + str(os.getpid()))
     samples = {name: {} for name in models}
     rejected = {name: 0 for name in models}
+    reject_reasons = {name: Counter() for name in models}
+    reject_examples = {name: {} for name in models}
     sessions = set()
     by_gid = {}
     legacy = set()
@@ -107,8 +126,16 @@ def main():
             data = {v.key: v.value for v in s.values}
             if data.get("stage") != "detect":
                 continue
-            if not valid_record(data, models[name]):
+            reason = rejection_reason(data, models[name])
+            if reason is not None:
                 rejected[name] += 1
+                reject_reasons[name][reason] += 1
+                details = (data.get("measurement_reason") or s.message or "(no detail)")
+                details = " ".join(str(details).split())[:300]
+                key = (reason, details)
+                examples = reject_examples[name]
+                if key in examples or len(examples) < 8:
+                    examples[key] = examples.get(key, 0) + 1
                 continue
             session = data["session"]
             sessions.add(session)
@@ -165,6 +192,10 @@ def main():
             ok = ok and passed and rejected[name] == 0
             print(f"[{name}] {'PASS' if passed else 'FAIL'} engine={models[name]}")
             print(f"  verified frames={len(rows)} rejected={rejected[name]} counter rate={rate:.1f} Hz")
+            if rejected[name]:
+                print("  rejection categories: " + ", ".join(f"{k}={v}" for k,v in reject_reasons[name].most_common()))
+                for (reason, detail), count in reject_examples[name].items():
+                    print(f"  rejection example [{reason}] x{count}: {detail}")
             print("  p50/p95 ms: pre=" + metric(rows,"pre_ms") +
                   " TRT=" + metric(rows,"trt_ms") + " GPU stream=" + metric(rows,"gpu_ms") +
                   " lock wait=" + metric(rows,"gpu_wait_ms") + " decode=" + metric(rows,"decode_ms"))
