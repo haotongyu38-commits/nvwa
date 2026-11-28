@@ -46,6 +46,20 @@ inline Geometry logoPnP(const std::vector<meic_vision_servo::Point2>& uv,const I
  if(!r.valid){out.reason=r.reason;return out;}
  out.valid=true;out.xyz=r.tvec;out.rms=r.rms_px;out.ambiguous=r.tilt_ambiguous;out.reason="九点平面 PnP";return out;
 }
+// Partial PnP is a separate preview estimate using actual indexed model points.
+// No bbox corners, no fabricated keypoints. Require tighter reprojection and
+// coverage thresholds; reject ambiguous planar orientation.
+inline Geometry logoPartialPnP(const std::vector<meic_vision_servo::Point2>& uv,const Info& info,const std::vector<cv::Point3f>& model){
+ Geometry out;out.reason="少点 PnP 估距";
+ const auto count=std::count_if(uv.begin(),uv.end(),[](const auto& p){return std::isfinite(p.x)&&std::isfinite(p.y);});
+ if(count<4||count>5)return out;
+ meic_vision_servo::Intrinsics k{info.k[0],info.k[4],info.k[2],info.k[5],int(info.width),int(info.height)};
+ meic_vision_servo::PosePnpConfig cfg;cfg.min_points=4;cfg.min_inliers=4;cfg.max_rms_px=1.8;
+ cfg.ransac_reprojection_px=1.8;cfg.min_coverage=.25;cfg.ambiguity_margin_px=.5;
+ auto p=meic_vision_servo::solve_logo_pnp_planar(uv,model,{0,0,0},k,D(info),cfg);
+ if(!p.valid||p.tilt_ambiguous||!std::isfinite(p.tvec[2])||p.tvec[2]<=0)return out;
+ out.valid=true;out.xyz=p.tvec;out.rms=p.rms_px;return out;
+}
 // Known-radius sphere fit on aligned optical-Z, using distortion-corrected
 // rays rather than full-image rectification or a fictitious planar PnP.
 inline Geometry stoneFit(const Image& d,const Info& info,const cv::Rect2f& box,double radius){
