@@ -10,8 +10,8 @@ camera:
   depth_profile: "848x480x30"
   fixed_fps: true
 models:
-  pose_engine: /data/workspace/nvwa_update/r9/runs/r9_pose_v1_5_ft/weights/best.engine
-  seg_engine: /data/workspace/nvwa_update/r9/runs/r9_seg_v1_5_ft/weights/best.engine
+  pose_engine: models/b54/box_pose/best.engine
+  seg_engine: models/b54/box_seg/best.engine
   pose_confidence: 0.5
   seg_confidence: 0.5
   preprocess_threads: 4
