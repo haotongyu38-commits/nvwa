@@ -104,7 +104,10 @@ public:
   image_sub_=create_subscription<Image>(image,rclcpp::SensorDataQoS(),[this](Image::ConstSharedPtr m){store<Image>(images_,m);});
   info_sub_=create_subscription<Info>(info,rclcpp::SensorDataQoS(),[this](Info::ConstSharedPtr m){store<Info>(infos_,m);});
   tag_sub_=create_subscription<Tags>(tags,rclcpp::SensorDataQoS(),[this](Tags::ConstSharedPtr m){store<Tags>(tags_,m);});
+  const int x=declare_parameter("window_x",780),y=declare_parameter("window_y",80);
   cv::namedWindow(window_,cv::WINDOW_NORMAL);cv::resizeWindow(window_,width_,width_*9/16);
+  if(x>=0&&y>=0){try{cv::moveWindow(window_,x,y);}catch(const cv::Exception&){}}
+  RCLCPP_INFO(get_logger(),"BR AprilTag live window started; RGB=%s tags=%s",image.c_str(),tags.c_str());
  }
  bool render(){
   Image::ConstSharedPtr img;Tags::ConstSharedPtr tags;Info::ConstSharedPtr info;
@@ -135,7 +138,12 @@ public:
     if(!fixed&&!entry)continue;
     if(fixed)++fixed_count;else ++dynamic_count;
    }
-   lines.push_back({tags?"APRILTAG 36h11 - LIVE":"WAITING FOR MATCHED TAG FRAME",white_});
+   lines.push_back({tags?"APRILTAG 36h11 - LIVE":"APRILTAG 36h11 - NO MATCHED DETECTIONS",white_});
+   if(!tags){
+    if(tags_.empty())lines.push_back({"CUDA detection topic: no messages yet",white_});
+    else if(!fresh(tags_.rbegin()->second.received))lines.push_back({"CUDA detection topic: stalled",white_});
+    else lines.push_back({"Detection/RGB stamp or frame mismatch",white_});
+   }else lines.push_back({"Detections: "+std::to_string(tags->detections.size()),white_});
    if(tags)for(const auto& item:tags->detections){
     if(item.family!="tag36h11")continue;int id=int(item.id);bool fixed=id==nvwa::optical::fixed_id;
     const auto* entry=nvwa::optical::lookup(csv_,id);if(!fixed&&!entry)continue;
