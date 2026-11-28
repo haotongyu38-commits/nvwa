@@ -1172,15 +1172,18 @@ private:
         // support. No map/site binding or unseen-bottom certification.
         std::vector<size_t> candidates;
         std::vector<nvwa::LocalLayerMetric> layers;
+        size_t no_cad=0,no_class=0,not_upright=0,provisional_layers=0;
         for(size_t i=0;i<weighted.size();++i){
           const auto& w=weighted[i];const auto& st=stable[i];
           const int layer_class=nvwa::towerPreviewClass(w.observation,st);
-          if(!w.cube||layer_class<0)continue;
+          if(!w.cube){++no_cad;continue;}
+          if(layer_class<0){++no_class;continue;}
           const auto& q=*w.cube;
           if((layer_class==2)!=(q.edge<.25))continue;
           // Reject non-upright CAD hypotheses for stacked tower contact.
           double vertical=0.;for(int k=0;k<3;++k)vertical=std::max(vertical,std::abs(q.axes.col(k).y()));
-          if(!level_assumed_||vertical<.9659)continue;
+          if(!level_assumed_||vertical<.9659){++not_upright;continue;}
+          if(st.id<0)++provisional_layers;
           candidates.push_back(i);
           layers.push_back({q.center.x(),q.center.z(),-q.center.y()-q.edge*.5,
             -q.center.y()+q.edge*.5,q.edge,layer_class,w.inferred||q.inferred||st.id<0});
@@ -1192,6 +1195,11 @@ private:
           return lower!=upper&&nvwa::localLayerContact(layers[lower],layers[upper])&&
             nvwa::physicalLayerContact(*weighted[candidates[lower]].cube,*weighted[candidates[upper]].cube);
         };
+        size_t contact_pairs=0,nominal_contact_pairs=0;
+        for(size_t i=0;i<layers.size();++i)for(size_t j=0;j<layers.size();++j)
+          if(i!=j&&nvwa::localLayerContact(layers[i],layers[j])){
+            ++nominal_contact_pairs;if(supports(i,j))++contact_pairs;
+          }
         // Prefer top-anchored chains. A two-base tower without an observed
         // top is also a useful incomplete candidate (never a full tower).
         std::vector<size_t> starts;
@@ -1247,6 +1255,12 @@ private:
           cv::putText(r.base,"T"+std::to_string(towers)+" "+std::to_string(chain.size())+"/"+std::to_string(nvwa::v3_material::full_layers)+" "+sequence+(inferred?" INF":""),
             cv::Point(a0.x,std::max(48,a0.y-3)),cv::FONT_HERSHEY_SIMPLEX,.43,col,1,cv::LINE_AA);
         }
+        add(task.status[0],"tower_no_cad",std::to_string(no_cad));
+        add(task.status[0],"tower_no_class",std::to_string(no_class));
+        add(task.status[0],"tower_not_upright",std::to_string(not_upright));
+        add(task.status[0],"tower_provisional_layers",std::to_string(provisional_layers));
+        add(task.status[0],"tower_nominal_contact_pairs",std::to_string(nominal_contact_pairs));
+        add(task.status[0],"tower_contact_pairs",std::to_string(contact_pairs));
         add(task.status[0],"tower_candidates",std::to_string(towers));
         add(task.status[0],"tower_layers",std::to_string(best_layers));
         add(task.status[0],"tower_inferred",best_inferred?"true":"false");
@@ -1254,16 +1268,35 @@ private:
         for(size_t i=1;i<task.status.size();++i)
           if(get(task.status[i],"top_candidate")=="true")++top_count;
         const auto now=steadyNs();
-        const auto local=local_flip_stabilizer_.update(stable_tops==1?top_track:0,
-          top_direction,top_angle,now);
+        // Accumulate every independently observed top's local direction.
+        // Do not let an unrelated top reset this track. Keep the original
+        // global flip gate and summary semantics unchanged.
+        std::vector<nvwa::FlipObservation> flip_observations(weighted.size());
+        for(size_t i=0;i<weighted.size();++i){
+          const auto& w=weighted[i];const auto& st=stable[i];
+          if(w.observation.cls.id==2&&w.observation.mixed&&!w.observation.veto_top&&
+             w.direction>=0&&get(task.status[w.row],"top_candidate")=="true")
+            flip_observations[i]={st.track,w.direction,w.red_angle};
+        }
+        const auto local_states=local_flip_stabilizer_.update(flip_observations,now);
+        nvwa::StableFlip local;
+        size_t local_ready_count=0;int local_max_frames=0;
+        for(size_t i=0;i<weighted.size();++i){
+          auto& row=task.status[weighted[i].row];const auto& state=local_states[i];
+          add(row,"local_flip_frames",std::to_string(state.count));
+          local_max_frames=std::max(local_max_frames,state.count);
+          if(!state.ready||stable[i].id!=2)continue;
+          ++local_ready_count;
+          const int dir=weighted[i].direction;
+          add(row,"local_up",dir==0?"RED_UP":dir==2?"BLUE_UP":"MIXED");
+          add(row,"local_red_angle_deg",cv::format("%.1f",state.red));
+          add(row,"local_blue_angle_deg",cv::format("%.1f",state.blue));
+          if(stable_tops==1&&stable[i].track==top_track)local=state;
+        }
+        add(task.status[0],"local_flip_ready_count",std::to_string(local_ready_count));
+        add(task.status[0],"local_flip_max_frames",std::to_string(local_max_frames));
         const auto flip=flip_stabilizer_.update(top_count==1&&unresolved==0&&stable_tops==1?top_track:0,
           top_direction,top_angle,now);
-        if(local.ready&&top_row>0){
-          auto& row=task.status[top_row];
-          add(row,"local_up",top_direction==0?"RED_UP":top_direction==2?"BLUE_UP":"MIXED");
-          add(row,"local_red_angle_deg",cv::format("%.1f",local.red));
-          add(row,"local_blue_angle_deg",cv::format("%.1f",local.blue));
-        }
         if(flip.ready&&top_row>0){
           auto& row=task.status[top_row];
           set(row,"up",top_direction==0?"RED_UP":top_direction==2?"BLUE_UP":"MIXED");
@@ -1742,7 +1775,8 @@ private:
 
   nvwa::PreviewClassStabilizer preview_class_stabilizer_;
   nvwa::WeightedMaterialTracker weighted_tracker_;
-  nvwa::FlipStabilizer flip_stabilizer_,local_flip_stabilizer_;
+  nvwa::FlipStabilizer flip_stabilizer_;
+  nvwa::TrackFlipConsensus local_flip_stabilizer_;
   int last_published_flip_=-1,last_published_local_flip_=-1;
   std::unique_ptr<Engine> pose_engine_;
   std::unique_ptr<nvwa_trt::SegEngine> seg_engine_;

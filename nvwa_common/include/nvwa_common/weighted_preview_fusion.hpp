@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#include <utility>
 
 namespace nvwa {
 using FusionScores=std::array<double,3>;
@@ -212,7 +213,13 @@ public:
 // class. They must mark the layer inferred; manipulation still uses id.
 inline int towerPreviewClass(const FusionObservation& o,const StableMaterial& s){
   if(!o.has_center||!std::isfinite(o.edge)||o.edge<=0.)return -1;
-  const int id=s.id>=0?s.id:s.display_id;
+  int id=s.id>=0?s.id:s.display_id;
+  // A fresh CAD with positive independent material evidence may enter a
+  // structural hypothesis before the temporal class reaches three hits.
+  // Callers must mark this provisional layer inferred, never confirmed.
+  if(id<0&&o.cls.id>=0&&o.cls.id<=2&&evidenceWinner(o.cls.scores)==o.cls.id&&
+     (o.cls.id==2?o.mixed&&!o.veto_top:o.observed_color==o.cls.id&&!o.mixed))
+    id=o.cls.id;
   if(id<0||id>2||std::abs(o.edge-(id==2?.20:.35))>.03||
     (id==2&&o.veto_top)||(id<2&&(o.mixed||(o.observed_color>=0&&o.observed_color!=id)))||
     (o.cls.id>=0&&o.cls.id!=id))return -1;
@@ -236,6 +243,33 @@ public:
     if(a.back()-a.front()>12.){reset();return {};}
     const double median=a[a.size()/2];
     return {a.size()>=5&&now-start_>=120000000LL,int(a.size()),median,180.-median};
+  }
+};
+// Per-acquisition, per-identity diagnostic consensus. Missing or ambiguous
+// observations are not carried forward, and duplicate IDs invalidate both.
+// This does not select a target or authorize motion.
+struct FlipObservation {uint64_t track=0;int direction=-1;double red=-1.;};
+class TrackFlipConsensus {
+  struct Entry {uint64_t track=0;FlipStabilizer filter;};
+  std::vector<Entry> previous_;
+public:
+  void reset(){previous_.clear();}
+  std::vector<StableFlip> update(const std::vector<FlipObservation>& obs,int64_t now){
+    std::vector<StableFlip> out(obs.size());
+    if(obs.size()>32){reset();return out;}
+    std::vector<Entry> next;next.reserve(obs.size());
+    for(size_t i=0;i<obs.size();++i){
+      const auto& v=obs[i];
+      if(!v.track||v.direction<0||v.direction>2||!std::isfinite(v.red)||
+         v.red<0.||v.red>180.||std::abs(v.red-90.*v.direction)>15.1)continue;
+      if(std::count_if(obs.begin(),obs.end(),[&](const auto& q){return q.track==v.track;})!=1)continue;
+      Entry e;e.track=v.track;
+      const auto old=std::find_if(previous_.begin(),previous_.end(),[&](const auto& q){return q.track==v.track;});
+      if(old!=previous_.end())e=*old;
+      out[i]=e.filter.update(v.track,v.direction,v.red,now);
+      next.push_back(std::move(e));
+    }
+    previous_=std::move(next);return out;
   }
 };
 } // namespace nvwa

@@ -93,6 +93,30 @@ int main(){
   assert(basehold.update({red},3080000000)[0].id==0);
   auto blue=red;blue.cls={};blue.observed_color=1;
   assert(basehold.update({blue},3120000000)[0].display_id==-1);
+  // A current positively identified top may participate in the preview
+  // before the third hit, without changing the stable class.
+  StableMaterial pending;
+  g.cls=top;g.mixed=true;g.edge=.2;g.veto_top=false;g.has_center=true;
+  assert(towerPreviewClass(g,pending)==2);
+  auto no_split=g;no_split.mixed=false;assert(towerPreviewClass(no_split,pending)==-1);
+  auto veto=g;veto.veto_top=true;assert(towerPreviewClass(veto,pending)==-1);
+  auto no_cad=g;no_cad.has_center=false;assert(towerPreviewClass(no_cad,pending)==-1);
+  assert(towerPreviewClass(red,pending)==0);
+  auto wrong_color=red;wrong_color.observed_color=1;assert(towerPreviewClass(wrong_color,pending)==-1);
+  TrackFlipConsensus per_track;
+  for(int i=0;i<5;++i){
+    auto states=per_track.update({{11,0,2.},{22,2,178.}},4000000000LL+i*40000000LL);
+    assert(states[0].count==i+1&&states[1].count==i+1);
+    assert(states[0].ready==(i==4)&&states[1].ready==(i==4));
+  }
+  auto states=per_track.update({{11,2,178.},{22,2,179.}},4200000000LL);
+  assert(!states[0].ready&&states[0].count==1&&states[1].ready);
+  states=per_track.update({{22,2,178.}},4240000000LL);assert(states[0].ready);
+  states=per_track.update({{11,2,178.},{22,2,178.}},4280000000LL);
+  assert(!states[0].ready&&states[0].count==1&&states[1].ready);
+  states=per_track.update({{22,2,178.},{22,2,178.}},4320000000LL);
+  assert(!states[0].ready&&!states[1].ready);
+  states=per_track.update({{22,2,178.}},4360000000LL);assert(states[0].count==1);
   FlipStabilizer flip;
   for(int i=0;i<4;++i)assert(!flip.update(1,0,2.,1000000000LL+i*40000000LL).ready);
   assert(flip.update(1,0,3.,1160000000).ready);
