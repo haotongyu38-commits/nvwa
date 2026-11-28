@@ -83,7 +83,7 @@ class Worker {
  std::mutex mutex_;std::condition_variable cv_;Image::ConstSharedPtr pending_;
  bool stop_=false;std::thread thread_;
  std::atomic<bool> protect_{false};int stable_box_samples_=0;
- struct Job {Image::ConstSharedPtr im;std::vector<Candidate> candidates;std::string error;double pre_ms=0,trt_ms=0,gpu_ms=0,decode_ms=0;Clock::time_point begin;};
+ struct Job {Image::ConstSharedPtr im;std::vector<Candidate> candidates;std::string error;double pre_ms=0,trt_ms=0,gpu_ms=0,decode_ms=0,geometry_ms=0;Clock::time_point begin;bool pre_shared=false;};
  struct GeometrySlot {std::mutex mutex;std::condition_variable cv;std::unique_ptr<Job> pending;bool stop=false;std::thread worker;};
  GeometrySlot stone_geo_,logo_geo_;
  std::atomic<double> stone_rate_{0},logo_rate_{0};
@@ -101,8 +101,8 @@ class Worker {
   field(s,"preview_only","true");field(s,"valid",g.valid?"true":"false");field(s,"filtered",filtered?"true":"false");
   field(s,"ambiguous",g.ambiguous?"true":"false");number(s,"width",im.width);number(s,"height",im.height);
   number(s,"count",candidates.size());number(s,"infer_ms",ms);
-  field(s,"stage",detection_only?"detect":"geometry");field(s,"backend","TensorRT");
-  if(timing){number(s,"pre_ms",timing->pre_ms);number(s,"trt_ms",timing->trt_ms);number(s,"gpu_ms",timing->gpu_ms);number(s,"decode_ms",timing->decode_ms);number(s,"detect_hz",logo?logo_rate_.load():stone_rate_.load());}
+  field(s,"stage",detection_only?"detect":"geometry");field(s,"backend","TensorRT");field(s,"error",timing&&!timing->error.empty()?"true":"false");
+  if(timing){number(s,"pre_ms",timing->pre_ms);number(s,"trt_ms",timing->trt_ms);number(s,"gpu_ms",timing->gpu_ms);number(s,"decode_ms",timing->decode_ms);number(s,"geometry_ms",timing->geometry_ms);number(s,"detect_hz",logo?logo_rate_.load():stone_rate_.load());}
   if(info){number(s,"cx",info->k[2]);number(s,"cy",info->k[5]);}
   for(size_t i=0;i<candidates.size();++i){
    auto& b=candidates[i].box;auto p="b"+std::to_string(i)+"_";
@@ -147,7 +147,7 @@ class Worker {
   if(frame!=im->header.frame_id){kf.reset();if(logo)logo_partial_kf_.reset();else{stone_mono_kf_.reset();mono_method_.clear();}}
   last=ts;frame=im->header.frame_id;
   Geometry g,estimate;cv::Vec3d filtered{},mono_filtered{};bool mono_filter_valid=false;std::vector<Candidate> candidates=std::move(job.candidates);bool did_filter=false;
-  const auto begin=job.begin;AuxInput input;
+  const auto begin=job.begin,geometry_begin=Clock::now();AuxInput input;
   try{
    if(!fresh(*im))return;
    if(!job.error.empty())throw std::runtime_error(job.error);
@@ -181,7 +181,8 @@ class Worker {
    }
   }catch(const nvwa::GpuAdmissionTimeout&){g={};estimate={};g.reason="GPU 忙，跳过本帧";kf.reset();if(logo)logo_partial_kf_.reset();else{stone_mono_kf_.reset();mono_method_.clear();}}
    catch(const std::exception& e){g={};estimate={};g.reason=std::string("推理或几何异常: ")+e.what();kf.reset();if(logo)logo_partial_kf_.reset();else{stone_mono_kf_.reset();mono_method_.clear();}}
-  auto ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+  job.geometry_ms=std::chrono::duration<double,std::milli>(Clock::now()-geometry_begin).count();
+  auto ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count()+job.pre_ms*(job.pre_shared?1:0);
   publish(*im,logo,candidates,g,filtered,did_filter,ms,input.info&&calibration(*input.info,*im)?input.info.get():nullptr,g.reason,estimate,mono_filtered,mono_filter_valid,&job,false);
  }
  void enqueueGeometry(Job job,bool logo){
@@ -206,7 +207,7 @@ class Worker {
    nvwa_trt::Letterboxed owned;
    if(!shared){auto t=Clock::now();owned=nvwa_trt::preprocess(*im,engine->width,engine->height);
     job.pre_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();shared=&owned;}
-   else job.pre_ms=shared_ms;
+   else{job.pre_ms=shared_ms;job.pre_shared=true;}
    if(!fresh(*im))return;
    auto t=Clock::now();auto raw=engine->infer(shared->chw,2,"/tmp/nvwa_gpu0.aux.inference.lock");
    job.trt_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();job.gpu_ms=engine->last_gpu_stream_ms.load();
@@ -222,6 +223,7 @@ class Worker {
    publish(*im,logo,job.candidates,empty,{},false,ms,nullptr,job.candidates.empty()?"未识别到目标":"测距计算中",{}, {},false,&job,true);
   }catch(const nvwa::GpuAdmissionTimeout&){job.error="GPU 忙，跳过本帧";}
    catch(const std::exception& e){job.error=e.what();}
+  if(!job.error.empty()&&fresh(*im)){Geometry empty;publish(*im,logo,{},empty,{},false,0,nullptr,job.error,{}, {},false,&job,true);}
   enqueueGeometry(std::move(job),logo);
  }
  Clock::time_point last_stone_detect_{},last_logo_detect_{};
