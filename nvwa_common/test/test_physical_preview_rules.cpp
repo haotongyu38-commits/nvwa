@@ -11,6 +11,9 @@ int main(){
  assert(!splitTopHalves(.10,.10,.20,.20,.035,0));
  assert(!splitTopHalves(.10,.10,.20,.20,0,18));
  assert(stackedBaseCount(.689,.347,false)==2);
+ assert(std::abs(stackedUpperHeight(.689,.347,false)-.3445)<1e-9);
+ assert(stackedUpperHeight(.51,.35,true)==.35);
+ assert(stackedUpperHeight(.51,.35,false)==0.);
  assert(stackedBaseCount(.51,.35,true)==2);
  assert(stackedBaseCount(.51,.35,false)==0);
  assert(stackedBaseCount(.689,.20,false)==0);

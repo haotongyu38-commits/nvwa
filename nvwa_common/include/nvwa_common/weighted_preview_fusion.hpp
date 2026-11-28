@@ -83,6 +83,7 @@ struct FusionObservation {
   std::array<double,3> center{};
   bool has_center=false;
   double edge=0.;
+  int observed_color=-1;bool mixed=false;
 };
 struct StableMaterial {int id=-1;uint64_t track=0;int count=0;int display_id=-1;};
 class WeightedMaterialTracker {
@@ -160,17 +161,38 @@ public:
       const bool match=f[i].unique()&&r[size_t(f[i].i)].unique()&&r[size_t(f[i].i)].i==int(i);
       if(match){const auto j=size_t(f[i].i);t=prev_[j];consumed[j]=true;}
       else {t.track=++next_;t.ema=v.cls.scores;}
+      const int prior=t.display_id;
+      const bool compatible=match&&!t.absent&&prior>=0&&v.has_center&&t.obs.has_center&&
+        v.edge>0.&&t.obs.edge>0.&&std::abs(v.edge-t.obs.edge)<=.03&&
+        std::abs(v.edge-(prior==2?.20:.35))<=.03&&
+        similarity(v,t.obs)>=.80&&boxOverlap(v,t.obs)>=.40&&
+        !(prior==2&&v.veto_top)&&
+        !(prior<2&&(v.mixed||(v.observed_color>=0&&v.observed_color!=prior)))&&
+        (v.cls.id<0||v.cls.id==prior);
       t.obs=v;t.seen=now;t.absent=0;
       for(int k=0;k<3;++k)t.ema[k]=.55*v.cls.scores[k]+.45*t.ema[k];
       if(v.veto_top)t.ema[2]=0.;
       const int current=v.cls.id;
-      if(current<0||(v.veto_top&&current==2)){t.id=-1;t.count=0;t.ema=v.cls.scores;}
-      else if(current!=t.id){t.id=current;t.count=1;t.ema=v.cls.scores;}
-      else t.count=std::min(t.count+1,1000);
-      const int confirmed=t.count>=3&&evidenceWinner(t.ema)==current?current:-1;
+      // Keep a previously confirmed identity through at most two ambiguous
+      // observations with CURRENT compatible CAD. Never confirm an ambiguous
+      // acquisition, accumulate its score, or coast a missing observation.
+      if(current<0||(v.veto_top&&current==2)){
+        if(current<0&&compatible&&t.miss<2){++t.miss;t.ema=v.cls.scores;}
+        else {t.id=-1;t.count=0;t.ema=v.cls.scores;t.display_id=-1;t.miss=0;}
+      }else if(current!=t.id){
+        t.id=current;t.count=1;t.ema=v.cls.scores;t.display_id=-1;t.miss=0;
+      }else {
+        if(t.miss>0){
+          if(!compatible)t.count=0;
+          t.ema=v.cls.scores;
+        }
+        t.count=std::min(t.count+1,1000);
+      }
+      const int confirmed=current>=0&&!(v.veto_top&&current==2)&&t.count>=3&&
+        evidenceWinner(t.ema)==current?current:-1;
       if(confirmed>=0){t.display_id=confirmed;t.miss=0;}
-      else if(current>=0||(v.veto_top&&t.display_id==2)||++t.miss>2)t.display_id=-1;
-      // Display-only hold on an ambiguous observation of the same object.
+      else if(current>=0){t.display_id=-1;t.miss=0;}
+      // Held identity is only a structure/display hint, not current class evidence.
       out[i]={confirmed,t.track,t.count,t.display_id};
       next.push_back(t);
     }
@@ -186,6 +208,16 @@ public:
     prev_=std::move(next);return out;
   }
 };
+// Structure previews may use a fresh compatible CAD and a bounded held
+// class. They must mark the layer inferred; manipulation still uses id.
+inline int towerPreviewClass(const FusionObservation& o,const StableMaterial& s){
+  if(!o.has_center||!std::isfinite(o.edge)||o.edge<=0.)return -1;
+  const int id=s.id>=0?s.id:s.display_id;
+  if(id<0||id>2||std::abs(o.edge-(id==2?.20:.35))>.03||
+    (id==2&&o.veto_top)||(id<2&&(o.mixed||(o.observed_color>=0&&o.observed_color!=id)))||
+    (o.cls.id>=0&&o.cls.id!=id))return -1;
+  return id;
+}
 struct StableFlip {bool ready=false;int count=0;double red=-1.,blue=-1.;};
 class FlipStabilizer {
   uint64_t track_=0;int direction_=-1;

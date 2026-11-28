@@ -912,6 +912,7 @@ private:
       add(evidence,"top_candidate",!veto_top&&(top||cls.id==2||mixed_material||oriented_top)?"true":"false");
       std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
+      observation.observed_color=material;observation.mixed=mixed_material;
       if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;observation.edge=cube->edge;}
       weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred});
       std::vector<cv::Point2d> pose_pixels;
@@ -1171,15 +1172,16 @@ private:
         std::vector<nvwa::LocalLayerMetric> layers;
         for(size_t i=0;i<weighted.size();++i){
           const auto& w=weighted[i];const auto& st=stable[i];
-          if(!w.cube||st.id<0)continue;
+          const int layer_class=nvwa::towerPreviewClass(w.observation,st);
+          if(!w.cube||layer_class<0)continue;
           const auto& q=*w.cube;
-          if((st.id==2)!=(q.edge<.25))continue;
+          if((layer_class==2)!=(q.edge<.25))continue;
           // Reject non-upright CAD hypotheses for stacked tower contact.
           double vertical=0.;for(int k=0;k<3;++k)vertical=std::max(vertical,std::abs(q.axes.col(k).y()));
           if(!level_assumed_||vertical<.9659)continue;
           candidates.push_back(i);
           layers.push_back({q.center.x(),q.center.z(),-q.center.y()-q.edge*.5,
-            -q.center.y()+q.edge*.5,q.edge,st.id,w.inferred});
+            -q.center.y()+q.edge*.5,q.edge,layer_class,w.inferred||q.inferred||st.id<0});
         }
         std::vector<bool> used(layers.size(),false);
         size_t towers=0,best_layers=0;bool best_inferred=false;

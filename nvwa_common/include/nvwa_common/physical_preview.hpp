@@ -98,15 +98,16 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     hints.push_back({"MERGED_COLOR_HALVES",false,std::move(joined_samples),std::move(geom)});break;
   }
   if(!level)return;
-  // Split same-colored tall masks at nominal 350 mm below the supported
-  // top boundary. The split is explicitly inferred, not a measured seam.
+  // Split same-colored tall masks using observed total height if complete,
+  // or nominal 350 mm below the supported top boundary if cropped.
+  // The split is explicitly inferred, not a measured seam.
   for(size_t i=0;i<n&&budget();++i){
     if(skip[i]||parts[i].color<0||seg.size()>=24)continue;
     const auto& box=seg[i].box;
     if(box.y1<5)continue; // top anchor not observed
     const bool clipped=box.y2>=h-6;
     std::optional<Eigen::Vector3d> vertical;
-    double top=0.;
+    double top=0.,upper_height=0.;
     if(!hints[i].measured)continue;
     for(const auto& f:hints[i].measured->outlines){
       if(!supportedFace(f))continue;
@@ -117,14 +118,15 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
       Eigen::Vector3d v=av?a.normalized():b.normalized();
       if(v.dot(up)<0)v=-v;
       const double height=av?a.norm():b.norm(),width=av?b.norm():a.norm();
-      if(stackedBaseCount(height,width,clipped)!=2)continue;
+      const double upper=stackedUpperHeight(height,width,clipped);
+      if(upper<=0.)continue;
       // Top horizontal edge must have actual support, not just a bounding box.
       double hi=-INFINITY;for(const auto& q:f.corners)hi=std::max(hi,q.dot(v));
       bool anchored=false;
       for(size_t k=0;k<4;++k)if(f.side_supported[k]&&
         std::abs(f.corners[k].dot(v)-hi)<.025&&std::abs(f.corners[(k+1)%4].dot(v)-hi)<.025)anchored=true;
       if(!anchored)continue;
-      vertical=v;top=hi;break;
+      vertical=v;top=hi;upper_height=upper;break;
     }
     if(!vertical)continue;
     auto grid=sample(seg[i],4);
@@ -134,7 +136,7 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     upper.mask.assign(size_t(w)*h,0);lower.mask.assign(size_t(w)*h,0);
     size_t counts[2]{};
     for(const auto& q:grid){
-      const int layer=q.point.dot(*vertical)>=top-v3_material::base_edge?0:1;
+      const int layer=q.point.dot(*vertical)>=top-upper_height?0:1;
       auto& m=layer?lower.mask:upper.mask;
       for(int y=std::max(0,q.pixel.y-2);y<std::min(h,q.pixel.y+2);++y)
         for(int x=std::max(0,q.pixel.x-2);x<std::min(w,q.pixel.x+2);++x){

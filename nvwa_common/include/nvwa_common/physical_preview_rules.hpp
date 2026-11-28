@@ -28,6 +28,13 @@ inline int stackedBaseCount(double height,double width,bool bottom_clipped){
   if(bottom_clipped&&height>=.42&&height<.64)return 2;
   return 0;
 }
+// Full visible stack: use measured overall height to estimate the shared
+// seam (equal nominal layers); cropped stack: anchor at nominal upper layer.
+// The seam is a hypothesis, not an observed boundary.
+inline double stackedUpperHeight(double height,double width,bool bottom_clipped){
+  if(stackedBaseCount(height,width,bottom_clipped)!=2)return 0.;
+  return bottom_clipped?v3_material::base_edge:height*.5;
+}
 inline int colorAxisDirection(double degrees){
   if(!std::isfinite(degrees)||degrees<0||degrees>180)return -1;
   if(degrees<=15.)return 0;
