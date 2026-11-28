@@ -5,7 +5,8 @@ r={"up":"RED_UP","red_angle_deg":"0","blue_angle_deg":"180","top_candidate":"tru
 assert decision(r,"RED_UP")[0]=="MATCH / NO FLIP"
 assert decision(r,"BLUE_UP")[0]=="FLIP 180 DEG"
 assert decision(dict(r,up="MIXED",red_angle_deg="90"),"RED_UP")[0]=="FLIP 90 DEG"
-assert scene_decision([r],{"unresolved_top":"0"},"RED_UP")=="MATCH / NO FLIP"
+assert scene_decision([r],{"unresolved_top":"0","flip_ready":"true"},"RED_UP")=="MATCH / NO FLIP"
+assert scene_decision([r],{"unresolved_top":"0","flip_ready":"false","flip_frames":"3"},"RED_UP").startswith("WAIT")
 assert scene_decision([r,r],{"unresolved_top":"0"},"RED_UP").startswith("UNKNOWN")
 assert scene_decision([r],{"unresolved_top":"1"},"RED_UP").startswith("UNKNOWN")
 for ok in (True,False):

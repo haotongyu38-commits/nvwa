@@ -1,0 +1,32 @@
+#include <nvwa_common/weighted_preview_fusion.hpp>
+#include <cassert>
+#include <iostream>
+using namespace nvwa;
+int main(){
+  const auto base=weightedMaterial(2,.98,2,.95,1.,0.,0,false,true);
+  assert(base.id==0&&base.scores[2]==0.);
+  const auto top=weightedMaterial(-1,0,2,.9,0.,1.,-1,true,false);
+  assert(top.id==2);
+  assert(weightedMaterial(2,.99,2,.99,0.,0.,-1,false,false).id==-1);
+  assert(weightedMaterial(2,.99,2,.99,1.,0.,-1,false,true).id==-1);
+  WeightedMaterialTracker tr;
+  FusionObservation ob{{0,0,100,100},1.,top,false};
+  assert(tr.update({ob},1000000000)[0].id==-1);
+  assert(tr.update({ob},1040000000)[0].id==-1);
+  auto stable=tr.update({ob},1080000000)[0];assert(stable.id==2);
+  auto id=stable.track;
+  ob.cls=base;ob.veto_top=true;
+  assert(tr.update({ob},1120000000)[0].id==-1);
+  assert(tr.update({ob},1160000000)[0].id==-1);
+  assert(tr.update({ob},1200000000)[0].id==0);
+  tr.update({},1240000000);
+  assert(tr.update({ob},1280000000)[0].track!=id);
+  FlipStabilizer flip;
+  for(int i=0;i<4;++i)assert(!flip.update(1,0,2.,1000000000LL+i*40000000LL).ready);
+  assert(flip.update(1,0,3.,1160000000).ready);
+  assert(!flip.update(1,2,178.,1200000000).ready);
+  assert(!flip.update(0,-1,-1.,1240000000).ready);
+  assert(!flip.update(1,0,2.,1280000000).ready);
+  assert(!flip.update(1,0,2.,1480000000).ready);
+  std::cout<<"PASS weighted class and flip stability\n";
+}

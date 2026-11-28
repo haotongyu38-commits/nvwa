@@ -37,6 +37,15 @@ inline TopFaceState previewMixedFace(const cv::Mat& bgr,const cv::Mat& mask,
   cv::inRange(hsv,cv::Scalar(165,65,50),cv::Scalar(179,255,255),r2);
   cv::bitwise_or(r1,r2,r);
   cv::inRange(hsv,cv::Scalar(90,60,45),cv::Scalar(140,255,255),b);
+  // Local relaxed blue only on a rectified material face. Require actual
+  // blue channel dominance, and still enforce the opposing-half split.
+  // Do not lower global material/background thresholds.
+  if(!mask.empty())for(int y=6;y<58;++y)for(int x=6;x<58;++x){
+    if(!valid.at<uint8_t>(y,x)||b.at<uint8_t>(y,x))continue;
+    const auto h=hsv.at<cv::Vec3b>(y,x),v=warped.at<cv::Vec3b>(y,x);
+    if(h[0]>=100&&h[0]<=140&&h[1]>=35&&h[2]>=45&&
+       int(v[0])-int(v[2])>=12&&int(v[0])-int(v[1])>=8)b.at<uint8_t>(y,x)=255;
+  }
   int count=0,nr=0,nb=0;
   int half[4][3]{}; // left,right,top,bottom: valid,red,blue
   for(int y=6;y<58;++y)for(int x=6;x<58;++x){

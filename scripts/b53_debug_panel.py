@@ -33,7 +33,7 @@ def decision(row, target):
         return "SET TARGET", -1.
     up = row.get("up", "UNKNOWN")
     angle = number(row.get("red_angle_deg" if target == "RED_UP" else "blue_angle_deg"))
-    tol = 15.1 if row.get("orientation_reason") == "LOCAL_TILT_CANDIDATE" else 5.1
+    tol = 15.1 if row.get("orientation_reason") in ("LOCAL_TILT_CANDIDATE","LOCAL_WEIGHTED_STABLE") else 5.1
     if up == target and 0 <= angle <= tol:
         return "MATCH / NO FLIP", angle
     if up == "MIXED" and 90-tol <= angle <= 90+tol:
@@ -47,6 +47,8 @@ def scene_decision(rows, summary, target):
     tops = [r for r in rows if r.get("top_candidate") == "true"]
     if len(tops) != 1 or summary.get("unresolved_top") != "0":
         return "UNKNOWN / AMBIGUOUS"
+    if summary.get("flip_ready") != "true":
+        return "WAIT / CONSENSUS " + summary.get("flip_frames","0") + "/5"
     return decision(tops[0], target)[0]
 
 
@@ -106,7 +108,7 @@ class TaskPanel:
                 target, source = ref.top_orientation, "TOWER %d REF v%d" % (ref.tower_id, ref.state_version)
         stamp = (msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec) if msg else 0
         age = (self.node.get_clock().now().nanoseconds - stamp) / 1e6 if msg else -1.
-        valid = bool(msg and not stale and 0 <= age <= 500 and time.monotonic() - rx <= .5)
+        valid = bool(msg and not stale and 0 <= age <= 250 and time.monotonic() - rx <= .25)
         summary = fields(msg.status[0]) if valid else {}
         rows = [dict(fields(s), instance=s.name.rsplit("/",1)[-1]) for s in msg.status[1:]] if valid else []
         return render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
@@ -146,9 +148,9 @@ def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
             summary.get("merged_pose","?"),summary.get("merged_seg","?"),
             summary.get("size_rejected_pose","?"),summary.get("size_rejected_seg","?"),
             summary.get("unresolved_top","?")),FG,.43)
-        text(15,312,"Paired %s  Seg-only %s  Pose-only %s  Dup %s  Bg %s" % (
+        text(15,312,"PS %s S %s P %s | Stable %s | Flip %s/5" % (
             summary.get("paired_instances","?"),summary.get("seg_only","?"),summary.get("pose_only","?"),
-            summary.get("duplicate_seg","?"),summary.get("background_skipped","?")),MUTED,.43)
+            summary.get("weighted_stable","?"),summary.get("flip_frames","0")),MUTED,.43)
     else:
         text(15,272,"WAITING / STALE",AMBER,.67,2)
         text(15,293,"No fresh RGB-D task evidence",MUTED)
@@ -162,22 +164,24 @@ def render_panel(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
         name={"0":"RED BASE","1":"BLUE BASE","2":"TOP"}.get(cid,"UNKNOWN")
         color={"0":RED,"1":CYAN,"2":AMBER}.get(cid,MUTED)
         text(15,y,"#%s %s | %s | %s mm" % (
-            r.get("instance","?"),name,r.get("source","?"),r.get("outline_mm","?")),color,.43)
+            r.get("track_id",r.get("instance","?")),name,r.get("source","?"),r.get("outline_mm","?")),color,.43)
         if r.get("top_rejected")=="true":
             text(28,y+15,"TOP REJECTED: size %s mm"%r.get("supported_span_mm","?"),AMBER,.40)
         elif r.get("top_candidate")=="true":
             result,angle=decision(r,target)
             if r.get("up","UNKNOWN")=="UNKNOWN":
-                text(28,y+15,"%s R%s B%s F%s" % (r.get("orientation_reason","?"),
-                    r.get("red_fraction","?"),r.get("blue_fraction","?"),r.get("tested_faces","?")),MUTED,.36)
+                raw=r.get("raw_up","UNKNOWN")
+                text(28,y+15,"%s R%s B%s | C%s" % (
+                    raw+" pending" if raw!="UNKNOWN" else r.get("orientation_reason","?"),
+                    r.get("red_fraction","?"),r.get("blue_fraction","?"),r.get("class_frames","0")),MUTED,.36)
             else:
                 text(28,y+15,"%s | %s%s%s"%(r.get("up"),result," %.1f deg"%angle if angle>=0 else "",
                     " ~level" if r.get("orientation_reason")=="LOCAL_TILT_CANDIDATE" else ""),GREEN if result.startswith("MATCH") else AMBER,.40)
         else:
             short=lambda v: {"0":"R","1":"B","2":"T"}.get(v,"-")
-            text(28,y+15,"P%s S%s | %s | K%s err %spx" % (
-                short(r.get("pose_class")),short(r.get("seg_class")),r.get("fusion_reason","?"),
-                r.get("corner_pairs","0"),r.get("corner_error_px","--")),MUTED,.38)
+            text(28,y+15,"P%s S%s | W%s | C%s K%s %spx" % (
+                short(r.get("pose_class")),short(r.get("seg_class")),r.get("fusion_scores","--"),
+                r.get("class_frames","0"),r.get("corner_pairs","0"),r.get("corner_error_px","--")),MUTED,.38)
     if len(ordered)>8:
         text(15,661,"+%d more instances"%(len(ordered)-8),MUTED,.40)
     rule(673)

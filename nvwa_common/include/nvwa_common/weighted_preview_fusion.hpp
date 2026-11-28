@@ -1,0 +1,128 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace nvwa {
+using FusionScores=std::array<double,3>;
+struct WeightedClass {
+  FusionScores scores{};
+  int id=-1;
+  double support=0.;
+};
+inline double evidenceQuality(double x){return std::isfinite(x)?std::clamp(x,0.,1.):0.;}
+inline int evidenceWinner(const FusionScores& s){
+  int best=int(std::max_element(s.begin(),s.end())-s.begin());
+  double second=0.;
+  for(int i=0;i<3;++i)if(i!=best)second=std::max(second,s[i]);
+  return s[best]>=.58&&s[best]-second>=.12?best:-1;
+}
+// Compatibility scores, not calibrated probabilities. Depth base evidence
+// supports both base colors equally; pure color alone never proves size.
+inline WeightedClass weightedMaterial(int pose,double ps,int seg,double ss,
+    double base_quality,double top_quality,int color,bool mixed,bool veto_top){
+  WeightedClass out;
+  double total=0.;
+  auto vote=[&](double w,const FusionScores& v){
+    total+=w;for(int i=0;i<3;++i)out.scores[i]+=w*v[i];
+  };
+  auto net=[&](int cls,double confidence,double weight){
+    if(cls<0||cls>2)return;
+    FusionScores v{};v[cls]=1.;vote(weight*evidenceQuality(confidence),v);
+  };
+  net(pose,ps,.15);net(seg,ss,.25);
+  const double base=evidenceQuality(base_quality),top=evidenceQuality(top_quality);
+  if(base>0.||top>0.){
+    const double q=std::max(base,top);
+    vote(.45*q,{base/q,base/q,top/q});
+  }
+  if(mixed&&!veto_top)vote(.15,{0.,0.,1.});
+  else if(base>0.&&(color==0||color==1)){
+    FusionScores v{};v[color]=1.;vote(.15,v);
+  }
+  if(total<=0.)return out;
+  for(auto& s:out.scores)s/=total;
+  if(veto_top)out.scores[2]=0.;
+  out.support=total;
+  // No measured size support: leave as a raw model candidate.
+  if(base>0.||top>0.)out.id=evidenceWinner(out.scores);
+  return out;
+}
+struct FusionObservation {
+  std::array<double,4> box{};
+  double depth=0.;
+  WeightedClass cls;
+  bool veto_top=false;
+};
+struct StableMaterial {int id=-1;uint64_t track=0;int count=0;};
+class WeightedMaterialTracker {
+  struct Track {FusionObservation obs;FusionScores ema{};int id=-1,count=0;uint64_t track=0;};
+  std::vector<Track> prev_;
+  int64_t last_=0;
+  uint64_t next_=0;
+  static double similarity(const FusionObservation& a,const FusionObservation& b){
+    if(!(a.depth>0.&&b.depth>0.)||std::abs(a.depth-b.depth)>.12)return 0.;
+    const auto& x=a.box;const auto& y=b.box;
+    const double aa=(x[2]-x[0])*(x[3]-x[1]),bb=(y[2]-y[0])*(y[3]-y[1]);
+    const double both=std::max(0.,std::min(x[2],y[2])-std::max(x[0],y[0]))*
+      std::max(0.,std::min(x[3],y[3])-std::max(x[1],y[1]));
+    return aa>0.&&bb>0.&&aa+bb>both?both/(aa+bb-both):0.;
+  }
+public:
+  void reset(){prev_.clear();last_=0;}
+  std::vector<StableMaterial> update(const std::vector<FusionObservation>& obs,int64_t now){
+    if(last_<=0||now<=last_||now-last_>120000000LL)reset();
+    last_=now;
+    std::vector<StableMaterial> out(obs.size());
+    if(obs.size()>32){reset();return out;}
+    struct Best {
+      int i=-1;double a=0.,b=0.;
+      void offer(int j,double s){if(s>a){b=a;a=s;i=j;}else b=std::max(b,s);}
+      bool unique()const{return i>=0&&a>=.5&&a-b>=.10;}
+    };
+    std::vector<Best> f(obs.size()),r(prev_.size());
+    for(size_t i=0;i<obs.size();++i)for(size_t j=0;j<prev_.size();++j){
+      const double s=similarity(obs[i],prev_[j].obs);f[i].offer(int(j),s);r[j].offer(int(i),s);
+    }
+    std::vector<Track> next;next.reserve(obs.size());
+    for(size_t i=0;i<obs.size();++i){
+      const auto& v=obs[i];Track t;
+      const bool match=f[i].unique()&&r[size_t(f[i].i)].unique()&&r[size_t(f[i].i)].i==int(i);
+      if(match)t=prev_[size_t(f[i].i)];
+      else {t.track=++next_;t.ema=v.cls.scores;}
+      t.obs=v;
+      for(int k=0;k<3;++k)t.ema[k]=.55*v.cls.scores[k]+.45*t.ema[k];
+      if(v.veto_top)t.ema[2]=0.;
+      const int current=v.cls.id;
+      if(current<0||(v.veto_top&&current==2)){t.id=-1;t.count=0;t.ema=v.cls.scores;}
+      else if(current!=t.id){t.id=current;t.count=1;t.ema=v.cls.scores;}
+      else t.count=std::min(t.count+1,1000);
+      out[i]={t.count>=3&&evidenceWinner(t.ema)==current?current:-1,t.track,t.count};
+      next.push_back(t);
+    }
+    prev_=std::move(next);return out;
+  }
+};
+struct StableFlip {bool ready=false;int count=0;double red=-1.,blue=-1.;};
+class FlipStabilizer {
+  uint64_t track_=0;int direction_=-1;
+  int64_t start_=0,last_=0;
+  std::vector<double> angles_;
+public:
+  void reset(){track_=0;direction_=-1;start_=last_=0;angles_.clear();}
+  StableFlip update(uint64_t track,int direction,double red,int64_t now){
+    if(!track||direction<0||direction>2||!std::isfinite(red)||red<0||red>180||
+      std::abs(red-90.*direction)>15.1){reset();return {};}
+    if(track!=track_||direction!=direction_||now<=last_||now-last_>120000000LL||
+       (!angles_.empty()&&std::abs(red-angles_.back())>10.)){reset();start_=now;}
+    track_=track;direction_=direction;last_=now;angles_.push_back(red);
+    if(angles_.size()>5)angles_.erase(angles_.begin());
+    auto a=angles_;std::sort(a.begin(),a.end());
+    if(a.back()-a.front()>12.){reset();return {};}
+    const double median=a[a.size()/2];
+    return {a.size()>=5&&now-start_>=120000000LL,int(a.size()),median,180.-median};
+  }
+};
+} // namespace nvwa

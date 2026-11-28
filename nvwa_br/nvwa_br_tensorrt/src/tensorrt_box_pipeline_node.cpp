@@ -7,6 +7,7 @@
 #include <nvwa_common/preview_size_evidence.hpp>
 #include <nvwa_common/preview_instance_quality.hpp>
 #include <nvwa_common/preview_fusion.hpp>
+#include <nvwa_common/weighted_preview_fusion.hpp>
 #include <nvwa_common/preview_class_stability.hpp>
 #include <cstdlib>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -371,9 +372,16 @@ private:
   }
   // Debug-only, same-acquisition aligned depth. Never reuse a previous
   // acquisition's fitted points or publish this as motion/pose authority.
+  struct WeightedRow {
+    size_t row=0;
+    nvwa::FusionObservation observation;
+    int direction=-1;
+    double red_angle=-1.;
+  };
   std::string drawDepthGeometry(const Job& job,cv::Mat& display,double sx,double sy,
       const std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
-      std::vector<int>& association,std::vector<bool>& rejected,std::vector<bool>& measured_ok) {
+      std::vector<int>& association,std::vector<bool>& rejected,std::vector<bool>& measured_ok,
+      std::vector<WeightedRow>& weighted) {
     const auto& im=*job.image;
     const auto fused=nvwa::fusePreviewInstances(job.pose_boxes,job.seg_frame.instances,
       merged_pose,merged_seg,int(im.width),int(im.height));
@@ -518,6 +526,20 @@ private:
         if(pi<merged_pose.size()&&merged_pose[pi])continue;
         if(p.class_id==2&&association[pi]==int(si))top=true;
       }
+      // Positive top-size evidence requires two supported opposite edges
+      // in each dimension; a short occluded seam alone cannot prove 200 mm.
+      double top_quality=0.;
+      for(const auto& f:measured.outlines){
+        if(!std::all_of(f.side_supported.begin(),f.side_supported.end(),[](bool v){return v;}))continue;
+        bool near=true;for(size_t k=0;k<4;++k){
+          const double len=(f.corners[(k+1)%4]-f.corners[k]).norm();
+          near=near&&std::isfinite(len)&&len>=.165&&len<=.235;
+        }
+        if(near)top_quality=std::max(top_quality,
+          std::all_of(f.corner_supported.begin(),f.corner_supported.end(),[](bool v){return v;})?1.:.80);
+      }
+      const bool veto_top=size.rejects_top||measured.exceeds_top;
+      if(veto_top){top_quality=0.;rejected[si]=true;}
       Status evidence;evidence.name="b53/instance/"+std::to_string(si);
       evidence.hardware_id=im.header.frame_id;evidence.level=Status::OK;
       evidence.message="GEOMETRY_CANDIDATE";
@@ -530,11 +552,11 @@ private:
       add(evidence,"outline_mm",cv::format("%.0f",size.outline_m*1000.));
       add(evidence,"supported_span_mm",cv::format("%.0f",size.supported_span_m*1000.));
       add(evidence,"size_reject_reason",size.reason);
-      add(evidence,"top_rejected",top&&size.rejects_top?"true":"false");
-      add(evidence,"top_candidate",top&&!size.rejects_top?"true":"false");
+      add(evidence,"top_rejected",top&&veto_top?"true":"false");
       add(evidence,"up","UNKNOWN");
       bool oriented_top=false;
-      if(top&&!size.rejects_top){
+      int direction=-1;double red_angle=-1.;
+      if((top||top_quality>0.)&&!veto_top){
         const auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_,small_mask);
         evidence.values.pop_back();add(evidence,"up",state.up);
         add(evidence,"orientation_reason",state.reason);
@@ -546,16 +568,28 @@ private:
         add(evidence,"blue_fraction",cv::format("%.2f",state.blue_fraction));
         if(state.up!="UNKNOWN"){
           oriented_top=true;
+          direction=state.up=="RED_UP"?0:state.up=="BLUE_UP"?2:state.up=="MIXED"?1:-1;
+          red_angle=state.red_angle;
+          // Orientation is backed by a near-200 mm mixed face even if
+          // its incomplete boundary could not independently certify size.
+          top_quality=std::max(top_quality,.8);
           const cv::Point at(int(b.x1*sx),std::clamp(int(b.y1*sy)+18,12,display.rows-8));
-          cv::putText(display,state.up,at,cv::FONT_HERSHEY_SIMPLEX,.42,black,3);
-          cv::putText(display,state.up,at,cv::FONT_HERSHEY_SIMPLEX,.42,white,1);
+          cv::putText(display,state.up+"?",at,cv::FONT_HERSHEY_SIMPLEX,.42,white,1,cv::LINE_AA);
         }
       }
-      const auto cls=nvwa::previewFusedClass(pose_class,b.class_id,size.rejects_top,material,oriented_top);
+      const double base_quality=size.rejects_top?
+        (size.reason=="SUPPORTED_SPAN_GT_260MM"?1.:.75):0.;
+      const auto cls=nvwa::weightedMaterial(pose_class,pi>=0?job.pose_boxes[size_t(pi)].score:0.,
+        b.class_id,b.score,base_quality,top_quality,material,oriented_top,veto_top);
       add(evidence,"class_id",std::to_string(cls.id));
-      add(evidence,"fusion_reason",cls.reason);
+      add(evidence,"raw_fused_class",std::to_string(cls.id));
+      add(evidence,"fusion_reason",cls.id<0?"WEIGHT_UNCERTAIN":"WEIGHTED");
+      add(evidence,"fusion_scores",cv::format("%.2f/%.2f/%.2f",cls.scores[0],cls.scores[1],cls.scores[2]));
+      add(evidence,"top_candidate",!veto_top&&(top||cls.id==2||oriented_top)?"true":"false");
+      std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
+      weighted.push_back({task.status.size(),{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top},direction,red_angle});
       std::vector<cv::Point2d> pose_pixels;
-      if(pi>=0&&!(pose_class==2&&size.rejects_top)){
+      if(pi>=0&&!(pose_class==2&&veto_top)){
         for(const auto& k:job.pose_boxes[size_t(pi)].keypoints)
           if(k.confidence>=.5f&&std::isfinite(k.x)&&std::isfinite(k.y)&&
              k.x>=0&&k.y>=0&&k.x<im.width&&k.y<im.height)pose_pixels.emplace_back(k.x,k.y);
@@ -584,7 +618,7 @@ private:
       add(evidence,"corner_pairs",std::to_string(supported_pairs));
       add(evidence,"corner_error_px",supported_pairs?cv::format("%.1f",error/supported_pairs):"--");
       add(evidence,"fused_candidate_uv",fused_pixels);
-      const char* class_name=cls.id==0?"RED350":cls.id==1?"BLUE350":cls.id==2?"TOP200":"UNKNOWN";
+      const char* class_name=cls.id==0?"RED350?":cls.id==1?"BLUE350?":cls.id==2?"TOP200?":"UNKNOWN";
       const cv::Scalar class_col=cls.id==0?cv::Scalar(65,65,255):
         cls.id==1?cv::Scalar(255,255,0):cls.id==2?cv::Scalar(0,240,255):cv::Scalar(200,200,200);
       const std::string name=std::string(pi>=0?"PS ":"S ")+class_name;
@@ -594,7 +628,7 @@ private:
       cv::rectangle(display,label_pos+cv::Point(0,-ts.height-1),label_pos+cv::Point(ts.width+2,2),black,-1);
       cv::putText(display,name,label_pos,cv::FONT_HERSHEY_SIMPLEX,.36,class_col,1,cv::LINE_AA);
       task.status.push_back(std::move(evidence));
-      const bool conflict=top&&size.rejects_top;
+      const bool conflict=top&&veto_top;
       if(conflict)++top_conflicts;
       for(const auto& e:measured.edges){
         auto a=project(e.a),z=project(e.b);if(!a||!z)continue;
@@ -680,8 +714,9 @@ private:
         for(size_t i=0;i<duplicates.size();++i)if(duplicates[i])r.merged_seg[i]=true;
         std::vector<int> association(r.job->pose_boxes.size(),-1);
         std::vector<bool> rejected(r.job->seg_frame.instances.size(),false),measured_ok(rejected.size(),false);
+        std::vector<WeightedRow> weighted;
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
-          association,rejected,measured_ok);
+          association,rejected,measured_ok,weighted);
         add(task.status[0],"geometry",detail);
         // Never select one oriented candidate while other surviving top
         // candidates lack geometry. Count unaccounted Pose/Seg tops.
@@ -752,6 +787,59 @@ private:
           add(e,"top_candidate",b.class_id==2?"true":"false");add(e,"up","UNKNOWN");
           add(e,"orientation_reason","NO_SEG");task.status.push_back(std::move(e));
         }
+        // Update on each geometry acquisition, not each GUI refresh or
+        // diagnostic publication. Missing instances drop out immediately.
+        std::vector<nvwa::FusionObservation> observations;
+        for(const auto& w:weighted)observations.push_back(w.observation);
+        const auto stable=weighted_tracker_.update(observations,steadyNs());
+        auto get=[](const Status& s,const std::string& key){
+          for(const auto& v:s.values)if(v.key==key)return v.value;return std::string{};
+        };
+        auto set=[&](Status& s,const std::string& key,const std::string& val){
+          for(auto& v:s.values)if(v.key==key){v.value=val;return;}
+          add(s,key,val);
+        };
+        size_t verified=0,top_count=0,top_row=0;int top_direction=-1;
+        uint64_t top_track=0;double top_angle=-1.;
+        for(size_t i=0;i<weighted.size();++i){
+          const auto& w=weighted[i];auto& row=task.status[w.row];
+          const auto& st=stable[i];
+          set(row,"class_id",std::to_string(st.id));
+          add(row,"track_id",std::to_string(st.track));
+          add(row,"class_frames",std::to_string(st.count));
+          add(row,"raw_up",get(row,"up"));
+          set(row,"up","UNKNOWN");
+          if(st.id>=0){
+            ++verified;
+            const char* name=st.id==0?"RED350":st.id==1?"BLUE350":"TOP200";
+            const auto& b=w.observation.box;
+            const cv::Point at(std::clamp(int(b[0]*r.sx),0,std::max(0,r.base.cols-110)),
+              std::clamp(int(b[1]*r.sy)+13,47,r.base.rows-8));
+            const std::string label=std::string("F ")+name;
+            const auto ts=cv::getTextSize(label,cv::FONT_HERSHEY_SIMPLEX,.36,1,nullptr);
+            cv::rectangle(r.base,at+cv::Point(0,-ts.height-1),at+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
+            cv::putText(r.base,label,at,cv::FONT_HERSHEY_SIMPLEX,.36,
+              st.id==0?cv::Scalar(65,65,255):st.id==1?cv::Scalar(255,255,0):cv::Scalar(0,240,255),1,cv::LINE_AA);
+          }
+          if(st.id==2&&w.direction>=0&&get(row,"top_candidate")=="true"){
+            top_track=st.track;top_direction=w.direction;top_angle=w.red_angle;top_row=w.row;
+          }
+        }
+        for(size_t i=1;i<task.status.size();++i)
+          if(get(task.status[i],"top_candidate")=="true")++top_count;
+        const auto flip=flip_stabilizer_.update(top_count==1&&unresolved==0?top_track:0,
+          top_direction,top_angle,steadyNs());
+        if(flip.ready&&top_row>0){
+          auto& row=task.status[top_row];
+          set(row,"up",top_direction==0?"RED_UP":top_direction==2?"BLUE_UP":"MIXED");
+          set(row,"red_angle_deg",cv::format("%.1f",flip.red));
+          set(row,"blue_angle_deg",cv::format("%.1f",flip.blue));
+          set(row,"orientation_reason","LOCAL_WEIGHTED_STABLE");
+        }
+        add(task.status[0],"weighted_stable",std::to_string(verified));
+        add(task.status[0],"flip_ready",flip.ready?"true":"false");
+        add(task.status[0],"flip_frames",std::to_string(flip.count));
+        const int flip_state=flip.ready?top_direction:-1;
         add(task.status[0],"paired_instances",std::to_string(paired));
         add(task.status[0],"seg_only",std::to_string(seg_only));
         add(task.status[0],"pose_only",std::to_string(pose_only));
@@ -779,8 +867,9 @@ private:
           geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence};
         }
         ++geometry_completed_;
-        if(steadyNs()>=next_task_ns_&&fresh(r.job->stamp_ns)){
+        if((steadyNs()>=next_task_ns_||flip_state!=last_published_flip_)&&fresh(r.job->stamp_ns)){
           next_task_ns_=steadyNs()+100000000LL;
+          last_published_flip_=flip_state;
           task_pub_->publish(task);
         }
       }catch(const std::exception& e){
@@ -1213,6 +1302,9 @@ private:
   }
 
   nvwa::PreviewClassStabilizer preview_class_stabilizer_;
+  nvwa::WeightedMaterialTracker weighted_tracker_;
+  nvwa::FlipStabilizer flip_stabilizer_;
+  int last_published_flip_=-1;
   std::unique_ptr<Engine> pose_engine_;
   std::unique_ptr<nvwa_trt::SegEngine> seg_engine_;
   double pose_conf_=.5,seg_conf_=.5,iou_=.5;
