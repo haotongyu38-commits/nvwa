@@ -67,4 +67,11 @@ prepare(){
 prepare stone "${B54_STONE_ENGINE:-}" "${B54_STONE_ONNX:-}"
 prepare logo "${B54_LOGO_ENGINE:-}" "${B54_LOGO_ONNX:-}"
 if [[ "$mode" == prepare ]]; then exit 0; fi
+set +u
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+set -u
+prefix="$(ros2 pkg prefix nvwa_br_tensorrt)"
+[[ -x "$prefix/lib/nvwa_br_tensorrt/br_b54_aux_check" ]] || { echo "[B54] Run: bash scripts/b54_all_vision.sh build" >&2; exit 1; }
+"$prefix/lib/nvwa_br_tensorrt/br_b54_aux_check"
 exec bash scripts/b54_camera.sh
