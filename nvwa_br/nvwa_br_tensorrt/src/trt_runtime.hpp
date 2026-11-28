@@ -65,6 +65,7 @@ struct Engine {
   cudaStream_t stream=nullptr;
   cudaEvent_t gpu_start_event=nullptr,gpu_end_event=nullptr;
   std::unique_ptr<PinnedBuffer> host_input,host_output;
+  std::vector<float> reusable_output;
   cudaGraphExec_t graph_exec=nullptr;
   bool graph_requested=false,graph_attempted=false;
   std::atomic<bool> graph_active{false};
@@ -181,10 +182,10 @@ struct Engine {
       std::cerr<<"[TensorRT] "<<model_name<<" CUDA graph unavailable; using enqueueV3\n";
     }
   }
-  std::vector<float> infer(const std::vector<float>& chw,int64_t gpu_wait_budget_ms=1000,
-      const std::string& gpu_lock_path={}) {
+  const float* execute(const std::vector<float>& chw,std::vector<float>& values,int64_t gpu_wait_budget_ms,
+      const std::string& gpu_lock_path) {
     if(chw.size()!=size_t(3)*height*width)throw std::runtime_error("input size mismatch");
-    std::vector<float> values(channels*anchors);
+    if(!host_output)values.resize(channels*anchors);
     nvwa::GpuExecutionGuard admission(gpu_wait_budget_ms,gpu_lock_path);
     last_gpu_wait_ms.store(double(admission.waitNs())*1e-6);
     try{
@@ -209,13 +210,23 @@ struct Engine {
       checkCuda(cudaEventElapsedTime(&elapsed_ms,gpu_start_event,gpu_end_event),"GPU event elapsed");
       last_gpu_stream_ms.store(elapsed_ms);
       // End event is after D2H; a second stream synchronization is redundant.
-      if(host_output)std::memcpy(values.data(),host_output->pointer,output->bytes);
     }catch(...){cudaStreamSynchronize(stream);throw;}
     last_gpu_lock_ms.store(double(admission.holdNs())*1e-6);
     const auto count=gpu_inference_count.fetch_add(1)+1;
     if(count%100==0&&periodicGpuConsoleEnabled())std::cerr<<"NVWA_GPU_INFERENCE model="<<model_name<<" count="<<count
       <<" wait_ms="<<last_gpu_wait_ms.load()<<" stream_ms="<<last_gpu_stream_ms.load()
       <<" lock_hold_ms="<<last_gpu_lock_ms.load()<<"\n";
+    return host_output?static_cast<const float*>(host_output->pointer):values.data();
+  }
+  // View is valid until next inference/destruction. Caller must own the engine
+  // exclusively and finish decode before enqueueing the next image.
+  const float* inferView(const std::vector<float>& chw,int64_t budget,const std::string& lock){
+    return execute(chw,reusable_output,budget,lock);
+  }
+  std::vector<float> infer(const std::vector<float>& chw,int64_t budget=1000,const std::string& lock={}){
+    std::vector<float> values;
+    auto ptr=execute(chw,values,budget,lock);
+    if(host_output)values.assign(ptr,ptr+channels*anchors);
     return values;
   }
 };
