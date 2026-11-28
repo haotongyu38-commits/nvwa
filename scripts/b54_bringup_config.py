@@ -2,6 +2,8 @@
 import math
 import sys
 import yaml
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[1]
 
 def read(path):
     with open(path, encoding="utf-8") as f:
@@ -42,7 +44,7 @@ def read(path):
       B54_MODE=choice(cfg["mode"],["dual","compare","geometry"]),ROS_DOMAIN_ID=number(cfg["ros_domain_id"],0,232,True),
       B53_TRANSPORT=choice(cfg["transport"],["ipc","dds"]),B53_COLOR_PROFILE=profile(c["color_profile"]),
       B53_DEPTH_PROFILE=profile(c["depth_profile"]),B53_FIXED_CAMERA_FPS=flag(c["fixed_fps"]),
-      POSE_ENGINE=string(m["pose_engine"]),SEG_ENGINE=string(m["seg_engine"]),
+      POSE_ENGINE=str((ROOT / string(m["pose_engine"])).resolve()),SEG_ENGINE=str((ROOT / string(m["seg_engine"])).resolve()),
       B53_POSE_CONFIDENCE=number(m["pose_confidence"],.01,1.),B53_SEG_CONFIDENCE=number(m["seg_confidence"],.01,1.),
       B53_PREPROCESS_THREADS=number(m["preprocess_threads"],1,16,True),B53_MAX_FRAME_AGE=number(m["max_frame_age_s"],.05,1.),
       B53_ASSUME_LEVEL=flag(g["assume_level"]),B53_ASSUME_SPLIT_MODEL=flag(g["assume_split_model"]),
