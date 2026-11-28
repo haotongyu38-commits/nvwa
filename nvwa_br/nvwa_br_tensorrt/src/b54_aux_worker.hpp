@@ -85,12 +85,14 @@ class Worker {
  std::function<int64_t()> now_ns_;
  Pub::SharedPtr pub_;
  std::mutex mutex_;std::condition_variable cv_;Image::ConstSharedPtr pending_;
+ struct Ingress {Clock::time_point received{};double age_ms=0,dispatch_ms=0;};
+ Ingress pending_ingress_;
  bool stop_=false;std::thread thread_;
  std::atomic<bool> protect_{false};int stable_box_samples_=0;
- struct Job {Image::ConstSharedPtr im;std::vector<Candidate> candidates;std::string error;double pre_ms=0,trt_ms=0,gpu_ms=0,decode_ms=0,geometry_ms=0;Clock::time_point begin;bool pre_shared=false;uint64_t gpu_count=0;double wait_ms=0,enqueue_ms=0,acquisition_age_ms=0,queue_ms=0;bool graph=false;};
+ struct Job {Image::ConstSharedPtr im;std::vector<Candidate> candidates;std::string error;double pre_ms=0,trt_ms=0,gpu_ms=0,decode_ms=0,geometry_ms=0;Clock::time_point begin;bool pre_shared=false;uint64_t gpu_count=0;double wait_ms=0,enqueue_ms=0,acquisition_age_ms=0,queue_ms=0;bool graph=false;double input_age_ms=0,aux_elapsed_ms=0,dispatch_wait_ms=0;};
  struct GeometrySlot {std::mutex mutex;std::condition_variable cv;std::unique_ptr<Job> pending;bool stop=false;std::thread worker;};
  GeometrySlot stone_geo_,logo_geo_;
- struct DetectInput {Image::ConstSharedPtr im;std::shared_ptr<const nvwa_trt::Letterboxed> shared;double pre_ms=0;Clock::time_point queued;};
+ struct DetectInput {Image::ConstSharedPtr im;std::shared_ptr<const nvwa_trt::Letterboxed> shared;double pre_ms=0;Clock::time_point queued;Ingress ingress;};
  struct DetectSlot {std::mutex mutex;std::condition_variable cv;std::unique_ptr<DetectInput> pending;bool stop=false;std::thread worker;};
  DetectSlot stone_detect_,logo_detect_;
  std::atomic<double> stone_rate_{0},logo_rate_{0};
@@ -111,7 +113,7 @@ class Worker {
   field(s,"ambiguous",g.ambiguous?"true":"false");number(s,"width",im.width);number(s,"height",im.height);
   number(s,"count",candidates.size());number(s,"infer_ms",ms);
   field(s,"stage",detection_only?"detect":"geometry");field(s,"backend","TensorRT");field(s,"session",cfg_.session);field(s,"engine_path",logo?cfg_.logo_engine:cfg_.stone_engine);field(s,"gpu_verified",timing&&timing->gpu_count>0&&timing->error.empty()?"true":"false");field(s,"rate_limited",protect_?"true":"false");field(s,"error",timing&&!timing->error.empty()?"true":"false");
-  if(timing){field(s,"gpu_count",std::to_string(timing->gpu_count));number(s,"gpu_wait_ms",timing->wait_ms);number(s,"enqueue_ms",timing->enqueue_ms);number(s,"acquisition_age_ms",timing->acquisition_age_ms);field(s,"cuda_graph",timing->graph?"true":"false");number(s,"detect_queue_ms",timing->queue_ms);number(s,"pre_ms",timing->pre_ms);number(s,"trt_ms",timing->trt_ms);number(s,"gpu_ms",timing->gpu_ms);number(s,"decode_ms",timing->decode_ms);number(s,"geometry_ms",timing->geometry_ms);number(s,"detect_hz",logo?logo_rate_.load():stone_rate_.load());}
+  if(timing){field(s,"gpu_count",std::to_string(timing->gpu_count));number(s,"gpu_wait_ms",timing->wait_ms);number(s,"enqueue_ms",timing->enqueue_ms);number(s,"acquisition_age_ms",timing->acquisition_age_ms);number(s,"input_age_ms",timing->input_age_ms);number(s,"aux_elapsed_ms",timing->aux_elapsed_ms);number(s,"dispatch_wait_ms",timing->dispatch_wait_ms);field(s,"cuda_graph",timing->graph?"true":"false");number(s,"detect_queue_ms",timing->queue_ms);number(s,"pre_ms",timing->pre_ms);number(s,"trt_ms",timing->trt_ms);number(s,"gpu_ms",timing->gpu_ms);number(s,"decode_ms",timing->decode_ms);number(s,"geometry_ms",timing->geometry_ms);number(s,"detect_hz",logo?logo_rate_.load():stone_rate_.load());}
   field(s,"input_count",std::to_string(input_count_.load()));field(s,"input_overwritten",std::to_string(input_overwritten_.load()));field(s,"input_busy",std::to_string(input_busy_.load()));
   field(s,"detect_overwritten",std::to_string((logo?logo_detect_drops_:stone_detect_drops_).load()));field(s,"geometry_overwritten",std::to_string((logo?logo_geo_drops_:stone_geo_drops_).load()));
   if(info){number(s,"cx",info->k[2]);number(s,"cy",info->k[5]);}
@@ -215,9 +217,9 @@ class Worker {
    try{process(std::move(*j),logo);}catch(const std::exception&){/* next frame recovers; stale diagnostics expire */}
   }
  }
- void detect(const Image::ConstSharedPtr& im,bool logo,const nvwa_trt::Letterboxed* shared,double shared_ms,Clock::time_point queued=Clock::now()){
+ void detect(const Image::ConstSharedPtr& im,bool logo,const nvwa_trt::Letterboxed* shared,double shared_ms,Clock::time_point queued,const Ingress& ingress){
   auto& engine=logo?logo_:stone_;
-  Job job;job.im=im;job.begin=Clock::now();job.queue_ms=std::chrono::duration<double,std::milli>(job.begin-queued).count();
+  Job job;job.im=im;job.begin=Clock::now();job.input_age_ms=ingress.age_ms;job.dispatch_wait_ms=ingress.dispatch_ms;job.queue_ms=std::chrono::duration<double,std::milli>(job.begin-queued).count();
   try{
    if(!fresh(*im))return;
    nvwa_trt::Letterboxed owned;
@@ -236,6 +238,7 @@ class Worker {
    while(times.size()>1&&now-times.front()>std::chrono::seconds(1))times.pop_front();
    if(times.size()>1){double span=std::chrono::duration<double>(now-times.front()).count();if(span>0)rate=(times.size()-1)/span;}
    job.acquisition_age_ms=double(now_ns_()-stamp(im->header))*1e-6;
+   job.aux_elapsed_ms=std::chrono::duration<double,std::milli>(Clock::now()-ingress.received).count();
    Geometry empty;const auto ms=job.pre_ms+job.trt_ms+job.decode_ms;
    publish(*im,logo,job.candidates,empty,{},false,ms,nullptr,job.candidates.empty()?"未识别到目标":"测距计算中",{}, {},false,&job,true);
   }catch(const nvwa::GpuAdmissionTimeout&){job.error="GPU 忙，跳过本帧";}
@@ -244,9 +247,9 @@ class Worker {
   enqueueGeometry(std::move(job),logo);
  }
  std::deque<Clock::time_point> stone_times_,logo_times_;
- void queueDetect(bool logo,Image::ConstSharedPtr im,std::shared_ptr<const nvwa_trt::Letterboxed> shared,double pre){
+ void queueDetect(bool logo,Image::ConstSharedPtr im,std::shared_ptr<const nvwa_trt::Letterboxed> shared,double pre,const Ingress& ingress){
   auto& slot=logo?logo_detect_:stone_detect_;
-  auto next=std::make_unique<DetectInput>(DetectInput{std::move(im),std::move(shared),pre,Clock::now()});
+  auto next=std::make_unique<DetectInput>(DetectInput{std::move(im),std::move(shared),pre,Clock::now(),ingress});
   {std::lock_guard<std::mutex> l(slot.mutex);if(slot.stop)return;if(slot.pending)++(logo?logo_detect_drops_:stone_detect_drops_);slot.pending.swap(next);}
   slot.cv.notify_one();
  }
@@ -256,13 +259,13 @@ class Worker {
    std::unique_ptr<DetectInput> j;
    {std::unique_lock<std::mutex> l(slot.mutex);slot.cv.wait(l,[&]{return slot.stop||slot.pending;});
     if(slot.stop)return;j=std::move(slot.pending);}
-   try{detect(j->im,logo,j->shared.get(),j->pre_ms,j->queued);}catch(const std::exception&){/* next frame recovers */}
+   try{detect(j->im,logo,j->shared.get(),j->pre_ms,j->queued,j->ingress);}catch(const std::exception&){/* next frame recovers */}
   }
  }
  void loop(){
   auto stone_due=Clock::now(),logo_due=stone_due;
   while(true){
-   Image::ConstSharedPtr im;bool st=false,lg=false;
+   Image::ConstSharedPtr im;Ingress ingress;bool st=false,lg=false;
    {
     std::unique_lock<std::mutex> l(mutex_);
     cv_.wait_for(l,std::chrono::milliseconds(10),[&]{return stop_||pending_;});
@@ -271,7 +274,8 @@ class Worker {
     st=stone_&&((!protect_&&cfg_.stone_hz>=30.)||now+std::chrono::milliseconds(2)>=stone_due);
     lg=logo_&&((!protect_&&cfg_.logo_hz>=30.)||now+std::chrono::milliseconds(2)>=logo_due);
     if(!pending_||(!st&&!lg)){cv_.wait_for(l,std::chrono::milliseconds(4),[&]{return stop_;});continue;}
-    im=std::move(pending_);
+    im=std::move(pending_);ingress=pending_ingress_;
+    ingress.dispatch_ms=std::chrono::duration<double,std::milli>(Clock::now()-ingress.received).count();
     // Degrade auxiliary rate rather than stop indefinitely on a box-rate dip.
     const auto interval=[&](double hz){return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1./(protect_?std::min(hz,15.):hz)));};
     // Advance on the existing cadence, not completion time. Avoid losing every
@@ -287,8 +291,8 @@ class Worker {
    }
    // Separate context/stream and mailbox per model. Neither waits for the
    // other's CUDA event, decode, diagnostic publication or geometry.
-   if(cfg_.parallel){if(st)queueDetect(false,im,data,pre);if(lg)queueDetect(true,im,data,pre);}
-   else{if(st)detect(im,false,data.get(),pre);if(lg)detect(im,true,data.get(),pre);}
+   if(cfg_.parallel){if(st)queueDetect(false,im,data,pre,ingress);if(lg)queueDetect(true,im,data,pre,ingress);}
+   else{auto ready=Clock::now();if(st)detect(im,false,data.get(),pre,ready,ingress);if(lg)detect(im,true,data.get(),pre,ready,ingress);}
   }
  }
 
@@ -310,9 +314,11 @@ public:
   for(auto* s:{&stone_geo_,&logo_geo_}){{std::lock_guard<std::mutex> l(s->mutex);s->stop=true;s->pending.reset();}s->cv.notify_all();if(s->worker.joinable())s->worker.join();}}
  void submit(Image::ConstSharedPtr im){
   // Never wait for an inference worker. Lock only around a shared-pointer move.
+  if(!im)return;
+  Ingress ingress{Clock::now(),double(now_ns_()-stamp(im->header))*1e-6,0.};
   ++input_count_;Image::ConstSharedPtr old;
   std::unique_lock<std::mutex> l(mutex_,std::try_to_lock);
-  if(!l){++input_busy_;return;}if(stop_)return;if(pending_)++input_overwritten_;old=std::move(pending_);pending_=std::move(im);l.unlock();cv_.notify_one();
+  if(!l){++input_busy_;return;}if(stop_)return;if(pending_)++input_overwritten_;old=std::move(pending_);pending_=std::move(im);pending_ingress_=ingress;l.unlock();cv_.notify_one();
  }
  void boxRate(double fps){
   if(!std::isfinite(fps)||fps<cfg_.box_min_fps){stable_box_samples_=0;protect_=true;}
