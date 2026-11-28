@@ -30,6 +30,9 @@ export B53_PREVIEW_TRANSPORT="${B53_PREVIEW_TRANSPORT:-shm}"
 [[ "$B53_PREVIEW_TRANSPORT" == shm || "$B53_PREVIEW_TRANSPORT" == dds ]] || { echo "B53_PREVIEW_TRANSPORT must be shm or dds"; exit 2; }
 [[ "$B53_VIEW" == rendered || "$B53_VIEW" == legacy ]] || { echo "B53_VIEW must be rendered or legacy"; exit 2; }
 render_preview=0
+old_geometry=1
+if [[ "${B54_LIVE:-0}" == 1 ]]; then old_geometry="${B54_OLD_GEOMETRY:-0}"; fi
+[[ "$old_geometry" == 0 || "$old_geometry" == 1 ]] || exit 2
 # Geometry is currently fed by the internal render worker. Headless RGB-D
 # still needs it, even though no image output or viewer is requested.
 if [[ "$B53_MODE" == box ]] && { [[ "$B53_SHOW_DEBUG" == 1 && "$B53_VIEW" == rendered ]] || [[ "${B53_ENABLE_DEPTH:-0}" == 1 && "$B53_SHOW_DEBUG" == 0 ]]; }; then
@@ -120,7 +123,7 @@ if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
   echo "[B53] Transport: intra-process, shared C++ container"
   start composed ros2 launch nvwa_br_tensorrt b53_composed.launch.py \
     pose_engine_path:="$pose" seg_engine_path:="$seg" \
-    enable_depth:="${B53_ENABLE_DEPTH:-0}" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}" render_preview:="$render_preview" preview_shm_path:="$preview_path"
+    enable_depth:="${B53_ENABLE_DEPTH:-0}" old_geometry:="$old_geometry" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}" render_preview:="$render_preview" preview_shm_path:="$preview_path"
 else
   echo "[B53] Transport: separate ROS processes"
   start camera ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
@@ -147,7 +150,7 @@ start inference ros2 run nvwa_br_tensorrt br_tensorrt_box_pipeline --ros-args \
   -p max_frame_age_s:=0.25 \
   -p preprocess_threads:=${B53_PREPROCESS_THREADS:-4} \
   -p publish_debug_image:=false \
-  -p depth_preview:=$([[ "${B53_ENABLE_DEPTH:-0}" == 1 ]] && echo true || echo false) \
+  -p depth_preview:=$([[ "${B53_ENABLE_DEPTH:-0}" == 1 && "$old_geometry" == 1 ]] && echo true || echo false) \
   -p render_preview:=$([[ "$render_preview" == 1 ]] && echo true || echo false) "${preview_args[@]}"
 fi
 

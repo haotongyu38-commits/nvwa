@@ -55,8 +55,8 @@ public:
     if(::flock(fd_,LOCK_SH|LOCK_NB)!=0)return false;
     nvwa_trt::PreviewHeader h{};std::memcpy(&h,map_,sizeof(h));bool good=false;
     try{
-      if(h.sequence&&h.sequence!=seq_&&h.width==640&&h.height==720&&h.stride==1920&&h.bytes==640*720*3){
-        dst=cv::Mat(720,640,CV_8UC3,static_cast<uint8_t*>(map_)+sizeof(h)).clone();seq_=h.sequence;time=h.published_ns;good=true;
+      if(h.sequence&&h.sequence!=seq_&&h.width==640&&(h.height==360||h.height==720)&&h.stride==1920&&h.bytes==h.stride*h.height){
+        dst=cv::Mat(int(h.height),640,CV_8UC3,static_cast<uint8_t*>(map_)+sizeof(h)).clone();seq_=h.sequence;time=h.published_ns;good=true;
       }
     }catch(...){::flock(fd_,LOCK_UN);throw;}
     ::flock(fd_,LOCK_UN);return good;
@@ -107,7 +107,7 @@ public:
   Live():Node("b54_live_cpp"){
     stride_=declare_parameter<int>("stride",4);if(stride_<2||stride_>16)throw std::invalid_argument("stride 2..16");
     gravity_=declare_parameter<bool>("assume_level",false);
-    up_=V(0,-1,0);auto u=declare_parameter<std::vector<double>>("optical_up",{});
+    up_=V(0,-1,0);auto u=declare_parameter<std::vector<double>>("optical_up",std::vector<double>{});
     if(!u.empty()){if(u.size()!=3)throw std::invalid_argument("optical_up must have 3 elements");up_=V(u[0],u[1],u[2]);if(!up_.allFinite()||up_.norm()<1e-8)throw std::invalid_argument("invalid optical_up");gravity_=true;}
     const auto qos=rclcpp::SensorDataQoS().keep_last(3);
     r_=create_subscription<Image>("/br/wrist/color/image_raw",qos,[this](Image::ConstSharedPtr x){std::lock_guard<std::mutex> l(m_);++received;push(rgb_,std::make_pair(x,Clock::now()));match();});
@@ -139,7 +139,7 @@ public:
 };
 static cv::Mat annotate(const Snapshot& s,bool depth,bool all){
   cv::Mat img;
-  if(depth){cv::Mat z8;s.depth.convertTo(z8,CV_8U,255./4.);cv::applyColorMap(255-z8,img,cv::COLORMAP_TURBO);img.setTo(cv::Scalar(0,0,0),s.depth<=0);}
+  if(depth){cv::Mat z8;s.depth.convertTo(z8,CV_8U,255./4.);cv::applyColorMap(255-z8,img,cv::COLORMAP_TURBO);cv::Mat valid;cv::compare(s.depth,0,valid,cv::CMP_GT);cv::bitwise_not(valid,valid);img.setTo(cv::Scalar(0,0,0),valid);}
   else img=s.rgb.clone();
   cv::resize(img,img,{640,360});
   auto pt=[&](cv::Point p){return cv::Point(p.x*640/s.rgb.cols,p.y*360/s.rgb.rows);};
@@ -147,11 +147,14 @@ static cv::Mat annotate(const Snapshot& s,bool depth,bool all){
     if(!p.kind&&!all)continue;
     cv::Scalar col=p.kind==1?cv::Scalar(0,220,255):p.kind?(p.color==1?cv::Scalar(255,190,60):cv::Scalar(70,100,255)):cv::Scalar(130,130,130);
     std::vector<cv::Point> hull;for(auto q:p.hull)hull.push_back(pt(q));
-    if(hull.size()>2)cv::polylines(img,hull,true,col,p.kind?2:1,cv::LINE_AA);
+    if(hull.size()>2)cv::polylines(img,std::vector<std::vector<cv::Point>>{hull},true,col,p.kind?2:1,cv::LINE_AA);
     const auto a=pt(p.box.tl());
     const std::string name=p.kind==1?"TOP?":p.kind==2?"BASE?":p.kind==3?"2BASE INF":"PLANE";
     cv::putText(img,name+cv::format(" %.0fx%.0f",p.width*1000,p.height*1000)+(p.horizontal?" H":""),{a.x,std::max(40,a.y-4)},cv::FONT_HERSHEY_SIMPLEX,.4,col,1,cv::LINE_AA);
-    if(p.kind==3){auto b=pt(p.box.br());const int y=(a.y+b.y)/2;for(int x=a.x;x<b.x;x+=10)cv::line(img,{x,y},{std::min(x+5,b.x),y},{80,210,255},1);}
+    if(p.split_line.size()==2){
+      auto u=pt(p.split_line[0]),v=pt(p.split_line[1]);const double len=cv::norm(v-u);
+      if(len>1.)for(double k=0;k<len;k+=10.)cv::line(img,u+(v-u)*(k/len),u+(v-u)*(std::min(k+5.,len)/len),{80,210,255},1);
+    }
   }
   for(const auto& t:s.result.towers){
     auto a=pt(t.box.tl()),b=pt(t.box.br());cv::Scalar col(255,220,40);
@@ -172,7 +175,7 @@ int main(int argc,char** argv){
     cv::Mat old,blank(360,640,CV_8UC3,cv::Scalar(12,18,24)),upper=blank.clone(),lower=blank.clone(),panel;
     uint64_t oldstamp=0,oldn=0,oldg=0;double fps=0,gfps=0;auto tick=Clock::now(),next=Clock::now();
     std::shared_ptr<Snapshot> last;Image::ConstSharedPtr rawlast;cv::Mat rawimg=blank.clone();
-    bool depth=false,all=false,compare=false,seen=false;
+    bool depth=false,all=false,compare=false,seen=false,was_fresh=false;
     while(rclcpp::ok()){
       const auto begin=Clock::now();mailbox.read(old,oldstamp);
       auto raw=node->raw();if(raw&&raw!=rawlast){try{cv::resize(rgbMat(*raw),rawimg,{640,360});}catch(...){rawimg=blank.clone();}rawlast=raw;}
@@ -181,11 +184,13 @@ int main(int argc,char** argv){
       upper=oldfresh?old(cv::Rect(0,0,640,360)).clone():raw?rawimg.clone():blank.clone();
       auto s=node->snapshot();bool fresh=s&&begin-s->arrival<=250ms;
       if(fresh&&s!=last){lower=annotate(*s,depth,all);last=s;}
-      cv::Mat bottom=compare&&oldfresh?old(cv::Rect(0,360,640,360)).clone():fresh?lower.clone():blank.clone();
+      const bool old_compare=compare&&oldfresh&&old.rows==720;
+      cv::Mat bottom=old_compare?old(cv::Rect(0,360,640,360)).clone():fresh?lower.clone():blank.clone();
       cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,oldfresh?"原始双模型（独立帧）":"实时 RGB",oldfresh?"B53 YOLO / independent frame":"LIVE RGB",{8,20},17,{230,240,245});
-      cv::rectangle(bottom,{0,0,640,26},{18,24,32},-1);text.put(bottom,compare&&oldfresh?"旧几何对照":fresh?"B54 局部平面与整塔候选":"等待同步 / 已过期",compare&&oldfresh?"B53 geometry comparison":fresh?"B54 local planes / candidates":"WAIT RGB-D / STALE",{8,20},17,{230,240,245});
+      cv::rectangle(bottom,{0,0,640,26},{18,24,32},-1);text.put(bottom,old_compare?"旧几何对照":fresh?"B54 局部平面与整塔候选":"等待同步 / 已过期",old_compare?"B53 geometry comparison":fresh?"B54 local planes / candidates":"WAIT RGB-D / STALE",{8,20},17,{230,240,245});
       if(begin-tick>=1s){double dt=std::chrono::duration<double>(begin-tick).count();auto n=node->received.load(),g=node->done.load();fps=(n-oldn)/dt;gfps=(g-oldg)/dt;oldn=n;oldg=g;tick=begin;}
-      if(panel.empty()||begin>=next){
+      if(panel.empty()||begin>=next||fresh!=was_fresh){
+        was_fresh=fresh;
         next=begin+200ms;panel=cv::Mat(720,480,CV_8UC3,cv::Scalar(35,25,16));
         auto p=[&](int y,std::string zh,std::string en,int size=18,cv::Scalar c={230,240,245}){text.put(panel,zh,en,{18,y},size,c);};
         p(38,"MEIC · B54 原生 C++","MEIC B54 native C++",25);p(65,"只读候选 / 非控制授权","READ ONLY / NO ACTUATION",15,{185,170,150});
@@ -210,7 +215,7 @@ int main(int argc,char** argv){
         p(676,"D 深度  A 全平面  B 旧版  Q 退出","D depth A all B old Q quit",15);p(701,"颜色轴仅候选，未验证放平","Color axis only / flatness unverified",15);
       }
       cv::Mat left,out;cv::vconcat(upper,bottom,left);cv::hconcat(left,panel,out);cv::imshow(win,out);
-      int key=cv::waitKey(1)&255;if(key==27||key=='q')break;if(key=='d'){depth=!depth;last.reset();compare=false;}if(key=='a'){all=!all;last.reset();}if(key=='b')compare=!compare;
+      int key=cv::waitKey(1)&255;if(key==27||key=='q')break;if(key=='d'){depth=!depth;last.reset();compare=false;}if(key=='a'){all=!all;last.reset();}if(key=='b'&&old.rows==720)compare=!compare;
       double vis=cv::getWindowProperty(win,cv::WND_PROP_VISIBLE);if(seen&&vis<1)break;seen|=vis>=1;
       std::this_thread::sleep_until(begin+33ms);
     }

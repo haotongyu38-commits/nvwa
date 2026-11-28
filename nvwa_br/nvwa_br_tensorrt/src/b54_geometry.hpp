@@ -1,5 +1,6 @@
 #pragma once
 #include <Eigen/Dense>
+#include <nvwa_common/physical_preview_rules.hpp>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/calib3d.hpp>
@@ -12,7 +13,7 @@
 namespace b54 {
 using V=Eigen::Vector3d;
 struct Patch {
-  cv::Rect box; std::vector<cv::Point> hull;
+  cv::Rect box; std::vector<cv::Point> hull,split_line;
   V center=V::Zero(),normal=V::Zero(),axis=V::Zero();
   double width=0,height=0,lo=0,hi=0,residual=0,red=0,blue=0;
   int count=0,kind=0,color=-1,direction=-1; bool clipped=false,inferred=false,horizontal=false;
@@ -34,12 +35,12 @@ inline void assemble(Result& out,const V& up){
   std::vector<Block> blocks;
   for(const auto& p:out.patches){
     if(p.kind<1||p.horizontal)continue;
-    const double edge=p.kind==1?.2:.35;
+    const double edge=p.kind==1?nvwa::v3_material::top_edge:nvwa::v3_material::base_edge;
     V c=p.center-p.normal*(edge*.5);c-=up*c.dot(up);
-    const double lo=p.inferred?p.hi-edge*p.count:p.lo;
+    const double lo=p.clipped&&p.inferred?p.hi-edge*p.count:p.lo;
     bool dupe=false;
     for(auto& b:blocks)if(near(b.edge,edge,.001)&&b.layers==p.count&&(b.center-c).norm()<.07&&near(b.hi,p.hi,.045)&&near(b.lo,lo,.065)){
-      b.box|=p.box;b.inf|=p.inferred;if(b.dir<0)b.dir=p.direction;else if(p.direction>=0&&b.dir!=p.direction)b.dir=-1;dupe=true;break;
+      b.box|=p.box;b.inf|=p.inferred;if(b.dir==-1)b.dir=p.direction;else if(b.dir>=0&&p.direction>=0&&b.dir!=p.direction)b.dir=-2;dupe=true;break;
     }
     if(!dupe)blocks.push_back({c,lo,p.hi,edge,p.count,p.direction,p.box,p.inferred||p.count>1});
   }
@@ -78,7 +79,7 @@ inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,co
     V u=V::Constant(nan),v=u;if(ok(a))u=p[i]-p[a];if(ok(b))v=p[b]-p[i];
     const bool ua=u.allFinite()&&u.norm()<.075,va=v.allFinite()&&v.norm()<.075;
     if(ua&&va){if((u-v).norm()<.025)return (u+v)*.5;return u.norm()<v.norm()?u:v;}
-    return ua?u:va?v:V::Constant(nan).eval();
+    if(ua)return u;if(va)return v;return V::Constant(nan);
   };
   for(int i=0;i<N;++i)if(ok(i)){
     const int x=i%gw,y=i/gw;
@@ -144,10 +145,10 @@ inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,co
     q.clipped=left||top||right||bottom;q.residual=std::sqrt(std::max(0.,eig.eigenvalues()[0]));
     q.red=double(nr)/px.size();q.blue=double(nb)/px.size();
     if(q.red>.65&&q.blue<.10)q.color=0;else if(q.blue>.65&&q.red<.10)q.color=1;
-    if(!q.clipped&&near(q.width,.20,.035)&&near(q.height,.20,.035)){q.kind=1;q.count=1;}
-    else if(!q.clipped&&near(q.width,.35,.045)&&near(q.height,.35,.045)){q.kind=2;q.count=1;}
-    else if(!horizontal&&!q.clipped&&near(q.width,.35,.045)&&near(q.height,.70,.065)){q.kind=3;q.count=2;q.inferred=true;}
-    else if(!horizontal&&bottom&&!left&&!right&&!top&&up.y()<-.95&&near(q.width,.35,.045)&&q.height>=.12&&q.height<=.76){
+    if(!q.clipped&&near(q.width,nvwa::v3_material::top_edge,.035)&&near(q.height,nvwa::v3_material::top_edge,.035)){q.kind=1;q.count=1;}
+    else if(!q.clipped&&near(q.width,nvwa::v3_material::base_edge,.045)&&near(q.height,nvwa::v3_material::base_edge,.045)){q.kind=2;q.count=1;}
+    else if(!horizontal&&!q.clipped&&near(q.width,nvwa::v3_material::base_edge,.045)&&near(q.height,2*nvwa::v3_material::base_edge,.065)){q.kind=3;q.count=2;q.inferred=true;}
+    else if(!horizontal&&bottom&&!left&&!right&&!top&&up.y()<-.95&&near(q.width,nvwa::v3_material::base_edge,.045)&&q.height>=.12&&q.height<=.76){
       q.kind=q.height>.395?3:2;q.count=q.kind==3?2:1;q.inferred=true;
     }
     // Color evidence is independent of size. Only a mixed supported side
@@ -157,6 +158,22 @@ inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,co
       if(a.norm()>.065){
         a.normalize();double u=a.dot(up),side=std::abs(a.dot(axis));
         if(u>.965)q.direction=0;else if(u<-.965)q.direction=2;else if(std::abs(u)<.26&&side>.965)q.direction=1;
+      }
+    }
+    if(q.kind==3&&!horizontal&&q.hi-nvwa::v3_material::base_edge>=q.lo){
+      // Nominal seam projected in 3D, not the midpoint of a clipped box.
+      const double seam=q.hi-nvwa::v3_material::base_edge;
+      V mid=q.center+up*(seam-q.center.dot(up));
+      V x0=mid+axis*(a0-mid.dot(axis)),x1=mid+axis*(a1-mid.dot(axis));
+      if(x0.z()>.05&&x1.z()>.05){
+        std::vector<cv::Point3d> xyz{{x0.x(),x0.y(),x0.z()},{x1.x(),x1.y(),x1.z()}};
+        std::vector<cv::Point2d> pixels;
+        cv::projectPoints(xyz,cv::Vec3d(0,0,0),cv::Vec3d(0,0,0),K,D,pixels);
+        if(pixels.size()==2&&std::isfinite(pixels[0].x)&&std::isfinite(pixels[0].y)&&
+          std::isfinite(pixels[1].x)&&std::isfinite(pixels[1].y)&&
+          std::abs(pixels[0].x)<4*w&&std::abs(pixels[1].x)<4*w&&
+          std::abs(pixels[0].y)<4*h&&std::abs(pixels[1].y)<4*h)
+          q.split_line={cv::Point(pixels[0]),cv::Point(pixels[1])};
       }
     }
     out.patches.push_back(std::move(q));
