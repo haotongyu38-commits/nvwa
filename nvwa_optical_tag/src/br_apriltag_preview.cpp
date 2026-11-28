@@ -251,10 +251,11 @@ public:
   cv::Mat video(H-106,canvas_w-S-(aux_->active()?A:0)-24,CV_8UC3,cv::Scalar(13,16,20)),panel(H,S,CV_8UC3,bg_),aux_panel(H,A,CV_8UC3,bg_);
   cv::Rect roi;nvwa_trt::RawPreviewFrame raw;nvwa_trt::RawPreviewHeader shown{};Clock::time_point arrival{};
   bool previous_live=false,previous_valid=false;
+  std::shared_ptr<const Observation> previous_tag;
   auto last_panel=Clock::time_point{},rate_time=Clock::now();
   uint64_t r0=0,t0=0,d0=0,g0=0;double rf=0,tf=0,df=0,gf=0;
   while(running()){
-   std::this_thread::sleep_for(8ms);
+   std::this_thread::sleep_for(2ms);
    bool new_frame=raw_shm_->read(raw);auto now=Clock::now();
    if(new_frame){
     const auto published=nvwa_trt::rawMonotonicNs();
@@ -280,9 +281,12 @@ public:
     r0=r;t0=t;d0=d;g0=g;rate_time=now;
    }
    const bool panel_dirty=now-last_panel>=100ms||live!=previous_live||valid!=previous_valid;
-   // Draw at most once for each camera frame, plus a 10 Hz stale/status update.
-   if(!new_frame&&!panel_dirty)continue;
-   aux_->snapshot(shown,live);
+   // A result arriving after the current RGB frame may update that very frame;
+   // do not impose another camera-period wait. No historical video buffering.
+   const bool aux_changed=aux_->snapshot(shown,live);
+   auto current_tag=overlay?o:nullptr;const bool tag_changed=current_tag!=previous_tag;
+   if(!new_frame&&!panel_dirty&&!aux_changed&&!tag_changed)continue;
+   previous_tag=current_tag;
    if(panel_dirty){
     panel.setTo(bg_);put(font,panel,"光学通信 · BR",16,32,24,white_);
     put(font,panel,!shown.sequence?"等待共享画面":!live?"相机断流 · 保留画面":valid?"相机在线 · 检测有效":"相机在线 · 等待检测",16,57,16,valid?green_:muted_);
@@ -325,12 +329,11 @@ public:
  bool guiLoop(){
   uint64_t last=0;std::shared_ptr<const cv::Mat> held;
   while(running()){
-   auto s=display_.latest();
+   auto s=display_.wait_after(last,2ms);
    const auto gui_begin=Clock::now();bool changed=s.value&&s.version!=last;
    if(changed){held=s.value;cv::imshow(window_,*held);last=s.version;++gui_count_;}
-   int key=cv::waitKey(5)&255;
+   int key=cv::waitKey(1)&255;
    if(changed){double ms=std::chrono::duration<double,std::milli>(Clock::now()-gui_begin).count();auto old=gui_call_ms_.load();gui_call_ms_.store(old>0?.8*old+.2*ms:ms);}if(key=='q'||key=='Q'||key==27)return false;
-   std::this_thread::sleep_for(8ms);
   }
   return true;
  }
