@@ -3,6 +3,7 @@
 #include "latest_mailbox.hpp"
 #include "b54_chinese_text.hpp"
 #include "raw_preview_shm.hpp"
+#include "b54_aux_overlay.hpp"
 #include <cstdlib>
 #include <atomic>
 #include <rclcpp/rclcpp.hpp>
@@ -86,6 +87,7 @@ struct Observation{
 };
 class Preview final:public rclcpp::Node{
  std::unique_ptr<nvwa_trt::RawPreviewShm> raw_shm_;
+ std::unique_ptr<b54::AuxOverlay> aux_;
  LatestMailbox<Sample<Tags>> detections_;
  LatestMailbox<Observation> observations_;
  std::mutex observations_mutex_;
@@ -100,8 +102,8 @@ class Preview final:public rclcpp::Node{
  rclcpp::Subscription<Tags>::SharedPtr tag_sub_;
  std::vector<nvwa::optical::CsvEntry> csv_;
  double edge_;bool measured_;int width_,overlay_ms_;
- static constexpr const char* window_="BR - AprilTag Live";
- static constexpr int W=1120,H=600,S=334;
+ static constexpr const char* window_="BR - Auxiliary Vision";
+ static constexpr int W=1440,H=600,S=334,A=350;
  const cv::Scalar green_{100,222,100},orange_{55,190,255},white_{240,240,240},muted_{160,170,182},bg_{25,29,36};
  static bool validInfo(const Info& m){
   return m.width>0&&m.height>0&&m.k[0]>0&&m.k[4]>0&&
@@ -202,6 +204,7 @@ public:
   const char* path=std::getenv("B54_RAW_PREVIEW_SHM");
   if(!path||!*path)throw std::runtime_error("Start BR via b54_camera.sh: shared raw preview path missing");
   raw_shm_=std::make_unique<nvwa_trt::RawPreviewShm>(path,false);
+  aux_=std::make_unique<b54::AuxOverlay>(*this);
   auto info=declare_parameter("camera_info_topic",std::string("/br/wrist/color/camera_info"));
   auto tags=declare_parameter("detections_topic",std::string("/br/vision/tag_detections"));
   csv_=nvwa::optical::loadCsv(declare_parameter("csv_path",std::string("")));
@@ -219,7 +222,7 @@ public:
   },meta_opts);
   const int x=declare_parameter("window_x",380),y=declare_parameter("window_y",80);
   // HighGUI operations on the main thread only.
-  cv::namedWindow(window_,cv::WINDOW_NORMAL);cv::resizeWindow(window_,width_,width_*H/W);
+  cv::namedWindow(window_,cv::WINDOW_NORMAL);cv::resizeWindow(window_,width_,width_*H/(aux_->active()?W:W-A));
   if(x>=0&&y>=0){try{cv::moveWindow(window_,x,y);}catch(const cv::Exception&){}}
   RCLCPP_INFO(get_logger(),"BR AprilTag latest-frame preview started");
  }
@@ -243,7 +246,8 @@ public:
  }
  void renderLoop(){
   b54::ChineseText font; // worker-local glyph cache, no font work in GUI thread
-  cv::Mat video(H-106,W-S-24,CV_8UC3,cv::Scalar(13,16,20)),panel(H,S,CV_8UC3,bg_);
+  const int canvas_w=aux_->active()?W:W-A;
+  cv::Mat video(H-106,canvas_w-S-(aux_->active()?A:0)-24,CV_8UC3,cv::Scalar(13,16,20)),panel(H,S,CV_8UC3,bg_),aux_panel(H,A,CV_8UC3,bg_);
   cv::Rect roi;nvwa_trt::RawPreviewFrame raw;nvwa_trt::RawPreviewHeader shown{};Clock::time_point arrival{};
   uint64_t panel_obs=0;bool previous_live=false,previous_valid=false;
   auto last_panel=Clock::time_point{},rate_time=Clock::now();
@@ -276,7 +280,9 @@ public:
    }
    const bool panel_dirty=now-last_panel>=100ms||live!=previous_live||valid!=previous_valid;
    const bool observation_changed=obs.version!=panel_obs;
-   if(!new_frame&&!panel_dirty&&!observation_changed)continue;
+   // Draw at most once for each camera frame, plus a 10 Hz stale/status update.
+   if(!new_frame&&!panel_dirty)continue;
+   aux_->snapshot(shown,live);
    if(panel_dirty){
     panel.setTo(bg_);put(font,panel,"光学通信 · BR",16,32,24,white_);
     put(font,panel,!shown.sequence?"等待共享画面":!live?"相机断流 · 保留画面":valid?"相机在线 · 检测有效":"相机在线 · 等待检测",16,57,16,valid?green_:muted_);
@@ -299,14 +305,17 @@ public:
     section(font,panel,409,"动态码",orange_);
     put(font,panel,!valid?"无有效数据":o->dynamic_count>1?"多个动态码":o->dynamic_id>=0?"已识别 · ID "+std::to_string(o->dynamic_id):"未识别",16,432,17,valid&&o->dynamic_id>=0?orange_:muted_);
     if(valid&&o->dynamic_id>=0)payload(font,panel,o->payload);
+    if(aux_->active())aux_->panel(font,aux_panel,shown);
     last_panel=now;previous_live=live;previous_valid=valid;
    }
    panel_obs=obs.version;
-   cv::Mat canvas(H,W,CV_8UC3,cv::Scalar(13,16,20));panel.copyTo(canvas(cv::Rect(0,0,S,H)));
+   cv::Mat canvas(H,canvas_w,CV_8UC3,cv::Scalar(13,16,20));panel.copyTo(canvas(cv::Rect(0,0,S,H)));
+   if(aux_->active())aux_panel.copyTo(canvas(cv::Rect(canvas_w-A,0,A,H)));
    cv::Rect area(S+12,60,video.cols,video.rows);video.copyTo(canvas(area));
    cv::Mat image_area=canvas(area);
+   aux_->draw(font,image_area,roi,shown);
    if(overlay)drawShapes(font,image_area,roi,shown,*o,exact);
-   put(font,canvas,"D455 共享内存画面",S+16,28,21,white_);
+   put(font,canvas,"辅助视觉 · 共用实时画面",S+16,28,21,white_);
    put(font,canvas,"接收 "+fmt(rf,0)+"  检测 "+fmt(tf,0)+"  渲染 "+fmt(df,0)+"  显示 "+fmt(gf,0)+" 帧/秒",S+16,49,15,muted_);
    if(!shown.sequence)put(font,canvas,"等待共享内存画面",S+200,H/2,22,muted_);
    const std::string footer=!live?"相机暂无新帧，测量失效":overlay?(exact?"同帧检测":"预览框滞后 "+std::to_string(lag/1000000)+" 毫秒，测量来自原检测帧"):valid?"检测与画面不同步，不绘制旧框":"视频独立播放，等待检测结果";
