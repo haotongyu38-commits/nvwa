@@ -54,6 +54,8 @@ def rejection_reason(data, path):
     if data.get("engine_path") != path:
         return "engine_mismatch"
     if data.get("error") == "true":
+        if data.get("error_code") == "GPU_ADMISSION_TIMEOUT" and data.get("gpu_verified") == "false":
+            return "admission_skip"
         return "runtime_error"
     if data.get("gpu_verified") != "true":
         return "gpu_not_verified"
@@ -105,6 +107,7 @@ def main():
     node = rclpy.create_node("b54_runtime_audit_" + str(os.getpid()))
     samples = {name: {} for name in models}
     rejected = {name: 0 for name in models}
+    skipped = {name: 0 for name in models}
     reject_reasons = {name: Counter() for name in models}
     reject_examples = {name: {} for name in models}
     sessions = set()
@@ -127,6 +130,10 @@ def main():
             if data.get("stage") != "detect":
                 continue
             reason = rejection_reason(data, models[name])
+            if reason == "admission_skip":
+                skipped[name] += 1
+                sessions.add(data["session"])
+                continue
             if reason is not None:
                 rejected[name] += 1
                 reject_reasons[name][reason] += 1
@@ -182,6 +189,7 @@ def main():
         if len(sessions) != 1:
             print("[B54] Expected exactly one verified runtime session")
         ok = identity_ok and len(sessions) == 1
+        delivery_ok = True
         for name, records in samples.items():
             ordered = sorted(records.values(), key=lambda r: r[0])
             rows = [r[1] for r in ordered]
@@ -191,7 +199,9 @@ def main():
             passed = len(set(counters)) >= 2 and rejected[name] == 0
             ok = ok and passed and rejected[name] == 0
             print(f"[{name}] {'PASS' if passed else 'FAIL'} engine={models[name]}")
-            print(f"  verified frames={len(rows)} rejected={rejected[name]} counter rate={rate:.1f} Hz")
+            delivery_ok = delivery_ok and skipped[name] == 0 and passed
+            print(f"  verified frames={len(rows)} rejected={rejected[name]} admission_skipped={skipped[name]} counter rate={rate:.1f} Hz")
+            print(f"  admission budget ms={rows[-1].get('gpu_admission_ms','unknown') if rows else 'unknown'}")
             if rejected[name]:
                 print("  rejection categories: " + ", ".join(f"{k}={v}" for k,v in reject_reasons[name].most_common()))
                 for (reason, detail), count in reject_examples[name].items():
@@ -229,7 +239,8 @@ def main():
                 print(f"[GPU {idx}] sampled={len(values)} peak used={max(v[0] for v in values)} MiB min free={min(v[1] for v in values)} MiB total={values[-1][2]} MiB peak util={max(v[3] for v in values)}% peak temp={max(v[4] for v in values)} C")
             if not by_gpu: print("[GPU] No valid memory samples")
         print("[B54] " + ("LIVE_TENSORRT_VERIFIED" if ok else "LIVE_TENSORRT_NOT_VERIFIED"))
-        return 0 if ok else 1
+        print("[B54] " + ("NO_OBSERVED_ADMISSION_SKIPS" if delivery_ok else "FRAME_DELIVERY_CHECK_FAILED"))
+        return 0 if ok and delivery_ok else 1
     finally:
         if gpu_process is not None:
             gpu_process.terminate()
