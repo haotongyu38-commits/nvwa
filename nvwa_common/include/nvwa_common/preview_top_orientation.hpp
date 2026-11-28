@@ -2,6 +2,7 @@
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/top_face.hpp>
 #include <nvwa_common/top_orientation.hpp>
+#include <nvwa_common/physical_preview_rules.hpp>
 namespace nvwa {
 struct PreviewTop {
   std::string up="UNKNOWN",reason="NO_COMPLETE_COLOR_FACE";
@@ -79,8 +80,7 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
   if(!level_assumed||!split_assumed){out.reason="ASSUMPTIONS_NOT_ENABLED";return out;}
   if(measured.exceeds_top||measured.longest_m>.24){out.reason="SIZE_CONFLICT";return out;}
   Eigen::Vector3d red=Eigen::Vector3d::Zero();
-  Eigen::Matrix3d basis=Eigen::Matrix3d::Identity();
-  bool mixed=false;
+   bool mixed=false;
   for(const auto& f:measured.outlines){
     const bool complete=std::all_of(f.side_supported.begin(),f.side_supported.end(),[](bool x){return x;})&&
        std::all_of(f.corner_supported.begin(),f.corner_supported.end(),[](bool x){return x;});
@@ -133,36 +133,19 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
     }
     if(axis.norm()<.9)continue;
     if(out.color_faces&&red.dot(axis)<.95){out.reason="COLOR_AXIS_CONFLICT";return out;}
-    if(!out.color_faces){red=axis;basis.col(0)=x;basis.col(1)=y;basis.col(2)=z;}
+    if(!out.color_faces)red=axis;
     ++out.color_faces;mixed=mixed||is_mixed;
   }
   // Pure single faces could be a cropped 350 mm base. Require mixed evidence.
   if(!mixed){out.reason=out.tested_faces?"MIXED_FACE_REQUIRED":"NO_SUPPORTED_COLOR_FACE";return out;}
-  Eigen::Matrix3d level;level<<1,0,0,0,0,1,0,-1,0;
-  const Eigen::Matrix3d R=level*basis;
-  int red_face=-1;
-  const auto faces=cuboidFaces();
-  for(int i=0;i<6;++i)if((basis*faces[i].normal).dot(red)>.98)red_face=i;
-  if(red_face<0){out.reason="UP_AXIS_UNCERTAIN";return out;}
-  if(!upwardFace(R)){
-    // Local preview only: the operator's level assumption is approximate.
-    // Retain the strict main API unchanged. Report actual angular offset;
-    // do not imply a calibrated gravity or manipulation plan.
-    const auto up=upwardFace(R,std::cos(15.*3.141592653589793/180.));
-    if(!up){out.reason="UP_AXIS_UNCERTAIN";return out;}
-    out.up=*up==red_face?"RED_UP":*up==(red_face^1)?"BLUE_UP":"MIXED";
-    out.red_angle=std::acos(std::clamp((R*faces[red_face].normal).z(),-1.,1.))*180./3.141592653589793;
-    out.blue_angle=180.-out.red_angle;
-    out.reason="LOCAL_TILT_CANDIDATE";return out;
-  }
-  const std::vector<int> hypotheses{red_face};
-  const auto color=inferredUpColor(R,hypotheses);
-  const auto rp=planTopFlip(R,hypotheses,FaceColor::Red),bp=planTopFlip(R,hypotheses,FaceColor::Blue);
-  if(rp.empty()||bp.empty()||color==FaceColor::Unknown){out.reason="FLIP_UNCERTAIN";return out;}
-  out.up=color==FaceColor::Red?"RED_UP":color==FaceColor::Blue?"BLUE_UP":"MIXED";
-  // Main algorithm may yield a 0–5 deg adjustment or ~90/180 deg.
-  out.red_angle=rp.front().angle_rad*180./3.141592653589793;
-  out.blue_angle=bp.front().angle_rad*180./3.141592653589793;
-  out.reason="LOCAL_COLOR_GEOMETRY_CANDIDATE";return out;
+  // Direct measured red-axis angle; no arbitrary face-index ordering.
+  // Optical -Y remains an explicit uncalibrated level assumption.
+  const Eigen::Vector3d up(0,-1,0);
+  out.red_angle=std::acos(std::clamp(red.normalized().dot(up),-1.,1.))*180./3.141592653589793;
+  out.blue_angle=180.-out.red_angle;
+  const int dir=colorAxisDirection(out.red_angle);
+  if(dir<0){out.reason="UP_AXIS_UNCERTAIN";return out;}
+  out.up=dir==0?"RED_UP":dir==2?"BLUE_UP":"MIXED";
+  out.reason="LOCAL_TILT_CANDIDATE";return out;
 }
 } // namespace nvwa

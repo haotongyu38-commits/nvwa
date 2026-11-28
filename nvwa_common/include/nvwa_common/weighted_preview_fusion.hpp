@@ -44,7 +44,8 @@ inline WeightedClass weightedMaterial(int pose,double ps,int seg,double ss,
   }
   if(total<=0.)return out;
   for(auto& s:out.scores)s/=total;
-  if(veto_top)out.scores[2]=0.;
+  if(veto_top||top<=0.)out.scores[2]=0.;
+  if(base<=0.)out.scores[0]=out.scores[1]=0.;
   out.support=total;
   // No measured size support: leave as a raw model candidate.
   if(base>0.||top>0.)out.id=evidenceWinner(out.scores);
@@ -55,6 +56,8 @@ struct FusionObservation {
   double depth=0.;
   WeightedClass cls;
   bool veto_top=false;
+  std::array<double,3> center{};
+  bool has_center=false;
 };
 struct StableMaterial {int id=-1;uint64_t track=0;int count=0;};
 class WeightedMaterialTracker {
@@ -63,6 +66,11 @@ class WeightedMaterialTracker {
   int64_t last_=0;
   uint64_t next_=0;
   static double similarity(const FusionObservation& a,const FusionObservation& b){
+    if(a.has_center&&b.has_center){
+      double sq=0.;for(int i=0;i<3;++i){const double d=a.center[i]-b.center[i];sq+=d*d;}
+      if(!std::isfinite(sq)||sq>.085*.085)return 0.;
+      return 1.-.45*std::sqrt(sq)/.085;
+    }
     if(!(a.depth>0.&&b.depth>0.)||std::abs(a.depth-b.depth)>.12)return 0.;
     const auto& x=a.box;const auto& y=b.box;
     const double aa=(x[2]-x[0])*(x[3]-x[1]),bb=(y[2]-y[0])*(y[3]-y[1]);

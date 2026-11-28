@@ -348,11 +348,12 @@ def _render_chinese(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
         txt(190,332,"证据 %.0f ms · 未决 %s" % (age,summary.get("unresolved_top","?")),12,muted)
     else:
         txt(24,318,"不沿用旧方向，不输出翻转建议",13,muted)
-    txt(16,371,"03  实例融合证据",15,teal)
+    txt(16,371,"03  物料与整塔候选",15,teal)
     if valid:
-        txt(16,392,"双模型 %s  仅分割 %s  仅关键点 %s  尺寸否决 %s" %
-            (summary.get("paired_instances","?"),summary.get("seg_only","?"),
-             summary.get("pose_only","?"),summary.get("size_rejected_seg","?")),12,muted)
+        txt(16,392,"整塔 %s  层数 %s/3 %s | 合并 %s 拆分 %s" %
+            (summary.get("tower_candidates","0"),summary.get("tower_layers","0"),
+             "含推断" if summary.get("tower_inferred")=="true" else "",
+             summary.get("physical_merged","0"),summary.get("physical_split","0")),12,muted)
     ordered=sorted(rows,key=lambda r:(r.get("top_candidate")!="true",r.get("top_rejected")!="true"))
     # Six compact, two-line entries; important candidates first.
     for i,r in enumerate(ordered[:6]):
@@ -362,6 +363,8 @@ def _render_chinese(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
         name=ZH_CLASS.get(cid,"待确认")
         if cid not in ZH_CLASS and raw in ZH_CLASS:
             name+="("+ZH_CLASS[raw]+")"
+        if r.get("inferred")=="true": name+=" [推断]"
+        elif r.get("physical_source")=="MERGED_COLOR_HALVES": name+=" [合并]"
         tint={"0":red,"1":blue,"2":amber}.get(cid,muted)
         card(14,y,WIDTH-14,y+36)
         draw.rectangle((14,y+5,17,y+31),fill=tint)
@@ -404,8 +407,8 @@ def _render_chinese(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
     if len(ordered)>6:
         txt(16,649,"另有 %d 个实例（优先显示塔顶及否决项）"%(len(ordered)-6),12,muted)
     draw.line((14,670,WIDTH-14,670),fill=line)
-    txt(16,680,"上：原始 RGB / YOLO   下：深度几何与融合",12,muted)
-    txt(16,699,"绿环：融合点  紫十字：拟合角点  白标：几何交点",12,muted)
+    txt(16,680,"上：原始 YOLO  下：单块几何  青色括号：整塔候选",12,muted)
+    txt(16,699,"I / 点状括号：尺寸推断  绿环：融合点  白标：几何交点",12,muted)
     return np.asarray(image)[:,:,::-1].copy()
 
 
