@@ -36,6 +36,21 @@ int main(){
   assert(tr.update({ob},1200000000)[0].id==0);
   tr.update({},1240000000);
   assert(tr.update({ob},1280000000)[0].track!=id);
+  // A missing 3D track may retain its ID but cannot retain its class or readiness.
+  WeightedMaterialTracker coast;
+  FusionObservation g=ob;g.cls=top;g.veto_top=false;g.has_center=true;g.edge=.2;g.center={0.,0.,1.};
+  const auto first=coast.update({g},1000000000)[0].track;
+  coast.update({g},1030000000);assert(coast.update({g},1060000000)[0].id==2);
+  assert(coast.update({},1090000000).empty());
+  const auto reacquired=coast.update({g},1120000000)[0];
+  assert(reacquired.track==first&&reacquired.id==-1&&reacquired.count==1&&reacquired.display_id==-1);
+  coast.update({g},1150000000);assert(coast.update({g},1180000000)[0].id==2);
+  coast.update({},1210000000);coast.update({},1240000000);coast.update({},1270000000);
+  assert(coast.update({g},1300000000)[0].track!=first);
+  WeightedMaterialTracker conflict;
+  auto tid=conflict.update({g},1000000000)[0].track;
+  conflict.update({},1030000000);g.cls=base;g.veto_top=true;g.edge=.35;
+  assert(conflict.update({g},1060000000)[0].track!=tid);
   FlipStabilizer flip;
   for(int i=0;i<4;++i)assert(!flip.update(1,0,2.,1000000000LL+i*40000000LL).ready);
   assert(flip.update(1,0,3.,1160000000).ready);

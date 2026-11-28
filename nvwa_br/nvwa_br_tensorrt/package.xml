@@ -7,6 +7,7 @@
 <depend>rclcpp</depend><depend>rclcpp_components</depend><depend>sensor_msgs</depend><depend>diagnostic_msgs</depend><depend>rcl_interfaces</depend>
 <depend>nvwa_interfaces</depend><depend>nvwa_common</depend>
 <depend>opencv</depend>
+<depend>libfreetype6-dev</depend>
 <exec_depend>launch</exec_depend><exec_depend>launch_ros</exec_depend>
 <export><build_type>ament_cmake</build_type></export>
 </package>

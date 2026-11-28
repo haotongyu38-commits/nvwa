@@ -5,9 +5,7 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <opencv2/highgui.hpp>
-#ifdef B54_FREETYPE
-#include <opencv2/freetype.hpp>
-#endif
+#include "b54_chinese_text.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -143,20 +141,10 @@ public:
   }
 };
 class Text{
-#ifdef B54_FREETYPE
-  cv::Ptr<cv::freetype::FreeType2> font_;
-#endif
+  b54::ChineseText font_;
 public:
-  Text(){
-#ifdef B54_FREETYPE
-    try{font_=cv::freetype::createFreeType2();const char* p=std::getenv("B54_FONT");font_->loadFontData(p?p:"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",p?0:2);}catch(...){font_.release();}
-#endif
-  }
-  void put(cv::Mat& img,const std::string& zh,const std::string& en,cv::Point at,int size,cv::Scalar c){
-#ifdef B54_FREETYPE
-    if(font_){font_->putText(img,zh,at,size,c,-1,cv::LINE_AA,true);return;}
-#endif
-    (void)zh;cv::putText(img,en,at,cv::FONT_HERSHEY_SIMPLEX,size/34.,c,1,cv::LINE_AA);
+  void put(cv::Mat& img,const std::string& zh,const std::string&,cv::Point at,int size,cv::Scalar c){
+    font_.put(img,zh,at,size,c);
   }
 };
 static std::string field(const Status& s,const std::string& key,const std::string& fallback="--"){
@@ -164,6 +152,26 @@ static std::string field(const Status& s,const std::string& key,const std::strin
 }
 static std::string field(const Diag::ConstSharedPtr& d,const std::string& key,const std::string& fallback="--"){
   return d&&!d->status.empty()?field(d->status.front(),key,fallback):fallback;
+}
+static std::string chineseSource(const std::string& s){
+  if(s=="POSE+SEG+DEPTH")return "双模型+深度";
+  if(s=="SEG+DEPTH")return "分割+深度";
+  if(s=="POSE+RGBD")return "关键点+深度补检";
+  if(s=="RGBD_ONLY")return "独立深度补检";
+  if(s=="POSE+SEG")return "双模型";
+  if(s=="POSE_ONLY")return "仅关键点";
+  if(s=="SEG_ONLY")return "仅分割";
+  return s=="--"?s:"其他来源";
+}
+static std::string chineseSync(const std::string& s){
+  if(s=="EXACT")return "精确";
+  if(s=="APPROX")return "近邻";
+  if(s=="NO_DEPTH")return "缺深度";
+  if(s=="NO_INFO")return "缺标定";
+  if(s=="PAIR_SKEW")return "时间冲突";
+  if(s=="GRID_INVALID")return "网格异常";
+  if(s=="CALIB_INVALID")return "标定异常";
+  return s=="--"?s:"未同步";
 }
 static std::string shortNumber(const std::string& s){
   try{const double v=std::stod(s);if(std::isfinite(v))return cv::format("%.1f",v);}catch(...){}
@@ -199,7 +207,11 @@ static cv::Mat annotate(const Snapshot& s,bool depth,bool all){
 int main(int argc,char** argv){
   rclcpp::init(argc,argv);cv::setNumThreads(1);
   auto node=std::make_shared<Live>();auto path=node->declare_parameter<std::string>("preview_shm_path","");
-  Mailbox mailbox(path);Text text;
+  Mailbox mailbox(path);
+  std::unique_ptr<Text> chinese;
+  try{chinese=std::make_unique<Text>();}
+  catch(const std::exception& e){RCLCPP_ERROR(node->get_logger(),"%s",e.what());rclcpp::shutdown();return 1;}
+  auto& text=*chinese;
   rclcpp::executors::SingleThreadedExecutor ex;ex.add_node(node);
   std::thread spin([&]{ex.spin();});
   try{
@@ -246,7 +258,7 @@ int main(int argc,char** argv){
         p(273,node->gravity()?"外部向量或水平假设（未校验）":"缺重力：仅统计深度",node->gravity()?"Unverified up vector / level":"No gravity: quality only",15,{80,210,255});
         p(407,"物料与整塔候选","MATERIAL / TOWER",20,{220,210,100});
         if(!experimental_view){
-          p(304,"深度计算 "+shortNumber(field(stats,"depth_preview_ms"))+" ms  同步 "+field(evidence,"rgbd_sync"),"Depth "+shortNumber(field(stats,"depth_preview_ms"))+" ms / "+field(evidence,"rgbd_sync"),15);
+          p(304,"深度计算 "+shortNumber(field(stats,"depth_preview_ms"))+" ms  同步 "+chineseSync(field(evidence,"rgbd_sync")),"Depth "+shortNumber(field(stats,"depth_preview_ms"))+" ms / "+field(evidence,"rgbd_sync"),15);
           p(333,"D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms","D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms",15);
           if(evidence){
             p(438,"塔 "+field(evidence,"tower_candidates")+"  "+field(evidence,"tower_layers")+"/3 "+field(evidence,"tower_sequence")+"  稳定 "+field(evidence,"weighted_stable"),"Towers "+field(evidence,"tower_candidates")+" "+field(evidence,"tower_layers")+"/3 "+field(evidence,"tower_sequence")+" stable "+field(evidence,"weighted_stable"),15);
@@ -259,9 +271,9 @@ int main(int argc,char** argv){
               const std::string direction=up=="RED_UP"?"红上":up=="BLUE_UP"?"蓝上":up=="MIXED"?"双色上":"";
               const auto local=field(q,"local_up","");
               std::string extra=direction;
-              if(extra.empty()&&!local.empty())extra=local=="RED_UP"?"局部红上":local=="BLUE_UP"?"局部蓝上":"局部双色";
-              if(field(q,"top_rejected")=="true")extra="尺寸否决TOP";
-              p(486+row*24,name+" "+mm+" mm "+src+" "+extra,
+              if(extra.empty()&&(local=="RED_UP"||local=="BLUE_UP"||local=="MIXED"))extra=local=="RED_UP"?"局部红上":local=="BLUE_UP"?"局部蓝上":"局部双色";
+              if(field(q,"top_rejected")=="true")extra="尺寸否决塔顶";
+              p(486+row*24,name+" "+mm+" mm "+chineseSource(src)+" "+extra,
                 (id=="0"?"RED":id=="1"?"BLUE":id=="2"?"TOP":"UNKNOWN")+std::string(" ")+mm+" mm "+src+" "+(up!="UNKNOWN"?up:local),14);
               ++row;
             }

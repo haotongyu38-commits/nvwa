@@ -69,10 +69,17 @@ struct FusionObservation {
 };
 struct StableMaterial {int id=-1;uint64_t track=0;int count=0;int display_id=-1;};
 class WeightedMaterialTracker {
-  struct Track {FusionObservation obs;FusionScores ema{};int id=-1,count=0;uint64_t track=0;int display_id=-1,miss=0;};
+  struct Track {FusionObservation obs;FusionScores ema{};int id=-1,count=0;uint64_t track=0;int display_id=-1,miss=0,absent=0;int64_t seen=0;};
   std::vector<Track> prev_;
   int64_t last_=0;
   uint64_t next_=0;
+  static double boxOverlap(const FusionObservation& a,const FusionObservation& b){
+    const auto& x=a.box;const auto& y=b.box;
+    const double aa=(x[2]-x[0])*(x[3]-x[1]),bb=(y[2]-y[0])*(y[3]-y[1]);
+    const double both=std::max(0.,std::min(x[2],y[2])-std::max(x[0],y[0]))*
+      std::max(0.,std::min(x[3],y[3])-std::max(x[1],y[1]));
+    return aa>0.&&bb>0.&&aa+bb>both?both/(aa+bb-both):0.;
+  }
   static double similarity(const FusionObservation& a,const FusionObservation& b){
     if(a.has_center&&b.has_center){
       if(a.edge>0.&&b.edge>0.&&std::abs(a.edge-b.edge)>.06)return 0.;
@@ -101,15 +108,27 @@ public:
     };
     std::vector<Best> f(obs.size()),r(prev_.size());
     for(size_t i=0;i<obs.size();++i)for(size_t j=0;j<prev_.size();++j){
-      const double s=similarity(obs[i],prev_[j].obs);f[i].offer(int(j),s);r[j].offer(int(i),s);
+      const auto& old=prev_[j];const auto& cur=obs[i];
+      double s=similarity(cur,old.obs);
+      if(old.absent){
+        // Reacquire an identity only with strong same-size 3D and image support.
+        // No predicted observation, class or manipulation evidence is emitted.
+        if(now-old.seen>150000000LL||!cur.has_center||!old.obs.has_center||
+           cur.edge<=0.||old.obs.edge<=0.||std::abs(cur.edge-old.obs.edge)>.03||
+           s<.80||boxOverlap(cur,old.obs)<.40||
+           (cur.cls.id>=0&&old.obs.cls.id>=0&&cur.cls.id!=old.obs.cls.id)||
+           (cur.veto_top&&old.obs.cls.id==2))s=0.;
+      }
+      f[i].offer(int(j),s);r[j].offer(int(i),s);
     }
-    std::vector<Track> next;next.reserve(obs.size());
+    std::vector<Track> next;next.reserve(obs.size()+prev_.size());
+    std::vector<bool> consumed(prev_.size(),false);
     for(size_t i=0;i<obs.size();++i){
       const auto& v=obs[i];Track t;
       const bool match=f[i].unique()&&r[size_t(f[i].i)].unique()&&r[size_t(f[i].i)].i==int(i);
-      if(match)t=prev_[size_t(f[i].i)];
+      if(match){const auto j=size_t(f[i].i);t=prev_[j];consumed[j]=true;}
       else {t.track=++next_;t.ema=v.cls.scores;}
-      t.obs=v;
+      t.obs=v;t.seen=now;t.absent=0;
       for(int k=0;k<3;++k)t.ema[k]=.55*v.cls.scores[k]+.45*t.ema[k];
       if(v.veto_top)t.ema[2]=0.;
       const int current=v.cls.id;
@@ -121,6 +140,15 @@ public:
       else if(current>=0||(v.veto_top&&t.display_id==2)||++t.miss>2)t.display_id=-1;
       // Display-only hold on an ambiguous observation of the same object.
       out[i]={confirmed,t.track,t.count,t.display_id};
+      next.push_back(t);
+    }
+    // Retain dormant identities only if no current observation competes.
+    // Missing evidence resets confirmation and display immediately.
+    for(size_t j=0;j<prev_.size()&&next.size()<32;++j){
+      auto t=prev_[j];
+      if(consumed[j]||r[j].a>=.5||!t.obs.has_center||t.obs.edge<=0.||
+         now-t.seen>150000000LL||++t.absent>2)continue;
+      t.id=-1;t.count=0;t.display_id=-1;t.miss=0;t.ema={};
       next.push_back(t);
     }
     prev_=std::move(next);return out;
