@@ -17,14 +17,16 @@ class RawPreviewProducer {
  using Image=sensor_msgs::msg::Image;
  nvwa_trt::RawPreviewShm shm_;
  std::mutex mutex_;std::condition_variable cv_;Image::ConstSharedPtr pending_;
+ std::chrono::steady_clock::time_point pending_at_{};
  bool stop_=false;std::thread worker_;
  std::atomic<uint64_t> written_{0},dropped_{0},errors_{0};
  void loop(){
-  cv::Mat resized,bgr;
+  cv::Mat resized,bgr;int64_t last_stamp=0;std::string last_frame;
   for(;;){
-   Image::ConstSharedPtr im;
+   Image::ConstSharedPtr im;std::chrono::steady_clock::time_point arrival;
    {std::unique_lock<std::mutex> l(mutex_);cv_.wait(l,[&]{return stop_||pending_;});
-    if(stop_)return;im=std::move(pending_);}
+    if(stop_)return;im=std::move(pending_);arrival=pending_at_;}
+   if(std::chrono::steady_clock::now()-arrival>std::chrono::milliseconds(150)){++dropped_;continue;}
    try{
     if(!im||!im->width||!im->height||im->width>4096||im->height>4096||
        im->step<size_t(im->width)*3||im->data.size()<size_t(im->step)*im->height||
@@ -36,7 +38,8 @@ class RawPreviewProducer {
     const cv::Mat* out=&resized;
     if(im->encoding=="rgb8"){cv::cvtColor(resized,bgr,cv::COLOR_RGB2BGR);out=&bgr;}
     const auto stamp=int64_t(im->header.stamp.sec)*1000000000LL+im->header.stamp.nanosec;
-    if(shm_.write(out->data,w,h,im->width,im->height,stamp,im->header.frame_id))++written_;
+    if((im->header.frame_id==last_frame&&stamp<=last_stamp)||std::chrono::steady_clock::now()-arrival>std::chrono::milliseconds(150)){++dropped_;continue;}
+    if(shm_.write(out->data,w,h,im->width,im->height,stamp,im->header.frame_id)){++written_;last_stamp=stamp;last_frame=im->header.frame_id;}
     else ++dropped_;
    }catch(const std::exception&){++errors_;}
   }
@@ -51,7 +54,7 @@ public:
   std::unique_lock<std::mutex> l(mutex_,std::try_to_lock);
   if(!l||stop_){++dropped_;return;}
   if(pending_){++dropped_;old=std::move(pending_);}
-  pending_=std::move(im);l.unlock();cv_.notify_one();
+  pending_=std::move(im);pending_at_=std::chrono::steady_clock::now();l.unlock();cv_.notify_one();
  }
  uint64_t written()const{return written_.load();}
  uint64_t dropped()const{return dropped_.load();}
