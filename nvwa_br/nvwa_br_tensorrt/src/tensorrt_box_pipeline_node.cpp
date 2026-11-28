@@ -1680,7 +1680,7 @@ private:
       }
       const auto raw=pose_engine_->infer(job.input->chw,std::max<int64_t>(1,remaining/1000000LL),
         "/tmp/nvwa_gpu0.pose.inference.lock");
-      pose_gpu_ms_=pose_engine_->last_gpu_stream_ms.load();
+      pose_gpu_ms_=pose_engine_->last_gpu_stream_ms.load();pose_wait_ms_=pose_engine_->last_gpu_wait_ms.load();
       const auto decode_begin=std::chrono::steady_clock::now();
       const nvwa::PoseTensorView view{raw.data(),pose_engine_->anchors,31,pose_engine_->channels_first};
       auto boxes=nvwa::decodeYolo11Pose(view,job.input->info,
@@ -1738,7 +1738,7 @@ private:
       }
       const auto raw=seg_engine_->infer(job.input->chw,std::max<int64_t>(1,remaining/1000000LL),
         "/tmp/nvwa_gpu0.seg.inference.lock");
-      seg_gpu_ms_=seg_engine_->lastGpuStreamMs();
+      seg_gpu_ms_=seg_engine_->lastGpuStreamMs();seg_wait_ms_=seg_engine_->lastGpuWaitMs();
       const auto decode_begin=std::chrono::steady_clock::now();
       auto result=seg_engine_->decode(raw,job.input->info,
         int(image.width),int(image.height),float(seg_conf_),float(iou_),
@@ -1833,7 +1833,7 @@ private:
     put("pose_errors_total",pose_errors_.load());put("seg_errors_total",seg_errors_.load());
     put("preprocess_ms",preprocess_ms_.load());put("pose_gpu_ms",pose_gpu_ms_.load());
     put("pose_decode_ms",pose_decode_ms_.load());put("pose_wall_ms",pose_wall_ms_.load());
-    put("seg_gpu_ms",seg_gpu_ms_.load());put("seg_decode_ms",seg_decode_ms_.load());
+    put("seg_gpu_ms",seg_gpu_ms_.load());put("pose_gpu_wait_ms",pose_wait_ms_.load());put("seg_gpu_wait_ms",seg_wait_ms_.load());put("seg_decode_ms",seg_decode_ms_.load());
     put("seg_wall_ms",seg_wall_ms_.load());put("paired_wall_ms",pipeline_ms_.load());
     std::optional<nvwa::LatencySummary> pre_summary,pose_summary,seg_summary;
     {
@@ -1882,6 +1882,7 @@ private:
   std::atomic<uint64_t> paired_frames_{0},pose_completed_{0},seg_completed_{0};
   std::atomic<uint64_t> pose_expired_{0},seg_expired_{0},pose_errors_{0},seg_errors_{0};
   std::atomic<double> preprocess_ms_{0},pose_gpu_ms_{0},pose_decode_ms_{0},pose_wall_ms_{0};
+  std::atomic<double> pose_wait_ms_{0},seg_wait_ms_{0};
   std::atomic<double> seg_gpu_ms_{0},seg_decode_ms_{0},seg_wall_ms_{0},pipeline_ms_{0};
   int64_t last_stats_ns_=0;
   uint64_t last_received_=0,last_paired_=0,last_pose_completed_=0,last_seg_completed_=0,last_intra_=0;
