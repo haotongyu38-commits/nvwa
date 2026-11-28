@@ -70,27 +70,82 @@ static Range pnp(std::vector<cv::Point2f> pts,const Info& info,double edge){
 class Preview final:public rclcpp::Node{
  Cache<Image> images_;Cache<Info> infos_;Cache<Tags> tags_;
  rclcpp::Subscription<Image>::SharedPtr image_sub_;rclcpp::Subscription<Info>::SharedPtr info_sub_;rclcpp::Subscription<Tags>::SharedPtr tag_sub_;
- std::vector<nvwa::optical::CsvEntry> csv_;double edge_;bool measured_;int width_;
+ std::vector<nvwa::optical::CsvEntry> csv_;double edge_;bool measured_;int width_,hold_ms_;
+ Image::ConstSharedPtr shown_;Tags::ConstSharedPtr shown_tags_;Clock::time_point shown_received_{};
+ cv::Mat raw_; // Always retain the last successfully decoded camera image.
  static constexpr const char* window_="BR - AprilTag Live";
- const cv::Scalar fixed_{50,230,50},dynamic_{0,190,255},white_{245,245,245};
+ static constexpr int W=1120,H=600,S=334;
+ const cv::Scalar fixed_{100,222,100},dynamic_{55,190,255},white_{240,240,240},muted_{160,170,182},bg_{25,29,36};
+ struct StaticView{int count=0;bool valid=false,offset=false;cv::Point2f c{},p{},d{};Range range;};
+ struct DynamicView{int count=0,id=-1;std::string text;};
  static cv::Mat bgr(const Image& m){
   int channels=m.encoding=="mono8"?1:(m.encoding=="rgb8"||m.encoding=="bgr8"?3:0);
   if(!channels||!m.width||!m.height||size_t(m.step)<size_t(m.width)*channels||m.data.size()<size_t(m.step)*m.height)return {};
-  cv::Mat raw(int(m.height),int(m.width),channels==1?CV_8UC1:CV_8UC3,const_cast<unsigned char*>(m.data.data()),m.step),out;
-  if(m.encoding=="bgr8")return raw.clone();
-  cv::cvtColor(raw,out,channels==1?cv::COLOR_GRAY2BGR:cv::COLOR_RGB2BGR);return out;
+  cv::Mat src(int(m.height),int(m.width),channels==1?CV_8UC1:CV_8UC3,const_cast<unsigned char*>(m.data.data()),m.step),out;
+  if(m.encoding=="bgr8")return src.clone();
+  cv::cvtColor(src,out,channels==1?cv::COLOR_GRAY2BGR:cv::COLOR_RGB2BGR);return out;
  }
- void label(cv::Mat& im,const std::string& s,cv::Point p,const cv::Scalar& color,double scale=.60){
-  cv::putText(im,s,p,cv::FONT_HERSHEY_SIMPLEX,scale,{0,0,0},3,cv::LINE_AA);
-  cv::putText(im,s,p,cv::FONT_HERSHEY_SIMPLEX,scale,color,1,cv::LINE_AA);
+ void text(cv::Mat& im,const std::string& s,cv::Point p,const cv::Scalar& color,double scale=.55,int thick=1){
+  cv::putText(im,s,p,cv::FONT_HERSHEY_SIMPLEX,scale,color,thick,cv::LINE_AA);
  }
- void panel(cv::Mat& im,const std::vector<std::pair<std::string,cv::Scalar>>& lines){
-  int w=0;for(const auto& l:lines)w=std::max(w,cv::getTextSize(l.first,cv::FONT_HERSHEY_SIMPLEX,.60,1,nullptr).width);
-  int h=std::min(im.rows,12+25*int(lines.size())),pw=std::min(im.cols,w+20);
-  if(h<=0||pw<=0)return;
-  cv::Mat roi=im(cv::Rect(0,0,pw,h));cv::Mat dark(roi.size(),roi.type(),cv::Scalar(12,12,12));
-  cv::addWeighted(roi,.22,dark,.78,0,roi);
-  int y=22;for(const auto& l:lines){if(y>=im.rows)break;label(im,l.first,{10,y},l.second);y+=25;}
+ void mark(cv::Mat& im,const std::string& s,cv::Point p,const cv::Scalar& color){
+  cv::putText(im,s,p,cv::FONT_HERSHEY_SIMPLEX,.57,{0,0,0},3,cv::LINE_AA);text(im,s,p,color,.57);
+ }
+ void line(cv::Mat& im,int y,const std::string& k,const std::string& v,const cv::Scalar& color){
+  text(im,k,{16,y},muted_,.47);text(im,v,{136,y},color,.53);
+ }
+ void section(cv::Mat& im,int y,const std::string& name,const cv::Scalar& color){
+  cv::rectangle(im,{12,y-19,4,22},color,cv::FILLED);text(im,name,{24,y},color,.65,2);
+ }
+ bool adopt(const Sample<Image>& sample,Tags::ConstSharedPtr tags){
+  if(shown_&&stamp(sample.msg->header)<stamp(shown_->header))return false;
+  if(!shown_||stamp(sample.msg->header)>stamp(shown_->header)){
+   cv::Mat decoded=bgr(*sample.msg);if(decoded.empty())return false;
+   raw_=std::move(decoded);shown_=sample.msg;shown_received_=sample.received;shown_tags_.reset();
+  }
+  if(tags)shown_tags_=tags;
+  return true;
+ }
+ void select(){
+  const auto now=Clock::now();const int64_t last=shown_?stamp(shown_->header):0;
+  // Prefer a fresh exact image/detection pair, never regress acquisition time.
+  for(auto t=tags_.rbegin();t!=tags_.rend();++t){
+   if(t->first<last)break;
+   auto i=images_.find(t->first);if(i==images_.end()||!fresh(i->second.received)||!fresh(t->second.received))continue;
+   if(i->second.msg->header.frame_id.empty()||i->second.msg->header.frame_id!=t->second.msg->header.frame_id)continue;
+   if(adopt(i->second,t->second.msg))return;
+  }
+  // Keep a matched frame briefly to absorb detector/transport jitter.
+  // If the detector really stalls, resume raw video at a bounded playout delay.
+  if(shown_&&shown_tags_&&now-shown_received_<std::chrono::milliseconds(hold_ms_))return;
+  for(auto i=images_.rbegin();i!=images_.rend();++i){
+   if(i->first<=last)break;
+   if(!fresh(i->second.received))continue;
+   if(shown_&&now-i->second.received<70ms)continue;
+   if(adopt(i->second,{}))return;
+  }
+ }
+ Info::ConstSharedPtr calibration()const{
+  if(!shown_)return {};
+  auto i=infos_.find(stamp(shown_->header));if(i==infos_.end())return {};
+  auto m=i->second.msg;
+  if(m->header.frame_id!=shown_->header.frame_id||m->width!=shown_->width||m->height!=shown_->height||
+     !std::all_of(m->k.begin(),m->k.end(),[](double x){return std::isfinite(x);})||m->k[0]<=0||m->k[4]<=0)return {};
+  return m;
+ }
+ void payload(cv::Mat& canvas,const std::string& value){
+  // Fixed-size region, pixel-width wrapping, independent from detection order.
+  std::string row;int y=442;bool truncated=false;
+  for(char c:value){
+   std::string next=row+c;
+   if(c==';'||cv::getTextSize(next,cv::FONT_HERSHEY_SIMPLEX,.49,1,nullptr).width>S-32){
+    if(c==';')row+=c;
+    if(y>548){truncated=true;break;}
+    text(canvas,row,{16,y},white_,.49);y+=20;row=c==';'?"":std::string(1,c);
+   }else row=next;
+  }
+  if(!truncated&&!row.empty()){if(y<=548)text(canvas,row,{16,y},white_,.49);else truncated=true;}
+  if(truncated)text(canvas,"... (full payload on ROS topic)",{16,568},muted_,.42);
  }
 public:
  Preview():Node("br_apriltag_preview"){
@@ -99,51 +154,30 @@ public:
   auto tags=declare_parameter("detections_topic",std::string("/br/vision/tag_detections"));
   csv_=nvwa::optical::loadCsv(declare_parameter("csv_path",std::string("")));
   edge_=declare_parameter("fixed_tag_edge_m",.12);measured_=declare_parameter("fixed_tag_size_measured",false);
-  width_=declare_parameter("window_width",960);
-  if(!std::isfinite(edge_)||edge_<=0||width_<320)throw std::runtime_error("invalid preview configuration");
+  width_=declare_parameter("window_width",1120);hold_ms_=declare_parameter("matched_hold_ms",220);
+  if(!std::isfinite(edge_)||edge_<=0||width_<640||hold_ms_<80||hold_ms_>280)throw std::runtime_error("invalid preview configuration");
   image_sub_=create_subscription<Image>(image,rclcpp::SensorDataQoS(),[this](Image::ConstSharedPtr m){store<Image>(images_,m);});
   info_sub_=create_subscription<Info>(info,rclcpp::SensorDataQoS(),[this](Info::ConstSharedPtr m){store<Info>(infos_,m);});
   tag_sub_=create_subscription<Tags>(tags,rclcpp::SensorDataQoS(),[this](Tags::ConstSharedPtr m){store<Tags>(tags_,m);});
-  const int x=declare_parameter("window_x",780),y=declare_parameter("window_y",80);
-  cv::namedWindow(window_,cv::WINDOW_NORMAL);cv::resizeWindow(window_,width_,width_*9/16);
+  const int x=declare_parameter("window_x",380),y=declare_parameter("window_y",80);
+  cv::namedWindow(window_,cv::WINDOW_NORMAL);cv::resizeWindow(window_,width_,width_*H/W);
   if(x>=0&&y>=0){try{cv::moveWindow(window_,x,y);}catch(const cv::Exception&){}}
   RCLCPP_INFO(get_logger(),"BR AprilTag live window started; RGB=%s tags=%s",image.c_str(),tags.c_str());
  }
  bool render(){
-  Image::ConstSharedPtr img;Tags::ConstSharedPtr tags;Info::ConstSharedPtr info;
-  if(!images_.empty()&&fresh(images_.rbegin()->second.received))img=images_.rbegin()->second.msg;
-  // Never paint old detections onto a newer image: exact acquisition stamp
-  // and frame are required. If the detector stalls, return to live raw RGB.
-  if(img)for(auto it=tags_.rbegin();it!=tags_.rend();++it){
-   auto i=images_.find(it->first);if(i==images_.end()||!fresh(i->second.received)||!fresh(it->second.received))continue;
-   if(stamp(img->header)-it->first>300000000LL||i->second.msg->header.frame_id.empty()||
-      i->second.msg->header.frame_id!=it->second.msg->header.frame_id)continue;
-   img=i->second.msg;tags=it->second.msg;break;
-  }
-  cv::Mat im=img?bgr(*img):cv::Mat();
-  std::vector<std::pair<std::string,cv::Scalar>> lines;
-  if(im.empty()){im=cv::Mat(720,1280,CV_8UC3,cv::Scalar(20,20,20));lines.push_back({"WAITING FOR RGB IMAGE",white_});}
-  else {
-   auto i=infos_.find(stamp(img->header));if(i!=infos_.end()&&i->second.msg->header.frame_id==img->header.frame_id&&
-      i->second.msg->width==img->width&&i->second.msg->height==img->height&&
-      std::all_of(i->second.msg->k.begin(),i->second.msg->k.end(),[](double x){return std::isfinite(x);})&&
-      i->second.msg->k[0]>0&&i->second.msg->k[4]>0)info=i->second.msg;
-   cv::Point2f principal;bool principal_ok=bool(info);
-   if(info){principal={float(info->k[2]),float(info->k[5])};cv::drawMarker(im,ip(principal),white_,cv::MARKER_CROSS,24,2,cv::LINE_AA);}
-   int fixed_count=0,dynamic_count=0;
+  select();
+  const bool camera_live=!images_.empty()&&fresh(images_.rbegin()->second.received);
+  const bool pair_live=shown_&&shown_tags_&&fresh(shown_received_)&&camera_live;
+  const auto info=calibration();
+  const auto tags=pair_live?shown_tags_:Tags::ConstSharedPtr{};
+  cv::Mat im=raw_.clone();StaticView stat;DynamicView dyn;
+  if(!im.empty()&&camera_live){
+   if(info)cv::drawMarker(im,ip({float(info->k[2]),float(info->k[5])}),white_,cv::MARKER_CROSS,26,2,cv::LINE_AA);
    if(tags)for(const auto& item:tags->detections){
     if(item.family!="tag36h11")continue;
-    const bool fixed=int(item.id)==nvwa::optical::fixed_id;
-    const auto* entry=nvwa::optical::lookup(csv_,int(item.id));
-    if(!fixed&&!entry)continue;
-    if(fixed)++fixed_count;else ++dynamic_count;
+    if(int(item.id)==nvwa::optical::fixed_id)++stat.count;
+    else if(nvwa::optical::lookup(csv_,int(item.id)))++dyn.count;
    }
-   lines.push_back({tags?"APRILTAG 36h11 - LIVE":"APRILTAG 36h11 - NO MATCHED DETECTIONS",white_});
-   if(!tags){
-    if(tags_.empty())lines.push_back({"CUDA detection topic: no messages yet",white_});
-    else if(!fresh(tags_.rbegin()->second.received))lines.push_back({"CUDA detection topic: stalled",white_});
-    else lines.push_back({"Detection/RGB stamp or frame mismatch",white_});
-   }else lines.push_back({"Detections: "+std::to_string(tags->detections.size()),white_});
    if(tags)for(const auto& item:tags->detections){
     if(item.family!="tag36h11")continue;int id=int(item.id);bool fixed=id==nvwa::optical::fixed_id;
     const auto* entry=nvwa::optical::lookup(csv_,id);if(!fixed&&!entry)continue;
@@ -151,33 +185,57 @@ public:
     for(const auto& p:item.corners)if(std::isfinite(p.x)&&std::isfinite(p.y)&&p.x>=0&&p.y>=0&&p.x<im.cols&&p.y<im.rows)pts.emplace_back(p.x,p.y);
     cv::Point2f c;if(!center(pts,c))continue;
     auto bbox=cv::boundingRect(pts);
-    for(int j=0;j<4;++j){cv::line(im,ip(pts[j]),ip(pts[(j+1)%4]),color,2,cv::LINE_AA);cv::circle(im,ip(pts[j]),4,color,-1,cv::LINE_AA);}
-    cv::rectangle(im,bbox,color,1);cv::drawMarker(im,ip(c),color,cv::MARKER_CROSS,18,2,cv::LINE_AA);
-    label(im,(fixed?"STATIC ID ":"DYNAMIC ID ")+std::to_string(id),{bbox.x,std::max(18,bbox.y-8)},color);
-    if(fixed){
-     lines.push_back({"STATIC ID "+std::to_string(id)+(fixed_count>1?" (MULTIPLE)":""),color});
-     lines.push_back({"Center: ("+fmt(c.x)+", "+fmt(c.y)+") px",color});
-     if(principal_ok){
-      lines.push_back({"Optical center: ("+fmt(principal.x)+", "+fmt(principal.y)+") px",white_});
-      auto d=c-principal;cv::line(im,ip(principal),ip(c),color,2,cv::LINE_AA);
-      lines.push_back({"dx="+fmt(d.x)+" dy="+fmt(d.y)+" error="+fmt(cv::norm(d))+" px",color});
-     }else lines.push_back({"dx/dy: N/A (no matched CameraInfo)",color});
-     Range r;if(info&&fixed_count==1)r=pnp(pts,*info,edge_);
-     if(r.ok) {
-      lines.push_back({std::string(measured_?"PnP ":"PnP EST. ")+"Z="+fmt(r.z,3)+" m  range="+fmt(r.d,3)+" m",color});
-      lines.push_back({"Edge="+fmt(edge_,3)+" m  RMS="+fmt(r.rms,2)+" px"+(r.ambiguous?"  AMBIGUOUS":""),color});
-     }else lines.push_back({"PnP: N/A (calibration / geometry / uniqueness)",color});
-    }else {
-     lines.push_back({"DYNAMIC ID "+std::to_string(id)+(dynamic_count>1?" (MULTIPLE)":" (observed)"),color});
-     // Keep the complete CSV text readable in the upper-left panel.
-     for(size_t k=0;k<entry->text.size();k+=72)lines.push_back({entry->text.substr(k,72),color});
-    }
+    for(int j=0;j<4;++j){cv::line(im,ip(pts[j]),ip(pts[(j+1)%4]),color,3,cv::LINE_AA);cv::circle(im,ip(pts[j]),5,color,-1,cv::LINE_AA);}
+    cv::rectangle(im,bbox,color,1);cv::drawMarker(im,ip(c),color,cv::MARKER_CROSS,22,2,cv::LINE_AA);
+    mark(im,(fixed?"STATIC ":"DYNAMIC ")+std::to_string(id),{bbox.x,std::max(22,bbox.y-9)},color);
+    if(fixed&&stat.count==1){
+     stat.valid=true;stat.c=c;
+     if(info){
+      stat.p={float(info->k[2]),float(info->k[5])};stat.d=c-stat.p;stat.offset=true;
+      cv::line(im,ip(stat.p),ip(c),color,2,cv::LINE_AA);stat.range=pnp(pts,*info,edge_);
+     }
+    }else if(!fixed&&dyn.count==1){dyn.id=id;dyn.text=entry->text;}
    }
-   if(fixed_count==0)lines.push_back({"STATIC ID 90: NOT SEEN",fixed_});
-   if(dynamic_count==0)lines.push_back({"DYNAMIC: NOT SEEN",dynamic_});
   }
-  panel(im,lines);cv::imshow(window_,im);
-  const int key=cv::waitKey(1)&255;return key!='q'&&key!='Q'&&key!=27;
+  cv::Mat canvas(H,W,CV_8UC3,bg_);
+  cv::rectangle(canvas,{S,0,W-S,H},{13,16,20},cv::FILLED);
+  text(canvas,"BR / APRILTAG",{16,30},white_,.76,2);
+  const std::string status=!shown_?"WAITING FOR RGB":!camera_live?"RGB STALE - FRAME HELD":pair_live?"SYNCED / LIVE":"RGB LIVE / NO SYNCED TAGS";
+  text(canvas,status,{16,55},camera_live&&pair_live?fixed_:muted_,.47);
+  cv::line(canvas,{12,68},{S-12,68},{65,70,78},1);
+  section(canvas,96,"STATIC TAG / 90",fixed_);
+  line(canvas,122,"Status",stat.count>1?"MULTIPLE":stat.valid?"DETECTED":pair_live?"NOT SEEN":"NO LIVE DATA",stat.valid?fixed_:muted_);
+  line(canvas,148,"Center (px)",stat.valid?fmt(stat.c.x)+", "+fmt(stat.c.y):"--",white_);
+  line(canvas,174,"Principal (px)",stat.offset?fmt(stat.p.x)+", "+fmt(stat.p.y):"--",white_);
+  line(canvas,200,"dx (px)",stat.offset?fmt(stat.d.x):"--",white_);
+  line(canvas,226,"dy (px)",stat.offset?fmt(stat.d.y):"--",white_);
+  line(canvas,252,"Error (px)",stat.offset?fmt(cv::norm(stat.d)):"--",white_);
+  line(canvas,278,"Depth Z (m)",stat.range.ok?fmt(stat.range.z,3):"--",white_);
+  line(canvas,304,"Range (m)",stat.range.ok?fmt(stat.range.d,3):"--",white_);
+  line(canvas,330,"RMS (px)",stat.range.ok?fmt(stat.range.rms,2):"--",white_);
+  text(canvas,std::string(measured_?"Measured edge ":"Estimated edge ")+fmt(edge_,3)+" m",{16,352},muted_,.46);
+  if(stat.range.ambiguous)text(canvas,"PnP orientation ambiguous",{16,370},dynamic_,.45);
+  cv::line(canvas,{12,380},{S-12,380},{65,70,78},1);
+  section(canvas,405,"DYNAMIC TAG",dynamic_);
+  text(canvas,dyn.count>1?"MULTIPLE":dyn.id>=0?"ID "+std::to_string(dyn.id)+"  /  OBSERVED":pair_live?"NOT SEEN":"NO LIVE DATA",{16,424},dyn.id>=0?dynamic_:muted_,.49);
+  if(dyn.id>=0)payload(canvas,dyn.text);
+  text(canvas,"RGB / D455",{S+16,29},white_,.65,2);
+  if(shown_){
+   auto age=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-shown_received_).count();
+   text(canvas,"Frame age "+std::to_string(age)+" ms",{W-230,29},muted_,.48);
+  }
+  if(!im.empty()){
+   const int aw=W-S-24,ah=H-90;double scale=std::min(double(aw)/im.cols,double(ah)/im.rows);
+   const int iw=std::max(1,cvRound(im.cols*scale)),ih=std::max(1,cvRound(im.rows*scale));
+   cv::Mat resized;cv::resize(im,resized,{iw,ih},0,0,scale<1?cv::INTER_AREA:cv::INTER_LINEAR);
+   resized.copyTo(canvas(cv::Rect(S+12+(aw-iw)/2,44+(ah-ih)/2,iw,ih)));
+  }else text(canvas,"Waiting for first camera image",{S+120,H/2},muted_,.7);
+  const std::string footer=!camera_live?"Camera paused - last RGB retained; measurements invalid":
+     pair_live?"Exact acquisition match | Green: static | Orange: dynamic":
+     tags_.empty()?"Waiting for CUDA detector":!fresh(tags_.rbegin()->second.received)?"Detector stalled - raw video":"Waiting for matching RGB / detection stamps";
+  text(canvas,footer,{S+16,H-20},muted_,.46);
+  cv::imshow(window_,canvas);const int key=cv::waitKey(1)&255;
+  return key!='q'&&key!='Q'&&key!=27;
  }
 };
 int main(int argc,char** argv){
@@ -185,7 +243,7 @@ int main(int argc,char** argv){
  try{
   auto n=std::make_shared<Preview>();rclcpp::executors::SingleThreadedExecutor exec;exec.add_node(n);
   auto next=Clock::now();
-  while(rclcpp::ok()){exec.spin_some();if(!n->render())break;next+=33ms;if(next<Clock::now())next=Clock::now();std::this_thread::sleep_until(next);}
+  while(rclcpp::ok()){exec.spin_some(8ms);if(!n->render())break;next+=33ms;if(next<Clock::now())next=Clock::now();std::this_thread::sleep_until(next);}
   cv::destroyAllWindows();
  }catch(const std::exception& e){fprintf(stderr,"BR AprilTag preview: %s\n",e.what());rclcpp::shutdown();return 1;}
  rclcpp::shutdown();return 0;
