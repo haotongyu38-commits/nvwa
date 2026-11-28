@@ -9,12 +9,19 @@ fi
 if [[ "$mode" == rgb-build ]]; then
   exec bash scripts/b54_build.sh
 fi
+if [[ "$mode" == verify || "$mode" == verify-rgb ]]; then
+  set +u
+  source /opt/ros/humble/setup.bash
+  source install/setup.bash
+  set -u
+  exec /usr/bin/python3 scripts/b54_verify_runtime.py "$mode"
+fi
 if [[ "$mode" == models ]]; then
   find /data/workspace -type f \( -name "*.pt" -o -name "*.onnx" -o -name "*.engine" \) 2>/dev/null | grep -Ei 'stone|mustika|logo|meic|volley|ball' || true
   exit 0
 fi
 if [[ "$mode" != run && "$mode" != prepare && "$mode" != rgb ]]; then
-  echo "usage: bash scripts/b54_all_vision.sh [build|rgb-build|prepare|models|run|rgb]" >&2; exit 2
+  echo "usage: bash scripts/b54_all_vision.sh [build|rgb-build|prepare|models|run|rgb|verify|verify-rgb]" >&2; exit 2
 fi
 values="$(python3 - "$cfg" <<'PY'
 import sys,yaml
@@ -95,6 +102,10 @@ source /opt/ros/humble/setup.bash
 source install/setup.bash
 set -u
 prefix="$(ros2 pkg prefix nvwa_br_tensorrt)"
+[[ "$(realpath "$prefix")" == "$(realpath "$PWD/install/nvwa_br_tensorrt")" || "$(realpath "$prefix")" == "$(realpath "$PWD/install")" ]] || { echo "[B54] Wrong workspace overlay: $prefix; rebuild this checkout." >&2; exit 1; }
+export B54_AUX_SESSION="$(cat /proc/sys/kernel/random/uuid)"
+if [[ "$mode" == rgb ]]; then audit_mode=verify-rgb; else audit_mode=verify; fi
+/usr/bin/python3 scripts/b54_verify_runtime.py "$audit_mode" --preflight
 [[ -x "$prefix/lib/nvwa_br_tensorrt/br_b54_aux_check" ]] || { echo "[B54] Run: bash scripts/b54_all_vision.sh build" >&2; exit 1; }
 "$prefix/lib/nvwa_br_tensorrt/br_b54_aux_check"
 if [[ "$mode" == rgb ]]; then
