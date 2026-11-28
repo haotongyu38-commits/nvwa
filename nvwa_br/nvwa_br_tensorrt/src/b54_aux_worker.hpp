@@ -1,6 +1,6 @@
 #pragma once
-// Optional BR preview worker. One input mailbox, one GPU worker for both
-// auxiliary models; the BoxPipeline callback never runs auxiliary inference.
+// Optional BR preview worker. Shared latest input, independent model streams
+// and latest-only queues; BoxPipeline callback never runs auxiliary inference.
 #include "trt_runtime.hpp"
 #include "b54_aux_geometry.hpp"
 #include <nvwa_common/yolo_logo_decode.hpp>
@@ -89,6 +89,9 @@ class Worker {
  struct Job {Image::ConstSharedPtr im;std::vector<Candidate> candidates;std::string error;double pre_ms=0,trt_ms=0,gpu_ms=0,decode_ms=0,geometry_ms=0;Clock::time_point begin;bool pre_shared=false;uint64_t gpu_count=0;double wait_ms=0,enqueue_ms=0,acquisition_age_ms=0;bool graph=false;};
  struct GeometrySlot {std::mutex mutex;std::condition_variable cv;std::unique_ptr<Job> pending;bool stop=false;std::thread worker;};
  GeometrySlot stone_geo_,logo_geo_;
+ struct DetectInput {Image::ConstSharedPtr im;std::shared_ptr<const nvwa_trt::Letterboxed> shared;double pre_ms=0;};
+ struct DetectSlot {std::mutex mutex;std::condition_variable cv;std::unique_ptr<DetectInput> pending;bool stop=false;std::thread worker;};
+ DetectSlot stone_detect_,logo_detect_;
  std::atomic<double> stone_rate_{0},logo_rate_{0};
  Kalman3 stone_kf_,logo_kf_,stone_mono_kf_,logo_partial_kf_;
  std::string mono_method_;
@@ -212,7 +215,7 @@ class Worker {
     job.pre_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();shared=&owned;}
    else{job.pre_ms=shared_ms;job.pre_shared=true;}
    if(!fresh(*im))return;
-   auto t=Clock::now();auto raw=engine->infer(shared->chw,2,"/tmp/nvwa_gpu0.aux.inference.lock");
+   auto t=Clock::now();auto raw=engine->infer(shared->chw,2,logo?"/tmp/nvwa_gpu0.logo_aux.inference.lock":"/tmp/nvwa_gpu0.stone_aux.inference.lock");
    job.trt_ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();job.gpu_ms=engine->last_gpu_stream_ms.load();job.gpu_count=engine->gpu_inference_count.load();job.wait_ms=engine->last_gpu_wait_ms.load();job.enqueue_ms=engine->last_enqueue_ms.load();job.graph=engine->graph_active.load();
    t=Clock::now();job.candidates=decode({raw.data(),engine->anchors,engine->channels,engine->channels_first},shared->info,im->width,im->height,
        logo?cfg_.logo_conf:cfg_.stone_conf,cfg_.kpt_conf,logo);
@@ -231,8 +234,23 @@ class Worker {
   enqueueGeometry(std::move(job),logo);
  }
  Clock::time_point last_stone_detect_{},last_logo_detect_{};
+ void queueDetect(bool logo,Image::ConstSharedPtr im,std::shared_ptr<const nvwa_trt::Letterboxed> shared,double pre){
+  auto& slot=logo?logo_detect_:stone_detect_;
+  auto next=std::make_unique<DetectInput>(DetectInput{std::move(im),std::move(shared),pre});
+  {std::lock_guard<std::mutex> l(slot.mutex);if(slot.stop)return;slot.pending.swap(next);}
+  slot.cv.notify_one();
+ }
+ void detectLoop(bool logo){
+  auto& slot=logo?logo_detect_:stone_detect_;
+  while(true){
+   std::unique_ptr<DetectInput> j;
+   {std::unique_lock<std::mutex> l(slot.mutex);slot.cv.wait(l,[&]{return slot.stop||slot.pending;});
+    if(slot.stop)return;j=std::move(slot.pending);}
+   try{detect(j->im,logo,j->shared.get(),j->pre_ms);}catch(const std::exception&){/* next frame recovers */}
+  }
+ }
  void loop(){
-  auto stone_due=Clock::now(),logo_due=stone_due;bool prefer_logo=false;
+  auto stone_due=Clock::now(),logo_due=stone_due;
   while(true){
    Image::ConstSharedPtr im;bool st=false,lg=false;
    {
@@ -252,14 +270,15 @@ class Worker {
     if(st)advance(stone_due,cfg_.stone_hz);
     if(lg)advance(logo_due,cfg_.logo_hz);
    }
-   nvwa_trt::Letterboxed shared;const nvwa_trt::Letterboxed* data=nullptr;double pre=0;
+   std::shared_ptr<const nvwa_trt::Letterboxed> data;double pre=0;
    if(st&&lg&&stone_->width==logo_->width&&stone_->height==logo_->height){
-    try{auto t=Clock::now();shared=nvwa_trt::preprocess(*im,stone_->width,stone_->height);
-     pre=std::chrono::duration<double,std::milli>(Clock::now()-t).count();data=&shared;}catch(const std::exception&){}
+    try{auto t=Clock::now();data=std::make_shared<const nvwa_trt::Letterboxed>(nvwa_trt::preprocess(*im,stone_->width,stone_->height));
+     pre=std::chrono::duration<double,std::milli>(Clock::now()-t).count();}catch(const std::exception&){}
    }
-   if(lg&&prefer_logo){detect(im,true,data,pre);if(st)detect(im,false,data,pre);}
-   else{if(st)detect(im,false,data,pre);if(lg)detect(im,true,data,pre);}
-   prefer_logo=!prefer_logo;
+   // Separate context/stream and mailbox per model. Neither waits for the
+   // other's CUDA event, decode, diagnostic publication or geometry.
+   if(st)queueDetect(false,im,data,pre);
+   if(lg)queueDetect(true,im,data,pre);
   }
  }
 
@@ -275,8 +294,9 @@ public:
   }
  }
  ~Worker(){shutdown();}
- void start(){if(stone_)stone_geo_.worker=std::thread([this]{geometryLoop(false);});if(logo_)logo_geo_.worker=std::thread([this]{geometryLoop(true);});thread_=std::thread([this]{loop();});}
+ void start(){if(stone_){stone_geo_.worker=std::thread([this]{geometryLoop(false);});stone_detect_.worker=std::thread([this]{detectLoop(false);});}if(logo_){logo_geo_.worker=std::thread([this]{geometryLoop(true);});logo_detect_.worker=std::thread([this]{detectLoop(true);});}thread_=std::thread([this]{loop();});}
  void shutdown(){ {std::lock_guard<std::mutex> l(mutex_);stop_=true;pending_.reset();}cv_.notify_all();if(thread_.joinable())thread_.join();
+  for(auto* s:{&stone_detect_,&logo_detect_}){{std::lock_guard<std::mutex> l(s->mutex);s->stop=true;s->pending.reset();}s->cv.notify_all();if(s->worker.joinable())s->worker.join();}
   for(auto* s:{&stone_geo_,&logo_geo_}){{std::lock_guard<std::mutex> l(s->mutex);s->stop=true;s->pending.reset();}s->cv.notify_all();if(s->worker.joinable())s->worker.join();}}
  void submit(Image::ConstSharedPtr im){
   // Never wait for an inference worker. Lock only around a shared-pointer move.
