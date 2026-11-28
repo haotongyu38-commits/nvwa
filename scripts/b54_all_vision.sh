@@ -53,6 +53,9 @@ for name in ("stone","logo"):
         put(p+"SIZE",a["size"])
         put(p+"KPT_CONF",float(a["keypoint_confidence"]))
 put("B54_AUX_BOX_MIN_FPS",float(c["performance"]["box_min_fps"]))
+budget=c["performance"].get("gpu_admission_ms",10)
+if type(budget) not in (int,float) or not 0<=budget<=20 or int(budget)!=budget: raise ValueError("gpu_admission_ms must be integer 0..20")
+put("B54_AUX_GPU_ADMISSION_MS",int(budget))
 for key,env in (("fast_gpu","B54_AUX_FAST_GPU"),("parallel_inference","B54_AUX_PARALLEL")):
     flag=c["performance"].get(key,True)
     if type(flag) is not bool: raise ValueError(key+" must be bool")
