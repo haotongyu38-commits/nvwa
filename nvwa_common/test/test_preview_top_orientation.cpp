@@ -169,7 +169,14 @@ int main(){
   const auto occluded_color=previewCadSplitOrientation(cube,pts,true,true,true);
   assert(occluded_color.mixed_material&&occluded_color.up=="RED_UP");
   assert(!previewCadSplitOrientation(cube,partial,true,true,true).mixed_material);
+  for(auto& q:pts)q.color=0;
+  assert(previewPureRedFront(cube,pts));
+  assert(!previewPureRedFront(cube,partial));
+  for(auto& q:pts)q.color=1;
+  assert(!previewPureRedFront(cube,pts));
   cube.edge=.35;
+  for(auto& q:pts)q.color=0;
+  assert(!previewPureRedFront(cube,pts));
   assert(!previewCadSplitOrientation(cube,pts,true,true).mixed_material);
   measured.longest_m=.30;
   assert(previewTopOrientation(measured,image,project,true,true).up=="UNKNOWN");
