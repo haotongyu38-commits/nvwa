@@ -23,6 +23,7 @@ def main():
         try: cal=dict(frame=raw[0],version=raw[1],t=tuple(map(float,raw[2:5])),q=unit(tuple(map(float,raw[5:9]))))
         except ValueError: pass
     f=Fusion(cal)
+    replay=os.environ.get("C_JOINT_REPLAY")=="1"
     pub=n.create_publisher(String,"/br/c_joint/spatial_result",100)
     summary=n.create_publisher(String,"/br/c_joint/spatial_counters",10)
     def emit(results):
@@ -30,6 +31,7 @@ def main():
             x["calibration_version"]=cal["version"] if cal else "UNKNOWN"
             x["execution_authorized"]=False
             x["physical_accuracy"]="NOT_RUN"
+            x["evidence_mode"]="REPLAY_NOT_LIVE" if replay else "LIVE"
             x["gravity_status"]="UNVERIFIED"
             msg=String();msg.data=json.dumps(x,allow_nan=False);pub.publish(msg)
     def rgb(m): emit(f.enqueue("rgb",ns(m.stamp),m.frame_id,tick(),now()))
@@ -59,7 +61,7 @@ def main():
           n.create_subscription(DiagnosticArray,"/br/c_joint/optical_targets",geometry,qos_profile_sensor_data)]
     def timer(): emit(f.drain(now(),tick()))
     def report():
-        msg=String();msg.data=json.dumps(dict(f.counters,epoch=f.epoch,pending=len(f.pending),calibration_valid=cal is not None,healthy_at_end=f.healthy(now(),tick()),mode="CAMERA_INIT" if f.last_mode else "OPTICAL_LOCAL",reference_frame="camera_init" if f.last_mode else None))
+        msg=String();msg.data=json.dumps(dict(f.counters,epoch=f.epoch,pending=len(f.pending),calibration_valid=cal is not None,evidence_mode="REPLAY_NOT_LIVE" if replay else "LIVE",healthy_at_end=f.healthy(now(),tick()),mode="CAMERA_INIT" if f.last_mode else "OPTICAL_LOCAL",reference_frame="camera_init" if f.last_mode else None))
         summary.publish(msg)
     # Wall/steady timers keep deadlines bounded even when simulation clock pauses.
     from rclpy.clock import Clock, ClockType
