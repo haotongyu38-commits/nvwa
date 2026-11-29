@@ -73,12 +73,12 @@ public:
     std::vector<DisplayBoxResult> out(samples.size());
     for(size_t i=0;i<samples.size();++i)out[i].sample=samples[i];
     if(stamp<=0||samples.size()>100){reset();return out;}
-    if(stamp<=stamp_||stamp-stamp_>120000000LL)reset();
+    if(stamp<=stamp_||stamp-stamp_>350000000LL)reset();
     stamp_=stamp;
     std::vector<Best> f(samples.size()),r(last_.size());
     for(size_t i=0;i<samples.size();++i)if(valid(samples[i]))
       for(size_t j=0;j<last_.size();++j){
-        if(stamp-last_[j].stamp>120000000LL)continue;
+        if(stamp-last_[j].stamp>350000000LL)continue;
         if(match_class&&samples[i].cls!=last_[j].raw.cls)continue;
         const double v=iou(samples[i].box,last_[j].raw.box);
         if(v>=.30){f[i].offer(int(j),v);r[j].offer(int(i),v);}
@@ -89,11 +89,11 @@ public:
       Track t;const int j=f[i].i;
       bool cont=f[i].unique()&&r[size_t(j)].unique()&&r[size_t(j)].i==int(i);
       if(cont)t=last_[size_t(j)];else t.id=++next_;
-      double dt=cont?(stamp-t.stamp)*1e-9:0.;
+      double dt=cont?std::min(.10,(stamp-t.stamp)*1e-9):0.;
       const double w=s.box[2]-s.box[0],h=s.box[3]-s.box[1];
       const double scale=std::max(w,h),jump=std::clamp(scale*.13,12.,60.);
       const double confidence=std::isfinite(s.score)?std::clamp(s.score,0.,1.):0.;
-      const double sigma=2.+4.*(1.-confidence);
+      const double sigma=3.+5.*(1.-confidence);
       // A coherent, large box motion is followed immediately rather than
       // allowing independently reset sides to distort the rectangle.
       if(cont){
@@ -106,18 +106,18 @@ public:
       auto& o=out[i];o.id=t.id;o.continued=cont&&dt>0.;
       const std::array<double,4> z{{(s.box[0]+s.box[2])*.5,(s.box[1]+s.box[3])*.5,w,h}};
       std::array<double,4> q{};
-      for(size_t k=0;k<4;++k)q[k]=t.box[k].update(z[k],dt,sigma,190.,90.,jump);
+      for(size_t k=0;k<4;++k)q[k]=t.box[k].update(z[k],dt,sigma,k<2?100.:45.,65.,jump);
       q[2]=std::max(4.,q[2]);q[3]=std::max(4.,q[3]);
       o.sample.box={q[0]-q[2]*.5,q[1]-q[3]*.5,q[0]+q[2]*.5,q[1]+q[3]*.5};
       for(size_t k=0;k<8;++k){
         const auto& p=s.points[k];auto& a=t.points[k];
         if(!p.valid||!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.confidence)||p.confidence<.35){
-          if(stamp-t.point_stamp[k]>100000000LL)a={};continue;
+          if(stamp-t.point_stamp[k]>300000000LL)a={};continue;
         }
         // Filter the local keypoint offset around the raw box center.
         // This shares fast box motion without averaging different IDs.
         const double noise=4.+10.*(1.-std::clamp(p.confidence,0.,1.));
-        const double kpdt=cont&&t.point_stamp[k]>0?(stamp-t.point_stamp[k])*1e-9:0.;
+        const double kpdt=cont&&t.point_stamp[k]>0?std::min(.10,(stamp-t.point_stamp[k])*1e-9):0.;
         t.point_stamp[k]=stamp;
         const double ox=a[0].update(p.x-z[0],kpdt,noise,100.,50.,jump);
         const double oy=a[1].update(p.y-z[1],kpdt,noise,100.,50.,jump);
@@ -128,7 +128,7 @@ public:
       t.raw=s;t.stamp=stamp;next.push_back(std::move(t));
     }
     // Retain missed state for short reacquisition only. No ghost drawing.
-    for(auto& t:last_)if(stamp-t.stamp<=100000000LL&&next.size()<100&&
+    for(auto& t:last_)if(stamp-t.stamp<=300000000LL&&next.size()<100&&
       std::none_of(next.begin(),next.end(),[&](const auto& q){return q.id==t.id||iou(q.raw.box,t.raw.box)>.25;}))
       next.push_back(std::move(t));
     last_=std::move(next);
