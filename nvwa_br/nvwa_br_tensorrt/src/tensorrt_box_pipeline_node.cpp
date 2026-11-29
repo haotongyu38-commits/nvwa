@@ -1947,6 +1947,7 @@ private:
           // confirmed colors; no incomplete tower receives an action.
           const bool bases_confirmed=full&&std::all_of(chain.begin()+1,chain.end(),[&](size_t j){return stable[candidates[j]].id==layers[j].cls;});
           const bool action_full=metric_full&&bases_confirmed&&(stable[top_i].id==2||anchor.pure_red_front);
+          if(action_full)tower_type="STANDARD "+compact;
           const std::string advisory=(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayAction(action_full,anchor.direction,anchor.pure_red_front,flip_target_=="RED_UP"):"UNKNOWN";
           const uint64_t tower_id=stable[top_i].track;
           tower_display_input.push_back({tower_id,{x0,y0,x1,y1},tower_type,advisory,true});
@@ -2012,6 +2013,7 @@ private:
           add(pose_row,"origin","LOWEST_VISIBLE_BASE_BOTTOM");
           add(pose_row,"layers",std::to_string(chain.size()));
           add(pose_row,"tower_display_type",tower_type);
+          add(pose_row,"tower_display_preview_only","true");
           add(pose_row,"tower_display_action",advisory);
           add(pose_row,"tower_display_track",std::to_string(tower_id));
           add(pose_row,"missing_bottom_depth_clear",missing_bottom?"true":"false");
@@ -2371,6 +2373,8 @@ private:
           add(frame,"assembly_short",std::to_string(assembly_short));
           add(frame,"towers",std::to_string(towers));
           add(frame,"display_kalman_enabled",display_kf?"true":"false");
+          add(frame,"tower_display_held",std::to_string(held_towers));
+          add(frame,"tower_display_count",std::to_string(shown_towers.size()));
           audit.status.push_back(std::move(frame));
           for(size_t i=0;i<weighted.size();++i){
             const auto& w=weighted[i];
@@ -2389,9 +2393,21 @@ private:
             }
             audit.status.push_back(std::move(row));
           }
+          for(const auto& w:weighted){
+            const auto& source=task.status[w.row];
+            if(get(source,"top_candidate")!="true"&&get(source,"pure_red_front")!="true")continue;
+            Status color;color.name="b54/jitter/color";
+            for(const char* key:{"track_id","orientation_state","orientation_reason","rectified_face_diagnostics",
+                "rectified_candidates","rectified_axis_margin","rectified_split_score","rectified_split_margin",
+                "grazing_faces","top_missing_evidence","pure_red_front","ordered_pose_alignment",
+                "ordered_pose_rms_px","ordered_pose_to_cad","ordered_pnp_refined"}){
+              const auto v=get(source,key);if(!v.empty())add(color,key,v);
+            }
+            audit.status.push_back(std::move(color));
+          }
           for(const auto& row:task.status)if(row.name.rfind("b54/tower_pose/",0)==0){
             Status tower;tower.name="b54/jitter/tower";
-            for(const char* key:{"bottom_track_id","layers","audit_tower_center_m","structure_inferred","valid","xyz_m"}){
+            for(const char* key:{"bottom_track_id","layers","audit_tower_center_m","structure_inferred","valid","xyz_m","tower_display_type","tower_display_action","tower_display_track","missing_bottom_depth_clear"}){
               const auto v=get(row,key);if(!v.empty())add(tower,key,v);
             }
             audit.status.push_back(std::move(tower));
