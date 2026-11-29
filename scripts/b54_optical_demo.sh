@@ -54,11 +54,9 @@ br)
     export B54_RAW_PREVIEW_SHM="$raw_preview_dir/rgb"
   fi
   pids=()
-  debug_pid=""
   cleanup(){
     trap - EXIT INT TERM
     for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
-    if [[ -n "$debug_pid" ]]; then kill -TERM "$debug_pid" 2>/dev/null || true; fi
     wait || true
     if [[ -n "$raw_preview_dir" ]]; then rm -f -- "$raw_preview_dir/rgb"; rmdir -- "$raw_preview_dir" || true; fi
   }
@@ -66,10 +64,6 @@ br)
   trap 'exit 130' INT
   trap 'exit 143' TERM
   echo "[B54] JOINT BR: box + CUDA AprilTag + shared-memory live preview (domain $ROS_DOMAIN_ID)"
-  if [[ "${B54_JITTER_AUDIT:-0}" == 1 ]]; then
-    setsid /usr/bin/python3 scripts/b54_debug_record.py --config "$camera_config" &
-    debug_pid="$!"
-  fi
   setsid bash scripts/b54_camera.sh --box-only "$camera_config" & pids+=("$!"); box_pid="$!"
   setsid ros2 launch "$PWD/scripts/b54_csv_tag.launch.py" & pids+=("$!"); optical_pid="$!"
   if [[ "$B53_SHOW_DEBUG" == 1 ]]; then
