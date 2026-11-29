@@ -195,6 +195,30 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
   if(!requested_tower.empty()&&requested_tower!="0"){
     h.state="目标塔尚未绑定";h.next="局部Track不是正式塔号";return h;
   }
+  // Per-tower structure is authoritative for DISPLAY advice only. Do not
+  // fall through to an isolated-top plan when the tower is incomplete.
+  const auto count=field(evidence,"tower_display_count","0");
+  const auto type=field(evidence,"tower_display_type");
+  const auto ds_tower=field(evidence,"tower_display_state");
+  const auto act_tower=field(evidence,"tower_display_action");
+  if(count!="0"&&count!="1"){
+    h.state="多塔独立判断";h.next="每座塔的建议见图中标签";return h;
+  }
+  if(count=="1"&&!type.empty()){
+    h.context="目标："+goal+" · "+type;
+    if(ds_tower=="HISTORY"){h.state="历史塔 · 复核";h.next="非当前测量，不翻动";return h;}
+    if(act_tower=="NO_ACT"){h.state="不翻动";h.next=type.find("WRONG")!=std::string::npos?"错误结构":"结构或当前证据不足";return h;}
+    if(ds_tower=="CONFIRMING"){h.state="塔体 / 方向复核中";h.next="保持观测";return h;}
+    if(act_tower=="QUARTER_TURN"||act_tower=="HALF_TURN"||act_tower=="KEEP"){
+      h.state=act_tower=="QUARTER_TURN"?"需要翻转90°":act_tower=="HALF_TURN"?"需要翻转180°":"无需翻转";
+      h.next="局部建议 · 不授权动作";
+      h.color=act_tower=="KEEP"?cv::Scalar(110,220,110):cv::Scalar(70,125,255);return h;
+    }
+    h.state="方向待查";h.next="不翻动，等待证据";return h;
+  }
+  if(field(evidence,"tower_display_count")=="0"){
+    h.state="塔结构待确认";h.next="单独塔顶仅作方向候选，不翻动";return h;
+  }
   const auto state=field(evidence,"flip_preview_state"),track=field(evidence,"flip_preview_track_id","0");
   const auto action=field(evidence,"flip_preview_action");
   if(track!="0")h.context="目标："+goal+" · ID "+track;
@@ -415,7 +439,7 @@ int main(int argc,char** argv){
             p(355,"塔位姿待测","Tower pose unavailable",14,{185,170,150});
           }
           if(evidence){
-            p(438,"塔 "+field(evidence,"tower_candidates")+"  "+field(evidence,"tower_layers")+"/3 "+field(evidence,"tower_sequence")+"  稳定 "+field(evidence,"weighted_stable"),"Towers "+field(evidence,"tower_candidates")+" "+field(evidence,"tower_layers")+"/3 "+field(evidence,"tower_sequence")+" stable "+field(evidence,"weighted_stable"),15);
+            p(438,"塔 "+field(evidence,"tower_display_count",field(evidence,"tower_candidates"))+"  "+field(evidence,"tower_display_type",field(evidence,"tower_sequence"))+"  历史 "+field(evidence,"tower_display_held","0"),"Towers "+field(evidence,"tower_display_count",field(evidence,"tower_candidates"))+" "+field(evidence,"tower_display_type",field(evidence,"tower_sequence")),15);
             p(461,"局部方向 "+field(evidence,"local_flip_max_frames","0")+"/5  未决 "+field(evidence,"unresolved_top"),"Flip consensus "+field(evidence,"flip_frames")+"/5 unresolved "+field(evidence,"unresolved_top"),15);
             int row=0;
             std::vector<size_t> order;
@@ -436,6 +460,7 @@ int main(int argc,char** argv){
                 extra="ID"+field(q,"track_id")+(a=="KEEP"?" 保持":a=="QUARTER_TURN"?" 90°":a=="HALF_TURN"?" 180°":" 待定");
                 if(field(q,"flip_preview_selected")=="true")extra+=" *";
               }
+              if(field(q,"pure_red_front")=="true"&&target=="RED_UP")extra="红面朝前 · 90°候选";
               if(field(q,"top_rejected")=="true")extra="尺寸否决塔顶";
               p(486+row*24,name+" "+mm+" mm "+chineseSource(src)+" "+extra,
                 (id=="0"?"RED":id=="1"?"BLUE":id=="2"?"TOP":"UNKNOWN")+std::string(" ")+mm+" mm "+src+" "+(up!="UNKNOWN"?up:local),14);
