@@ -64,6 +64,11 @@ int main(){
  }
  std::cout<<"tower box RMS "<<std::sqrt(raw/n)<<" -> "<<std::sqrt(filtered/n)<<" px\n";
  assert(filtered<raw*.6);
+ // CAD rectangle must exactly equal the provided projected rigid extent.
+ f.reset();for(int i=0;i<100;++i){
+   auto s=full;s.rigid_box=true;s.box={double(i),0.,100.+i,200.};
+   a=step(s);assert(a.value.rigid_box&&a.value.box==s.box);
+ }
  // A new WRONG is distinct from missing evidence from its first sample.
  f.reset();a=step(wrong);assert(a.value.type=="RT WRONG"&&a.value.action=="NO_ACT");
  f.reset();a=step(partial);assert(towerDisplayCategory(a.value.type,a.value.action,false,a.confirming)=="PENDING");
