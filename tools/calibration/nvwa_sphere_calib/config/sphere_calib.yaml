@@ -1,0 +1,67 @@
+# 球靶联合标定 —— 传感器清单
+#
+# 换机器/换话题只需要改这个文件的 topic 与 frame，不用碰代码。
+# 每台传感器最少要给：name（唯一）、kind、topic。
+#
+# 先跑这条确认话题名是真实的（本仓库的默认值取自 configs/cameras/br_dual_rgbd.yaml）：
+#   ros2 topic list | grep -E 'color/image_raw|aligned_depth|pointcloud'
+#   ros2 topic echo --once <camera_info_topic>   # 核对 frame_id / K / 尺寸
+#
+# ⚠️ 两个最常见的"起来了但没数据"：
+#   1. 深度图编码不是 16UC1/32FC1 —— 用 `ros2 topic echo --once` 看 encoding；
+#      32FC1 是米，16UC1 要乘 depth_scale（多数驱动是 0.001）。
+#   2. 对齐深度与 CameraInfo 尺寸不一致 —— 此时内参不是这张图的内参，
+#      必须开驱动的 align_depth 或改用与深度配套的 CameraInfo。
+
+sphere_radius_m: 0.105      # 五色石直径 210 mm。**必须填实测/图纸值，不能猜。**
+                            # 半径给错时拟合残差依然会很小，但球心是错的。
+
+sensors:
+  # ---------------- MID360 激光雷达（参考系，建议以它为准） ----------------
+  - name: lidar
+    kind: lidar
+    topic: /livox/lidar/pointcloud
+    frame: front_mid360          # 必须与 URDF link 一致
+    accumulate: 5                # 稀疏固态雷达：累积 5 帧再拟合（10 Hz → 0.5 s）
+    max_range_m: 6.0             # 只看 6 m 内，避免整帧远端噪声参与 RANSAC
+    tol_m: 0.020                 # 激光点噪声比深度相机大，容差放宽
+    min_inliers: 40
+    min_inlier_ratio: 0.15
+
+  # ---------------- Azure Kinect（头部深度相机） ----------------
+  - name: head
+    kind: depth
+    topic: /br/head/aligned_depth       # 已对齐到彩色的深度
+    camera_info_topic: /br/head/color/camera_info
+    frame: azure_color_optical_frame
+    accumulate: 1
+    depth_scale: 0.001                  # 16UC1 时生效；32FC1 时请删掉本行
+    tol_m: 0.010
+    min_inliers: 200                    # 深度图点数多，可以严一点
+    min_inlier_ratio: 0.15
+    # roi: [umin, vmin, umax, vmax]     # 球在画面里位置固定时，填 ROI 能大幅提速
+
+  # ---------------- RealSense D455（腕部深度相机） ----------------
+  - name: wrist
+    kind: depth
+    topic: /br/wrist/aligned_depth
+    camera_info_topic: /br/wrist/color/camera_info
+    frame: d455_color_optical_frame
+    accumulate: 1
+    depth_scale: 0.001
+    tol_m: 0.010
+    min_inliers: 200
+    min_inlier_ratio: 0.15
+
+# ============================================================================
+# ⚠️ 如果 D455 装在会动的腕部：本工具算出的 T_wrist←lidar **只在那个姿态下成立**。
+#
+# 正确做法二选一：
+#   (a) 把腕部摆到**实际工作姿态**，标出该姿态下的 T_wrist←lidar，
+#       然后每帧用运动学正解把 wrist 变换到 base——但这要求 URDF 里有完整手臂链；
+#   (b) 标定相机↔末端连杆（T_wrist_link←d455，这个才是常数），
+#       手眼部分另做（需要时间同步）。
+#
+# 本包的静态采集**不做时间同步**：球的采集期间不动，各传感器独立定位球心，
+# 因此三台设备时钟不一致不影响结果。手眼标定则必须有时间同步，本包不支持。
+# ============================================================================

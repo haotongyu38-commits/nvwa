@@ -1,0 +1,8 @@
+build/
+install/
+log/
+__pycache__/
+*.pyc
+.pytest_cache/
+sphere_calib_observations.json
+sphere_calib_result.yaml

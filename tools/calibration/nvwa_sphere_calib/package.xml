@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>nvwa_sphere_calib</name>
+  <version>0.1.0</version>
+  <description>
+    球靶联合标定：用已知半径的球（五色石 210 mm）标定 2 台深度相机 + 1 台
+    MID360 激光雷达之间的外参。三台都是 3D 传感器，所以是纯 3D-3D 配准，
+    不需要像素级边缘匹配，也不需要严格时间同步（静态采集）。
+  </description>
+  <maintainer email="haotongyu38@gmail.com">nvwa</maintainer>
+  <license>MIT</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
