@@ -566,6 +566,8 @@ private:
     std::array<double,4> cad_display_box{};
     bool cad_display_valid=false;
     bool metric_top=false;
+    std::optional<nvwa::LocalCube> shown_cube;
+    uint64_t rigid_display_id=0;
   };
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
@@ -690,7 +692,7 @@ private:
     std::vector<nvwa::DisplayBoxResult> display_tracks;
     if(display_kf)display_tracks=geometry_box_kalman_.update(display_samples,job.stamp_ns,false);
     else geometry_box_kalman_.reset();
-    size_t display_filtered_cubes=0;
+    size_t display_filtered_cubes=0,rigid_depth_tracks=0;
     rejected.resize(primary_count,false);measured_ok.resize(primary_count,false);
     const auto initial=nvwa::fusePreviewInstances(job.pose_boxes,segs,merged_pose,merged_seg,int(im.width),int(im.height));
     auto fused=initial;
@@ -1102,13 +1104,17 @@ private:
       auto cube=base_cube?base_cube:top_cube;
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
       std::optional<nvwa::DisplayCubeEstimate> display_cube;
-      if(display_kf&&cube&&!inferred&&si<display_tracks.size()&&display_tracks[si].id){
+      if(display_kf&&cube&&!inferred){
         std::vector<nvwa::DisplayObservedCorner> observed;
         for(const auto& p:measured.corners)observed.push_back({p,3});
         for(const auto& p:measured.edge_corners)observed.push_back({p,2});
         for(const auto& f:measured.outlines)for(size_t k=0;k<4;++k)
           if(f.corner_supported[k])observed.push_back({f.corners[k],1});
-        display_cube=geometry_display_kalman_.update(display_tracks[si].id,*cube,observed);
+        const uint64_t display_id=si<display_tracks.size()?display_tracks[si].id:0;
+        const bool track_budget=envFlag("B54_RIGID_DEPTH_TRACK")&&steadyNs()-work_start<22000000LL;
+        if(track_budget)display_cube=geometry_display_kalman_.update(display_id,*cube,observed,points);
+        else display_cube=geometry_display_kalman_.update(display_id,*cube,observed);
+        if(display_cube->depth_tracked)++rigid_depth_tracks;
         if(display_cube->filtered)++display_filtered_cubes;
       }
       // Only the render projection is transformed; project() remains the
@@ -1387,7 +1393,8 @@ private:
       std::array<double,4> cad_box{{double(im.width),double(im.height),0.,0.}};
       bool cad_box_valid=bool(cube)&&!inferred;
       if(cad_box_valid){
-        for(const auto& v:cube->vertices()){
+        const auto& shown=display_cube?display_cube->shown:*cube;
+        for(const auto& v:shown.vertices()){
           const auto uv=projectFull(v,false);
           if(!uv||!std::isfinite(uv->x)||!std::isfinite(uv->y)){cad_box_valid=false;break;}
           cad_box[0]=std::min(cad_box[0],std::clamp(uv->x,0.,double(im.width)));
@@ -1397,7 +1404,7 @@ private:
         }
         cad_box_valid=cad_box_valid&&cad_box[2]>cad_box[0]&&cad_box[3]>cad_box[1];
       }
-      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top});
+      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,display_cube?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0});
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -1490,7 +1497,8 @@ private:
       const bool conflict=top&&veto_top;
       if(conflict)++top_conflicts;
       for(const auto& e:measured.edges){
-        auto a=drawMeasuredProject(e.a),z=drawMeasuredProject(e.b);if(!a||!z)continue;
+        const auto segment=display_cube?display_cube->mapEdge(e.a,e.b):std::make_pair(e.a,e.b);
+        auto a=project(segment.first),z=project(segment.second);if(!a||!z)continue;
         cv::line(display,*a,*z,black,3);cv::line(display,*a,*z,white,1,cv::LINE_AA);
         const auto at=(*a+*z)*.5;
         const auto label=cv::format("D %.0fmm",e.length()*1000.);
@@ -1515,6 +1523,7 @@ private:
       if(phase==0){std::vector<bool> debt;for(auto i:original_order)debt.push_back(deferred[i]);geometry_fair_.finish(debt);}
     } // primary and optional recovery phases
     add(task.status[0],"display_kalman_cubes",std::to_string(display_filtered_cubes));
+    add(task.status[0],"rigid_depth_tracks",std::to_string(rigid_depth_tracks));
     add(task.status[0],"dense_small_roi_samples",std::to_string(dense_small_roi_samples));
     add(task.status[0],"geometry_candidates",std::to_string(job.seg_frame.instances.size()));
     add(task.status[0],"geometry_attempted",std::to_string(processed));
@@ -1580,10 +1589,11 @@ private:
     nvwa::TowerPoseDisplayFilter tower_pose_display;
     nvwa::PreviewFaceModeFilter tower_face_mode;
     nvwa::TowerSemanticDisplay tower_semantic;
-    int64_t display_rearm=0;
-    const auto reset_consensus=[&](){
-      geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();
-      tower_semantic.reset();tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
+    int64_t display_rearm=0;uint64_t inset_id=0;uint64_t display_reset_count=0,cert_reset_count=0;
+    const auto reset_consensus=[&](bool reset_display=true){
+      ++cert_reset_count;
+      if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();tower_semantic.reset();inset_id=0;}
+      tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
       std::shared_ptr<Job> request;
@@ -1594,7 +1604,7 @@ private:
         request=std::move(geometry_pending_);geometry_pending_.reset();
       }
       try {
-        if(!fresh(request->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
+        if(!fresh(request->stamp_ns)){reset_consensus(false);++geometry_expired_;continue;}
         const auto begin=steadyNs();
         const auto& input_image=*request->image;
         if(!input_image.width||!input_image.height||input_image.width>4096||input_image.height>4096||
@@ -1632,11 +1642,13 @@ private:
           }catch(const tf2::TransformException&){}
         }
         const auto reference=track_reference.update(r.job->stamp_ns,r.job->image->header.frame_id,"odom",track_pose);
-        if(reference.changed)reset_consensus();
+        if(reference.changed)reset_consensus(false); // optical display is independent of odom reference
         Array task;task.header=r.job->image->header;
         Status summary;summary.name="b53/frame";summary.hardware_id=task.header.frame_id;
         summary.level=Status::OK;summary.message="DIAGNOSTIC_ONLY";
         add(summary,"execution_authorized","false");
+        add(summary,"display_reset_count",std::to_string(display_reset_count));
+        add(summary,"cert_reset_count",std::to_string(cert_reset_count));
         add(summary,"sequence",std::to_string(r.job->sequence));
         add(summary,"track_reference",reference.world?"ODOM":"OPTICAL_LOCAL");
         add(summary,"track_reference_epoch",std::to_string(reference.epoch));
@@ -1761,7 +1773,7 @@ private:
         // Update on each geometry acquisition, not each GUI refresh or
         // diagnostic publication. Missing instances emit no current evidence;
         // a bounded dormant identity may supply a future ROI hint only.
-        if(!fresh(r.job->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
+        if(!fresh(r.job->stamp_ns)){reset_consensus(false);++geometry_expired_;continue;}
         std::vector<nvwa::FusionObservation> observations;
         for(const auto& w:weighted){
           auto o=w.observation;
@@ -2179,7 +2191,7 @@ private:
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
         for(const auto& t:shown_towers){
           const auto& v=t.value;held_towers+=t.held;
-          const auto category=nvwa::towerDisplayCategory(v.type,v.action,t.held,t.confirming);
+          const auto category=t.visual_category.empty()?nvwa::towerDisplayCategory(v.type,v.action,t.held,t.confirming):t.visual_category;
           const auto col=b54::towerCategoryColor(category);
           complete_towers+=category=="COMPLETE";three_layer_towers+=category=="THREE_LAYER";wrong_towers+=category=="WRONG";
           const cv::Point a(std::clamp(int(v.box[0]*r.sx)-5,0,r.base.cols-1),std::clamp(int(v.box[1]*r.sy)-5,36,r.base.rows-1));
@@ -2195,6 +2207,34 @@ private:
           cv::rectangle(r.base,pos+cv::Point(0,-ts.height-2),pos+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
           overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+category+" "+v.type+" "+(t.held?"HISTORY":v.action),pos,.40,col);
         }
+        // Fixed bottom-right pose inset. Keep the selected material identity
+        // while observed, otherwise choose the closest current measured cube.
+        const WeightedRow* selected=nullptr;
+        for(const auto& w:weighted)if(w.shown_cube&&!w.inferred&&!w.shown_cube->inferred){
+          if(w.rigid_display_id&&w.rigid_display_id==inset_id){selected=&w;break;}
+          if(!selected||w.shown_cube->center.z()<selected->shown_cube->center.z())selected=&w;
+        }
+        if(selected&&r.base.cols>=220&&r.base.rows>=160){
+          const auto& pose=*selected->shown_cube;inset_id=selected->rigid_display_id;
+          const int x=r.base.cols-184,y=r.base.rows-108;
+          cv::rectangle(r.base,{x,y},{r.base.cols-1,r.base.rows-1},cv::Scalar(18,18,18),-1);
+          const cv::Point origin(x+137,y+59);
+          const cv::Scalar colors[3]={{50,70,255},{70,220,70},{255,150,45}};
+          const char* names[3]={"X","Y","Z"};
+          for(int k=0;k<3;++k){
+            const Eigen::Vector3d axis=pose.axes.col(k);
+            const cv::Point end=origin+cv::Point(cvRound(29*axis.x()),cvRound(29*axis.y()));
+            if(cv::norm(end-origin)>2.)cv::arrowedLine(r.base,origin,end,colors[k],2,cv::LINE_AA,0,.22);
+            else cv::circle(r.base,origin,3,colors[k],axis.z()>0?1:-1,cv::LINE_AA);
+            overlayText(r.base,names[k],names[k],end+cv::Point(3,-3),.32,colors[k]);
+          }
+          const std::string title="方块 "+std::to_string(inset_id)+" 位姿";
+          overlayText(r.base,title,"Cube pose",{x+5,y+15},.32,{220,220,220});
+          overlayText(r.base,cv::format("X %.0f mm",pose.center.x()*1000.),cv::format("X %.0f mm",pose.center.x()*1000.),{x+5,y+36},.32,colors[0]);
+          overlayText(r.base,cv::format("Y %.0f mm",pose.center.y()*1000.),cv::format("Y %.0f mm",pose.center.y()*1000.),{x+5,y+54},.32,colors[1]);
+          overlayText(r.base,cv::format("Z %.0f mm",pose.center.z()*1000.),cv::format("Z %.0f mm",pose.center.z()*1000.),{x+5,y+72},.32,colors[2]);
+          overlayText(r.base,"相机坐标 · 显示位姿","Optical / display pose",{x+5,y+98},.30,{180,180,180});
+        }
         add(task.status[0],"tower_display_count",std::to_string(shown_towers.size()));
         add(task.status[0],"tower_display_held",std::to_string(held_towers));
         add(task.status[0],"tower_display_complete",std::to_string(complete_towers));
@@ -2203,7 +2243,7 @@ private:
         if(shown_towers.size()==1){
           const auto& t=shown_towers.front();
           add(task.status[0],"tower_display_type",t.value.type);
-          add(task.status[0],"tower_display_category",nvwa::towerDisplayCategory(t.value.type,t.value.action,t.held,t.confirming));
+          add(task.status[0],"tower_display_category",t.visual_category.empty()?nvwa::towerDisplayCategory(t.value.type,t.value.action,t.held,t.confirming):t.visual_category);
           add(task.status[0],"tower_display_action",t.value.action);
           add(task.status[0],"tower_display_current_veto",t.current_veto?"true":"false");
           add(task.status[0],"tower_display_state",t.held?"HISTORY":t.action_held?"ACTION_HISTORY":t.confirming?"CONFIRMING":"CURRENT");
@@ -2464,7 +2504,7 @@ private:
         const double ms=double(steadyNs()-begin)*1e-6;
         depth_preview_ms_=ms;
         if(r.job->rgbd.calibration_epoch!=calibration_epoch_->load()){reset_consensus();++geometry_calibration_changed_;continue;}
-        if(!fresh(r.job->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
+        if(!fresh(r.job->stamp_ns)){reset_consensus(false);++geometry_expired_;continue;}
         cv::rectangle(r.base,cv::Point(0,19),cv::Point(r.base.cols-1,35),cv::Scalar(15,15,15),-1);
         std::string zh_detail=detail;
         if(detail=="D NO_SYNC")zh_detail="缺同步深度";else if(detail=="D NO_INFO_SYNC")zh_detail="缺同步标定";
