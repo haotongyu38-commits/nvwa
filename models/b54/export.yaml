@@ -1,0 +1,9 @@
+# Static batch-1 input. Keep box_pose and box_seg sizes identical.
+box_pose:
+  imgsz: 960
+box_seg:
+  imgsz: 960
+stone:
+  imgsz: 640
+logo:
+  imgsz: 640

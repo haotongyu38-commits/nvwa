@@ -17,7 +17,7 @@ find_package(sensor_msgs REQUIRED)
 #   1) 世界模型与结构化事实（塔状态/事件/定位健康/Logo 角点/多视角覆盖）—— BR 世界模型；
 #   2) R7 视觉事实与伺服（blocks / towers / world_state / events / RequestScan）—— R7 迁移。
 # 两套消息名不冲突，但必须放在同一个包：colcon 不允许两个同名接口包。
-# 共 84 个接口文件；本列表由目录内容生成（合并冲突后已从文件系统重新生成），新增 .msg 后需同步（scripts/check.sh 会查）。
+# 共 88 个接口文件；按合并后的实际目录生成。
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Block.msg"
   "msg/BlockArray.msg"
@@ -47,6 +47,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/MainTaskStatus.msg"
   "msg/MaterialPlacementEvidence.msg"
   "msg/MaterialPlan.msg"
+  "msg/MaterialRecoveryAdvice.msg"
+  "msg/MaterialRecoveryStop.msg"
   "msg/MaterialStageFeedback.msg"
   "msg/MaterialStageStatus.msg"
   "msg/MaterialTargetAlignment.msg"
@@ -94,6 +96,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/TowerViewCoverage.msg"
   "msg/TrDetection.msg"
   "msg/TrDetections.msg"
+  "msg/TrInventory.msg"
   "msg/VisionDiagnostic.msg"
   "msg/VisionDiagnosticArray.msg"
   "msg/VisionEvent.msg"

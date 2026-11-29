@@ -88,10 +88,20 @@ private:
     const auto site=tracker_->siteFor(xyz);
     if(!site)return;
     top_consensus_->observe(*site,m.orientation,
-                            stampSeconds(m.header.stamp),m.confidence);
+                            stampSeconds(m.header.stamp),m.confidence,m.header.frame_id);
   }
   void onPose(const nvwa_interfaces::msg::CuboidPose& m) {
-    if(!m.pose_valid || m.header.frame_id.empty() || m.reprojection_rmse_px>8 ||
+    if(!m.pose_valid){
+      if(m.class_id==255&&!m.header.frame_id.empty()){
+        const auto removed=tracker_->invalidateCamera(m.header.frame_id);
+        const auto top_removed=top_consensus_->invalidateCamera(m.header.frame_id);
+        RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,
+          "Invalidated camera %s tracks=%zu top_states=%zu",
+          m.header.frame_id.c_str(),removed,top_removed);
+      }
+      return;
+    }
+    if(m.header.frame_id.empty() || m.reprojection_rmse_px>8 ||
        m.detection_confidence<0.5f)return;
     geometry_msgs::msg::PoseStamped input;
     input.header=m.header;
@@ -110,6 +120,7 @@ private:
     detection.class_id=int(m.class_id);
     detection.score=m.detection_confidence;
     detection.stamp_s=stampSeconds(m.header.stamp);
+    detection.camera_frame=m.header.frame_id;
     auto item=tracker_->observe(detection);
     if(!item)return;
     const auto blocks=tracker_->confirmed(item->tower_id,detection.stamp_s);

@@ -15,3 +15,6 @@ bool valid
 bool diagnostic_only
 bool execution_authorized
 string reason
+
+# Required to match the frozen allocation in automatic diagnostic mode.
+string source_item_id

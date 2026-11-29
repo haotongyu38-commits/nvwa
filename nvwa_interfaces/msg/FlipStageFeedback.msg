@@ -10,3 +10,8 @@ string phase
 bool healthy
 bool completed
 bool confirmed
+
+# Required by main-bound mode, not inferred from stage completion.
+bool actuator_stopped
+bool possession_known
+bool holding

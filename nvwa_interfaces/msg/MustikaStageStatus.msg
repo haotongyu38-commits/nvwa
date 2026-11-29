@@ -9,3 +9,6 @@ bool execution_authorized
 bool possession_known
 bool holding
 string reason
+
+# Frozen source inventory ID, empty in legacy diagnostic mode.
+string source_item_id

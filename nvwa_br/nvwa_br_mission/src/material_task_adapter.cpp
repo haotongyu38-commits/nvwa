@@ -1,6 +1,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nvwa_common/material_sequence.hpp>
 #include <nvwa_common/material_recipe.hpp>
+#include <nvwa_common/material_checkpoint.hpp>
 #include <nvwa_interfaces/msg/main_task_status.hpp>
 #include <nvwa_interfaces/msg/main_task_feedback.hpp>
 #include <nvwa_interfaces/msg/material_plan.hpp>
@@ -28,6 +29,9 @@ public:
     enabled_=declare_parameter<bool>("enable_shadow",false);
     require_binding_=declare_parameter<bool>("require_target_binding",false);
     auto_plan_=declare_parameter<bool>("automatic_material_plan",false);
+    const auto directory=declare_parameter<std::string>("checkpoint_session_directory","");
+    if(!directory.empty())journal_=std::make_unique<nvwa::MaterialCheckpointJournal>(directory);
+    checkpoint_pub_=create_publisher<std_msgs::msg::String>("/br/diagnostics/material_checkpoint",10);
     binding_=create_subscription<nvwa_interfaces::msg::MaterialTargetAlignment>("/br/diagnostics/material_target_alignment",10,[this](nvwa_interfaces::msg::MaterialTargetAlignment::ConstSharedPtr m){binding_value_=m;});
     timeout_=declare_parameter<double>("stage_timeout_s",8.);
     total_=declare_parameter<double>("task_timeout_s",120.);
@@ -60,6 +64,7 @@ public:
     });
     feedback_=create_subscription<Feedback>("/br/diagnostics/material_stage_feedback",10,[this](Feedback::ConstSharedPtr m){
       if(!enabled_||latched_||!healthy()||!fresh(m->header))return;
+      if(auto_plan_&&!sourceMatches(m->source_item_id))return;
       auto old=sequence_.phase();
       bool bound=m->target_bound;
       if(require_binding_&&(old==nvwa::MaterialStage::Acquire||old==nvwa::MaterialStage::Align)){
@@ -67,7 +72,8 @@ public:
         bound=bound&&b&&b->valid&&b->diagnostic_only&&!b->execution_authorized&&fresh(b->header)&&
           b->header.frame_id==m->evidence_header.frame_id&&b->header.stamp==m->evidence_header.stamp&&
           b->mission_sequence==m->mission_sequence&&b->operation_id==m->operation_id&&b->object==m->object&&
-          b->stage_sequence==m->stage_sequence&&b->target_id==sequence_.plan().target_id;
+          b->stage_sequence==m->stage_sequence&&b->target_id==sequence_.plan().target_id&&
+          (!auto_plan_||sourceMatches(b->source_item_id));
       }
       sequence_.feedback({m->mission_sequence,m->operation_id,m->stage,m->object,m->stage_sequence,stamp(m->header),
         stamp(m->evidence_header),m->healthy,m->completed,m->confirmed,m->actuator_stopped,m->possession_known,m->holding,bound},
@@ -76,6 +82,7 @@ public:
     });
     evidence_=create_subscription<Evidence>("/br/diagnostics/material_placement_evidence",10,[this](Evidence::ConstSharedPtr m){
       if(!enabled_||latched_||!healthy()||!fresh(m->header)||m->header.frame_id!="map"||m->first_evidence_header.frame_id!="map")return;
+      if(auto_plan_&&!sourceMatches(m->source_item_id))return;
       if(sequence_.observe({m->mission_sequence,m->operation_id,m->object,m->stage_sequence,m->target_id,
         stamp(m->header),stamp(m->first_evidence_header),m->independently_verified,m->destination_verified},now().seconds(),steady()))changed();
     });
@@ -97,6 +104,9 @@ public:
     });
   }
 private:
+  bool sourceMatches(const std::string& id)const{
+    return !id.empty()&&sequence_.index()<source_ids_.size()&&id==source_ids_[sequence_.index()];
+  }
   static double steady(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
   static double stamp(const std_msgs::msg::Header& h){
     if(h.stamp.sec<0||h.stamp.nanosec>=1000000000u)return -1;
@@ -104,7 +114,20 @@ private:
   }
   bool fresh(const std_msgs::msg::Header& h){const double t=stamp(h),n=now().seconds();return t>0&&t<=n&&n-t<=.5;}
   bool healthy(){return health_snapshot_&&fresh(health_snapshot_->header)&&health_snapshot_->odom_valid&&health_snapshot_->global_pose_valid;}
-  void publish(const std::string& override_stage=""){
+  bool checkpoint(const std::string& phase){
+    if(!sequence_.plan().sequence)return true;
+    try{
+      auto c=nvwa::captureMaterialCheckpoint(sequence_,source_ids_,phase,now().seconds());
+      std_msgs::msg::String msg;msg.data=nvwa::encodeMaterialCheckpoint(c);
+      if(journal_)journal_->save(c);
+      checkpoint_pub_->publish(msg);return true;
+    }catch(const std::exception& e){
+      RCLCPP_ERROR(get_logger(),"Material checkpoint failed: %s",e.what());
+      latched_=true;sequence_.cancel();waiting_ref_=false;
+      return false;
+    }
+  }
+  void publish(const std::string& override_stage="",bool record=true){
     Status m;m.header.stamp=now();m.header.frame_id="map";const auto& p=sequence_.plan();
     m.mission_sequence=p.sequence;m.operation_id=p.operation_id;m.target_id=p.target_id;
     m.stage_sequence=sequence_.stageSequence();m.object_index=sequence_.index();
@@ -117,10 +140,13 @@ private:
       }
     }
     m.stage=override_stage.empty()?nvwa::materialStageName(sequence_.phase()):override_stage;
-    m.diagnostic_only=true;m.execution_authorized=false;m.reason=sequence_.reason();status_->publish(m);
+    m.diagnostic_only=true;m.execution_authorized=false;m.reason=sequence_.reason();
+    if(record&&!checkpoint(m.stage)){m.stage="FAULT_STOP_UNCONFIRMED";m.reason="CHECKPOINT_WRITE_FAILED";}
+    status_->publish(m);
   }
   void finish(bool ok,std_msgs::msg::Header first={}){
     const auto& p=sequence_.plan();if(!p.sequence)return;
+    if(!checkpoint(ok?"DONE":"FAULT_STOP_UNCONFIRMED"))ok=false;
     Terminal m;m.header.stamp=now();m.header.frame_id="map";
     m.first_evidence_header=first;m.first_evidence_header.frame_id="map";
     if(ok){
@@ -131,7 +157,7 @@ private:
     m.healthy=ok;m.completed=ok;m.hardware_confirmed=ok;m.vision_confirmed=ok;
     m.actuator_stopped=ok;m.empty_tool_confirmed=ok;terminal_->publish(m);
     waiting_ref_=false;
-    if(ok){publish("DONE");sequence_.consume();}else{latched_=true;publish("FAULT_STOP_UNCONFIRMED");}
+    if(ok){publish("DONE",false);sequence_.consume();}else{latched_=true;publish("FAULT_STOP_UNCONFIRMED",false);}
   }
   void changed(){
     if(sequence_.phase()==nvwa::MaterialStage::Fault){finish(false);return;}
@@ -144,6 +170,8 @@ private:
     }
   }
   void stop(){if(!enabled_||latched_)return;latched_=true;selection_.reset();if(sequence_.active()||waiting_ref_){sequence_.cancel();finish(false);}}
+  std::unique_ptr<nvwa::MaterialCheckpointJournal> journal_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr checkpoint_pub_;
   bool require_binding_=false,auto_plan_=false;
   std::vector<std::string> source_ids_;
   nvwa_interfaces::msg::MaterialTargetAlignment::ConstSharedPtr binding_value_;

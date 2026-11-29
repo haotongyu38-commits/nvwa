@@ -1,0 +1,6 @@
+<launch>
+  <arg name="enable_shadow" default="false"/>
+  <node pkg="nvwa_br_mission" exec="br_material_recovery_advisor" output="screen">
+    <param name="enable_shadow" value="$(var enable_shadow)"/>
+  </node>
+</launch>

@@ -1,0 +1,33 @@
+# Optional B54 additional perception; original camera command remains available.
+stone:
+  enabled: true
+  engine: models/b54/stone/best.engine
+  onnx: models/b54/stone/best.onnx
+  max_infer_hz: 30.0
+  confidence: 0.50
+  silhouette_refinement: true
+  radius_m: 0.105   # V3 nominal radius; measure actual inflated ball for precision
+logo:
+  enabled: true
+  # Must be single-class 9-keypoint Pose, raw [1,32,N] or [1,N,32].
+  # A 5-channel Detect engine at the same path is NOT interchangeable.
+  engine: models/b54/logo/best.engine
+  onnx: models/b54/logo/best.onnx
+  size: small       # paperlogo_small; big uses original 18.25 cm point table
+  max_infer_hz: 30.0
+  confidence: 0.80
+  keypoint_confidence: 0.65
+performance:
+  gpu_admission_ms: 10 # bounded host file-lock wait, not a CUDA kernel timeout
+  fast_gpu: true       # persistent pinned buffers + static CUDA Graph, TRT enqueue fallback
+  parallel_inference: true # separate Stone/Logo contexts/streams; false for A/B measurement
+  box_min_fps: 25.0 # auxiliary rate drops to 15 Hz, never fully pauses on a box-rate dip
+
+# rgb mode uses an already running calibrated ROS 2 RGB camera driver.
+# Only these two topics are needed; no RealSense/Isaac/box engines.
+rgb_camera:
+  driver: external # external or v4l2 (optional ROS Humble driver)
+  v4l2_params: configs/bringup/b54_rgb_v4l2.yaml
+  image_topic: /br/rgb_only/image_raw
+  camera_info_topic: /br/rgb_only/camera_info
+  ros_domain_id: 21

@@ -1,0 +1,10 @@
+# Model binaries are local deployment artifacts, not ordinary Git source.
+*.pt
+*.pth
+*.onnx
+*.engine
+*.plan
+*.onnx.data
+*.onnx_data
+*.cache
+.export-*

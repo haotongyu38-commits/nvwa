@@ -1,0 +1,49 @@
+# Measured layout template. Do not deploy while nulls remain.
+camera_id: ""
+optical_frame: ""
+image_width: null
+image_height: null
+
+fixed_tag:
+  family: tag36h11
+  id: null
+  edge_m: null
+  # Must remain false until native corner order is verified with physical
+  # tag rotations 0/90/180/270 and measured transform consistency.
+  corner_order_verified: false
+  # Coordinates are in the fixed-tag plane, metres, origin at tag centre.
+  # Each polygon must be measured on the actual TR panel, not guessed.
+  zones_tag_m:
+    red_material:
+      meaning: reported_red_base_middle_presence
+      expected_color: red
+      corners: null
+    blue_material:
+      meaning: reported_blue_base_middle_presence
+      expected_color: blue
+      corners: null
+    top_material:
+      meaning: reported_top_piece_presence
+      expected_color: white
+      corners: null
+    mechanism:
+      meaning: reported_mechanism_state
+      green: ready
+      yellow: busy
+      magenta: fault
+      off: unknown
+      corners: null
+
+sampling:
+  minimum_pixels_per_zone: null
+  minimum_zone_edge_px: 2
+  minimum_zone_area_px: 16
+  minimum_frames: 3
+  minimum_span_ms: 100
+  maximum_gap_ms: 180
+  ttl_ms: 300
+  static_illumination_only: true
+  pwm_or_high_rate_blinking: false
+  require_independent_visibility_check: true
+  require_exposure_validity: true
+  dark_means_absent_only_when_visible_and_exposure_valid: true

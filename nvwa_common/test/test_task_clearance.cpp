@@ -27,4 +27,17 @@ int main(){
   w.cells={2,1,0};q=acc.add(w,{a},Eigen::Vector3d::UnitZ(),10.4);
   assert(q.free==1&&!q.all_samples_free&&acc.frames()==1);
   acc.reset();assert(acc.frames()==0);
+  ClearanceAccumulator bounded(.5);
+  w.cells={1,1,2};w.free=2;w.unknown=0;
+  bounded.add(w,{a},Eigen::Vector3d::UnitZ(),20);
+  bounded.add(w,{a},Eigen::Vector3d::UnitZ(),20.1);
+  assert(bounded.add(w,{a},Eigen::Vector3d::UnitZ(),20.2).all_samples_free);
+  w.cells={3,1,2};w.free=1;w.unknown=1;
+  q=bounded.add(w,{a},Eigen::Vector3d::UnitZ(),20.3);
+  assert(!q.all_samples_free&&q.cells[0]==3);
+  w.cells={1,1,2};w.free=2;w.unknown=0;
+  q=bounded.add(w,{a},Eigen::Vector3d::UnitZ(),20.4);
+  assert(!q.all_samples_free&&q.cells[0]==3);
+  q=bounded.add(w,{a},Eigen::Vector3d::UnitZ(),20.6);
+  assert(!q.all_samples_free&&bounded.frames()==1&&q.cells[0]==1);
 }

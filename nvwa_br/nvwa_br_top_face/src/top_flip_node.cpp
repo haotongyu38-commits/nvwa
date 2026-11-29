@@ -16,6 +16,8 @@
 #include <map>
 #include <chrono>
 #include <nvwa_common/flip_task_window.hpp>
+#include <nvwa_common/repair_event_gate.hpp>
+#include <nvwa_interfaces/msg/main_task_status.hpp>
 #include <nvwa_interfaces/msg/mission_ack.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tuple>
@@ -60,12 +62,24 @@ public:
     task_timeout_=declare_parameter<double>("repair_task_timeout_s",45.0);
     if(!std::isfinite(task_timeout_)||task_timeout_<=0)throw std::invalid_argument("Invalid task timeout");
     acks_=create_subscription<nvwa_interfaces::msg::MissionAck>("/br/mission/ack",10,[this](nvwa_interfaces::msg::MissionAck::ConstSharedPtr a){
-      if(a->operation=="REPAIR_TOWER")window_.finish(a->sequence);
+      if(!bind_main_&&a->operation=="REPAIR_TOWER")window_.finish(a->sequence);
     });
     faults_=create_subscription<std_msgs::msg::String>("/br/mission/fault",10,[this](std_msgs::msg::String::ConstSharedPtr){window_.cancel();fault_latched_=true;});
     watchdog_=create_wall_timer(std::chrono::milliseconds(100),[this]{window_.expire(steadySeconds());});
+    bind_main_=declare_parameter<bool>("bind_main_task",false);
+    selection_=create_subscription<nvwa_interfaces::msg::MainTaskStatus>("/br/diagnostics/main_task_status",10,[this](nvwa_interfaces::msg::MainTaskStatus::ConstSharedPtr m){
+      if(!bind_main_||fault_latched_||m->header.frame_id!="map"||!fresh(m->header)||!m->diagnostic_only||m->execution_authorized)return;
+      if(m->phase=="INTERRUPTED"||m->phase=="INTERRUPTED_STOP_UNCONFIRMED"||m->phase=="FAULT_OR_INTERRUPTED"){window_.cancel();fault_latched_=true;return;}
+      if(m->phase=="DONE"){window_.finish(m->sequence);return;}
+      if(m->phase!="SELECTED"||m->task!="REPAIR_TOWER"||!m->automatic_plan||
+         !nvwa::validRepairRecipe(m->target_id,m->reference_version,m->change_event_version,m->repair_action,m->identity,m->target_up_color))return;
+      auto ref=references_.find(m->target_id);
+      if(ref==references_.end()||ref->second.state_version!=m->reference_version||ref->second.top_orientation!=m->target_up_color)return;
+      window_.expire(steadySeconds());
+      window_.start({m->sequence,m->reference_version,m->target_id,m->identity,m->target_up_color},steadySeconds(),task_timeout_);
+    });
     directives_=create_subscription<nvwa_interfaces::msg::MissionDirective>("/br/mission/directives",10,[this](nvwa_interfaces::msg::MissionDirective::ConstSharedPtr d){
-      if(d->operation!="REPAIR_TOWER"||d->tower_id<1||d->tower_id>8||d->sequence==0||d->source_event_id.empty()||!fresh(d->header,false))return;
+      if(bind_main_||d->operation!="REPAIR_TOWER"||d->tower_id<1||d->tower_id>8||d->sequence==0||d->source_event_id.empty()||!fresh(d->header,false))return;
       if(fault_latched_)return;
       window_.expire(steadySeconds());
       auto ref=references_.find(d->tower_id);
@@ -246,6 +260,8 @@ private:
   std::map<int,nvwa::FlipGraspConfig> grasp_configs_;
   std::map<int,nvwa_interfaces::msg::TowerState> references_;
   nvwa::FlipTaskWindow window_;
+  bool bind_main_=false;
+  rclcpp::Subscription<nvwa_interfaces::msg::MainTaskStatus>::SharedPtr selection_;
   double task_timeout_=45.;bool fault_latched_=false;
   rclcpp::Subscription<nvwa_interfaces::msg::MissionAck>::SharedPtr acks_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr faults_;

@@ -1,0 +1,36 @@
+# Local screen-only test; no serial device, no controller.
+# CSV path is resolved to nvwa_optical_tag/config/messages.csv by launch/script.
+tr_csv_screen:
+  ros__parameters:
+    hold_seconds: 10
+    tag_edge_px: 240
+    fullscreen: false
+    console_stats: false
+br_optical_receiver:
+  ros__parameters:
+    csv_demo: true
+    console_stats: false
+    detections_topic: /br/vision/tag_detections
+    camera_info_topic: /br/wrist/color/camera_info
+    optical_frame: "" # test only: exact same nonempty acquisition frame as CameraInfo
+    image_width: 1280
+    image_height: 720
+    fixed_tag_edge_m: 0.12
+    fixed_pose_calibrated: false
+    corner_order: [0, 1, 2, 3]
+
+# Standalone live overlay; the box window is unchanged.
+br_apriltag_preview:
+  ros__parameters:
+    image_topic: /br/wrist/color/image_raw
+    window_width: 1440
+    window_x: 380
+    window_y: 80
+    max_preview_overlay_lag_ms: 100 # display-only lag cap; never delays RGB or authorizes motion
+    # Set true only after measuring the black tag edge on the physical screen.
+    # The numeric size is inherited from br_optical_receiver.fixed_tag_edge_m.
+    fixed_tag_size_measured: false
+# Use Ubuntu OpenCV with aruco/highgui, not the headless /usr/local build.
+b54_optical_build:
+  ros__parameters:
+    opencv_dir: /usr/lib/x86_64-linux-gnu/cmake/opencv4

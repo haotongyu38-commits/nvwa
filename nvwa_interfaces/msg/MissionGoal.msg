@@ -16,3 +16,10 @@ bool destination_verified
 bool destination_empty
 bool reachable
 bool hardware_ready
+
+# Required for automatic Mustika plans: measured destination bounds in map.
+string destination_id
+geometry_msgs/Point destination_min
+geometry_msgs/Point destination_max
+float64 radius_m
+bool measured_destination

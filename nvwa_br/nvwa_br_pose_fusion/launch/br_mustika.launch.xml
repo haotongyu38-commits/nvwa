@@ -1,10 +1,12 @@
 <launch>
   <arg name="engine_path"/>
   <arg name="measured_radius_m"/>
+  <arg name="enable_placement_evidence" default="false"/>
   <node pkg="nvwa_br_tensorrt" exec="br_tensorrt_mustika" output="screen">
     <param name="engine_path" value="$(var engine_path)"/>
   </node>
   <node pkg="nvwa_br_pose_fusion" exec="br_mustika_pose" output="screen">
     <param name="measured_radius_m" value="$(var measured_radius_m)"/>
+    <param name="enable_placement_evidence" value="$(var enable_placement_evidence)"/>
   </node>
 </launch>

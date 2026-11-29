@@ -2,7 +2,195 @@
 
 > **C++17 · ROS 2 Humble · BR NVIDIA TensorRT FP16 · TR Intel OpenVINO**
 
-本仓库使用一套公共算法源码、两台独立机器人小电脑。**BR（建筑机器人）**是 NVIDIA GPU 机器，安装 MID360、RGB-D（可选择 Azure Kinect + D455 或单 RGB-D + 多 USB）并负责 MEIC LOGO PnP、八塔、导航和修复；**TR（运输机器人）**是 Intel 小电脑，使用 OpenVINO 做本地视觉辅助，遥控器始终优先。V3 规则审计指出比赛期间 TR 与 BR 不得数据通信，因此本项目不在两车间启动 DDS bridge。
+本仓库使用一套公共算法源码、两台独立机器人小电脑。**BR（建筑机器人）**是 NVIDIA GPU 机器，安装 MID360、RGB-D（可选择 Azure Kinect + D455 或单 RGB-D + 多 USB）并负责 MEIC LOGO PnP、八塔、导航和修复；**TR（运输机器人）**是 Intel 小电脑，使用 OpenVINO 做本地视觉辅助，遥控器始终优先。两车之间不建立无线/网络数据链路或 DDS bridge。2026-11-15 官方规则问答允许 BR 将 TR 的灯光变化及二维码作为可感知环境变化；本项目仅做被动光学状态观察，不传任务、目标塔、动作或优先级指令，BR 始终自主决策。见 docs/V6_VISUAL_COORDINATION_TASK.md。
+
+## 0. B54 视觉开发分支（2026-11-28）
+
+本节记录 `B54-slot-geometry` 截至 `d7861a62` 的视觉开发状态，不代表 main、A、C 或正式比赛系统已经集成同等能力。默认运行路径是原有 B53 C++ RGB-D 高精度融合的增量增强版；B54 独立有组织点云分割仍为实验/对照路径。**详细第三方依赖、开源算法出处、实际使用位置及许可证见 [第 9 节](#9-开源项目第三方依赖与算法出处)。**
+
+### B54 实机快速启动
+
+```bash
+cd /data/workspace/nvwa_b54
+git pull --ff-only
+bash scripts/b54_build.sh
+bash scripts/b54_camera.sh
+```
+
+已经编译时，只需 `bash scripts/b54_camera.sh`。编辑 [configs/bringup/b54_camera.yaml](configs/bringup/b54_camera.yaml) 管理参数，默认 `team_color: blue`；换红方改为 `red`，重启即可。塔顶目标颜色由己方颜色决定，不能从塔基颜色推断。默认 `mode: dual` 保留原高精度深度融合；`compare` 为显式对照；`geometry` 为实验性独立几何。启动不强制运行离线测试。Python 仅用于 B54 启动配置解析、ROS launch、导出和离线工具，实时推理、几何、融合、跟踪、中文 GUI 均为 C++17（TensorRT/CUDA GPU 推理）。
+
+当前默认模型路径已改为仓库内 `models/b54/`；权重为本地部署产物，Git 不自动下载。启动器检查文件可读性和辅助模型的真实 TRT 推理，跨机器需使用兼容 GPU/TensorRT 的 engine。
+
+### B54 低延迟联合视觉（Stone / MEIC / AprilTag）
+
+```bash
+bash scripts/b54_all_vision.sh build
+bash scripts/b54_all_vision.sh
+# 独立终端，采样 20 秒；不打开相机、不终止已有视觉节点
+bash scripts/b54_all_vision.sh verify --seconds 20
+# 普通 RGB 相机：run 改为 rgb，verify 改为 verify-rgb
+```
+
+- 模型统一放在 `models/b54/{box_pose,box_seg,stone,logo}/best.engine`，保持原来的静态 batch=1 FP16 Engine；不需要重新导出。
+- Box 保留独立窗口；Stone/Logo/AprilTag 只有一个共享 RGB 预览窗口。普通 RGB 模式只有一个 Stone/Logo 窗口。
+- 同尺寸模型共享一次 CPU letterbox/CHW；两个模型使用独立 TensorRT context、non-blocking CUDA stream、各自最新一帧邮箱。几何工作线程不阻塞检测。
+- `performance.fast_gpu: true` 启用持久页锁定主机缓冲、固定地址 CUDA Graph，启动预热；Graph 不支持时使用原生 enqueueV3，不回退 CPU。GPU 竞争较大时，`performance.parallel_inference: false` 可做串行对照。两个选项位于 `configs/bringup/b54_aux_vision.yaml`。30 Hz 模式按相机来帧触发，箱体低于配置阈值仍有 15 Hz 辅助降载保护。
+- 预览新 RGB 或新检测结果到达时刷新，不人为延迟视频；辅助框最大滞后 50 ms，检测/几何保留原始采集时间戳，不将旧测量冒充当前帧。显示次数可高于唯一相机帧数。
+- 五色石只画框，输出相机光学坐标系 X/Y/Z 和距离；球体无固定三维特征对应时不用虚假的四角 PnP，而采用 RGB-D 球面/单目切线锥/已知球径估距。Logo 9 个真实索引点固定不同颜色，使用 PnP 原点投影；PnP 失败时尝试标定后的平面单应投影，仅输出像素中心与主点偏差，不输出假距离。若只剩框中心则明确标记。
+- `verify` 采样四模型频率、TRT/GPU Stream/锁等待、采集时间戳至检测耗时、队列等待、覆盖计数以及 GPU 显存峰值/最小余量。两个 GUI 显示调用耗时（imshow + waitKey）均可见；并不代表真实屏幕呈现时间。实际相机 30 Hz，不以重复绘制冒充更高识别帧率。
+
+**开源与技术参考（采用设计原则，未直接复制实现）**
+
+| 参考 | 对应改动 |
+| --- | --- |
+| [NVIDIA TensorRT 开源 trtexec](https://github.com/NVIDIA/TensorRT/tree/main/samples/trtexec) / [TensorRT 10 性能优化](https://docs.nvidia.com/deeplearning/tensorrt/10.x.x/performance/optimization.html) | 静态 CUDA Graph、独立执行上下文和 Stream、以实测决定并行策略 |
+| [CUDA Best Practices](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html) | 持久页锁定缓冲、异步传输、避免重复同步 |
+| [ROS image_pipeline / image_view](https://github.com/ros-perception/image_pipeline) | 图像接收和 GUI 独立、最新画面显示 |
+| [Isaac ROS Image Pipeline](https://github.com/NVIDIA-ISAAC-ROS/isaac_ros_image_pipeline) / [Humble NITROS](https://developer.nvidia.com/blog/boosting-custom-ros-graphs-using-nvidia-isaac-transport-for-ros/) | 减少跨节点图像复制；本分支保留现有 Humble IPC/SHM，未强制升级 ROS/CUDA 或迁移 NITROS |
+
+用户提供的优化前截图显示 Stone/Logo 约 30–32 Hz，GPU 调用波动约 2–10 ms、显示调用约 6 ms、帧关联滞后 0–33 ms；这是瞬时现场截图，不是 P95 或新版性能结果。本轮的完整 ROS 2 编译、Graph 实机兼容性、并行/串行 A/B 和四模型联合实测尚未验收。建议同一场景稳定运行后分别采样，目标：四个模型各自接近 30 Hz，降低采集→检测 P95 和覆盖数，不能牺牲箱体帧率或显存余量来换取辅助加速。
+
+**实车联合测试（2026-11-28，用户提供 20 秒日志）**：Stone/Logo 各 30.0 Hz，Box Pose/Seg 中位数均 30 FPS，CUDA Graph 开启，辅助输入/检测/几何覆盖计数均 0，锁等待 P95 0 ms；Stone/Logo TRT P95 分别 3.75/3.96 ms，图像时间戳至检测 P95 40.55/40.81 ms；GPU 采样峰值利用率 62%、峰值已用 2214 MiB、最小空闲 5467 MiB、最高 55°C。原验收器因同一个 endpoint 的 DDS 未知名称与已解析名称均被记录而误判，已按 GID 合并名称历史；仍拒绝多个 endpoint、未知-only 或错误节点名、会话不符。新增 stamp-to-aux-input、aux-input-to-detect（steady clock）、dispatch-wait，以分离上游图像年龄与辅助流水线耗时。不将 ROS header stamp 年龄直接等同物理曝光到屏幕延迟，不凭约 33 ms 的差额断言 RealSense 同步是原因。此补丁未改变相机同步或调度，新增指标尚待实机编译与复测。
+
+**第二次联合采样（用户提供日志）**：有效 Stone/Logo 检测记录分别 573/573，拒绝 18/17，成功计数速率 29.1 Hz；Box 双模型仍为 30 FPS。进入辅助流水线前图像年龄 P50/P95 约 33.98/37.47 ms，辅助流水线内部 P95 6.11/6.38 ms。拒绝原因尚未定位；验收器新增 rejection categories 与原始错误示例，不放宽验证条件。GPU 采样峰值利用率 97%，不能将峰值理解成持续饱和；未发现覆盖队列或成功样本中的 GPU 锁等待。下一步先采集拒绝原因，然后在单独相机测试中比较 RGB-only（depth/sync/align 全关）与原 RGB-D（全开）图像时间戳年龄。RealSense [ROS wrapper 文档](https://dev.realsenseai.com/docs/ros2-wrapper/) 及 [上游 D455 延迟讨论 #2843](https://github.com/realsenseai/realsense-ros/issues/2843) 说明对齐/点云滤波可能隐式要求同步；仅关闭 enable_sync 不保证解除等待。保留当前生产 RGB-D 配置与四模型架构，未改动时间戳或伪造深度；物理曝光延迟需独立测量。
+
+**用户补充的实机 A/B 结果**：完整 ROS C++ 编译通过（1min42s）；RTX 5070 Laptop / CUDA 12 / TRT 10.13 上 Graph active=true。Graph OFF 串行每轮 6.77 ms、Graph ON 串行 6.07 ms、Graph ON 并行 4.68 ms（相对首组减少约31%）；保留并行与 Graph 默认开启。该数据为用户提供的实验结果，非本补丁重新测试。
+
+**准入和相机时序诊断**：`performance.gpu_admission_ms: 10`（整数 0–20 ms，可修改后重启）只控制每模型 host flock 等待，不是 CUDA GPU 排队超时。Stone/Logo 锁路径不同；97% GPU 峰值不能证明锁超时，旧 18/17 拒绝仍需原始错误分类证实。显式 GPU_ADMISSION_TIMEOUT 单独统计 admission_skipped，不计作成功 GPU 证据；后端完整性与帧交付分开报告，任一失败仍返回非零。其他异常不忽略。保持原始时间戳与 RGB-D 配置。
+
+```bash
+bash scripts/b54_all_vision.sh verify --seconds 20
+bash scripts/b54_all_vision.sh camera-probe --seconds 20
+# ROS_DOMAIN_ID 按 b54_camera.yaml 设置（当前默认 21）
+ROS_DOMAIN_ID=21 ros2 param list /br/wrist | grep -E 'global_time|sync|align|queue'
+```
+
+探针订阅 CameraInfo 和可用的 RealSense metadata（不订阅全图）；输出 header 年龄、帧间隔、metadata 时钟域/原始字段，不将不同单位或时钟的字段直接相减。D400 Global Time 通常默认开启（[RealSense #2963](https://github.com/realsenseai/realsense-ros/issues/2963)），关闭时 wrapper 也可能映射硬件时间。重启后年龄稳定或变化均不足以判定真实曝光延迟。需相同配置/光照下重复采样、对照 RGB-only 与 RGB-D，必要时通过外部 LED/高速录像测量物理延迟。探针与本次 C++ 准入修改尚待实机复测。
+
+### B54 塔顶最短翻转策略（诊断，不授权动作）
+
+原来只保留红轴与竖直的夹角，无法区分双色朝上时目标色面在车体哪一侧。现在两条现有颜色证据路径均保留有符号三维红轴；蓝轴取反。每个 track 除原有类别/方向共识外，要求最近连续至少3次三维轴一致（10°以内、间隔不超过250ms）；当前缺失、方向冲突、身份丢失则清除历史。目标来自 team_color，不根据塔基颜色推断。
+
+| 当前情况 | 输出 |
+|---|---|
+| 正确纯色朝上 | KEEP，0°，不翻转；是否放平仍独立复核 |
+| 双色朝上 | QUARTER_TURN；目标色面法向 n 与 up 夹角 θ，旋转轴 n×up 归一化，按右手定则正向转 θ；平放时约90° |
+| 错误纯色朝上 | HALF_TURN；约180°，从当前非推断200mm CAD 的真实侧面轴生成两组正反候选，检查目标色面旋转后的残差≤5° |
+| 三维方向未知、矛盾、倾斜超过5°（待翻转场景）、缺可靠180°侧轴 | UNKNOWN，不建议具体旋转轴 |
+
+车体坐标采用 REP-103：X前、Y左、Z上。每个几何帧最多查询一次采集时刻 camera optical → base_link TF，超时0，禁止取最新TF或等待。仅当假设光学竖直与车体+Z一致至5°才输出车体坐标，否则标明相机光学坐标（X右、Y下、Z前）；现有水平假设仍非实测重力。对斜放塔顶输出实测斜轴，不四舍五入成 X/Y。默认180°按与车体X轴的绝对对齐程度排序，正反均保留；只是几何候选排序，不是机械臂最短时间解。无实际关节状态/速度、夹爪外参、IK、碰撞和安全抬升数据不能保证最优执行路径。
+
+默认配置兼容原 YAML，不需改文件；可选在 geometry: 下加入：
+
+```yaml
+  flip_base_frame: base_link
+  flip_preferred_axis: x  # x 或 y，按已标定夹爪优先旋转轴选择
+```
+
+运行 `bash scripts/b54_all_vision.sh build` 后照常启动，原 Box 窗口显示角度、车体/相机轴向量、目标色面所在侧和180°候选数；原辅助窗口、模型、GPU调度保持不变。详细每塔证据：
+
+```bash
+ROS_DOMAIN_ID=21 ros2 topic echo /br/diagnostics/b53_task_preview --once
+```
+
+字段：flip_red_axis、flip_axis_frames、flip_plan_frame、flip_base_valid、flip_target_color、flip_action、flip_angle_deg、flip_axis、flip_target_side、flip_option_count、flip_option_N_axis/deg/residual_deg、flip_execution_authorized=false。多塔未选定仍不自动执行，正式 TopFlipPlan 消息、C 线任务门控和控制接口不改。新增 CTest nvwa_local_top_flip_tests；独立 C++17/Eigen 核心算法复现测试通过（红蓝双目标、四向/斜向、180°候选、光学转换、拒绝缺失/冲突/倾斜）。ROS TF 接线、完整编译和 D455 实拍尚待本机验收。
+
+### B54 塔顶最短翻转方向（只读实机诊断）
+
+车体 REP103：+X 前、+Y 左、+Z 上。目标纯色轴 n 指向目标颜色外法向，u 为车体 +Z（只有采集时间的 TF 可用且与水平观测一致时才使用）。当前纯色正确且偏角≤5°：KEEP；双色朝上且接近水平：绕 n×u 的归一化轴旋转实际夹角（约90°）；错误纯色朝上：枚举实测立方体两条水平边轴的正负方向，180° 候选按首选抓取轴对齐、预测残差排序，近似等价时保持上一帧合法方向。无实测侧轴、明显倾斜、颜色矛盾或 TF 不可用时不伪造车体方向。
+
+| 目标颜色纯面当前位置 | 右手旋转轴 | 原上表面初始运动 |
+|---|---|---|
+| 前 +X | -Y | 后 |
+| 后 -X | +Y | 前 |
+| 左 +Y | +X | 右 |
+| 右 -Y | -X | 左 |
+
+斜向目标保留真实连续轴，并显示八方位文字，不将实际轴量化为车体轴。180° 正负方向几何终态相同，运动路径不同；默认优先 X 轴，已有环境变量 B54_FLIP_PREFERRED_AXIS=y 可改为 Y（只影响几何排序，不代表机械最短时间）。缺机械臂关节状态、夹具约束、碰撞和执行耗时模型，不能保证实际最快动作；不假设腕部能旋转。所有结果 execution_authorized=false，不接管 STM32。真实操作仍需抓取、抬升、可达性及碰撞校验、放置后重新观测。
+
+Box 侧栏显示原上表面向哪边翻、正角度对应右手轴。诊断话题 /br/diagnostics/b53_task_preview 输出 flip_action、flip_angle_deg、flip_axis、flip_upper_motion、flip_target_face_direction、flip_residual_deg、每个候选的轴/残差/对齐度，及 flip_base_valid。无 TF 时仅允许相机局部轴诊断，不标成车体方向。默认沿用现有多帧确认与新鲜度门控。
+
+```bash
+bash scripts/b54_all_vision.sh build
+bash scripts/b54_all_vision.sh
+# 另一个终端
+ROS_DOMAIN_ID=21 ros2 topic echo /br/diagnostics/b53_task_preview
+```
+
+新增 C++ 方向回归测试；本补丁未在真实机械机构上执行，也未验证实际动作耗时。
+
+### B54 单相机专项优化
+
+完整任务书：[B54 单相机视觉精进任务书](docs/B54_SINGLE_CAMERA_TASKBOOK.md)。不引入第二台相机，不改模型、CUDA Graph 或窗口布局。
+
+本阶段完成源码级生命周期解耦、Box RGB-D 帧包早绑定、三方联合匹配、辅助模型早绑定、联合模式动态标定 epoch、候选预算/失败原因统计及主候选公平排序。保持12ms同步和24ms/8候选主几何预算。独立 C++17 匹配及公平调度测试通过；完整 ROS/CUDA 编译待实机。几何内部仍使用原有诊断画布；统一跨模型唯一冻结帧包、显式静态标定、跟踪运动补偿、整塔与原塔绑定仍按任务书执行。
+
+```bash
+bash scripts/b54_all_vision.sh build
+bash scripts/b54_all_vision.sh
+# 另开终端
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 1
+# 停止 GUI 联合程序后
+B54_HEADLESS=1 bash scripts/b54_all_vision.sh
+# 另开终端
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 0
+```
+
+无窗口模式仍保留相机、Box/Stone/Logo、AprilTag 检测和通信接收，关闭预览窗口与 SHM。需重新构建验证；LIFECYCLE_PASS 只确认采样期间独立运行、无新增几何异常及存在有效同步，不等于几何精度通过。
+
+### B54 单相机运动补偿与滤波（诊断）
+
+Box 几何按 RGB 采集时间查询 camera→odom（零等待），仅将关联中心变换至 odom，保留光学 CAD 与车体翻转语义。默认开启；缺失 TF 自动降级光学局部跟踪，切换/跳变/时间异常重置身份共识。Odom 关联采用60–85mm质量门限、颜色/尺寸冲突检查及双向唯一匹配，暂禁用旧像素 ROI 恢复提示。常速度 Kalman 单独输出非推断 CAD 的当前估计、速度和位置方差，未参与类别、关联或执行。两个独立 C++17 回归已通过；ROS/CUDA 完整编译及真实运动测试待验收。
+
+```bash
+bash scripts/b54_all_vision.sh build
+bash scripts/b54_all_vision.sh
+# 有 odom TF 的实车，另一个终端采样
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 1 --expect-track-reference ODOM
+# 只有相机时，不要求 ODOM 或滤波输出
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 1
+# 停止程序后做同场景对照：强制局部模式
+B54_TRACK_USE_ODOM=0 bash scripts/b54_all_vision.sh
+```
+
+有可靠非推断 CAD 时可追加 `--require-filter`，该开关只检查采样期间存在估计，不认证实际精度。跟踪参考系、epoch、重置原因和滤波计数均在诊断中报告。物理遮挡不输出假测量。详见单相机任务书。
+
+### B54 当前相机 ROI 重投影与局部颜色证据
+
+Odom 模式使用最近非推断 CAD 八角点的逆变换和当前 K/D 投影恢复补检 ROI，不重用旧像素框；仍须用当前 RGB-D 重新拟合。旧证据有效期、面积去重和7ms/24ms预算不变。新增 `track_projected_roi_hints`（候选提示数，不是恢复成功数）。
+
+局部深红、深蓝识别结合 HSV 与实际通道差值，只在物理支持区域内放宽暗色阈值。纯色后备需独立 BASE 物理证据。透视矫正双色面及 CAD 深度后备均增加横向条带连续性要求，原350mm否决、200mm几何和双色门禁保留。新增颜色来源、样本数、红蓝比例诊断。不修改全局颜色阈值、YOLO、TensorRT 或窗口。独立 C++17 颜色/ROI、原运动补偿与滤波测试通过；完整 OpenCV/Eigen、ROS/CUDA 和现场遮挡召回、识别精度、性能仍需验收。
+
+### B54 多塔顶局部翻转目标锁定
+
+主提示优先接受同一锁定 Track 的当前有效几何动作；自动模式计划未就绪时，独立的唯一可见物理塔顶颜色共识可给出局部0/90/180°提示，不绑定操作目标、不输出旧旋转轴。唯一物理塔顶且计划有效时自动锁定；多个塔顶从开始同时出现时不自动挑选。物料行优先显示选中及其他物理塔顶的 Track ID 和各自的局部动作。旧全局任务门禁不变，正式比赛塔号仍未绑定。
+
+```bash
+# 视觉运行期间另一个终端（ROS_DOMAIN_ID 与 b54_camera.yaml 一致）
+source /opt/ros/humble/setup.bash
+source /data/workspace/nvwa_b54/install/setup.bash
+export ROS_DOMAIN_ID=21
+ros2 node list
+# 示例 ID 22，请替换为窗口实际 Track ID
+ros2 param set /br_tensorrt_box_pipeline preview_flip_track_id 22
+# 解除手动选择并重新允许唯一目标自动选择
+ros2 param set /br_tensorrt_box_pipeline preview_flip_track_id 0
+ros2 param set /br_tensorrt_box_pipeline preview_flip_rearm "$(date +%s)"
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 1 --expect-flip-track 22
+```
+
+最后一行应使用当前实际锁定的 ID，并在重新选择之前采样。已锁目标消失、身份冲突、色轴或计划失效时严格计划立即变 UNKNOWN。自动锁连续缺失250ms后释放，只允许唯一当前有效计划重新绑定；显式手动ID需要重新选择。局部颜色共识要求连续3帧且跨度≥60ms、相邻框 IoU≥0.50，多个候选或方向冲突立即撤销，不要求 Track ID 不变。连续3帧且跨度≥60ms的动作确认叠加原方向与轴稳定门禁；这是工程初始值。完整编译与真实静止/移动、多目标和遮挡测试待验收。局部判断不等于正式塔位、机械最快方案或执行授权。
+
+### 已有验证及边界
+
+| 证据 | 结果 | 范围 |
+| --- | --- | --- |
+| 用户实拍（2026-11-28，更新目标颜色前） | RGB/Pose/Seg/深度融合各 30 FPS；深度计算显示 10.3 ms；B-B-T 3/3；局部方向 5/5，蓝上 | 单场景截图，非全场景准确率或延迟分布 |
+| 用户提供的独立代码审查（截至 d7861a62） | native geometry、preview top orientation、weighted fusion、physical rules 四组 C++ 测试 PASS；bringup 配置 3 例 PASS | x86 / OpenCV 4.5.4 / CPU，转述审查结果，非本次重新运行 |
+| 审查者合成探针 | 水平顶面参与装配：3 层，htop=1，红/蓝 dcolor=0/2 | 合成数据，不是正式 DIRECT_TOP_FACE |
+| 审查者合成基准 | 60 组件场景约 2.86 ms/frame（约 350 FPS） | 独立几何核，非完整双模型链路 |
+
+历史 Python 回放 P95 约 215 ms 与独立 C++ 合成基准并非同一工作负载，不能直接据此计算整机加速倍数。当前仍缺真实重力/TF 验证、正式世界模型证据接线、长时多视角跟踪及实机操作闭环。局部翻转建议始终只读，不是机械臂执行授权。以下原始全仓库状态说明保留；其中对 BR GPU 尚未验收的描述指完整系统/全面验收，不否定上述 B54 单场景实拍。
 
 ## 1. 当前实现范围（务必先读）
 
@@ -36,6 +224,7 @@ nvwa/
 │   ├── nvwa_br_verifier/             # 官方规则校验与多帧一致
 │   ├── nvwa_br_monitor/              # 已建塔参考、变化事件
 │   ├── nvwa_br_meic_logo/            # BR 观察 TR 上的 MEIC LOGO
+│   ├── nvwa_br_tr_observer/          # BR 被动读取 TR 可见库存/灯态（不发指令）
 │   ├── nvwa_br_mission/              # Nav2 所有权、驻停、修塔监督
 │   ├── nvwa_br_usart/                # 唯一主串口，SendData/ReceiveData 映射
 │   ├── nvwa_br_serial/               # 历史串口包，不得与 usart 同时占设备
@@ -174,13 +363,128 @@ ros2 topic list | grep -E '^/br/|^/tr/'
 
 **目前仍需实现/验证**：①现场传感器 SDK 驱动 + 手眼标定 + 实测误差；②真实全层三维证据生产者（现有检查器不能代替测量）；③完整 BehaviorTree.CPP 自定义节点集与修塔、建塔、取放球调度；④Point-LIO、多特征全局定位、Nav2 地形和唯一控制仲裁；⑤真实 STM32 ReceiveData 布局与安全停机；⑥八塔整齐/错位和整场 rosbag 回归。这些项目不能因为有目录就标记为完成。
 
+## 9. 开源项目、第三方依赖与算法出处
+
+### 9.1 归属和使用状态
+
+NVWA 是面向 ROBOCON 女娲补天任务的机器人上位机工程。以下清单按当前 B54 分支的构建文件、源码、启动脚本与已记录的技术调研整理。尊重上游作者和许可证，避免将通用算法、第三方框架或未完成的调研称为本项目原创成果。
+
+- **直接使用**：当前代码链接库、调用外部工具或启动厂商/ROS 节点；不等于所有硬件配置已验收。
+- **可选/独立链路**：仓库有对应接口或构建目标，但不一定运行于默认 B54 摄像头模式。
+- **算法借鉴**：参考论文或开源实现的思想，在 NVWA C++ 中实现任务专用逻辑；不宣称移植了完整上游代码。
+- **调研参考**：仅评估可行性，尚未接入或未在本分支证明接入；不得计入现有功能。
+
+### 9.2 实际使用的视觉、计算与运行依赖
+
+| 项目及上游 | 使用状态 / 技术用途 | 本仓库位置 | 许可证及注意事项 |
+| --- | --- | --- | --- |
+| [ROS 2 Humble](https://docs.ros.org/en/humble/) / [rclcpp](https://github.com/ros2/rclcpp) / [common_interfaces](https://github.com/ros2/common_interfaces) | 直接使用：C++ 节点、组件容器、图像与 CameraInfo、诊断、话题、QoS、进程内传输、action | nvwa_interfaces、nvwa_br、nvwa_tr；b53_composed.launch.py | ROS 2 生态各包许可证分别核查；rclcpp 等主要包 Apache-2.0 |
+| [OpenCV](https://github.com/opencv/opencv) | 直接使用：RGB/BGR/HSV、掩膜、图像变换、轮廓、投影、PnP、重投影、调试画面和 HighGUI | nvwa_br_tensorrt、nvwa_br_pose_fusion、nvwa_field_tools、nvwa_tr_openvino；preview_top_orientation.hpp | [4.5.0 及以上 Apache-2.0](https://opencv.org/license/)，旧版本及第三方模块另核 |
+| [Eigen](https://gitlab.com/libeigen/eigen) | 直接使用：向量矩阵、协方差、自伴特征分解、三维法向、旋转、平面交点、CAD 几何 | nvwa_common/include/nvwa_common/、b54_geometry.hpp、nvwa_br_world、nvwa_br_pose_fusion | 主要 MPL-2.0，部分文件其他许可，见 [上游说明](https://eigen.tuxfamily.org/index.php?title=Main_Page#License) |
+| [FreeType](https://freetype.org/) | 直接使用：原生中文字体字形渲染及缓存，非 Python/Pillow 实时渲染 | b54_chinese_text.hpp、b54_live_node.cpp、tensorrt_box_pipeline_node.cpp；CMake Freetype::Freetype | [FreeType License 或 GPLv2](https://freetype.org/license.html)，按实际发行方式核查 |
+| [Noto CJK](https://github.com/notofonts/noto-cjk) / 系统 CJK 字体 | 直接使用本机字体（按存在情况选择）：中文诊断、任务提示；不随仓库打包字体 | b54_chinese_text.hpp | Noto CJK SIL OFL-1.1；其他候选字体各自许可，不统一归类 |
+| [RealSense ROS](https://github.com/realsenseai/realsense-ros) / [librealsense](https://github.com/realsenseai/librealsense) | D455 外部驱动：RGB、深度、Depth→Color 对齐及内参；IPC 组件或独立 ROS 进程 | scripts/b53_camera.sh、b53_composed.launch.py、configs/cameras/ | 上游 Apache-2.0；固件及设备条款另核。IMU 重力尚未真正接入主融合 |
+| [Ultralytics YOLO](https://github.com/ultralytics/ultralytics) | BR Pose/Seg、TR Detect 的模型与导出工具；实时 C++ 解码、关联和融合由本项目实现，不依赖 Ultralytics Python 推理进程 | scripts/export_br_fp16.sh、export_br_logo_fp16.sh、export_tr_openvino.sh；yolo_pose_decode.hpp；models/ | [AGPL-3.0 或 Enterprise 授权](https://www.ultralytics.com/license)；模型权重、训练数据及再分发分别核查，导出 engine 不自动解除许可义务 |
+| [NVIDIA TensorRT](https://github.com/NVIDIA/TensorRT) | 直接使用 GPU 推理 SDK：engine 反序列化、binding/I/O 校验、推理执行；双 YOLO 共享输入、独立结果 | nvwa_br_tensorrt/CMakeLists.txt、src/tensorrt_box_pipeline_node.cpp、src/tensorrt_pose_node.cpp、src/tensorrt_seg_node.cpp | GitHub 仓库含开源组件，但实际 libnvinfer SDK 并非整体开源；[SDK 条款](https://docs.nvidia.com/deeplearning/tensorrt/latest/reference/sla.html) |
+| [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-toolkit) | GPU 设备内存、数据传输、流及 TensorRT 执行基础；CMake 链接 CUDA::cudart | nvwa_br_tensorrt/CMakeLists.txt、TensorRT 节点 | [CUDA SDK EULA](https://docs.nvidia.com/cuda/eula/)，区分开源组件与专有 SDK；不声称 CUDA 整体开源 |
+| [OpenVINO](https://github.com/openvinotoolkit/openvino) | TR 独立可选 Intel 推理后端，C++ Runtime / IR 模型；不是 B54 BR 默认链路 | nvwa_tr/nvwa_tr_openvino、scripts/export_tr_openvino.sh | Apache-2.0；实际插件/模型条款另核 |
+| [yaml-cpp](https://github.com/jbeder/yaml-cpp) | C++ 世界模型、场地规则与相机配置 | nvwa_br_world、nvwa_br_camera_flex、nvwa_field_tools 的构建/包声明 | MIT |
+| [PyYAML](https://github.com/yaml/pyyaml) | B54 启动前一次性 `safe_load`、类型和范围校验；不进入实时感知线程 | scripts/b54_bringup_config.py、scripts/test_b54_bringup_config.py | MIT |
+| [CMake / CTest](https://cmake.org/) / [ament_cmake](https://github.com/ament/ament_cmake) / [colcon](https://github.com/colcon/colcon-core) | 构建、测试注册、ROS 2 workspace 安装 | CMakeLists.txt、scripts/b54_build.sh、.github/workflows/ | CMake BSD-3-Clause；ament_cmake、colcon-core Apache-2.0 |
+| [rosbag2](https://github.com/ros2/rosbag2) | 离线 RGB-D 数据记录和回放评估，不是实时启动前置 | scripts/b54_depth_baseline.py 等离线工具，docs/B54_DEPTH_V2.md | Apache-2.0；具体存储插件另核 |
+| Linux POSIX / C++ 标准库 | 原生线程、互斥、共享内存映射、进程生命周期、V4L2/termios；不是额外第三方视觉算法 | preview_shm.hpp、b54_live_node.cpp、nvwa_usb_camera、nvwa_br_usart | 系统及编译工具链分别遵守各自许可 |
+
+说明：TensorRT 版本、CUDA 版本、具体 OpenCV/Eigen 包版本以部署机器和构建日志为准；不能从源码声明推断所有依赖已锁定到某个版本。C++17、Eigen、OpenCV 运算不等同于所有几何计算已 GPU 化。仓库声明的 Apache-2.0 不替代第三方许可证。
+
+### 9.3 视觉算法出处与 NVWA 实际改造
+
+下列路径相对仓库根目录。公共算法头文件目录缩写为 `nvwa_common/include/nvwa_common/`，BR TensorRT 目录为 `nvwa_br/nvwa_br_tensorrt/src/`。经典数学方法为通用技术，不声称直接复制某个开源库的实现。
+
+| 方法 / 参考 | NVWA 实际用法及区别 | 实现位置 |
+| --- | --- | --- |
+| [ByteTrack](https://github.com/FoundationVision/ByteTrack)，ECCV 2022 | **算法借鉴，已实现**：两阶段关联。优先匹配同类、尺寸、三维中心和投影重合的强物理目标；弱/未知候选只能竞争剩余 ID。保留每阶段双向唯一性及全矩阵竞争检查。没有引入 ByteTrack Python、原版 Kalman/Hungarian 或完整 MOT 管线 | [weighted_preview_fusion.hpp](nvwa_common/include/nvwa_common/weighted_preview_fusion.hpp)、[test_weighted_preview_fusion.cpp](nvwa_common/test/test_weighted_preview_fusion.cpp)，提交 08df7a5 / d7861a6 |
+| [PCL OrganizedMultiPlaneSegmentation](https://pointclouds.org/documentation/classpcl_1_1_organized_multi_plane_segmentation.html) / [PCL RegionGrowing](https://pointclouds.org/documentation/tutorials/region_growing_segmentation.html) | 有组织点云、局部法向、连通平面的研究参考；当前实验核为自有 C++ 邻接并查集 + 局部平面精修，取消全局 top-N 平面竞争。没有链接 PCL 或移植其完整实现 | [b54_geometry.hpp](nvwa_br/nvwa_br_tensorrt/src/b54_geometry.hpp)、test/test_b54_native_geometry.cpp |
+| [PCL IntegralImageNormalEstimation](https://pointclouds.org/documentation/tutorials/normal_estimation_using_integral_images.html) | 调研参考：未来低成本法向估计与深度断裂处理。当前实验核实际使用邻域有限差分，不是 PCL 积分图实现 | b54_geometry.hpp |
+| RANSAC（Fischler & Bolles, 1981）、PCA/最小二乘平面拟合 | 原主链路用实际深度样本提取支持平面、验证相互正交、拟合可见棱线及三平面交点；实验核用 Eigen 特征分解精修局部平面。保留实测、推断、退化区别 | measured_cuboid_edges.hpp、plane_geometry.hpp、physical_cad.hpp、b54_geometry.hpp |
+| [OpenCV calib3d / solvePnP](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html) | 八关键点重投影、候选位姿及深度一致性；纯色立方体仅允许合法几何对称置换，双色方向不是任意置换 | pose_hypothesis.hpp、pose_fusion.hpp、multi_camera_pose.hpp、nvwa_br_pose_fusion |
+| 固定尺寸 CAD / 点面距离与覆盖率 | 使用 V3 的 350mm 塔基、200mm 塔顶先验，检查当前样本与名义立方体表面的相容性，局部缺失不伪造测量；不等同 FoundationPose | physical_cad.hpp、physical_preview_rules.hpp、preview_size_evidence.hpp |
+| RGB 颜色与物理证据融合 | HSV、颜色掩膜、可见双色分界、同帧 CAD 表面采样；尺寸否决后结合正向尺寸及颜色重新分类；直接顶面和侧面轴交叉验证，冲突降级；不是从底层颜色推断队伍 | preview_fusion.hpp、weighted_preview_fusion.hpp、preview_top_orientation.hpp、physical_preview.hpp |
+| ROI / 连通域补检 | 原主链路先完成局部深度几何，剩余预算用未关联 Pose 与短时 track ROI 补检，低频全图搜索候选仍进入相同几何和颜色核验；不是独立实验查看器直接覆盖主结果 | rgbd_recovery_regions.hpp、tensorrt_box_pipeline_node.cpp |
+| 有界时序关联与共识 | 三维中心/尺寸/投影重合、短时身份保持、逐 track 方向共识；缺失或反证不得继续输出当前确认。不是 TSDF、占据栅格或全局因子图 | weighted_preview_fusion.hpp、tower_tracks.hpp、vision_frame_tracker.hpp |
+| 塔结构与层接触 | V3 物理尺寸、同色双层分割、双色半面合并、水平面真实高度、接触与支撑验证；当前 B54 输出只读结构候选 | physical_preview_rules.hpp、physical_preview.hpp、physical_cad.hpp、b54_geometry.hpp、tensorrt_box_pipeline_node.cpp |
+| 多相机调度 / 时间同步 | 有界 acquisition cache、最新帧优先、独立推理与几何工作、近邻时间戳门、SHM 双画面 | acquisition_cache.hpp、fair_camera_scheduler.hpp、tensorrt_box_pipeline_node.cpp、preview_shm.hpp |
+
+#### ByteTrack 论文引用
+
+Yifu Zhang et al., **ByteTrack: Multi-Object Tracking by Associating Every Detection Box**, ECCV 2022. [论文（arXiv:2110.06864）](https://arxiv.org/abs/2110.06864) · [官方源码](https://github.com/FoundationVision/ByteTrack) · [MIT License](https://github.com/FoundationVision/ByteTrack/blob/main/LICENSE)。
+
+本项目使用两阶段数据关联思想，不直接引入原版追踪器或其模型。区别是优先级由独立物理证据决定，而非仅由检测置信度决定；关联仍要求双向唯一、尺寸兼容，且不使用缺失观测授权操作。
+
+#### PCL 与有组织点云参考
+
+[Point Cloud Library](https://github.com/PointCloudLibrary/pcl)（BSD-3-Clause）提供成熟的点云邻域、法向和分割工具。当前 B54 实验代码由 NVWA 实现，不以 PCL 为运行依赖：抽样组织网格 → 有效深度与邻接法向 → 并查集连通分组 → 连续索引计数排序 → PCA 平面精修 → 尺寸/颜色/塔结构候选。水平面以 `up.dot(center)` 作为高度，不能把平面内坐标误作世界高度。其局部颜色与法向证据不等于正式世界层 `DIRECT_TOP_FACE`。
+
+### 9.4 导航、行为树与其他机器人模块
+
+| 项目 | 真实使用范围 / 状态 | 代码或配置位置 |
+| --- | --- | --- |
+| [tf2 / geometry2](https://github.com/ros2/geometry2)（BSD 类及各包许可） | 正式世界模型、双相机与位姿转换接口；采集时刻 TF 必须有效，不使用未验证外参授权操作 | nvwa_br_world、nvwa_br_pose_fusion |
+| [Nav2](https://github.com/ros-navigation/navigation2)（Apache-2.0） | 现有 action 接口、控制权与取消 ACK；实际导航/地形适配和整车验收另行验证 | nvwa_br_mission/src/nav2_owner.cpp、launch/br_nav2_owner.launch.xml、docs/NAV2_OWNERSHIP.md |
+| [BehaviorTree.CPP](https://github.com/BehaviorTree/BehaviorTree.CPP)（MIT） | **可选 v3**：修塔执行器及 main mission shadow，构建时检查 behaviortree_cpp_v3，不冒充 v4 已迁移 | nvwa_br_repair_bt/CMakeLists.txt、src/repair_executor.cpp、src/main_mission_shadow.cpp、trees/ |
+| [AprilTag](https://github.com/AprilRobotics/apriltag)（BSD-2-Clause） / [Isaac ROS AprilTag](https://github.com/NVIDIA-ISAAC-ROS/isaac_ros_apriltag)（按具体上游包许可） | 外部既有检测器与 BR 只读观察接口；仓库的库存观察器消费 /tag_detections 等视觉数据，不是重新实现检测器。独立历史 Python 工具不属于 B54 摄像头实时 C++ 链路 | nvwa_br/nvwa_br_tr_observer/README.md、scripts/br_isaac_tag_observer.py、scripts/br_isaac_tag.launch.py |
+| [Azure Kinect Sensor SDK](https://github.com/microsoft/Azure-Kinect-Sensor-SDK) | 厂商 SDK/外部驱动参考；CameraFlex 接收已发布图像，不是设备驱动；当前 B54 默认只使用 D455 | configs/cameras/br_dual_rgbd.yaml、nvwa_br_camera_flex、docs/CALIBRATION_AZURE_D455.md |
+| [Point-LIO](https://github.com/hku-mars/Point-LIO)、[small_gicp](https://github.com/koide3/small_gicp)、[Livox ROS Driver 2](https://github.com/Livox-SDK/livox_ros_driver2) | A 线/导航环境的算法和传感器驱动参考，不能据此宣称 B54 分支包含已验收的完整定位实现或当前摄像头运行依赖 | README 导航状态、A/C 线单独维护；此分支不记录未核验的 A 线 commit |
+
+### 9.5 已调研但尚未引入的方案
+
+下表是候选技术路线，**不是已安装依赖、现有成果或硬件兼容性承诺**。若后续采用，须注明实际版本、源文件、许可和真实对照实验；优先在已有主链路上增量验证，不引入不必要的大型依赖。
+
+| 领域 | 开源项目或研究参考 | 计划用途 / 当前边界 |
+| --- | --- | --- |
+| 点云几何 | [Open3D](https://github.com/isl-org/Open3D)、[PCL](https://github.com/PointCloudLibrary/pcl)、[TEASER++](https://github.com/MIT-SPARK/TEASER-plusplus) | 平面 patch、鲁棒配准；当前不作为 B54 核心链接依赖 |
+| 6DoF 位姿 | [FoundationPose](https://github.com/NVlabs/FoundationPose)、[Isaac ROS Pose Estimation](https://github.com/NVIDIA-ISAAC-ROS/isaac_ros_pose_estimation) | 近距离精修/离线对照；未接入默认主循环，版本、GPU/显存与许可须另行验证 |
+| 空间时序融合 | [OctoMap](https://github.com/OctoMap/octomap)、[Voxblox](https://github.com/ethz-asl/voxblox)、[nvblox](https://github.com/nvidia-isaac/nvblox) | 概率占据、TSDF、遮挡和空闲区分；当前短时跟踪不等同上述体素融合 |
+| 槽位高度图 | [grid_map](https://github.com/ANYbotics/grid_map)、[elevation_mapping_cupy](https://github.com/leggedrobotics/elevation_mapping_cupy) | 固定槽位高度图与层数；尚未接入 B54 正式世界模型 |
+| 重力和相机/IMU 标定 | [OpenVINS](https://github.com/rpng/open_vins)、[Kalibr](https://github.com/ethz-asl/kalibr)、[robot_localization](https://github.com/cra-ros-pkg/robot_localization) | 真实重力、外参及运动质量校验；默认仍为未校验水平假设 |
+| 鲁棒优化 | [Ceres Solver](https://github.com/ceres-solver/ceres-solver)、[GTSAM](https://github.com/borglab/gtsam) | 尺寸先验、测量噪声和层接触优化；未引入因子图运行依赖 |
+| 检测/分割与自动标注 | [RT-DETR](https://github.com/lyuwenyu/RT-DETR)、[MMDetection / RTMDet](https://github.com/open-mmlab/mmdetection)、[SAM 2](https://github.com/facebookresearch/sam2)、[NanoSAM](https://github.com/NVIDIA-AI-IOT/nanosam) | 对照模型与困难样本辅助标注；默认仍使用现有 YOLO 模型 |
+| 合成数据及评测 | [Blender](https://www.blender.org/)、[BlenderProc](https://github.com/DLR-RM/BlenderProc)、[Kubric](https://github.com/google-research/kubric)、[BOP Toolkit](https://github.com/thodan/bop_toolkit)、[CVAT](https://github.com/cvat-ai/cvat) | R9 历史合成数据来自 Blender 工作流；其余为调研方向，未宣称 B54 已完成 BOP 数据格式或评测平台集成 |
+
+### 9.6 许可、归属与复现要求
+
+1. 仓库多个 ROS 包的 package.xml 声明 Apache-2.0；本清单不替代正式 LICENSE/NOTICE 文件或完整软件物料清单（SBOM）。
+2. 直接复制上游源码时保留其版权、许可证与 NOTICE；注明上游 commit/tag、文件路径、修改范围。算法借鉴注明论文/项目，不误称完整移植。
+3. Ultralytics 代码及权重、TensorRT/CUDA SDK、第三方模型、训练素材、字体应分别核验授权，不能用项目自身许可统一覆盖。NVIDIA 开源仓库与专有 SDK 二进制分开记录。
+4. 构建与部署记录应包含操作系统、ROS 发行版、GPU、CUDA/TRT/OpenCV/Eigen 版本、模型来源、训练数据版本、模型 SHA256 和实际 I/O 规格。模型不应因 README 更新而被复制、重新授权或公开。
+5. 现有独立测试和实拍记录按 9.1 的状态分类维护。任何后续算法采用都需要同场景对照、拒识与误检统计、P95 延迟及真实可观测性边界；合成通过不能替代实车测试。
+6. 本次清单为可追溯的源码级依赖/算法索引，尚非锁定所有传递依赖、历史模型数据和独立 A/C 工作区的完整许可证审计。需分发时另行生成实际构建环境的 SBOM 和第三方声明。
+
 ## 文档索引
+
+- [B54 YAML 启动配置](configs/bringup/b54_camera.yaml)
+- [B54 算法任务书](docs/B54_GEOMETRY_TASKBOOK.md)
+- [B54 原生 C++ 历史开发说明（早期默认配置已被后续提交覆盖）](docs/B54_NATIVE_CPP.md)
 
 - [Azure Kinect + D455 详细标定](docs/CALIBRATION_AZURE_D455.md)
 - [八塔实测证据链](docs/TOWER_EVIDENCE_PIPELINE.md)
 - [修塔电控 + 视觉确认](docs/REPAIR_CONTROLLER_VISUAL_HANDSHAKE.md)
 - [ReceiveData 字段与接口](docs/CONTROLLER_RECEIVEDATA_MAPPING.md)
 - [BR/TR 部署](docs/DEPLOY_BR_TR.md)
+- [V6 TR/BR 视觉协同任务书](docs/V6_VISUAL_COORDINATION_TASK.md)
+- [V6 组委会规则确认问题草稿](docs/V6_RULE_CLARIFICATION_DRAFT.md)
+- [B53 双相机 TensorRT 模型路由](docs/B53_DUAL_CAMERA_TENSORRT.md)
+- [TR 动态库存 Tag 清单](configs/tr_visual/inventory_tags.yaml)
+- [四区灯带实测布局模板](configs/tr_visual/led_layout.template.yaml)
 - [V5.0 完成度审计](docs/V5_GAP_AUDIT_20261124.md)
 - [视觉运行手册](docs/BR_VISION_CHAIN_RUNBOOK.md)
 - [全部设计说明](docs/ARCHITECTURE.md)
+
+## 固定定位与 TR 动态光学状态（B54 增量）
+
+见 [nvwa_optical_tag/README.md](nvwa_optical_tag/README.md)。复用上传的 Isaac ROS CUDA AprilTag 原始 typed 消息；固定 ID 90 独立对齐、动态 ID 200–519 状态/库存及心跳，保留原库存码 100–163。C++ sender/receiver，TJC/Nextion 适配器需实物确认，默认串口与未经标定的位姿输出关闭。未修改原 B54 摄像头/调试窗口。TR 任务完成事件接入和屏幕实测尚待验证，只有光学只读建议，不是控制权限。
+
+### 无下位机 AprilTag + 箱体识别联调
+
+构建 `nvwa_optical_tag` 后，BR 运行 `bash scripts/b54_optical_demo.sh br`，另一终端 TR 运行 `bash scripts/b54_optical_demo.sh tr`。同一台机可测试，TR 独立域22，BR 复用 D455。原 CSV 顺序每10秒换码，固定 ID90 不变；终端输出原字符串和固定码像素偏移。见 [联调说明](nvwa_optical_tag/README.md#无下位机原-csv-双码联调)。CSV 仅联调，不执行字符串里的 CMD。
+
+首次联调可用 `bash scripts/b54_optical_demo.sh build` 编译新增模块（需先加载现有 Isaac ROS 环境）。

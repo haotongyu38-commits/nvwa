@@ -1,0 +1,18 @@
+tr_optical_sender:
+  ros__parameters:
+    serial_enabled: false # enable only after matching actual screen model and loaded HMI
+    serial_device: ""
+    baud: 115200
+    screen_component: pic0
+    first_picture_id: 0
+    blank_picture_id: 320
+br_optical_receiver:
+  ros__parameters:
+    detections_topic: /tag_detections
+    camera_info_topic: /camera_info
+    optical_frame: camera
+    image_width: 320
+    image_height: 240
+    fixed_tag_edge_m: 0.12 # example; measure printed black square
+    fixed_pose_calibrated: false # require verified real K/D, corner order and black edge
+    corner_order: [0, 1, 2, 3]

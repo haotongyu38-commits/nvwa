@@ -1,5 +1,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nvwa_common/mission_generation.hpp>
+#include <nvwa_common/material_recipe.hpp>
 #include <nvwa_interfaces/msg/mission_planning_snapshot.hpp>
 #include <nvwa_interfaces/msg/mission_candidate_batch.hpp>
 #include <nvwa_interfaces/msg/eight_tower_world.hpp>
@@ -45,7 +46,8 @@ private:
     if(!enabled_||in.header.frame_id!="map"||!nvwa::planningFresh(t,now_s)||t<=last_input_||
        in.goals.size()>64||in.inventory.size()>256)return;
     last_input_=t;
-    Batch out;out.header.stamp=now();out.header.frame_id="map";out.world_revision=in.world_revision;
+    // Preserve acquisition time: delayed generation must not rejuvenate an old plan.
+    Batch out;out.header=in.header;out.world_revision=in.world_revision;
     // Publish an empty, non-approved batch to invalidate any buffered candidate
     // when a fresh input loses its safety/evidence prerequisites.
     if(!w_||!h_||!in.world_revision||in.world_revision!=w_->world_revision||
@@ -74,15 +76,30 @@ private:
       goals.push_back({g.goal_id,g.task,g.rule_id,g.target_up_color,g.repair_action,g.target_id,g.objects,
         stamp(g.header),g.expected_score,g.success_probability,g.travel_s,g.operation_s,
         g.approved&&g.header.frame_id=="map"&&stamp(g.header)<=t,g.destination_verified,g.destination_empty,g.reachable,g.hardware_ready});
-    out.remaining_s=in.remaining_s-(now_s-t);out.reserve_s=in.reserve_s;
+    out.remaining_s=in.remaining_s;out.reserve_s=in.reserve_s;
+    const double remaining_now=in.remaining_s-(now_s-t);
     out.approved_inputs=true;out.safe_to_start=true;
-    for(const auto& generated:nvwa::generateMissionTasks(goals,inventory,sites,now_s,out.remaining_s,out.reserve_s,true,true,true)){
+    for(const auto& generated:nvwa::generateMissionTasks(goals,inventory,sites,now_s,remaining_now,out.reserve_s,true,true,true)){
       const auto& c=generated.candidate;nvwa_interfaces::msg::MissionCandidate m;
       m.task=c.task;m.identity=c.identity;m.target_id=c.target_id;m.expected_score=c.expected_score;
       m.success_probability=c.success_probability;m.travel_s=c.travel_s;m.operation_s=c.operation_s;
       m.legal=c.legal;m.evidence_fresh=c.evidence_fresh;m.reachable=c.reachable;m.hardware_ready=c.hardware_ready;
       m.goal_id=generated.goal_id;m.rule_id=generated.rule_id;m.target_up_color=generated.top;
       m.objects=generated.objects;m.source_item_ids=generated.source_ids;
+      if(m.task=="REPAIR_TOWER"){
+        const auto& s=sites.at(size_t(m.target_id-1));
+        m.reference_version=s.repair.reference.version;m.change_event_version=s.repair.event_version;
+        m.repair_action=nvwa::repairSuggestion(s.repair.reference,s.repair.observed,true,true);
+        m.target_up_color=s.repair.reference.top;
+      }
+      if(m.task=="COLLECT_MUSTIKA"){
+        const auto g=std::find_if(in.goals.begin(),in.goals.end(),[&](const auto& x){return x.goal_id==m.goal_id;});
+        if(g==in.goals.end())continue;
+        m.destination_id=g->destination_id;m.destination_min=g->destination_min;m.destination_max=g->destination_max;
+        m.radius_m=g->radius_m;m.measured_destination=g->measured_destination;
+        nvwa::MaterialRecipe r{m.task,m.identity,m.goal_id,m.rule_id,m.target_up_color,m.target_id,m.objects,m.source_item_ids,m.destination_id,{m.destination_min.x,m.destination_min.y,m.destination_min.z},{m.destination_max.x,m.destination_max.y,m.destination_max.z},m.radius_m,m.measured_destination};
+        if(!nvwa::validMaterialRecipe(r))continue;
+      }
       out.candidates.push_back(std::move(m));
     }
     pub_->publish(out);

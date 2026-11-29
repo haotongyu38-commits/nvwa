@@ -20,6 +20,7 @@
     <remap from="/br/vision/cuboid_poses" to="/br/dual/a/cuboid_poses"/>
     <remap from="/br/vision/cuboid_pose" to="/br/dual/a/cuboid_pose"/>
     <remap from="/br/vision/cuboid_pose_quality" to="/br/dual/a/cuboid_pose_quality"/>
+    <remap from="/br/diagnostics/pnp_hypotheses" to="/br/dual/a/pnp_hypotheses"/>
   </node>
   <node pkg="nvwa_br_tensorrt" exec="br_tensorrt_pose" name="br_dual_b_detect" output="screen">
     <param name="engine_path" value="$(var engine_path)"/>
@@ -33,6 +34,7 @@
     <remap from="/br/vision/cuboid_poses" to="/br/dual/b/cuboid_poses"/>
     <remap from="/br/vision/cuboid_pose" to="/br/dual/b/cuboid_pose"/>
     <remap from="/br/vision/cuboid_pose_quality" to="/br/dual/b/cuboid_pose_quality"/>
+    <remap from="/br/diagnostics/pnp_hypotheses" to="/br/dual/b/pnp_hypotheses"/>
   </node>
   <node pkg="nvwa_br_world" exec="br_dual_camera_pose" output="screen">
     <param name="camera_a_frame" value="$(var camera_a_frame)"/>

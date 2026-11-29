@@ -6,10 +6,18 @@
 #include <opencv2/calib3d.hpp>
 #include <algorithm>
 #include <cmath>
+#include <string>
+#include <stdexcept>
+#include <vector>
 using Corners=nvwa_interfaces::msg::LogoCorners;
 class LogoPoseNode : public rclcpp::Node {
 public:
   LogoPoseNode():Node("br_meic_logo_pose") {
+    camera_frame_=declare_parameter<std::string>("camera_frame","");
+    max_age_s_=declare_parameter<double>("max_observation_age_s",.15);
+    if(!std::isfinite(max_age_s_)||max_age_s_<=0||max_age_s_>1.)
+      throw std::invalid_argument("Invalid Logo pose observation age");
+    if(camera_frame_.empty())RCLCPP_WARN(get_logger(),"camera_frame is required; Logo pose stays disabled");
     width_=declare_parameter<double>("logo_width_m",0.0);
     height_=declare_parameter<double>("logo_height_m",0.0);
     min_conf_=declare_parameter<double>("min_confidence",0.8);
@@ -17,10 +25,27 @@ public:
     camera_=create_subscription<sensor_msgs::msg::CameraInfo>(
       declare_parameter<std::string>("camera_info_topic","/br/camera/color/camera_info"),rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
-        for(int i=0;i<9;++i)K_.at<double>(i/3,i%3)=msg->k[i];
-        D_=cv::Mat(msg->d).clone().reshape(1,1);
-        frame_=msg->header.frame_id;
-        ready_=K_.at<double>(0,0)>0 && K_.at<double>(1,1)>0;
+        if(camera_frame_.empty()||msg->header.frame_id!=camera_frame_)return;
+        const auto stamp=int64_t(msg->header.stamp.sec)*1000000000LL+msg->header.stamp.nanosec;
+        const auto ros_now=now().nanoseconds();
+        if(msg->header.stamp.sec<0||msg->header.stamp.nanosec>=1000000000u||stamp<=0||
+           stamp>ros_now||ros_now-stamp>500000000LL||
+           !msg->width||!msg->height||msg->width>4096||msg->height>4096||
+           (msg->distortion_model!="plumb_bob"&&msg->distortion_model!="rational_polynomial")||
+           (!msg->d.empty()&&msg->d.size()!=4&&msg->d.size()!=5&&msg->d.size()!=8&&msg->d.size()!=12&&msg->d.size()!=14)){
+          ready_=false;return;
+        }
+        // Duplicate/out-of-order CameraInfo is not a calibration failure.
+        if(stamp<=last_info_stamp_)return;
+        cv::Mat K=cv::Mat::eye(3,3,CV_64F);
+        bool finite=true;
+        for(int i=0;i<9;++i){if(!std::isfinite(msg->k[i]))finite=false;K.at<double>(i/3,i%3)=msg->k[i];}
+        if(!finite||K.at<double>(0,0)<=0||K.at<double>(1,1)<=0||
+           !std::all_of(msg->d.begin(),msg->d.end(),[](double v){return std::isfinite(v);})){
+          ready_=false;return;
+        }
+        K_=K;D_=msg->d.empty()?cv::Mat::zeros(1,5,CV_64F):cv::Mat(msg->d).clone().reshape(1,1);
+        frame_=camera_frame_;last_info_stamp_=stamp;ready_=true;
       });
     corners_=create_subscription<Corners>("/br/vision/meic_logo_corners",10,
       [this](Corners::ConstSharedPtr msg){handle(*msg);});
@@ -30,8 +55,14 @@ public:
   }
 private:
   void handle(const Corners& msg) {
-    if(!ready_||width_<=0||height_<=0||msg.label!="MEIC_LOGO"||
-       !std::isfinite(msg.confidence)||msg.confidence<min_conf_||msg.confidence>1||msg.header.frame_id!=frame_)return;
+    const auto stamp=int64_t(msg.header.stamp.sec)*1000000000LL+msg.header.stamp.nanosec;
+    const auto ros_now=now().nanoseconds();
+    if(!ready_||camera_frame_.empty()||width_<=0||height_<=0||msg.label!="MEIC_LOGO"||
+       !std::isfinite(msg.confidence)||msg.confidence<min_conf_||msg.confidence>1||
+       msg.header.frame_id!=camera_frame_||msg.header.stamp.sec<0||
+       msg.header.stamp.nanosec>=1000000000u||stamp<=last_stamp_||stamp<=0||
+       stamp>ros_now||ros_now-stamp>int64_t(max_age_s_*1e9))return;
+    last_stamp_=stamp;
     // A calibrated BR camera observes the MEIC LOGO on TR; this is BR-side perception.
     const double x=width_/2,y=height_/2;
     std::vector<cv::Point3d> xyz{{-x,-y,0},{x,-y,0},{x,y,0},{-x,y,0}};
@@ -81,9 +112,9 @@ private:
     for(int i=0;i<6;++i)out.pose.covariance[7*i]=1.0; // uncalibrated conservative
     pose_->publish(out); // NEVER publishes motor velocity
   }
-  double width_=0,height_=0,min_conf_=0.8,max_error_=4.0;
+  double width_=0,height_=0,min_conf_=0.8,max_error_=4.0,max_age_s_=.15;
   bool ready_=false;
-  std::string frame_;
+  std::string camera_frame_,frame_;int64_t last_info_stamp_=0,last_stamp_=0;
   cv::Mat K_=cv::Mat::eye(3,3,CV_64F),D_=cv::Mat::zeros(1,5,CV_64F);
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_;
   rclcpp::Subscription<Corners>::SharedPtr corners_;

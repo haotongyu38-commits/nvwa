@@ -10,6 +10,10 @@ case "$ROLE" in
   br)
     echo "Building BR with TensorRT 10 support (NVIDIA machine only)"
     colcon build --symlink-install --cmake-args -DNVWA_BUILD_TENSORRT=ON
+    for model in pose seg led logo mustika; do
+      [[ -x "install/nvwa_br_tensorrt/lib/nvwa_br_tensorrt/br_tensorrt_${model}" ]] ||
+        { echo "Required BR TensorRT executable missing: br_tensorrt_${model}" >&2; exit 1; }
+    done
     ;;
   tr)
     echo "Building TR with OpenVINO on Intel machine (OpenVINO Runtime required)"
@@ -18,6 +22,7 @@ case "$ROLE" in
       { echo "TR OpenVINO executable missing; check OpenVINO CMake installation" >&2;exit 1; }
     ;;
   cpu|ci)
+    echo "CPU/CI build: no BR YOLO inference backend; not a BR production deployment"
     colcon build --symlink-install --cmake-args -DNVWA_BUILD_TENSORRT=OFF
     ;;
   *) echo "Usage: $0 [br|tr|cpu]" >&2; exit 2;;

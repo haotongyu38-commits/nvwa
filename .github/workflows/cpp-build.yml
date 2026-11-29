@@ -17,7 +17,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-numpy libeigen3-dev libopencv-dev libyaml-cpp-dev ros-humble-rosidl-default-generators ros-humble-rclcpp ros-humble-tf2-ros ros-humble-behaviortree-cpp-v3 ros-humble-nav2-msgs ros-humble-tf2-geometry-msgs ros-humble-geometry-msgs ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-nav-msgs
+          sudo apt-get install -y python3-numpy libeigen3-dev libopencv-dev libyaml-cpp-dev ros-humble-rosidl-default-generators ros-humble-rclcpp ros-humble-tf2-ros ros-humble-behaviortree-cpp-v3 ros-humble-nav2-msgs ros-humble-tf2-geometry-msgs ros-humble-geometry-msgs ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-diagnostic-msgs
       - name: Validate deployment shell scripts
         run: |
           for f in scripts/*.sh; do bash -n "$f"; done
@@ -45,9 +45,45 @@ jobs:
           colcon test --packages-select nvwa_common --event-handlers console_direct+
           colcon test-result --verbose
       - name: Test isolated ROS main mission integration
-        timeout-minutes: 3
+        timeout-minutes: 5
         shell: bash
         run: |
           source /opt/ros/humble/setup.bash
           source install/setup.bash
           python3 scripts/test_main_mission_integration.py
+          python3 scripts/test_main_mission_integration.py --automatic
+      - name: Test planning generator through all task adapters
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          python3 scripts/test_main_mission_integration.py --generated
+      - name: Test rendered RGB-D build and repair evidence chain
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          python3 scripts/test_rendered_build_integration.py
+      - name: Test rendered RGB-D transfer evidence chain
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          python3 scripts/test_rendered_build_integration.py --transfer
+      - name: Test isolated ROS recovery advisory
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          python3 scripts/test_material_recovery_integration.py
+      - name: Test rendered RGB-D Mustika evidence chain
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          python3 scripts/test_rendered_mustika_integration.py

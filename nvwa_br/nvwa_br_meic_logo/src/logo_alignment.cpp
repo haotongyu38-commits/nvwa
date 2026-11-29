@@ -4,30 +4,49 @@
 #include <nvwa_interfaces/msg/logo_detection.hpp>
 #include <nvwa_interfaces/msg/logo_alignment.hpp>
 #include <nvwa_common/logo_alignment.hpp>
+#include <nvwa_common/logo_camera_binding.hpp>
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <stdexcept>
 using Corners=nvwa_interfaces::msg::LogoCorners;
 using Alignment=nvwa_interfaces::msg::LogoAlignment;
 class LogoAlignmentNode final:public rclcpp::Node{
 public:
   LogoAlignmentNode():Node("br_meic_logo_alignment"){
+    camera_frame_=declare_parameter<std::string>("camera_frame","");
+    camera_binding_.setExpectedFrame(camera_frame_);
+    if(camera_frame_.empty())RCLCPP_ERROR(get_logger(),"camera_frame must be set to the calibrated Logo observation camera");
     target_u_=declare_parameter<double>("target_u_px",-1.);
     target_v_=declare_parameter<double>("target_v_px",-1.);
     max_age_=declare_parameter<double>("max_observation_age_s",.15);
     min_conf_=declare_parameter<double>("min_confidence",.8);
     if(!std::isfinite(max_age_)||max_age_<=0||!std::isfinite(min_conf_)||min_conf_<0||min_conf_>1||
-       !std::isfinite(target_u_)||!std::isfinite(target_v_)||target_u_<-1||target_v_<-1)
+       !nvwa::validLogoTargetPixel(target_u_)||!nvwa::validLogoTargetPixel(target_v_))
       throw std::invalid_argument("Invalid logo alignment parameters");
     pub_=create_publisher<Alignment>("/br/vision/meic_logo_alignment",1);
     auto info_topic=declare_parameter<std::string>("camera_info_topic","/br/camera/color/camera_info");
     auto corners_topic=declare_parameter<std::string>("corners_topic","/br/vision/meic_logo_corners");
     info_=create_subscription<sensor_msgs::msg::CameraInfo>(info_topic,rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m){
-        if(m->header.frame_id!=frame_||m->width!=width_||m->height!=height_){
-          invalidate("CAMERA_CHANGED");last_stamp_=0;
+        if(m->header.frame_id!=camera_frame_)return;
+        const auto stamp=int64_t(m->header.stamp.sec)*1000000000LL+m->header.stamp.nanosec;
+        const auto ros_now=now().nanoseconds();
+        if(m->header.stamp.sec<0||m->header.stamp.nanosec>=1000000000u||stamp<=0||
+           stamp>ros_now||ros_now-stamp>500000000LL){
+          camera_binding_.invalidate();width_=height_=0;last_stamp_=last_info_stamp_=0;
+          invalidate("INVALID_CAMERA_INFO_TIMESTAMP");return;
         }
-        frame_=m->header.frame_id;width_=m->width;height_=m->height;
+        if(stamp<=last_info_stamp_)return;
+        const auto update=camera_binding_.update(m->header.frame_id,m->width,m->height,stamp);
+        if(update==nvwa::LogoCameraInfoUpdate::Invalid){
+          invalidate("INVALID_CAMERA_INFO_DIMENSIONS");last_stamp_=0;return;
+        }
+        if(update==nvwa::LogoCameraInfoUpdate::ResolutionChanged){
+          invalidate("CAMERA_RESOLUTION_CHANGED");last_stamp_=0;
+        }
+        frame_=camera_frame_;width_=camera_binding_.width();height_=camera_binding_.height();
+        last_info_stamp_=stamp;
       });
     const auto source=declare_parameter<std::string>("observation_source","corners");
     if(source=="bbox")box_sub_=create_subscription<nvwa_interfaces::msg::LogoDetection>("/br/vision/meic_logo_detection",rclcpp::QoS(1).best_effort(),[this](nvwa_interfaces::msg::LogoDetection::ConstSharedPtr m){handleBox(*m);});
@@ -48,11 +67,11 @@ private:
     active_=false;pub_->publish(m);
   }
   bool accept(const std_msgs::msg::Header& h){
-    if(h.frame_id.empty()||h.frame_id!=frame_||width_==0||height_==0||
+    if(h.frame_id.empty()||!camera_binding_.matches(h.frame_id,width_,height_)||
        h.stamp.sec<0||h.stamp.nanosec>=1000000000u)return false;
     const int64_t ns=int64_t(h.stamp.sec)*1000000000LL+h.stamp.nanosec;
     const double age=(now().nanoseconds()-ns)*1e-9;
-    if(ns<=last_stamp_||age<0||age>max_age_)return false;
+    if(!camera_binding_.acceptsObservation(h.frame_id,ns)||ns<=last_stamp_||age<0||age>max_age_)return false;
     last_stamp_=ns;last_header_=h;++sequence_;
 
     return true;
@@ -87,7 +106,8 @@ private:
     receipt_=std::chrono::steady_clock::now();active_=true;pub_->publish(out);
   }
   double target_u_,target_v_,max_age_,min_conf_;
-  std::string frame_;uint32_t width_=0,height_=0;uint64_t sequence_=0;int64_t last_stamp_=0;
+  std::string camera_frame_,frame_;nvwa::LogoCameraBinding camera_binding_;
+  uint32_t width_=0,height_=0;uint64_t sequence_=0;int64_t last_stamp_=0,last_info_stamp_=0;
   bool active_=false;std_msgs::msg::Header last_header_;std::chrono::steady_clock::time_point receipt_{};
   rclcpp::Publisher<Alignment>::SharedPtr pub_;
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_;
