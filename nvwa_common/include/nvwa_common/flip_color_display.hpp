@@ -28,6 +28,7 @@ class FlipColorDisplayFilter {
     return ab/((x[2]-x[0])*(x[3]-x[1])+(y[2]-y[0])*(y[3]-y[1])-ab);
   }
 public:
+  bool hasConfirmed(int64_t stamp)const{return direction_>=0&&confirmed_>0&&stamp>=confirmed_&&stamp-confirmed_<=hold_;}
   void reset(){votes_.clear();anchor_={};last_=confirmed_=0;direction_=-1;}
   FlipColorDisplay update(const std::vector<UniqueTopColorSample>& samples,int64_t stamp){
     if(stamp<=0){reset();return {};}
