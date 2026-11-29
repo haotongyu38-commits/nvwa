@@ -18,6 +18,7 @@
 #include <nvwa_common/preview_class_stability.hpp>
 #include <nvwa_common/physical_preview.hpp>
 #include <nvwa_common/acquisition_cache.hpp>
+#include <nvwa_common/geometry_fair_order.hpp>
 #include <nvwa_common/rgbd_recovery_regions.hpp>
 #include <cstdlib>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -805,10 +806,17 @@ private:
       }
       association=fused.pose_to_seg;
     }
-    std::vector<size_t> order;
+    std::vector<size_t> order,original_order;
+    std::vector<bool> deferred(primary_count,false);
     if(phase==0){
       for(size_t i=0;i<primary_count;++i)if(hints[i].source!="RAW_MASK")order.push_back(i);
       for(size_t i=0;i<primary_count;++i)if(hints[i].source=="RAW_MASK")order.push_back(i);
+      original_order=order;
+      std::vector<nvwa::GeometryFairOrder::Box> boxes;
+      for(auto i:original_order){const auto& b=segs[i].box;boxes.push_back({b.x1,b.y1,b.x2,b.y2});}
+      const auto ranked=geometry_fair_.order(boxes,job.stamp_ns,im.header.frame_id);
+      for(size_t i=0;i<ranked.size();++i)order[i]=original_order[ranked[i]];
+      add(task.status[0],"geometry_fair_max_debt",std::to_string(geometry_fair_.maxDebt()));
     }else for(size_t i=primary_count;i<segs.size();++i)order.push_back(i);
     // Limit the debug work per frame. No depth processing in GPU workers.
     for(size_t si:order){
@@ -817,7 +825,7 @@ private:
       // Prefer all visible instances in ordinary scenes; bound worst-case
       // CPU work and expose the number actually processed.
       if(!fresh(job.stamp_ns)){++expired_skipped;continue;}
-      if(processed>=8||(processed>0&&steadyNs()-work_start>24000000LL)){++budget_skipped;continue;}
+      if(processed>=8||(processed>0&&steadyNs()-work_start>24000000LL)){++budget_skipped;if(phase==0)deferred[si]=true;continue;}
       if(inst.mask.size()!=size_t(im.width)*im.height){++invalid_candidate;continue;}
       const auto& b=inst.box;
       if(!std::isfinite(b.x1)||!std::isfinite(b.y1)||!std::isfinite(b.x2)||!std::isfinite(b.y2)||
@@ -1092,6 +1100,7 @@ private:
         overlayText(display,"尺寸否决塔顶","TOP REJECTED: SIZE",at,.4,white);
       }
     }
+      if(phase==0){std::vector<bool> debt;for(auto i:original_order)debt.push_back(deferred[i]);geometry_fair_.finish(debt);}
     } // primary and optional recovery phases
     add(task.status[0],"geometry_candidates",std::to_string(job.seg_frame.instances.size()));
     add(task.status[0],"geometry_attempted",std::to_string(processed));
@@ -1136,7 +1145,7 @@ private:
   // inference or the live renderer. Snapshot retains its own matching RGB.
   void geometryLoop(){
     const auto reset_consensus=[&](){
-      weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
+      geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
       std::shared_ptr<Job> request;
@@ -2007,6 +2016,7 @@ private:
 
   nvwa::PreviewClassStabilizer preview_class_stabilizer_;
   nvwa::WeightedMaterialTracker weighted_tracker_;
+  nvwa::GeometryFairOrder geometry_fair_;
   nvwa::FlipStabilizer flip_stabilizer_;
   nvwa::TrackFlipConsensus local_flip_stabilizer_;
   int last_published_flip_=-1,last_published_local_flip_=-1;
