@@ -6,6 +6,7 @@
 #include "b54_chinese_text.hpp"
 #include "c_joint_pose.hpp"
 #include <nav_msgs/msg/odometry.hpp>
+#include <std_msgs/msg/header.hpp>
 #include <nvwa_interfaces/msg/localization_health.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
@@ -183,6 +184,10 @@ public:
           c_health_stamp_=ns;c_health_arrival_=steadyNs();
         });
     }
+    if(c_joint_){
+      c_rgb_header_pub_=create_publisher<std_msgs::msg::Header>("/br/c_joint/rgb_header",rclcpp::SensorDataQoS());
+      c_depth_header_pub_=create_publisher<std_msgs::msg::Header>("/br/c_joint/depth_header",rclcpp::SensorDataQoS());
+    }
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
     const double sync_ms=declare_parameter<double>("rgbd_sync_tolerance_ms",12.);
     if(!std::isfinite(sync_ms)||sync_ms<0.||sync_ms>16.)
@@ -195,6 +200,7 @@ public:
       auto info_topic=declare_parameter<std::string>("color_info_topic","/br/wrist/color/camera_info");
       depth_sub_=create_subscription<Image>(depth_topic,rclcpp::SensorDataQoS().keep_last(4),
         [this](Image::ConstSharedPtr m){
+          if(c_depth_header_pub_)c_depth_header_pub_->publish(m->header);
           std::lock_guard<std::mutex> l(depth_mutex_);
           const auto frame=m->header.frame_id;const auto stamp=stampNs(*m);
           if(stamp<calibration_since_ns_)return;
@@ -351,6 +357,7 @@ private:
   void onImage(Image::ConstSharedPtr image) {
     if(!image)return;
     ++received_;
+    if(c_rgb_header_pub_)c_rgb_header_pub_->publish(image->header);
     const auto stamp=stampNs(*image);
     if(image->header.frame_id.empty()||image->header.stamp.nanosec>=1000000000u||
        !fresh(stamp)) {
@@ -2325,6 +2332,7 @@ private:
   rclcpp::Subscription<nvwa_interfaces::msg::LocalizationHealth>::SharedPtr c_health_sub_;
   std::shared_ptr<tf2_ros::Buffer> flip_tf_;
   std::shared_ptr<tf2_ros::TransformListener> flip_listener_;
+  rclcpp::Publisher<std_msgs::msg::Header>::SharedPtr c_rgb_header_pub_,c_depth_header_pub_;
   rclcpp::Publisher<Array>::SharedPtr task_pub_;
   int64_t next_task_ns_=0;
   std::mutex depth_mutex_;
