@@ -232,9 +232,24 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     h.color={80,210,255};
     h.next="方向共识 "+field(*physical,"local_flip_frames","0")+"/5，继续观测";
   }else if(observed==target)h.next="保持朝向，复核放平";
-  else h.next="调整至"+goal+"，先复核层位";
+  else {
+    const auto action=field(*physical,"flip_action"),why=field(*physical,"flip_plan_reason");
+    const bool body=field(*physical,"flip_base_valid")=="true";
+    const auto degrees=field(*physical,"flip_angle_deg"),axis=field(*physical,"flip_axis");
+    if(field(*physical,"flip_target_color")!=target||action.empty()){
+      h.next="等待三维色轴稳定 "+field(*physical,"flip_axis_frames","0")+"/3";
+    }else if(action=="QUARTER_TURN"){
+      h.state=prefix+"翻转 "+degrees+"°";
+      h.next=(body?"车体":"相机光学")+std::string("轴(")+axis+")；目标侧 "+field(*physical,"flip_target_side");
+    }else if(action=="HALF_TURN"){
+      h.state=prefix+"翻转 180°";
+      h.next=(body?"候选车体轴(":"候选光学轴(")+axis+")；"+field(*physical,"flip_option_count")+"方案";
+    }else{
+      h.next=why=="NO_MEASURED_SIDE_AXES"?"缺可靠侧面轴，暂不选180°方向":why=="TILT_RECHECK"?"塔顶倾斜，先确认放平":"三维轴证据不足，暂不选方向";
+    }
+  }
   // This remains a local advisory, never a target binding or permission.
-  if(!confirmed&&local_ready)h.next+="（局部）";
+  if(!confirmed&&local_ready&&observed==target)h.next+="（局部）";
   return h;
 }
 static std::string shortNumber(const std::string& s){
