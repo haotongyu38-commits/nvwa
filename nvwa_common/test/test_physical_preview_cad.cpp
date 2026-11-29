@@ -1,4 +1,5 @@
 #include <nvwa_common/physical_cad.hpp>
+#include <nvwa_common/preview_geometry_kalman.hpp>
 #include <cassert>
 #include <iostream>
 using namespace nvwa;
@@ -67,5 +68,24 @@ int main(){
     wrong=seed;wrong.center.z()=1.3;assert(!refineNearTopCube(wrong,pts));
     assert(!refineNearTopCube(seed,std::vector<Eigen::Vector3d>(80,pts.front())));
   }
+  // Display-only geometry: equivalent 90-degree axis permutations must
+  // not create a physical rotation or relocate a measured corner.
+  PreviewGeometryKalman kf;
+  LocalCube c;c.edge=.20;c.coverage=1.;c.center=Eigen::Vector3d(0,0,.65);
+  const Eigen::Vector3d vertex=c.center+Eigen::Vector3d(.1,.1,-.1);
+  kf.begin(1000000000LL);
+  auto first=kf.update(1,c,{{vertex,3}});kf.finish();
+  assert(!first.filtered&&(first.map(vertex)-vertex).norm()<1e-10);
+  auto moved=c;moved.center.x()+=.003;
+  moved.axes=Eigen::AngleAxisd(3.141592653589793/2.,Eigen::Vector3d::UnitZ()).toRotationMatrix()*c.axes;
+  kf.begin(1033333333LL);
+  auto next=kf.update(1,moved,{{vertex+Eigen::Vector3d(.003,0,0),3}});kf.finish();
+  assert(next.filtered&&next.shown.center.x()>0.&&next.shown.center.x()<.003);
+  assert((next.shown.axes-c.axes).norm()<1e-9);
+  assert((next.map(vertex+Eigen::Vector3d(.003,0,0))-
+    (vertex+next.shown.center-c.center)).norm()<1e-9);
+  kf.begin(1066666666LL);kf.finish(); // no current measurement
+  kf.begin(1099999999LL);
+  auto reacquired=kf.update(1,c);kf.finish();assert(!reacquired.filtered);
   std::cout<<"PASS physical CAD and partial layer fixtures\n";
 }
