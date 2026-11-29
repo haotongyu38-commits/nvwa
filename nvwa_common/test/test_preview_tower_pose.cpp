@@ -68,6 +68,45 @@ int main(){
   cv::rectangle(missing_edge,cv::Point(65,45),cv::Point(235,70),cv::Scalar(25,25,25),-1);
   assert(previewRefineFrontRgbQuad(missing_edge,seed).empty());
 
+  // Joint translation: original-resolution projected CAD silhouette,
+  // current depth plane, independent mask and RGB contrast.
+  {
+    LocalCube reference;reference.edge=.20;reference.coverage=1.;
+    reference.center=Eigen::Vector3d(0,0,.65);
+    const cv::Mat camera=(cv::Mat_<double>(3,3)<<700,0,320,0,700,240,0,0,1);
+    const cv::Mat distortion;
+    std::vector<cv::Point3d> xyz;
+    for(const auto& v:reference.vertices())xyz.emplace_back(v.x(),v.y(),v.z());
+    std::vector<cv::Point2d> uv;
+    cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),camera,distortion,uv);
+    std::vector<cv::Point> poly,hull;
+    for(const auto& p:uv)poly.emplace_back(cvRound(p.x),cvRound(p.y));
+    cv::convexHull(poly,hull);
+    cv::Mat mask=cv::Mat::zeros(480,640,CV_8UC1);
+    cv::fillConvexPoly(mask,hull,cv::Scalar(255));
+    cv::Mat image=cv::Mat::zeros(480,640,CV_8UC3);
+    image.setTo(cv::Scalar(150,30,220),mask);
+    std::vector<Eigen::Vector3d> actual;
+    for(int i=0;i<15;++i)for(int j=0;j<15;++j)
+      actual.emplace_back(-.085+.17*i/14.,-.085+.17*j/14.,.55);
+    const auto depth_at=[](int,int){return .55;};
+    const auto invalid_depth=[](int,int){return .30;};
+    const std::array<Eigen::Vector3d,3> biases{{{.003,-.002,.001},{-.003,.002,0.},{.002,.003,-.001}}};
+    for(const auto& bias:biases){
+      auto initial=reference;initial.center+=bias;
+      const auto result=previewJointTopTranslation(initial,actual,image,mask,camera,distortion,depth_at);
+      assert(result&&result->edges==4);
+      assert(result->rgb_after_px<.8*result->rgb_before_px);
+      assert((result->cube.center-reference.center).norm()<.001);
+      assert((result->cube.axes-initial.axes).norm()<1e-12);
+      assert(!previewJointTopTranslation(initial,actual,image,mask,camera,distortion,invalid_depth));
+      cv::Mat flat=cv::Mat::zeros(image.size(),image.type());
+      assert(!previewJointTopTranslation(initial,actual,flat,mask,camera,distortion,depth_at));
+      initial.edge=.35;
+      assert(!previewJointTopTranslation(initial,actual,image,mask,camera,distortion,depth_at));
+    }
+  }
+
   const auto pose=previewTowerPose(recovered->center,recovered->axes,edge,kp,K,D,1280,720,true);
   assert(pose.valid&&pose.source=="DEPTH_PNP"&&pose.pnp_method=="IPPE_FACE");
   assert(pose.points==4&&pose.pnp_rms<.1&&pose.center_delta<.005);
