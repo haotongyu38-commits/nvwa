@@ -78,6 +78,7 @@ class Live : public rclcpp::Node{
   int64_t last_=0;int stride_;V up_;bool gravity_,experimental_;
   Diag::ConstSharedPtr task_,stats_;Clock::time_point task_at_{},stats_at_{};
   rclcpp::Subscription<Diag>::SharedPtr task_sub_,stats_sub_;
+  rclcpp::Publisher<Diag>::SharedPtr gui_trace_;
   rclcpp::Subscription<Image>::SharedPtr r_,d_;rclcpp::Subscription<Info>::SharedPtr k_;
   template<class Q,class T> void push(Q& q,T x){q.push_back(std::move(x));while(q.size()>6)q.pop_front();}
   void match(){
@@ -123,6 +124,8 @@ public:
       std::lock_guard<std::mutex> l(m_);task_=std::move(x);task_at_=Clock::now();});
     stats_sub_=create_subscription<Diag>("/br/diagnostics/box_pipeline_stats",qos,[this](Diag::ConstSharedPtr x){
       std::lock_guard<std::mutex> l(m_);stats_=std::move(x);stats_at_=Clock::now();});
+    if(const char* flag=std::getenv("B54_JITTER_AUDIT");flag&&std::string(flag)=="1")
+      gui_trace_=create_publisher<Diag>("/br/diagnostics/b54_gui_trace",rclcpp::QoS(20).best_effort());
     if(!experimental_)return; // No duplicate full-resolution DDS readers or geometry worker in normal mode.
     r_=create_subscription<Image>("/br/wrist/color/image_raw",qos,[this](Image::ConstSharedPtr x){std::lock_guard<std::mutex> l(m_);++received;push(rgb_,std::make_pair(x,Clock::now()));match();});
     d_=create_subscription<Image>("/br/wrist/aligned_depth_to_color/image_raw",qos,[this](Image::ConstSharedPtr x){std::lock_guard<std::mutex> l(m_);++depth_received;push(depth_,x);match();});
@@ -132,6 +135,22 @@ public:
   ~Live() override{{std::lock_guard<std::mutex> l(m_);stop_=true;pending_.reset();}cv_.notify_all();if(worker_.joinable())worker_.join();}
   std::shared_ptr<Snapshot> snapshot(){std::lock_guard<std::mutex> l(m_);return latest_;}
   Image::ConstSharedPtr raw(){std::lock_guard<std::mutex> l(m_);return rgb_.empty()||Clock::now()-rgb_.back().second>250ms?nullptr:rgb_.back().first;}
+  void traceGui(uint64_t shm_ns,bool oldfresh,bool lower_shm,int64_t task_ns,
+                const std::string& sequence,const std::string& state,const std::string& context,
+                const std::string& action,bool rebuilt){
+    if(!gui_trace_)return;
+    Diag msg;msg.header.stamp=now();Status row;row.name="b54/trace/gui";
+    const auto put=[&](const std::string& k,const std::string& v){
+      diagnostic_msgs::msg::KeyValue kv;kv.key=k;kv.value=v;row.values.push_back(std::move(kv));
+    };
+    struct timespec ts{};::clock_gettime(CLOCK_MONOTONIC,&ts);
+    put("monotonic_ns",std::to_string(uint64_t(ts.tv_sec)*1000000000ULL+uint64_t(ts.tv_nsec)));
+    put("shm_ns",std::to_string(shm_ns));put("upper_shm",oldfresh?"true":"false");
+    put("lower_shm",lower_shm?"true":"false");put("panel_task_stamp_ns",std::to_string(task_ns));
+    put("panel_task_sequence",sequence);put("panel_state",state);put("panel_context",context);
+    put("panel_action",action);put("panel_rebuilt",rebuilt?"true":"false");
+    msg.status.push_back(std::move(row));gui_trace_->publish(msg);
+  }
   bool gravity()const{return gravity_;}
   bool experimental()const{return experimental_;}
   Diag::ConstSharedPtr task(){
@@ -407,6 +426,7 @@ int main(int argc,char** argv){
     bool depth=false,all=false,compare=!path.empty(),seen=false,was_fresh=false,was_task_fresh=false;
     struct NumericText{std::vector<double> values;std::string label;Clock::time_point stamp;};
     std::map<std::string,NumericText> numeric_text;
+    int64_t panel_task_stamp=0;std::string panel_sequence,panel_state,panel_context,panel_action;
     // Numeric-only hysteresis; missing/invalid measurements are never held.
     const auto stableNumbers=[&](const std::string& key,const std::string& raw,double deadband,double step){
       if(raw.empty()||raw=="--"){numeric_text.erase(key);return raw;}
@@ -446,7 +466,8 @@ int main(int argc,char** argv){
         {8,20},17,{230,240,245});
       if(begin-tick>=1s){double dt=std::chrono::duration<double>(begin-tick).count();auto n=node->received.load(),g=node->done.load();fps=(n-oldn)/dt;gfps=(g-oldg)/dt;oldn=n;oldg=g;tick=begin;}
       auto evidence=node->task();
-      if(panel.empty()||begin>=next||fresh!=was_fresh||bool(evidence)!=was_task_fresh){
+      const bool panel_rebuilt=panel.empty()||begin>=next||fresh!=was_fresh||bool(evidence)!=was_task_fresh;
+      if(panel_rebuilt){
         was_task_fresh=bool(evidence);
         if(!evidence)numeric_text.clear();
         auto stats=node->stats();
@@ -545,6 +566,8 @@ int main(int argc,char** argv){
         // Use existing unused bottom space in the material card. Preserve
         // all five material rows, window dimensions and image rendering.
         const auto hint=taskHint(evidence,experimental_view,task_target,task_tower,node->now().nanoseconds());
+        panel_task_stamp=evidence?stamp(*evidence):0;panel_sequence=field(evidence,"sequence");
+        panel_state=hint.state;panel_context=hint.context;panel_action=hint.next;
         cv::line(panel,{22,592},{456,592},{78,66,50},1,cv::LINE_AA);
         p(609,hint.context,hint.context,14,{185,190,195});
         p(633,hint.state,hint.state,23,hint.color);
@@ -554,6 +577,7 @@ int main(int argc,char** argv){
         p(701,"仅供观察，不控制机器人","Preview only / no control",15);
       }
       cv::Mat left,out;cv::vconcat(upper,bottom,left);cv::hconcat(left,panel,out);cv::imshow(win,out);
+      node->traceGui(oldstamp,oldfresh,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt);
       int key=cv::waitKey(1)&255;if(key==27||key=='q')break;if(node->experimental()){
         if(key=='d'){depth=!depth;last.reset();compare=false;next=Clock::now();}
         if(key=='a'){all=!all;last.reset();}
