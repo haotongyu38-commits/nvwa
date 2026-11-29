@@ -114,6 +114,7 @@ def analyze(frames):
             "ambiguous_frame_fraction_given_attempt": amb_frames/eligible_frames if eligible_frames else None,
             "same_bottom_track_layer_pairs": transitions,
             "layer_changes": changes, "layer_changes_per_100_pairs": 100*changes/transitions if transitions else None,
+            "layer_changes_per_100_contiguous_frame_pairs": 100*changes/pair_count if pair_count else None,
             "tower_identity_losses": present_loss, "tower_identity_gains": present_gain,
             "all_towers_disappeared_events": complete_loss, "all_towers_reappeared_events": complete_gain,
             "tower_center_jump_samples": len(centers), "tower_center_jump_p95_mm": p95(centers),
@@ -138,12 +139,41 @@ def load_bag(path, storage):
                        [(s.name, {v.key:v.value for v in s.values}) for s in m.status]))
     return frames
 
+def self_test():
+    def frame(seq, layers, x, amb=0):
+        rows = [("b54/jitter/frame", {"sequence":str(seq), "epoch":"1", "reference_epoch":"1",
+                 "assembly_attempts":"1", "assembly_ambiguous":str(amb),
+                 "assembly_short":"0", "display_kalman_enabled":"true"}),
+                ("b54/jitter/pose", {"track":"4","class":"2","raw_0":f"{seq},1",
+                                     "filtered_0":"2,1"})]
+        if layers:
+            rows.append(("b54/jitter/tower", {"bottom_track_id":"1","layers":str(layers),
+                                              "audit_tower_center_m":f"{x},0,1"}))
+        return (1_000_000_000 + seq*33_000_000, "camera", rows)
+    result = analyze([frame(1,2,0),frame(2,2,.004),frame(3,0,0,1),
+                      frame(4,2,.004),frame(5,3,.004),frame(7,2,1)])
+    assert result["ambiguous_attempts"] == 1
+    assert result["all_towers_disappeared_events"] == 1
+    assert result["all_towers_reappeared_events"] == 1
+    assert result["layer_changes"] == 1
+    assert result["sequence_or_epoch_gaps"] == 1
+    assert abs(result["tower_center_jump_p95_mm"]-4) < 1e-9
+    assert result["keypoints"][0]["filtered_std_xy_px"] == [0.,0.]
+    assert result["keypoints"][0]["delta_samples"] == 4
+    print("PASS synthetic jitter audit: ambiguity, dropout, layer changes, gaps and center jump")
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("bag")
+    p.add_argument("bag", nargs="?")
+    p.add_argument("--self-test", action="store_true")
     p.add_argument("--storage", default="sqlite3")
     p.add_argument("--json", dest="output", help="write complete per-keypoint JSON")
     a = p.parse_args()
+    if a.self_test:
+        self_test()
+        return
+    if not a.bag:
+        p.error("bag is required unless --self-test is used")
     frames = load_bag(a.bag, a.storage)
     if not frames:
         raise SystemExit("No jitter samples recorded")
