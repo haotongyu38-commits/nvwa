@@ -29,7 +29,19 @@ int main(){
     if(i>=8)max_error=std::max(max_error,std::abs(a.sample.box[0]-s.box[0]));
   }
   assert(max_error<4.);
-  auto jump=box(200.);auto a=f.update({jump},t+=33333333LL)[0];assert(a.sample.box==jump.box);
+  f.reset();for(int i=0;i<20;++i)f.update({box(0.)},t+=33333333LL);
+  auto jump=box(60.);auto a=f.update({jump},t+=33333333LL)[0];
+  assert(std::abs(a.sample.box[0]-100.)<1e-6); // isolated bad box
+  f.update({jump},t+=33333333LL);a=f.update({jump},t+=33333333LL)[0];
+  assert(a.sample.box==jump.box); // coherent relocation
+  DisplayKalmanAxis axis;int rejected=0;double previous=0.;
+  for(int i=0;i<120;++i){
+    const double z=i%10==2||i%10==5||i%10==8?80.:0.;
+    const double v=axis.update(z,i?1./30.:0.,3.,100.,40.,20.);
+    if(z==80.&&std::abs(v-previous)<1e-9)++rejected;
+    assert(std::abs(v-previous)<1e-9);previous=v;
+  }
+  assert(rejected==36);
   auto id=a.id;assert(f.update({},t+=33333333LL).empty());
   a=f.update({jump},t+=33333333LL)[0];assert(a.id==id&&a.continued);
   id=a.id;a=f.update({jump},t+=400000000LL)[0];assert(a.id!=id&&!a.continued);
