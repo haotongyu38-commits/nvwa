@@ -728,6 +728,7 @@ private:
     size_t recovery_count=0,pose_guided=0,local_scans=0;
     bool scanned=false;
     size_t top_attempted=0,top_rejected_size=0,top_rejected_fit=0,top_rejected_samples=0;
+    size_t top_rejected_budget=0,top_mask_attempted=0,top_mask_recovered=0,top_mask_veto=0;
     const auto tick=steadyNs();
     const auto recovery_start=tick;
     // Primary geometry has already completed. Supplement only in the
@@ -775,7 +776,8 @@ private:
           candidate.mask[size_t(y)*im.width+x]=1;
       }
       auto samples=sample(candidate,0);
-      if(samples.size()<80||samples.size()>1600||!recoveryBudget()){++top_rejected_samples;continue;}
+      if(samples.size()<80||samples.size()>1600){++top_rejected_samples;continue;}
+      if(!recoveryBudget()){++top_rejected_budget;continue;}
       const auto cloud=nvwa::physicalCloud(samples);
       auto measured=nvwa::measureVisibleEdges(cloud);
       const auto size=nvwa::previewSizeEvidence(measured);
@@ -795,7 +797,59 @@ private:
           if(t&&!b)fit=t;
         }catch(const cv::Exception&){}
       }
-      if(!fit||!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL){++top_rejected_fit;continue;}
+      // Most front-view TOP poses do not expose all four indexed points of
+      // one face. Reuse the strict mask/plane verifier on current RGB-D
+      // pixels, never a synthetic fourth keypoint or the detector rectangle.
+      // Pad the search ROI only; the verifier rejects silhouettes touching
+      // that ROI and competing 350 mm evidence still vetoes a recovery.
+      if(!fit&&measured.single_face&&recoveryBudget()){
+        ++top_mask_attempted;
+        const int pad=std::clamp(int(std::ceil(.08*std::max(x1-x0,y1-y0))),6,16);
+        const int px0=std::max(1,x0-pad),py0=std::max(1,y0-pad);
+        const int px1=std::min(int(im.width)-1,x1+pad),py1=std::min(int(im.height)-1,y1+pad);
+        cv::Mat roi_mask=cv::Mat::zeros(py1-py0,px1-px0,CV_8UC1);
+        for(int y=py0;y<py1;++y)for(int x=px0;x<px1;++x){
+          const double z=zAt(x,y);
+          if(std::isfinite(z)&&std::abs(z-center_z)<.22&&coloredAt(x,y))
+            roi_mask.at<uint8_t>(y-py0,x-px0)=1;
+        }
+        auto quad=nvwa::previewFrontMaskQuad(roi_mask,1.,1.);
+        if(quad.size()==4&&recoveryBudget()){
+          for(auto& v:quad){v.x+=px0;v.y+=py0;}
+          nvwa::SegInstance expanded;expanded.box=candidate.box;
+          expanded.box.x1=px0;expanded.box.y1=py0;
+          expanded.box.x2=px1;expanded.box.y2=py1;
+          expanded.mask.assign(size_t(im.width)*im.height,0);
+          for(int y=py0;y<py1;++y)
+            std::memcpy(expanded.mask.data()+size_t(y)*im.width+px0,
+                        roi_mask.ptr<uint8_t>(y-py0),size_t(px1-px0));
+          auto ex_samples=sample(expanded,0);
+          if(ex_samples.size()>=80&&ex_samples.size()<=1600&&recoveryBudget()){
+            const auto ex_cloud=nvwa::physicalCloud(ex_samples);
+            auto ex_measured=nvwa::measureVisibleEdges(ex_cloud);
+            const auto ex_size=nvwa::previewSizeEvidence(ex_measured);
+            if(ex_size.rejects_top||ex_size.outline_m>.26||ex_size.supported_span_m>.26||
+               nvwa::fitLocalCube(ex_measured,ex_cloud,.35,false,up)){
+              ++top_mask_veto;
+            }else if(recoveryBudget()){
+              try{
+                auto t=nvwa::previewFrontQuadCube(ex_measured,ex_cloud,.20,quad,K,D,true);
+                auto b=nvwa::previewFrontQuadCube(ex_measured,ex_cloud,.35,quad,K,D,true);
+                if(b)++top_mask_veto;
+                if(t&&!b&&recoveryBudget()){
+                  fit=std::move(t);candidate=std::move(expanded);
+                  samples=std::move(ex_samples);measured=std::move(ex_measured);
+                  ++top_mask_recovered;
+                }
+              }catch(const cv::Exception&){}
+            }
+          }
+        }
+      }
+      if(!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL||!recoveryBudget()){
+        ++top_rejected_budget;continue;
+      }
+      if(!fit){++top_rejected_fit;continue;}
       pose_recovered_cad.emplace(segs.size(),*fit);
       segs.push_back(std::move(candidate));merged_seg.push_back(false);
       hints.push_back({"POSE_TOP_RGBD_RECOVERY",false,std::move(samples),std::move(measured)});
@@ -805,6 +859,10 @@ private:
     add(task.status[0],"pose_top_recovery_size_reject",std::to_string(top_rejected_size));
     add(task.status[0],"pose_top_recovery_fit_reject",std::to_string(top_rejected_fit));
     add(task.status[0],"pose_top_recovery_sample_reject",std::to_string(top_rejected_samples));
+    add(task.status[0],"pose_top_recovery_budget_reject",std::to_string(top_rejected_budget));
+    add(task.status[0],"pose_top_recovery_mask_attempted",std::to_string(top_mask_attempted));
+    add(task.status[0],"pose_top_recovery_mask_recovered",std::to_string(top_mask_recovered));
+    add(task.status[0],"pose_top_recovery_mask_size_veto",std::to_string(top_mask_veto));
     std::vector<cv::Rect> rois;
     auto offer=[&](const std::array<double,4>& b){
       if(!std::all_of(b.begin(),b.end(),[](double x){return std::isfinite(x);})||
@@ -2435,14 +2493,16 @@ private:
           const cv::Point b(std::clamp(int(v.box[2]*r.sx)+5,0,r.base.cols-1),std::clamp(int(v.box[3]*r.sy)+5,36,r.base.rows-1));
           b54::hatchBox(r.base,a,b,col,8);
           const std::string zh=b54::towerCategoryLabel(v.type,category);
-          const std::string action=t.held?"历史复核":v.action=="NO_ACT"?"不翻动":
-            (v.action=="QUARTER_TURN"?"翻转90°":v.action=="HALF_TURN"?"翻转180°":v.action=="KEEP"?"无需翻转":"方向待查")+
-            std::string(v.remembered_full?"(底层出画)":v.partial_supported?"(底层局部)":t.action_held?(t.current_veto?"(历史·不执行)":"(历史)"):t.confirming?"(复核)":"");
+          const auto current_action=nvwa::towerCurrentAdvisory(t);
+          const std::string action=t.held?"历史复核":v.remembered_full?"底层出画·待复核":
+            v.partial_supported?"底层局部·待复核":current_action=="NO_ACT"?"暂无翻转建议":
+            current_action=="QUARTER_TURN"?"翻转90°":current_action=="HALF_TURN"?"翻转180°":
+            current_action=="KEEP"?"无需翻转":"证据不足·待复核";
           const std::string label="ID"+std::to_string(v.id)+" "+zh+" "+action;
           const auto ts=overlayExtent(label,label,.40);
           const cv::Point pos(std::clamp(a.x,0,std::max(0,r.base.cols-ts.width-2)),std::clamp(a.y-4,48,r.base.rows-8));
           cv::rectangle(r.base,pos+cv::Point(0,-ts.height-2),pos+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
-          overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+category+" "+v.type+" "+(t.held?"HISTORY":v.action),pos,.40,col);
+          overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+category+" "+v.type+" "+current_action,pos,.40,col);
         }
         // Fixed bottom-right pose inset. Keep the selected material identity
         // while observed, otherwise choose the closest current measured cube.
@@ -2481,7 +2541,8 @@ private:
           const auto& t=shown_towers.front();
           add(task.status[0],"tower_display_type",t.value.type);
           add(task.status[0],"tower_display_category",t.visual_category.empty()?nvwa::towerDisplayCategory(t.value.type,t.value.action,t.held,t.confirming):t.visual_category);
-          add(task.status[0],"tower_display_action",t.value.action);
+          add(task.status[0],"tower_display_action",t.value.action); // legacy/history diagnostic
+          add(task.status[0],"tower_display_action_current",nvwa::towerCurrentAdvisory(t));
           add(task.status[0],"tower_display_current_veto",t.current_veto?"true":"false");
           add(task.status[0],"tower_display_rigid_box",t.value.rigid_box?"true":"false");
           add(task.status[0],"tower_display_partial_bottom",t.value.partial_supported?"true":"false");

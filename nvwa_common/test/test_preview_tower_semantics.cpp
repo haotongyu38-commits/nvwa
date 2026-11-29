@@ -34,6 +34,7 @@ int main(){
  auto a=step(full);const auto id=a.value.id;
  assert(a.value.action=="UNKNOWN");step(full);a=step(full);
  assert(a.value.action=="QUARTER_TURN");
+ assert(towerCurrentAdvisory(a)=="QUARTER_TURN");
  // Every fourth acquisition is wrong/partial. Category, established
  // direction and whole-box extent must survive each isolated outlier.
  for(int i=0;i<80;++i){
@@ -41,7 +42,10 @@ int main(){
    if(i%4!=3&&i%2==0)s.action="UNKNOWN";
    a=step(s);assert(a.value.id==id&&a.value.type=="STANDARD RRT");
    assert(a.value.action=="QUARTER_TURN");
-   if(i%4==3)assert(a.action_held&&a.current_veto&&a.value.box[3]==130);
+   if(i%4==3){
+     assert(a.action_held&&a.current_veto&&a.value.box[3]==130);
+     assert(towerCurrentAdvisory(a)=="UNKNOWN");
+   }
  }
  auto remapped=full;remapped.id=123;a=step(remapped);assert(a.value.id==id);
  // Actual persistent error must change class and veto action.
@@ -59,6 +63,7 @@ int main(){
  for(int i=0;i<90;++i){
    a=step(i%4==3?partial:weak);
    assert(a.visual_category=="COMPLETE"&&a.value.action=="KEEP"&&a.action_held&&a.current_veto);
+   assert(towerCurrentAdvisory(a)=="UNKNOWN");
  }
  auto held=f.update({},t+=33333333LL);
  assert(held.empty());

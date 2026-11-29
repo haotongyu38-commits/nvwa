@@ -254,7 +254,9 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
   const auto count=field(evidence,"tower_display_count","0");
   const auto type=field(evidence,"tower_display_type");
   const auto ds_tower=field(evidence,"tower_display_state");
-  const auto act_tower=field(evidence,"tower_display_action");
+  const auto legacy_action=field(evidence,"tower_display_action");
+  const auto act_tower=field(evidence,"tower_display_action_current",
+    field(evidence,"tower_display_current_veto")=="true"||ds_tower!="CURRENT"?"UNKNOWN":legacy_action);
   if(count!="0"&&count!="1"){
     h.state="多塔独立判断";h.next="每座塔的建议见图中标签";return h;
   }
@@ -269,21 +271,23 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     if(field(evidence,"tower_display_partial_bottom")=="true"){
       h.state="三层塔 · 底层局部";h.next="当前局部深度支持 · 不翻动";return h;
     }
-    if(field(evidence,"tower_display_current_veto")=="true"&&act_tower!="NO_ACT"){
-      h.state="方向复核 · 不翻动";h.next="保留类别，当前证据不足";return h;
+    if(type.find("WRONG")!=std::string::npos){
+      h.state="结构异常 · 暂无翻转建议";h.next="已观察到错误结构";return h;
     }
-    if(act_tower=="NO_ACT"){h.state="不翻动";h.next=type.find("WRONG")!=std::string::npos?"已观察到错误结构":type.find("PARTIAL")!=std::string::npos?"可见两层 · 缺层未证实":"当前结构证据不足";return h;}
-    if(ds_tower=="ACTION_HISTORY"){
-      h.state=act_tower=="QUARTER_TURN"?"需要翻转90°":act_tower=="HALF_TURN"?"需要翻转180°":"无需翻转";
-      h.next=field(evidence,"tower_display_current_veto")=="true"?"上一方向 · 当前结构不足，不翻动":"上一稳定方向 · 当前复核，不授权";return h;
+    if(type.find("PARTIAL")!=std::string::npos){
+      h.state="塔结构待确认";h.next="可见两层 · 缺层未证实";return h;
     }
+    if(field(evidence,"tower_display_current_veto")=="true"||ds_tower=="ACTION_HISTORY"){
+      h.state="方向待复核";h.next="历史方向仅供参考 · 当前证据不足";return h;
+    }
+    if(act_tower=="NO_ACT"){h.state="暂无翻转建议";h.next="当前结构证据不足";return h;}
     if(ds_tower=="CONFIRMING"){h.state=category=="THREE_LAYER"?"三层塔 · 方向复核":"结构复核";h.next="保持观测";return h;}
     if(act_tower=="QUARTER_TURN"||act_tower=="HALF_TURN"||act_tower=="KEEP"){
       h.state=act_tower=="QUARTER_TURN"?"需要翻转90°":act_tower=="HALF_TURN"?"需要翻转180°":"无需翻转";
       h.next="局部建议 · 不授权动作";
       return h;
     }
-    h.state="方向待查";h.next="不翻动，等待证据";return h;
+    h.state="方向待查";h.next="当前无法判断方向 · 保持观测";return h;
   }
   if(field(evidence,"tower_display_count")=="0"){
     h.state="塔结构待确认";h.next="单独塔顶仅作方向候选，不翻动";return h;

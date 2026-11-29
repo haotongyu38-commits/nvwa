@@ -200,6 +200,14 @@ public:
    tracks_=std::move(next);return out;
  }
 };
+// Historical orientation is useful for review, but it is not a current
+// recommendation. Keep the posterior and the legacy action unchanged for
+// diagnostics; every user-visible current decision uses this gate.
+inline std::string towerCurrentAdvisory(const TowerDisplayResult& t){
+ if(t.held||t.confirming||t.action_held||t.current_veto||
+    t.value.remembered_full||t.value.partial_supported)return "UNKNOWN";
+ return t.value.action;
+}
 // Structural class is independent of transient direction confirmation.
 inline std::string towerDisplayCategory(const std::string& type,const std::string& action,bool held,bool confirming){
  if(held)return "HISTORY"; // legacy stateless helper; tracked visual_category preserves hue
