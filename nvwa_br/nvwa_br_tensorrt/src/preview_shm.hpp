@@ -56,13 +56,15 @@ public:
                     width,height,stride,static_cast<uint32_t>(bytes)};
     std::memcpy(data_+sizeof(h),pixels,bytes);
     std::memcpy(data_,&h,sizeof(h));
+    last_published_ns_=h.published_ns;
     if(::flock(fd_,LOCK_UN)!=0)fail("unlock preview");
     return true;
   }
+  uint64_t lastPublishedNs() const {return last_published_ns_;} // writer thread only
 private:
   [[noreturn]] static void fail(const char* what){throw std::system_error(errno,std::generic_category(),what);}
   int fd_=-1;
   uint8_t* data_=nullptr;
-  uint64_t sequence_=0;
+  uint64_t sequence_=0,last_published_ns_=0;
 };
 } // namespace nvwa_trt
