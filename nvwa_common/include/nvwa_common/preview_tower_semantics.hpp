@@ -13,7 +13,7 @@ struct TowerDisplaySample {
  std::string type,action; bool current=false;
  std::array<double,3> anchor{}; bool anchor_valid=false;
 };
-struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false;};
+struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;};
 class TowerSemanticDisplay {
  struct Entry {
    TowerDisplaySample stable,raw;
@@ -95,7 +95,7 @@ public:
      // Color-only changes do not reset the geometric state.
      if(fresh||kind(e.stable.type)==new_kind)updateBox(e,s,now,structure_change);
      const bool current_structure=kind(e.stable.type)==new_kind&&new_kind!=1;
-     if(new_kind==2){e.actions.clear();e.stable.action="NO_ACT";e.action_seen=0;}
+     if(new_kind==2&&kind(e.stable.type)==2){e.actions.clear();e.stable.action="NO_ACT";e.action_seen=0;}
      else if(current_structure&&new_kind==3){
        push(e.actions,s.action,7);
        if(knownAction(s.action)){
@@ -110,17 +110,17 @@ public:
      auto shown=e.stable;shown.current=true;
      // A current confirmed missing layer always vetoes the suggestion,
      // regardless of the smoothed category. A mere partial view is history.
-     if(new_kind==2||kind(shown.type)==2||kind(shown.type)==1)shown.action="NO_ACT";
+     if(kind(shown.type)==2||kind(shown.type)==1)shown.action="NO_ACT";
      const bool action_held=knownAction(shown.action)&&(!current_structure||s.action!=shown.action||s.type!=shown.type);
      const bool confirming=s.type!=shown.type||!current_structure;
-     out.push_back({shown,false,confirming,action_held});
+     out.push_back({shown,false,confirming,action_held,new_kind!=3});
      e.raw=s;e.seen=now;next.push_back(std::move(e));
    }
    for(size_t j=0;j<tracks_.size();++j){
      auto e=tracks_[j];if(used[j]||now-e.seen>350000000LL||next.size()>=32)continue;
      if(std::any_of(input.begin(),input.end(),[&](const auto& s){return valid(s)&&overlap(s.box,e.stable.box)>.25;}))continue;
      auto shown=e.stable;shown.current=false;shown.action="UNKNOWN";
-     out.push_back({shown,true,false,false});next.push_back(std::move(e));
+     out.push_back({shown,true,false,false,true});next.push_back(std::move(e));
    }
    tracks_=std::move(next);return out;
  }
