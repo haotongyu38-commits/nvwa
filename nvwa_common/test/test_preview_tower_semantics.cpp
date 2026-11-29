@@ -27,7 +27,8 @@ int main(){
  assert(towerDisplayAction(true,0,true,true)=="UNKNOWN");
  TowerSemanticDisplay f;int64_t t=1000000000LL;
  TowerDisplaySample full{1,{0,0,100,200},"STANDARD RRT","QUARTER_TURN",true,{0.,0.,.8},true};
- auto wrong=full;wrong.type="RT WRONG";wrong.action="NO_ACT";wrong.box[3]=130;
+ full.metric_full_observed=true;
+ auto wrong=full;wrong.type="RT WRONG";wrong.action="NO_ACT";wrong.box[3]=130;wrong.metric_full_observed=false;
  auto partial=wrong;partial.type="RT PARTIAL";
  auto step=[&](TowerDisplaySample s){return f.update({s},t+=33333333LL).at(0);};
  auto a=step(full);const auto id=a.value.id;
@@ -40,7 +41,7 @@ int main(){
    if(i%4!=3&&i%2==0)s.action="UNKNOWN";
    a=step(s);assert(a.value.id==id&&a.value.type=="STANDARD RRT");
    assert(a.value.action=="QUARTER_TURN");
-   if(i%4==3)assert(a.action_held&&a.current_veto&&a.value.box[3]>190);
+   if(i%4==3)assert(a.action_held&&a.current_veto&&a.value.box[3]==130);
  }
  auto remapped=full;remapped.id=123;a=step(remapped);assert(a.value.id==id);
  // Actual persistent error must change class and veto action.
@@ -48,7 +49,7 @@ int main(){
  assert(a.value.type=="RT WRONG"&&a.value.action=="NO_ACT");
  assert(towerDisplayCategory(a.value.type,a.value.action,false,a.confirming)=="WRONG");
  auto hist=f.update({},t+=33333333LL);
- assert(hist.size()==1&&hist[0].held&&!hist[0].value.current&&hist[0].value.action=="UNKNOWN");
+ assert(hist.empty()); // retain identity, not stale image pixels
  assert(f.update({},t+=1100000000LL).empty());
  // Unknown observations do not erase the last confirmed category.
  f.reset();auto green=full;green.action="KEEP";
@@ -60,7 +61,7 @@ int main(){
    assert(a.visual_category=="COMPLETE"&&a.value.action=="KEEP"&&a.action_held&&a.current_veto);
  }
  auto held=f.update({},t+=33333333LL);
- assert(held.size()==1&&held[0].held&&held[0].visual_category=="COMPLETE"&&held[0].current_veto);
+ assert(held.empty());
  auto turned=green;turned.action="QUARTER_TURN";
  for(int i=0;i<8;++i)a=step(turned);
  assert(a.visual_category=="THREE_LAYER"&&a.value.action=="QUARTER_TURN");
@@ -81,6 +82,29 @@ int main(){
    auto s=full;s.rigid_box=true;s.box={double(i),0.,100.+i,200.};
    a=step(s);assert(a.value.rigid_box&&a.value.box==s.box);
  }
+ // Actual measured full -> clipped lower layer. Keep the confirmed
+ // sequence and hue, but render only current projected pixels and no action.
+ f.reset();green.rigid_box=true;
+ for(int i=0;i<3;++i)a=step(green);
+ const auto crop_id=a.value.id;
+ auto crop=partial;crop.bottom_out_of_frame=true;crop.rigid_box=true;
+ crop.cropped_extent_valid=true;crop.cropped_extent={5,0,105,200};
+ for(int i=0;i<240;++i){
+   crop.box={double(i%10),0.,100.+i%10,130.};
+   crop.cropped_extent={double(i%10),0.,100.+i%10,200.};
+   a=step(crop);
+   assert(a.value.id==crop_id&&a.value.remembered_full&&a.value.type=="STANDARD RRT");
+   assert(a.visual_category=="COMPLETE"&&a.current_veto&&a.value.action=="NO_ACT");
+   assert(a.value.box==crop.cropped_extent);
+ }
+ assert(f.update({},t+=33333333LL).empty());
+ a=step(crop);assert(a.value.id==crop_id&&a.value.remembered_full);
+ for(int i=0;i<90;++i)a=step(crop);
+ assert(!a.value.remembered_full&&a.visual_category=="PENDING");
+ f.reset();a=step(crop);assert(!a.value.remembered_full&&a.value.type=="RT PARTIAL");
+ f.reset();for(int i=0;i<3;++i)a=step(green);
+ auto blue_crop=crop;blue_crop.type="BT PARTIAL";a=step(blue_crop);
+ assert(!a.value.remembered_full&&a.value.action=="NO_ACT");
  // A new WRONG is distinct from missing evidence from its first sample.
  f.reset();a=step(wrong);assert(a.value.type=="RT WRONG"&&a.value.action=="NO_ACT");
  f.reset();a=step(partial);assert(towerDisplayCategory(a.value.type,a.value.action,false,a.confirming)=="PENDING");
