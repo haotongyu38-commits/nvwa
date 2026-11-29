@@ -67,6 +67,34 @@ ROS_DOMAIN_ID=21 ros2 param list /br/wrist | grep -E 'global_time|sync|align|que
 
 探针订阅 CameraInfo 和可用的 RealSense metadata（不订阅全图）；输出 header 年龄、帧间隔、metadata 时钟域/原始字段，不将不同单位或时钟的字段直接相减。D400 Global Time 通常默认开启（[RealSense #2963](https://github.com/realsenseai/realsense-ros/issues/2963)），关闭时 wrapper 也可能映射硬件时间。重启后年龄稳定或变化均不足以判定真实曝光延迟。需相同配置/光照下重复采样、对照 RGB-only 与 RGB-D，必要时通过外部 LED/高速录像测量物理延迟。探针与本次 C++ 准入修改尚待实机复测。
 
+### B54 塔顶最短翻转策略（诊断，不授权动作）
+
+原来只保留红轴与竖直的夹角，无法区分双色朝上时目标色面在车体哪一侧。现在两条现有颜色证据路径均保留有符号三维红轴；蓝轴取反。每个 track 除原有类别/方向共识外，要求最近连续至少3次三维轴一致（10°以内、间隔不超过250ms）；当前缺失、方向冲突、身份丢失则清除历史。目标来自 team_color，不根据塔基颜色推断。
+
+| 当前情况 | 输出 |
+|---|---|
+| 正确纯色朝上 | KEEP，0°，不翻转；是否放平仍独立复核 |
+| 双色朝上 | QUARTER_TURN；目标色面法向 n 与 up 夹角 θ，旋转轴 n×up 归一化，按右手定则正向转 θ；平放时约90° |
+| 错误纯色朝上 | HALF_TURN；约180°，从当前非推断200mm CAD 的真实侧面轴生成两组正反候选，检查目标色面旋转后的残差≤5° |
+| 三维方向未知、矛盾、倾斜超过5°（待翻转场景）、缺可靠180°侧轴 | UNKNOWN，不建议具体旋转轴 |
+
+车体坐标采用 REP-103：X前、Y左、Z上。每个几何帧最多查询一次采集时刻 camera optical → base_link TF，超时0，禁止取最新TF或等待。仅当假设光学竖直与车体+Z一致至5°才输出车体坐标，否则标明相机光学坐标（X右、Y下、Z前）；现有水平假设仍非实测重力。对斜放塔顶输出实测斜轴，不四舍五入成 X/Y。默认180°按与车体X轴的绝对对齐程度排序，正反均保留；只是几何候选排序，不是机械臂最短时间解。无实际关节状态/速度、夹爪外参、IK、碰撞和安全抬升数据不能保证最优执行路径。
+
+默认配置兼容原 YAML，不需改文件；可选在 geometry: 下加入：
+
+```yaml
+  flip_base_frame: base_link
+  flip_preferred_axis: x  # x 或 y，按已标定夹爪优先旋转轴选择
+```
+
+运行 `bash scripts/b54_all_vision.sh build` 后照常启动，原 Box 窗口显示角度、车体/相机轴向量、目标色面所在侧和180°候选数；原辅助窗口、模型、GPU调度保持不变。详细每塔证据：
+
+```bash
+ROS_DOMAIN_ID=21 ros2 topic echo /br/diagnostics/b53_task_preview --once
+```
+
+字段：flip_red_axis、flip_axis_frames、flip_plan_frame、flip_base_valid、flip_target_color、flip_action、flip_angle_deg、flip_axis、flip_target_side、flip_option_count、flip_option_N_axis/deg/residual_deg、flip_execution_authorized=false。多塔未选定仍不自动执行，正式 TopFlipPlan 消息、C 线任务门控和控制接口不改。新增 CTest nvwa_local_top_flip_tests；独立 C++17/Eigen 核心算法复现测试通过（红蓝双目标、四向/斜向、180°候选、光学转换、拒绝缺失/冲突/倾斜）。ROS TF 接线、完整编译和 D455 实拍尚待本机验收。
+
 ### 已有验证及边界
 
 | 证据 | 结果 | 范围 |
