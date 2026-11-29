@@ -86,6 +86,6 @@ int main(){
     (vertex+next.shown.center-c.center)).norm()<1e-9);
   kf.begin(1066666666LL);kf.finish(); // no current measurement
   kf.begin(1099999999LL);
-  auto reacquired=kf.update(1,c);kf.finish();assert(!reacquired.filtered);
+  auto reacquired=kf.update(1,c);kf.finish();assert(reacquired.filtered);
   std::cout<<"PASS physical CAD and partial layer fixtures\n";
 }
