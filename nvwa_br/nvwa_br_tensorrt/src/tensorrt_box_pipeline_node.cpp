@@ -1407,7 +1407,7 @@ private:
                   const Eigen::Vector3d n=(flip_target_=="RED_UP"?1.:-1.)*axis;
                   const double forward=base_valid?n.x():n.z(),left=base_valid?n.y():-n.x();
                   std::string side;
-                  if(std::abs(forward)>=.35)side+=forward>0?"前":"后";
+                  if(std::abs(forward)>=.35)side+=base_valid?(forward>0?"前":"后"):(forward>0?"远":"近");
                   if(std::abs(left)>=.35)side+=left>0?"左":"右";
                   add(row,"flip_target_side",side);
                 }
