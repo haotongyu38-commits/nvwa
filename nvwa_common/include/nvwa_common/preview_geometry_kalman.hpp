@@ -67,6 +67,8 @@ public:
   DisplayCubeEstimate update(uint64_t id,const LocalCube& raw,
       const std::vector<DisplayObservedCorner>& observed={}){
     DisplayCubeEstimate out{raw,raw,false};
+    for(auto& p:out.anchors)p.setZero();
+    for(auto& p:out.corrections)p.setZero();
     if(!id||stamp_<=0||raw.inferred||raw.coverage<.78||!raw.center.allFinite()||!raw.axes.allFinite()||
        (raw.axes.transpose()*raw.axes-Eigen::Matrix3d::Identity()).norm()>.001||
        raw.axes.determinant()<.999)return out;
