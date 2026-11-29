@@ -7,6 +7,10 @@
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
 #include <nvwa_common/preview_top_orientation.hpp>
+#include <nvwa_common/local_top_flip.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include <map>
 #include <nvwa_common/preview_size_evidence.hpp>
 #include <nvwa_common/preview_instance_quality.hpp>
 #include <nvwa_common/preview_fusion.hpp>
@@ -130,6 +134,9 @@ public:
     const auto envFlag=[](const char* key){const char* v=std::getenv(key);return v&&std::string(v)=="1";};
     level_assumed_=declare_parameter<bool>("preview_assume_level",envFlag("B53_ASSUME_LEVEL"));
     split_assumed_=declare_parameter<bool>("preview_assume_split_model",envFlag("B53_ASSUME_SPLIT_MODEL"));
+    flip_base_frame_=declare_parameter<std::string>("preview_flip_base_frame","base_link");
+    if(const char* target=std::getenv("B53_TARGET_UP"))flip_target_=target;
+    if(depth_preview_&&render){flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);}
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
     const double sync_ms=declare_parameter<double>("rgbd_sync_tolerance_ms",12.);
     if(!std::isfinite(sync_ms)||sync_ms<0.||sync_ms>16.)
@@ -436,6 +443,7 @@ private:
     std::optional<nvwa::LocalCube> cube;
     bool inferred=false;
     size_t seg_index=0;
+    Eigen::Vector3d red_axis=Eigen::Vector3d::Zero();
   };
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
@@ -899,7 +907,7 @@ private:
       add(evidence,"top_rejected",top&&veto_top?"true":"false");
       add(evidence,"up","UNKNOWN");
       bool oriented_top=false,mixed_material=false;
-      int direction=-1;double red_angle=-1.;
+      int direction=-1;double red_angle=-1.;Eigen::Vector3d red_axis=Eigen::Vector3d::Zero();
       if((top||top_quality>0.)&&!veto_top){
         auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_,small_mask);
         // A fragmented/eroded outline can miss the split although the same
@@ -940,7 +948,7 @@ private:
         if(state.up!="UNKNOWN"){
           oriented_top=true;
           direction=state.up=="RED_UP"?0:state.up=="BLUE_UP"?2:state.up=="MIXED"?1:-1;
-          red_angle=state.red_angle;
+          red_angle=state.red_angle;red_axis=state.red_axis_optical;
           const cv::Point at(int(b.x1*sx),std::clamp(int(b.y1*sy)+18,12,display.rows-8));
           overlayText(display,(state.up=="RED_UP"?"红上?":state.up=="BLUE_UP"?"蓝上?":"双色上?"),state.up+"?",at,.42,white);
         }
@@ -966,7 +974,7 @@ private:
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
       observation.observed_color=material;observation.mixed=mixed_material;
       if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;observation.edge=cube->edge;}
-      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si});
+      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis});
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -1057,7 +1065,7 @@ private:
   // inference or the live renderer. Snapshot retains its own matching RGB.
   void geometryLoop(){
     const auto reset_consensus=[&](){
-      weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();
+      weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
       std::optional<GeometryRequest> request;
@@ -1342,6 +1350,22 @@ private:
             flip_observations[i]={st.track,w.direction,w.red_angle};
         }
         const auto local_states=local_flip_stabilizer_.update(flip_observations,now);
+        // Resolve acquisition-time TF once per geometry frame, without waiting.
+        Eigen::Matrix3d basis=Eigen::Matrix3d::Identity();bool base_valid=false;
+        const Eigen::Vector3d optical_up(0,-1,0);
+        if(flip_tf_&&!flip_base_frame_.empty()&&std::any_of(flip_observations.begin(),flip_observations.end(),[](const auto& x){return x.track!=0;})){
+          try{const auto tf=flip_tf_->lookupTransform(flip_base_frame_,r.job->image->header.frame_id,
+             rclcpp::Time(r.job->image->header.stamp,get_clock()->get_clock_type()),rclcpp::Duration::from_seconds(0.));
+            const auto& q=tf.transform.rotation;Eigen::Quaterniond rot(q.w,q.x,q.y,q.z);
+            if(rot.coeffs().allFinite()&&std::abs(rot.norm()-1.)<.01){
+              const Eigen::Matrix3d R=rot.normalized().toRotationMatrix();
+              if((R*optical_up).dot(Eigen::Vector3d::UnitZ())>=std::cos(5.*3.141592653589793/180.)){basis=R;base_valid=true;}
+            }
+          }catch(const tf2::TransformException&){}
+        }
+        const Eigen::Vector3d plan_up=basis*optical_up;
+        const std::string plan_frame=base_valid?flip_base_frame_:r.job->image->header.frame_id;
+        std::map<uint64_t,FlipAxisHistory> next_axes;
         nvwa::StableFlip local;
         size_t local_ready_count=0;int local_max_frames=0;
         for(size_t i=0;i<weighted.size();++i){
@@ -1354,6 +1378,42 @@ private:
             const int dir=weighted[i].direction;
             add(row,"current_local_up",dir==0?"RED_UP":dir==2?"BLUE_UP":"MIXED");
           }
+          const auto& w=weighted[i];
+          const uint64_t track=flip_observations[i].track;
+          if(track&&w.red_axis.allFinite()&&w.red_axis.norm()>.9){
+            const Eigen::Vector3d axis=basis*w.red_axis.normalized();
+            FlipAxisHistory h{axis,plan_frame,1,now};
+            auto it=flip_axes_.find(track);
+            if(it!=flip_axes_.end()&&it->second.frame==plan_frame&&now>it->second.stamp&&now-it->second.stamp<=250000000LL&&
+               axis.dot(it->second.axis)>=std::cos(10.*3.141592653589793/180.))h.hits=std::min(5,it->second.hits+1);
+            next_axes.emplace(track,h);
+            add(row,"flip_axis_frames",std::to_string(h.hits));
+            add(row,"flip_plan_frame",plan_frame);add(row,"flip_base_valid",base_valid?"true":"false");
+            add(row,"flip_red_axis",cv::format("%.3f,%.3f,%.3f",axis.x(),axis.y(),axis.z()));
+            if(state.ready&&stable[i].id==2&&h.hits>=3&&(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")){
+              Eigen::Matrix3d axes;const Eigen::Matrix3d* axes_ptr=nullptr;
+              if(w.cube&&!w.inferred&&!w.cube->inferred&&w.cube->edge<.24){axes=basis*w.cube->axes;axes_ptr=&axes;}
+              const Eigen::Vector3d preferred=base_valid?Eigen::Vector3d(1,0,0):Eigen::Vector3d::Zero();
+              const auto plan=nvwa::localTopFlip(axis,plan_up,flip_target_=="RED_UP",w.direction,axes_ptr,preferred);
+              add(row,"flip_action",plan.action);add(row,"flip_plan_reason",plan.reason);add(row,"flip_target_color",flip_target_);
+              add(row,"flip_option_count",std::to_string(plan.options.size()));
+              for(size_t j=0;j<plan.options.size();++j){const auto& a=plan.options[j];const auto prefix="flip_option_"+std::to_string(j)+"_";
+                add(row,prefix+"axis",cv::format("%.3f,%.3f,%.3f",a.axis.x(),a.axis.y(),a.axis.z()));
+                add(row,prefix+"deg",cv::format("%.1f",a.degrees));add(row,prefix+"residual_deg",cv::format("%.1f",a.residual_deg));}
+              if(!plan.options.empty()){
+                const auto& a=plan.options.front();add(row,"flip_angle_deg",cv::format("%.1f",a.degrees));
+                add(row,"flip_axis",cv::format("%.2f,%.2f,%.2f",a.axis.x(),a.axis.y(),a.axis.z()));
+                if(plan.action=="QUARTER_TURN"){
+                  const Eigen::Vector3d n=(flip_target_=="RED_UP"?1.:-1.)*axis;
+                  const double forward=base_valid?n.x():n.z(),left=base_valid?n.y():-n.x();
+                  std::string side;
+                  if(std::abs(forward)>=.35)side+=forward>0?"前":"后";
+                  if(std::abs(left)>=.35)side+=left>0?"左":"右";
+                  add(row,"flip_target_side",side);
+                }
+              }
+            }
+          }
           if(!state.ready||stable[i].id!=2)continue;
           ++local_ready_count;
           const int dir=weighted[i].direction;
@@ -1362,6 +1422,7 @@ private:
           add(row,"local_blue_angle_deg",cv::format("%.1f",state.blue));
           if(stable_tops==1&&stable[i].track==top_track)local=state;
         }
+        flip_axes_.swap(next_axes);
         add(task.status[0],"local_flip_ready_count",std::to_string(local_ready_count));
         add(task.status[0],"local_flip_max_frames",std::to_string(local_max_frames));
         add(task.status[0],"physical_top_count",std::to_string(std::count_if(weighted.begin(),weighted.end(),
@@ -1893,6 +1954,11 @@ private:
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_;
   bool render_enabled_=false,depth_preview_=false,level_assumed_=false,split_assumed_=false;
   bool preview_output_enabled_=true;
+  struct FlipAxisHistory {Eigen::Vector3d axis;std::string frame;int hits;int64_t stamp;};
+  std::map<uint64_t,FlipAxisHistory> flip_axes_;
+  std::string flip_base_frame_,flip_target_="RED_UP";
+  std::shared_ptr<tf2_ros::Buffer> flip_tf_;
+  std::shared_ptr<tf2_ros::TransformListener> flip_listener_;
   rclcpp::Publisher<Array>::SharedPtr task_pub_;
   int64_t next_task_ns_=0;
   std::mutex depth_mutex_;
