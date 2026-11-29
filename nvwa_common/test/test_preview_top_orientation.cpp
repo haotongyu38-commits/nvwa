@@ -49,6 +49,16 @@ int main(){
   assert(a.up=="RED_UP");
   image.rowRange(100,200).setTo(cv::Scalar(110,110,110));
   assert(previewTopOrientation(measured,image,project,true,true,mask).up=="UNKNOWN");
+  // Dark chromatic halves are accepted only within the instance mask.
+  image.setTo(cv::Scalar(40,4,4));image.rowRange(0,100).setTo(cv::Scalar(4,4,40));
+  a=previewTopOrientation(measured,image,project,true,true,mask);
+  assert(a.up=="RED_UP");
+  assert(!previewTopOrientation(measured,image,project,true,true).mixed_material);
+  // Two colored strips on only half of the transverse face are not a split.
+  image.setTo(cv::Scalar(110,110,110));
+  image(cv::Rect(60,60,80,40)).setTo(cv::Scalar(0,0,255));
+  image(cv::Rect(60,100,40,40)).setTo(cv::Scalar(255,0,0));
+  assert(!previewTopOrientation(measured,image,project,true,true,mask).mixed_material);
   // A 10 degree image-plane roll: local preview may infer direction,
   // but the main API still requires its original 5 degree tolerance.
   measured.outlines[0]=f;
