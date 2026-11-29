@@ -30,7 +30,7 @@ struct DisplayKalmanAxis {
     pp=(1.-k)*(1.-k)*A+k*k*R;
     pv=(1.-k)*(b-l*A)+k*l*R;
     vv=c-2.*l*b+l*l*A+l*l*R;
-    if(!std::isfinite(x)||!std::isfinite(v)||pp<0.||vv<0.)return init();
+    if(!std::isfinite(x)||!std::isfinite(v)||!std::isfinite(pp)||!std::isfinite(pv)||!std::isfinite(vv)||pp<0.||vv<0.)return init();
     // Never display a large lag behind a currently observed target.
     x=std::clamp(x,z-jump*.30,z+jump*.30);
     return x;
