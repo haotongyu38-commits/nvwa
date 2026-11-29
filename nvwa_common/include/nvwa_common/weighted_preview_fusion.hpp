@@ -92,6 +92,7 @@ class WeightedMaterialTracker {
   std::vector<Track> prev_;
   int64_t last_=0;
   uint64_t next_=0;
+  bool world_=false;
   static double boxOverlap(const FusionObservation& a,const FusionObservation& b){
     const auto& x=a.box;const auto& y=b.box;
     const double aa=(x[2]-x[0])*(x[3]-x[1]),bb=(y[2]-y[0])*(y[3]-y[1]);
@@ -99,13 +100,19 @@ class WeightedMaterialTracker {
       std::max(0.,std::min(x[3],y[3])-std::max(x[1],y[1]));
     return aa>0.&&bb>0.&&aa+bb>both?both/(aa+bb-both):0.;
   }
-  static double similarity(const FusionObservation& a,const FusionObservation& b){
+  double similarity(const FusionObservation& a,const FusionObservation& b)const{
     if(a.has_center&&b.has_center){
       if(a.edge>0.&&b.edge>0.&&std::abs(a.edge-b.edge)>.06)return 0.;
       double sq=0.;for(int i=0;i<3;++i){const double d=a.center[i]-b.center[i];sq+=d*d;}
-      if(!std::isfinite(sq)||sq>.085*.085)return 0.;
-      return 1.-.45*std::sqrt(sq)/.085;
+      // World association requires compatible physical evidence. Strong measurements
+      // use a tighter gate, weak ones never exceed the old 85 mm bound.
+      if(world_&&contradicts(a,b))return 0.;
+      const double quality=std::min(evidenceQuality(a.cls.support),evidenceQuality(b.cls.support));
+      const double gate=world_?.085-.025*quality:.085;
+      if(!std::isfinite(sq)||sq>gate*gate)return 0.;
+      return 1.-.45*std::sqrt(sq)/gate;
     }
+    if(world_)return 0.; // never mix pixel/depth fallback with world coordinates
     if(!(a.depth>0.&&b.depth>0.)||std::abs(a.depth-b.depth)>.12)return 0.;
     const auto& x=a.box;const auto& y=b.box;
     const double aa=(x[2]-x[0])*(x[3]-x[1]),bb=(y[2]-y[0])*(y[3]-y[1]);
@@ -113,18 +120,31 @@ class WeightedMaterialTracker {
       std::max(0.,std::min(x[3],y[3])-std::max(x[1],y[1]));
     return aa>0.&&bb>0.&&aa+bb>both?both/(aa+bb-both):0.;
   }
+  static bool contradicts(const FusionObservation& a,const FusionObservation& b){
+    return (a.edge>0.&&b.edge>0.&&std::abs(a.edge-b.edge)>.03)||
+      (a.cls.id>=0&&b.cls.id>=0&&a.cls.id!=b.cls.id)||
+      (a.veto_top&&b.cls.id==2)||(b.veto_top&&a.cls.id==2)||
+      (a.edge>.30&&b.edge>.30&&a.observed_color>=0&&b.observed_color>=0&&
+       a.observed_color!=b.observed_color);
+  }
+  bool imageSupport(const FusionObservation& a,const FusionObservation& b)const{
+    // Camera motion can eliminate all image overlap. World 3D evidence must
+    // instead be mutually unique; this tight secondary gate is not a prediction.
+    return world_?(a.has_center&&b.has_center&&similarity(a,b)>=.80):boxOverlap(a,b)>=.40;
+  }
 public:
   void reset(){prev_.clear();last_=0;}
   // ROI hints only: never publish these as current observations. Optical frame
   // coordinates are short-lived and not a world-frame motion prediction.
   std::vector<std::array<double,4>> recoveryBoxes(int64_t now)const{
     std::vector<std::array<double,4>> out;
-    if(last_<=0||now<last_||now-last_>120000000LL)return out;
+    if(world_||last_<=0||now<last_||now-last_>120000000LL)return out;
     for(const auto& t:prev_)if(t.obs.has_center&&t.obs.edge>0.&&t.seen>0&&now-t.seen<=150000000LL&&t.obs.cls.id>=0&&out.size()<8)out.push_back(t.obs.box);
     return out;
   }
-  std::vector<StableMaterial> update(const std::vector<FusionObservation>& obs,int64_t now){
-    if(last_<=0||now<=last_||now-last_>120000000LL)reset();
+  std::vector<StableMaterial> update(const std::vector<FusionObservation>& obs,int64_t now,bool world=false){
+    if(world!=world_||last_<=0||now<=last_||now-last_>120000000LL)reset();
+    world_=world;
     last_=now;
     std::vector<StableMaterial> out(obs.size());
     if(obs.size()>32){reset();return out;}
@@ -143,16 +163,21 @@ public:
       double s=similarity(cur,old.obs);
       // A contradictory nearby object must retire the dormant identity, even
       // if the size/class gate makes its association score zero.
-      if(boxOverlap(cur,old.obs)>=.40&&std::abs(cur.depth-old.obs.depth)<=.12&&
+      const bool spatially_near=world_?([&]{
+        if(!cur.has_center||!old.obs.has_center)return false;
+        double sq=0.;for(int k=0;k<3;++k){const auto d=cur.center[k]-old.obs.center[k];sq+=d*d;}
+        return std::isfinite(sq)&&sq<=.085*.085;
+      })():boxOverlap(cur,old.obs)>=.40&&std::abs(cur.depth-old.obs.depth)<=.12;
+      if(spatially_near&&
          ((cur.edge>0.&&old.obs.edge>0.&&std::abs(cur.edge-old.obs.edge)>.03)||
           (cur.cls.id>=0&&old.obs.cls.id>=0&&cur.cls.id!=old.obs.cls.id)||
-          (cur.veto_top&&old.obs.cls.id==2)))contradiction[j]=true;
+          (cur.veto_top&&old.obs.cls.id==2)||(world_&&contradicts(cur,old.obs))))contradiction[j]=true;
       if(old.absent){
         // Reacquire an identity only with strong same-size 3D and image support.
         // No predicted observation, class or manipulation evidence is emitted.
         if(now-old.seen>150000000LL||!cur.has_center||!old.obs.has_center||
            cur.edge<=0.||old.obs.edge<=0.||std::abs(cur.edge-old.obs.edge)>.03||
-           s<.80||boxOverlap(cur,old.obs)<.40||
+           s<.80||!imageSupport(cur,old.obs)||
            (cur.cls.id>=0&&old.obs.cls.id>=0&&cur.cls.id!=old.obs.cls.id)||
            (cur.veto_top&&old.obs.cls.id==2))s=0.;
       }
@@ -164,7 +189,7 @@ public:
         cur.edge>0.&&old.obs.edge>0.&&std::abs(cur.edge-old.obs.edge)<=.03&&
         cls==prior&&evidenceWinner(cur.cls.scores)==cls&&
         (cls==2?cur.mixed&&!cur.veto_top:cur.observed_color==cls&&!cur.mixed);
-      if(physical&&s>=.80&&boxOverlap(cur,old.obs)>=.40){
+      if(physical&&s>=.80&&imageSupport(cur,old.obs)){
         strong_f[i].offer(int(j),s);strong_r[j].offer(int(i),s);
       }
     }
@@ -195,7 +220,7 @@ public:
       const bool compatible=match&&!t.absent&&prior>=0&&v.has_center&&t.obs.has_center&&
         v.edge>0.&&t.obs.edge>0.&&std::abs(v.edge-t.obs.edge)<=.03&&
         std::abs(v.edge-(prior==2?.20:.35))<=.03&&
-        similarity(v,t.obs)>=.80&&boxOverlap(v,t.obs)>=.40&&
+        similarity(v,t.obs)>=.80&&imageSupport(v,t.obs)&&
         !(prior==2&&v.veto_top)&&
         !(prior<2&&(v.mixed||(v.observed_color>=0&&v.observed_color!=prior)))&&
         (v.cls.id<0||v.cls.id==prior);
