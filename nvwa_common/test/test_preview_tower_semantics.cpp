@@ -3,6 +3,18 @@
 #include <iostream>
 using namespace nvwa;
 int main(){
+ // Known-state posterior must withstand a single contradictory cue.
+ PreviewCategoricalFilter<3> posterior;
+ for(int i=0;i<12;++i)posterior.observe(0);
+ assert(posterior.supports(0,.95));
+ posterior.observe(1);
+ assert(posterior.p[1]<.5&&posterior.best()==0);
+ const auto before=posterior.p;
+ for(int i=0;i<120;++i)posterior.observe(-1);
+ assert(before==posterior.p);
+ for(int i=0;i<8;++i)posterior.observe(1);
+ assert(posterior.supports(1,.95));
+
  assert(towerDisplayCategory("STANDARD RRT","KEEP",false,false)=="COMPLETE");
  assert(towerDisplayCategory("STANDARD RBT","QUARTER_TURN",false,true)=="THREE_LAYER");
  assert(towerDisplayCategory("STANDARD BRT","UNKNOWN",false,false)=="THREE_LAYER");
