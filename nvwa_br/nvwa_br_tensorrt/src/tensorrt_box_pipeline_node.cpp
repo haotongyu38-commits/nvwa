@@ -2063,10 +2063,93 @@ private:
               }
             }
           }
+          // A bottom clipped by the image boundary is not an absent base.
+          // Test the nominal continuation of the CURRENT middle CAD against
+          // actual native RGB-D samples below the contact seam. Only visible
+          // support may establish its color; no missing pixel votes.
+          int cropped_base_color=-1;
+          std::array<double,4> cropped_box{{double(im.width),double(im.height),0.,0.}};
+          if(two_with_top&&!missing_bottom&&anchor.metric_top&&level_assumed_&&
+             r.job->rgbd.depth&&r.job->rgbd.info&&
+             (get(task.status[0],"rgbd_sync")=="EXACT"||get(task.status[0],"rgbd_sync")=="APPROX")){
+            const auto& mid=weighted[candidates[chain.back()]];
+            if(mid.cube&&!mid.inferred&&!mid.cube->inferred&&mid.cube->edge>.30){
+              const auto& q=*mid.cube;const auto& d=*r.job->rgbd.depth;const auto& info=*r.job->rgbd.info;
+              const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
+              if(bytes&&!d.is_bigendian&&d.width==im.width&&d.height==im.height&&
+                 d.step>=size_t(d.width)*bytes&&d.data.size()>=size_t(d.step)*d.height){
+                const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
+                const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
+                int vertical=0;for(int k=1;k<3;++k)if(std::abs(q.axes(1,k))>std::abs(q.axes(1,vertical)))vertical=k;
+                Eigen::Vector3d down=q.axes.col(vertical);if(down.y()<0.)down=-down;
+                nvwa::LocalCube lower=q;lower.center+=down*.35;lower.inferred=true;
+                std::vector<cv::Point3d> corners;
+                for(const auto& v:lower.vertices())corners.emplace_back(v.x(),v.y(),v.z());
+                std::vector<cv::Point2d> uv;
+                try{cv::projectPoints(corners,cv::Vec3d(),cv::Vec3d(),K,D,uv);}catch(const cv::Exception&){uv.clear();}
+                bool clipped=false,above=false,valid=uv.size()==8;
+                for(size_t k=0;k<uv.size();++k){
+                  const auto& p=uv[k];
+                  if(corners[k].z<.15||!std::isfinite(p.x)||!std::isfinite(p.y)){valid=false;break;}
+                  clipped|=p.y>=double(im.height)-2.;above|=p.y<double(im.height)-4.;
+                  cropped_box[0]=std::min(cropped_box[0],std::clamp(p.x,0.,double(im.width)));
+                  cropped_box[1]=std::min(cropped_box[1],std::clamp(p.y,0.,double(im.height)));
+                  cropped_box[2]=std::max(cropped_box[2],std::clamp(p.x,0.,double(im.width)));
+                  cropped_box[3]=std::max(cropped_box[3],std::clamp(p.y,0.,double(im.height)));
+                }
+                if(valid&&clipped&&above&&cropped_box[2]>cropped_box[0]&&cropped_box[3]>cropped_box[1]){
+                  int best=-1;bool conflict=false;
+                  for(int k=0;k<3;++k)if(k!=vertical)for(int sign:{-1,1}){
+                    const Eigen::Vector3d n=sign*q.axes.col(k),face=lower.center+.175*n;
+                    if(face.norm()<.15||n.dot(face.normalized())>-.35)continue;
+                    const Eigen::Vector3d across=q.axes.col(3-k-vertical);
+                    std::vector<cv::Point3d> probes;
+                    for(int row=0;row<9;++row)for(int col=0;col<5;++col){
+                      const Eigen::Vector3d pt=face-down*(.175-.012-.015*row)+across*((col-2)*.052);
+                      probes.emplace_back(pt.x(),pt.y(),pt.z());
+                    }
+                    std::vector<cv::Point2d> pixels;
+                    try{cv::projectPoints(probes,cv::Vec3d(),cv::Vec3d(),K,D,pixels);}catch(const cv::Exception&){continue;}
+                    int votes[2]{};unsigned rows[2]{},cols[2]{};int free=0,visible=0;
+                    for(size_t j=0;j<pixels.size();++j){
+                      const auto& p=pixels[j];
+                      if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<2||p.y<2||p.x>=im.width-2||p.y>=im.height-2)continue;
+                      ++visible;const int x=cvRound(p.x),y=cvRound(p.y);
+                      const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+                      double z=0.;if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);z=.001*v;}else{float v;std::memcpy(&v,ptr,4);z=v;}
+                      if(!std::isfinite(z)||z<.15)continue;
+                      if(z>probes[j].z+.09)++free;
+                      if(std::abs(z-probes[j].z)>.028)continue;
+                      const auto rgb=raw.at<cv::Vec3b>(y,x);
+                      const int red=im.encoding=="rgb8"?rgb[0]:rgb[2],blue=im.encoding=="rgb8"?rgb[2]:rgb[0],green=rgb[1];
+                      const int c=red>65&&red>1.25*blue&&red>1.25*green?0:
+                        blue>55&&blue>1.20*red&&blue>1.12*green?1:-1;
+                      if(c>=0){++votes[c];rows[c]|=1u<<(j/5);cols[c]|=1u<<(j%5);}
+                    }
+                    auto bits=[](unsigned v){int n=0;while(v){n+=v&1u;v>>=1;}return n;};
+                    for(int c=0;c<2;++c)if(votes[c]>=6&&bits(rows[c])>=2&&bits(cols[c])>=3&&
+                       votes[1-c]<=1&&votes[c]>=.55*visible&&free<=1){
+                      if(best>=0&&best!=c)conflict=true;best=c;
+                    }
+                  }
+                  if(!conflict)cropped_base_color=best;
+                }
+              }
+            }
+          }
+          const bool partial_full=cropped_base_color>=0||(full&&anchor.metric_top&&
+            weighted[candidates[chain.back()]].cube&&weighted[candidates[chain.back()]].cube->inferred&&
+            weighted[candidates[chain.back()]].observation.box[3]>=im.height-10&&
+            !weighted[candidates[chain[1]]].inferred);
+          if(cropped_base_color>=0){
+            compact=(cropped_base_color==0?"R":"B")+compact;
+            x0=std::min(x0,cropped_box[0]);y0=std::min(y0,cropped_box[1]);
+            x1=std::max(x1,cropped_box[2]);y1=std::max(y1,cropped_box[3]);
+          }
           const bool metric_full=full&&std::all_of(chain.begin(),chain.end(),[&](size_t j){
             const auto& w=weighted[candidates[j]];return w.cube&&!w.inferred&&!w.cube->inferred;
           });
-          std::string tower_type=full?(metric_full?"STANDARD "+compact:"PENDING "+compact):
+          std::string tower_type=partial_full?"STANDARD "+compact:full?(metric_full?"STANDARD "+compact:"PENDING "+compact):
             two_with_top?(missing_bottom?compact+" WRONG":compact+" PARTIAL"):compact+" PARTIAL";
           // A pure front red TOP can advise a quarter turn even if strict
           // mixed material identity is still pending. Bases need current
@@ -2078,14 +2161,16 @@ private:
           });
           const bool action_full=metric_full&&bases_confirmed&&(stable[top_i].id==2||anchor.pure_front_color>=0||(anchor.metric_top&&anchor.direction>=0));
           if(action_full)tower_type="STANDARD "+compact;
-          const std::string advisory=full&&!action_full?"UNKNOWN":(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayActionFromFront(action_full,anchor.direction,anchor.pure_front_color,flip_target_=="RED_UP"):"UNKNOWN";
+          const bool preview_full=action_full||partial_full;
+          const std::string advisory=(full||partial_full)&&!preview_full?"UNKNOWN":(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayActionFromFront(preview_full,anchor.direction,anchor.pure_front_color,flip_target_=="RED_UP"):"UNKNOWN";
           const uint64_t tower_id=anchor.rigid_display_id?(uint64_t(1)<<63)|anchor.rigid_display_id:stable[top_i].track;
           for(auto j:chain)layer_owner[j]=tower_id;
           nvwa::TowerDisplaySample ui{tower_id,{x0,y0,x1,y1},tower_type,advisory,true};
           if(anchor.cube&&!anchor.inferred&&!anchor.cube->inferred&&layers[chain.front()].cls==2){
             const auto& p=anchor.cube->center;ui.anchor={p.x(),p.y(),p.z()};ui.anchor_valid=p.allFinite();
           }
-          ui.rigid_box=std::all_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].cad_display_valid;});
+          ui.rigid_box=partial_full||std::all_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].cad_display_valid;});
+          ui.partial_supported=partial_full;
           if(std::any_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].rigid_display_rejected;}))ui.action=full?"UNKNOWN":"NO_ACT";
           tower_display_input.push_back(std::move(ui));
           // Pose origin is the bottom of the lowest visible base, not a
@@ -2154,6 +2239,7 @@ private:
           add(pose_row,"tower_display_action",advisory);
           add(pose_row,"tower_display_track",std::to_string(tower_id));
           add(pose_row,"missing_bottom_depth_clear",missing_bottom?"true":"false");
+          add(pose_row,"partial_bottom_supported",partial_full?"true":"false");
           add(pose_row,"missing_bottom_source",missing_bottom_source);
           add(pose_row,"structure_inferred",inferred?"true":"false");
           add(pose_row,"valid",pose.valid?"true":"false");
@@ -2262,7 +2348,7 @@ private:
           const std::string zh=b54::towerCategoryLabel(v.type,category);
           const std::string action=t.held?"历史复核":v.action=="NO_ACT"?"不翻动":
             (v.action=="QUARTER_TURN"?"翻转90°":v.action=="HALF_TURN"?"翻转180°":v.action=="KEEP"?"无需翻转":"方向待查")+
-            std::string(t.action_held?(t.current_veto?"(历史·不执行)":"(历史)"):t.confirming?"(复核)":"");
+            std::string(v.partial_supported?"(底层局部)":t.action_held?(t.current_veto?"(历史·不执行)":"(历史)"):t.confirming?"(复核)":"");
           const std::string label="ID"+std::to_string(v.id)+" "+zh+" "+action;
           const auto ts=overlayExtent(label,label,.40);
           const cv::Point pos(std::clamp(a.x,0,std::max(0,r.base.cols-ts.width-2)),std::clamp(a.y-4,48,r.base.rows-8));
@@ -2278,8 +2364,8 @@ private:
         }
         if(inset_selected&&r.base.cols>=220&&r.base.rows>=160){
           const auto& pose=*inset_selected->shown_cube;inset_id=inset_selected->rigid_display_id;
-          const int x=r.base.cols-184,y=r.base.rows-108;
-          cv::rectangle(r.base,{x,y},{r.base.cols-1,r.base.rows-1},cv::Scalar(18,18,18),-1);
+          const int x=r.base.cols-184,y=r.base.rows-132; // reserve GUI footer
+          cv::rectangle(r.base,{x,y},{r.base.cols-1,r.base.rows-25},cv::Scalar(18,18,18),-1);
           const cv::Point origin(x+137,y+59);
           const cv::Scalar colors[3]={{50,70,255},{70,220,70},{255,150,45}};
           const char* names[3]={"X","Y","Z"};
@@ -2309,6 +2395,7 @@ private:
           add(task.status[0],"tower_display_action",t.value.action);
           add(task.status[0],"tower_display_current_veto",t.current_veto?"true":"false");
           add(task.status[0],"tower_display_rigid_box",t.value.rigid_box?"true":"false");
+          add(task.status[0],"tower_display_partial_bottom",t.value.partial_supported?"true":"false");
           add(task.status[0],"tower_structure_p",cv::format("%.4f,%.4f",t.structure_p[0],t.structure_p[1]));
           add(task.status[0],"tower_direction_p",cv::format("%.4f,%.4f,%.4f",t.direction_p[0],t.direction_p[1],t.direction_p[2]));
           add(task.status[0],"tower_display_state",t.held?"HISTORY":t.action_held?"ACTION_HISTORY":t.confirming?"CONFIRMING":"CURRENT");
