@@ -134,7 +134,9 @@ public:
     const auto envFlag=[](const char* key){const char* v=std::getenv(key);return v&&std::string(v)=="1";};
     level_assumed_=declare_parameter<bool>("preview_assume_level",envFlag("B53_ASSUME_LEVEL"));
     split_assumed_=declare_parameter<bool>("preview_assume_split_model",envFlag("B53_ASSUME_SPLIT_MODEL"));
-    flip_base_frame_=declare_parameter<std::string>("preview_flip_base_frame","base_link");
+    const char* base_env=std::getenv("B54_FLIP_BASE_FRAME");
+    flip_base_frame_=declare_parameter<std::string>("preview_flip_base_frame",base_env?base_env:"base_link");
+    if(const char* preferred=std::getenv("B54_FLIP_PREFERRED_AXIS"))flip_preferred_y_=std::string(preferred)=="y";
     if(const char* target=std::getenv("B53_TARGET_UP"))flip_target_=target;
     if(depth_preview_&&render){flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);}
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
@@ -1393,8 +1395,9 @@ private:
             if(state.ready&&stable[i].id==2&&h.hits>=3&&(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")){
               Eigen::Matrix3d axes;const Eigen::Matrix3d* axes_ptr=nullptr;
               if(w.cube&&!w.inferred&&!w.cube->inferred&&w.cube->edge<.24){axes=basis*w.cube->axes;axes_ptr=&axes;}
-              const Eigen::Vector3d preferred=base_valid?Eigen::Vector3d(1,0,0):Eigen::Vector3d::Zero();
+              const Eigen::Vector3d preferred=base_valid?(flip_preferred_y_?Eigen::Vector3d(0,1,0):Eigen::Vector3d(1,0,0)):Eigen::Vector3d(0,0,0);
               const auto plan=nvwa::localTopFlip(axis,plan_up,flip_target_=="RED_UP",w.direction,axes_ptr,preferred);
+              add(row,"flip_execution_authorized","false");add(row,"flip_up_axis",cv::format("%.3f,%.3f,%.3f",plan_up.x(),plan_up.y(),plan_up.z()));
               add(row,"flip_action",plan.action);add(row,"flip_plan_reason",plan.reason);add(row,"flip_target_color",flip_target_);
               add(row,"flip_option_count",std::to_string(plan.options.size()));
               for(size_t j=0;j<plan.options.size();++j){const auto& a=plan.options[j];const auto prefix="flip_option_"+std::to_string(j)+"_";
@@ -1956,7 +1959,7 @@ private:
   bool preview_output_enabled_=true;
   struct FlipAxisHistory {Eigen::Vector3d axis;std::string frame;int hits;int64_t stamp;};
   std::map<uint64_t,FlipAxisHistory> flip_axes_;
-  std::string flip_base_frame_,flip_target_="RED_UP";
+  std::string flip_base_frame_,flip_target_="RED_UP";bool flip_preferred_y_=false;
   std::shared_ptr<tf2_ros::Buffer> flip_tf_;
   std::shared_ptr<tf2_ros::TransformListener> flip_listener_;
   rclcpp::Publisher<Array>::SharedPtr task_pub_;
