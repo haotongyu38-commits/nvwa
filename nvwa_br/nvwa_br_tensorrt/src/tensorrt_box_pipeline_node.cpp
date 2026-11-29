@@ -1066,13 +1066,21 @@ private:
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
       std::optional<nvwa::DisplayCubeEstimate> display_cube;
       if(display_kf&&cube&&!inferred&&si<display_tracks.size()&&display_tracks[si].id){
-        display_cube=geometry_display_kalman_.update(display_tracks[si].id,*cube);
+        std::vector<nvwa::DisplayObservedCorner> observed;
+        for(const auto& p:measured.corners)observed.push_back({p,3});
+        for(const auto& p:measured.edge_corners)observed.push_back({p,2});
+        for(const auto& f:measured.outlines)for(size_t k=0;k<4;++k)
+          if(f.corner_supported[k])observed.push_back({f.corners[k],1});
+        display_cube=geometry_display_kalman_.update(display_tracks[si].id,*cube,observed);
         if(display_cube->filtered)++display_filtered_cubes;
       }
       // Only the render projection is transformed; project() remains the
       // current raw measurement for every PnP / color / size test.
       const auto drawProject=[&](const Eigen::Vector3d& pt,bool inside=true){
         return project(display_cube?display_cube->map(pt):pt,inside);
+      };
+      const auto drawMeasuredProject=[&](const Eigen::Vector3d& pt){
+        return project(display_cube?display_cube->mapMeasured(pt):pt);
       };
       const auto display_box=si<display_tracks.size()&&display_tracks[si].id?
         display_tracks[si].sample.box:std::array<double,4>{{b.x1,b.y1,b.x2,b.y2}};
@@ -1124,13 +1132,13 @@ private:
       // two-/three-plane intersections. Suppress image-border corner claims.
       for(const auto& face:measured.outlines){
         for(size_t i=0;i<4;++i){
-          auto a=drawProject(face.corners[i]),z=drawProject(face.corners[(i+1)%4]);
+          auto a=drawMeasuredProject(face.corners[i]),z=drawMeasuredProject(face.corners[(i+1)%4]);
           if(!a||!z||!face.side_supported[i])continue;
           cv::line(display,*a,*z,outline_color,1,cv::LINE_AA);
           ++outline_edges;
         }
         for(size_t i=0;i<4;++i)if(face.corner_supported[i]&&physicalCorner(face.corners[i])&&!inferred){
-          auto q=drawProject(face.corners[i]);
+          auto q=drawMeasuredProject(face.corners[i]);
           if(!q||q->x<3||q->y<3||q->x>=display.cols-3||q->y>=display.rows-3)continue;
           // Restore prominent corner markers without thickening any text.
           cv::drawMarker(display,*q,black,cv::MARKER_CROSS,12,4,cv::LINE_AA);
@@ -1365,7 +1373,7 @@ private:
       const bool conflict=top&&veto_top;
       if(conflict)++top_conflicts;
       for(const auto& e:measured.edges){
-        auto a=drawProject(e.a),z=drawProject(e.b);if(!a||!z)continue;
+        auto a=drawMeasuredProject(e.a),z=drawMeasuredProject(e.b);if(!a||!z)continue;
         cv::line(display,*a,*z,black,3);cv::line(display,*a,*z,white,1,cv::LINE_AA);
         const auto at=(*a+*z)*.5;
         const auto label=cv::format("D %.0fmm",e.length()*1000.);
@@ -1374,11 +1382,11 @@ private:
         cv::putText(display,label,at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1,cv::LINE_AA);
         ++edges;
       }
-      for(const auto& p:measured.edge_corners)if(physicalCorner(p)&&!inferred)if(auto q=drawProject(p)){
+      for(const auto& p:measured.edge_corners)if(physicalCorner(p)&&!inferred)if(auto q=drawMeasuredProject(p)){
         cv::drawMarker(display,*q,black,cv::MARKER_SQUARE,12,4,cv::LINE_AA);
         cv::drawMarker(display,*q,white,cv::MARKER_SQUARE,10,2,cv::LINE_AA);++edge_corners;
       }
-      for(const auto& p:measured.corners)if(physicalCorner(p)&&!inferred)if(auto q=drawProject(p)){
+      for(const auto& p:measured.corners)if(physicalCorner(p)&&!inferred)if(auto q=drawMeasuredProject(p)){
         cv::drawMarker(display,*q,black,cv::MARKER_DIAMOND,12,4);
         cv::drawMarker(display,*q,white,cv::MARKER_DIAMOND,10,2);++corners;
       }
