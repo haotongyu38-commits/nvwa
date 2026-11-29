@@ -27,6 +27,21 @@ int main(){
    assert((Eigen::AngleAxisd(a.degrees*3.141592653589793/180.,a.axis)*side).isApprox(z,1e-8));
   }
  }
+ // Signed motion of the old upper face is opposite the target-facing side
+ // for a quarter turn; axis always follows right-hand convention.
+ for(const Eigen::Vector3d& side:std::vector<Eigen::Vector3d>{x,-x,y,-y,(x+y).normalized()}){
+  auto p=localTopFlip(side,z,true,1,&I,x);
+  assert(p.options.size()==1);
+  assert(p.options.front().upper_motion.isApprox(-side,1e-8));
+ }
+ assert(flipHorizontalDirection(x)=="FORWARD");
+ assert(flipHorizontalDirection(-x)=="BACK");
+ assert(flipHorizontalDirection(y)=="LEFT");
+ assert(flipHorizontalDirection(-y)=="RIGHT");
+ assert(flipHorizontalDirection(x+y)=="FRONT_LEFT");
+ assert(flipHorizontalDirection(-x-y)=="REAR_RIGHT");
+ assert(flipHorizontalDirection(z)=="NONE");
+ assert(localTopFlip((z+.15*x).normalized(),z,true,0,&I,x).action=="UNKNOWN");
  // A real yaw offset must not be quantized into a vehicle axis.
  const Eigen::Matrix3d yaw=Eigen::AngleAxisd(.37,z).toRotationMatrix();
  auto p=localTopFlip(-z,z,true,2,&yaw,y);
