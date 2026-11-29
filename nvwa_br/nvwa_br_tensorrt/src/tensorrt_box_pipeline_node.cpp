@@ -913,7 +913,8 @@ private:
       const int pi=fused.seg_to_pose[si];
       const int pose_class=pi>=0&&job.pose_ok?job.pose_boxes[size_t(pi)].class_id:-1;
       const bool recovery=hints[si].source=="POSE_RGBD_RECOVERY"||hints[si].source=="RGBD_RECOVERY";
-      const int material=nvwa::materialColor(hsv,small_mask);
+      const int original_material=nvwa::materialColor(hsv,small_mask);
+      int material=original_material;
       const Eigen::Vector3d up(0,-1,0);
       const bool partial=level_assumed_&&b.y2>=im.height-10&&b.y1>5;
       auto base_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::base_edge,partial,up);
@@ -1006,6 +1007,26 @@ private:
       const bool veto_top=size.rejects_top||oversized||base_cube.has_value();
       if(top_cube&&!veto_top)top_quality=std::max(top_quality,top_cube->coverage);
       if(veto_top){top_quality=0.;rejected[si]=true;}
+      // Current depth-supported samples only; erode the downscaled instance
+      // rim to avoid borrowing color from adjacent red/blue blocks.
+      nvwa::PreviewColorCount local_color;
+      std::vector<nvwa::ColoredDepthPoint> colored;colored.reserve(samples.size());
+      for(const auto& q:samples){
+        const int x=int(std::lround(q.pixel.x*sx)),y=int(std::lround(q.pixel.y*sy));
+        if(x<=0||y<=0||x>=hsv.cols-1||y>=hsv.rows-1||
+           !small_mask.at<uint8_t>(y,x)||!small_mask.at<uint8_t>(y,x-1)||
+           !small_mask.at<uint8_t>(y,x+1)||!small_mask.at<uint8_t>(y-1,x)||
+           !small_mask.at<uint8_t>(y+1,x))continue;
+        const auto h=hsv.at<cv::Vec3b>(y,x),v=color_clean.at<cv::Vec3b>(y,x);
+        const int color=nvwa::previewPhysicalColor(h[0],h[1],h[2],v[0],v[1],v[2],true);
+        local_color.add(color);colored.push_back({q.point,color});
+      }
+      const int local_pure=local_color.pure();
+      // Dark pure color can resolve an already physically supported BASE;
+      // it can never prove a TOP or promote a network-only detection.
+      if(material<0&&local_pure>=0&&!oversized&&
+         (base_cube||nvwa::baseSpanQuality(size.supported_span_m,size.outline_m,
+           measured.plane_count,size.rejects_top,local_pure)>0.))material=local_pure;
       Status evidence;evidence.name="b53/instance/"+std::to_string(si);
       evidence.hardware_id=im.header.frame_id;evidence.level=Status::OK;
       evidence.message="GEOMETRY_CANDIDATE";
@@ -1024,6 +1045,12 @@ private:
       add(evidence,"cad_coverage",cube?cv::format("%.2f",cube->coverage):"--");
       add(evidence,"top_rejected",top&&veto_top?"true":"false");
       add(evidence,"up","UNKNOWN");
+      add(evidence,"color_original",std::to_string(original_material));
+      add(evidence,"color_depth_pure",std::to_string(local_pure));
+      add(evidence,"color_depth_samples",std::to_string(local_color.total));
+      add(evidence,"color_depth_red_fraction",local_color.total?cv::format("%.3f",double(local_color.red)/local_color.total):"--");
+      add(evidence,"color_depth_blue_fraction",local_color.total?cv::format("%.3f",double(local_color.blue)/local_color.total):"--");
+      add(evidence,"color_source",material<0?"UNKNOWN":original_material>=0?"MASK_HSV":"DEPTH_INTERIOR");
       bool oriented_top=false,mixed_material=false;
       int direction=-1;double red_angle=-1.;Eigen::Vector3d red_axis=Eigen::Vector3d::Zero();
       if((top||top_quality>0.)&&!veto_top){
@@ -1034,18 +1061,6 @@ private:
         if(top_cube&&!state.mixed_material&&
            (state.reason=="MIXED_FACE_REQUIRED"||state.reason=="NO_SUPPORTED_COLOR_FACE"||
             state.reason=="NO_COMPLETE_COLOR_FACE")){
-          std::vector<nvwa::ColoredDepthPoint> colored;colored.reserve(samples.size());
-          for(const auto& q:samples){
-            const int x=int(std::lround(q.pixel.x*sx)),y=int(std::lround(q.pixel.y*sy));
-            if(x<0||y<0||x>=hsv.cols||y>=hsv.rows||!small_mask.at<uint8_t>(y,x))continue;
-            const auto h=hsv.at<cv::Vec3b>(y,x),v=color_clean.at<cv::Vec3b>(y,x);
-            int color=-1;
-            if((h[0]<=18||h[0]>=165)&&h[1]>=65&&h[2]>=50)color=0;
-            else if((h[0]>=90&&h[0]<=140&&h[1]>=60&&h[2]>=45)||
-                    (h[0]>=100&&h[0]<=140&&h[1]>=35&&h[2]>=45&&
-                     int(v[0])-int(v[2])>=12&&int(v[0])-int(v[1])>=8))color=1;
-            colored.push_back({q.point,color});
-          }
           const auto fallback=nvwa::previewCadSplitOrientation(*top_cube,colored,level_assumed_,split_assumed_);
           if(fallback.mixed_material)state=fallback;
         }
