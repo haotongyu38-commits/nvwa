@@ -230,26 +230,43 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
 // 200 mm CAD surface. Unlike a projected nominal rectangle it cannot read
 // color from an unobserved face or fill in missing depth. No flatness claim.
 struct ColoredDepthPoint {Eigen::Vector3d point;int color=-1;};
-// Pure red camera-facing SIDE, based on spatially distributed current CAD
-// surface samples. Never sets mixed_material or a certified red axis.
-inline bool previewPureRedFront(const LocalCube& cube,const std::vector<ColoredDepthPoint>& samples){
- if(cube.inferred||std::abs(cube.edge-.20)>.001||cube.coverage<.80)return false;
+// Pure camera-facing SIDE, symmetric red/blue evidence. A metric
+// TOP must already exist; this never certifies mixed material or an axis.
+inline int previewPureFrontColor(const LocalCube& cube,const std::vector<ColoredDepthPoint>& samples){
+ if(cube.inferred||std::abs(cube.edge-.20)>.001||cube.coverage<.78||
+    !cube.center.allFinite()||!cube.axes.allFinite())return -1;
+ int result=-1;
  for(int k=0;k<3;++k)for(int sign:{-1,1}){
    const Eigen::Vector3d n=sign*cube.axes.col(k),fc=cube.center+.10*n;
-   if(std::abs(n.y())>.25||fc.norm()<.1||n.dot(fc.normalized())>-.65)continue;
-   PreviewColorCount count;unsigned bins=0;
+   if(std::abs(n.y())>.32||fc.norm()<.1||n.dot(fc.normalized())>-.55)continue;
+   PreviewColorCount count;unsigned bins[2]{};
    for(const auto& s:samples){
      if(!s.point.allFinite())continue;
      const Eigen::Vector3d p=cube.axes.transpose()*(s.point-cube.center);
      const int a=(k+1)%3,b=(k+2)%3;
      if(std::abs(sign*p[k]-.10)>.012||std::abs(p[a])>.09||std::abs(p[b])>.09)continue;
      count.add(s.color);
-     if(s.color==0)bins|=1u<<(std::clamp(int((p[a]+.10)*20),0,3)*4+std::clamp(int((p[b]+.10)*20),0,3));
+     if(s.color==0||s.color==1)bins[s.color]|=1u<<(std::clamp(int((p[a]+.10)*20),0,3)*4+std::clamp(int((p[b]+.10)*20),0,3));
    }
-   int occupied=0;for(int i=0;i<16;++i)occupied+=(bins>>i)&1u;
-   if(count.total>=60&&count.red>=.80*count.total&&count.blue<=.05*count.total&&occupied>=9)return true;
+   const int known=count.red+count.blue;
+   for(int c=0;c<2;++c){
+     const int good=c==0?count.red:count.blue,bad=c==0?count.blue:count.red;
+     int occupied=0;for(int i=0;i<16;++i)occupied+=(bins[c]>>i)&1u;
+     // Unknown glare is not opposite-color evidence. Require distributed
+     // chromatic samples and nearly pure measured color even in dark blue.
+     if(count.total<60||known<48||known<.60*count.total||
+        good<.95*known||bad>.05*count.total||occupied<9)continue;
+     if(result>=0&&result!=c)return -1;
+     result=c;
+   }
  }
- return false;
+ return result;
+}
+inline bool previewPureRedFront(const LocalCube& cube,const std::vector<ColoredDepthPoint>& samples){
+ return previewPureFrontColor(cube,samples)==0;
+}
+inline bool previewPureBlueFront(const LocalCube& cube,const std::vector<ColoredDepthPoint>& samples){
+ return previewPureFrontColor(cube,samples)==1;
 }
 inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
     const std::vector<ColoredDepthPoint>& samples,bool level_assumed,bool split_assumed,bool allow_partial=false){
