@@ -264,4 +264,69 @@ inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
   out.up=dir==0?"RED_UP":dir==2?"BLUE_UP":"MIXED";
   out.red_axis_optical=red.normalized();out.reason="CAD_DEPTH_COLOR_AXIS";return out;
 }
+// Color-only fallback: project a validated TOP CAD face only when current
+// depth actually covers that face. Dense masked RGB supplies the split when
+// sparse depth color samples miss the dividing line. No synthetic depth.
+template<class Project>
+PreviewTop previewSupportedCadRgbSplit(const LocalCube& cube,
+    const std::vector<ColoredDepthPoint>& samples,const cv::Mat& bgr,
+    const cv::Mat& mask,Project project,bool level_assumed,bool split_assumed){
+  PreviewTop out;out.reason="CAD_RGB_SPLIT_NOT_SUPPORTED";
+  if(!split_assumed||cube.inferred||!nearSize(cube.edge,.20,.001)||
+     cube.coverage<.78||!cube.center.allFinite()||!cube.axes.allFinite()||
+     mask.empty()||mask.type()!=CV_8UC1||mask.size()!=bgr.size())return out;
+  const double h=cube.edge*.5;
+  Eigen::Vector3d red=Eigen::Vector3d::Zero();
+  bool conflict=false;
+  for(int k=0;k<3;++k)for(int sign:{-1,1}){
+    const int a=(k+1)%3,b=(k+2)%3;
+    const Eigen::Vector3d normal=sign*cube.axes.col(k),center=cube.center+h*normal;
+    if(center.norm()<.1||normal.dot(center.normalized())>-.30)continue;
+    bool bins[4][4]{};size_t count=0;
+    for(const auto& s:samples){
+      if(!s.point.allFinite())continue;
+      const Eigen::Vector3d p=cube.axes.transpose()*(s.point-cube.center);
+      if(std::abs(p[k]-sign*h)>.012||std::abs(p[a])>h||std::abs(p[b])>h)continue;
+      bins[std::clamp(int(4*(p[a]+h)/cube.edge),0,3)]
+          [std::clamp(int(4*(p[b]+h)/cube.edge),0,3)]=true;
+      ++count;
+    }
+    int occupied=0,quadrants[2][2]{};
+    for(int i=0;i<4;++i)for(int j=0;j<4;++j)if(bins[i][j]){++occupied;++quadrants[i/2][j/2];}
+    if(count<48||occupied<12||quadrants[0][0]<2||quadrants[0][1]<2||
+       quadrants[1][0]<2||quadrants[1][1]<2)continue;
+    const Eigen::Vector3d x=cube.axes.col(a),y=cube.axes.col(b);
+    const std::array<Eigen::Vector3d,4> corners{{center-h*x-h*y,center+h*x-h*y,
+        center+h*x+h*y,center-h*x+h*y}};
+    std::array<cv::Point2f,4> uv;bool valid=true;
+    for(size_t i=0;i<4;++i){
+      auto p=project(corners[i]);
+      if(!p||p->x<3||p->y<3||p->x>=bgr.cols-3||p->y>=bgr.rows-3){valid=false;break;}
+      uv[i]=cv::Point2f(float(p->x),float(p->y));
+    }
+    if(!valid)continue;
+    ++out.tested_faces;
+    const auto state=previewMixedFace(bgr,mask,uv);
+    if(!state.valid)continue;
+    Eigen::Vector3d axis=Eigen::Vector3d::Zero();
+    if(state.orientation=="RED_RIGHT")axis=x;
+    else if(state.orientation=="RED_LEFT")axis=-x;
+    else if(state.orientation=="RED_BOTTOM")axis=y;
+    else if(state.orientation=="RED_TOP")axis=-y;
+    if(axis.norm()<.9)continue;
+    if(out.color_faces&&red.dot(axis)<.95)conflict=true;
+    if(!out.color_faces)red=axis;
+    ++out.color_faces;out.mixed_material=true;
+    out.red_fraction=state.red_fraction;out.blue_fraction=state.blue_fraction;
+  }
+  if(!out.mixed_material)return out;
+  if(conflict){out.reason="COLOR_AXIS_CONFLICT";return out;}
+  if(!level_assumed){out.reason="ASSUMPTIONS_NOT_ENABLED";return out;}
+  out.red_angle=std::acos(std::clamp(-red.normalized().y(),-1.,1.))*180./3.141592653589793;
+  out.blue_angle=180.-out.red_angle;
+  const int dir=colorAxisDirection(out.red_angle);
+  if(dir<0){out.reason="UP_AXIS_UNCERTAIN";return out;}
+  out.up=dir==0?"RED_UP":dir==2?"BLUE_UP":"MIXED";
+  out.red_axis_optical=red.normalized();out.reason="CAD_SUPPORTED_RGB_SPLIT";return out;
+}
 } // namespace nvwa
