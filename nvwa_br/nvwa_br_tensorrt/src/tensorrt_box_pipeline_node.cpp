@@ -530,6 +530,7 @@ private:
     size_t seg_index=0;
     Eigen::Vector3d red_axis=Eigen::Vector3d::Zero();
     int pose_index=-1;
+    size_t plane_count=0;
   };
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
@@ -1071,7 +1072,7 @@ private:
           const auto fallback=nvwa::previewCadSplitOrientation(*top_cube,colored,level_assumed_,split_assumed_);
           if(fallback.mixed_material)state=fallback;
         }
-        evidence.values.pop_back();add(evidence,"up",state.up);
+        for(auto& v:evidence.values)if(v.key=="up"){v.value=state.up;break;}
         add(evidence,"orientation_reason",state.reason);
         add(evidence,"red_angle_deg",cv::format("%.1f",state.red_angle));
         add(evidence,"blue_angle_deg",cv::format("%.1f",state.blue_angle));
@@ -1114,7 +1115,7 @@ private:
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
       observation.observed_color=material;observation.mixed=mixed_material;
       if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;observation.edge=cube->edge;}
-      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi});
+      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,measured.plane_count});
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -1512,7 +1513,7 @@ private:
         size_t towers=0,best_layers=0;bool best_inferred=false;
         std::string best_sequence;
         nvwa::TowerPosePreview best_pose;
-        size_t best_pose_number=0,pose_attempts=0;
+        size_t best_pose_number=0,best_pose_planes=0,pose_attempts=0;
         const auto tower_pose_start=steadyNs();
         const auto supports=[&](size_t lower,size_t upper){
           return lower!=upper&&nvwa::localLayerContact(layers[lower],layers[upper])&&
@@ -1596,6 +1597,8 @@ private:
           add(pose_row,"valid",pose.valid?"true":"false");
           add(pose_row,"source",pose.source);
           add(pose_row,"pnp_reason",pose.pnp_reason);
+          add(pose_row,"pnp_method",pose.pnp_method);
+          add(pose_row,"depth_planes",std::to_string(bottom.plane_count));
           add(pose_row,"pnp_points",std::to_string(pose.points));
           add(pose_row,"pnp_rms_px",cv::format("%.2f",pose.pnp_rms));
           add(pose_row,"depth_pnp_delta_m",cv::format("%.4f",pose.center_delta));
@@ -1611,7 +1614,7 @@ private:
           task.status.push_back(std::move(pose_row));
           if(chain.size()>best_layers){
             best_layers=chain.size();best_inferred=inferred;best_sequence=sequence;
-            best_pose=pose;best_pose_number=towers;
+            best_pose=pose;best_pose_number=towers;best_pose_planes=bottom.plane_count;
           }
           const cv::Scalar col(255,205,65);
           const cv::Point a0(std::clamp(int(x0*r.sx)-5,0,r.base.cols-1),std::clamp(int(y0*r.sy)-5,36,r.base.rows-1));
@@ -1643,6 +1646,8 @@ private:
         add(task.status[0],"tower_pose_number",std::to_string(best_pose_number));
         add(task.status[0],"tower_pose_source",best_pose.source);
         add(task.status[0],"tower_pose_pnp_reason",best_pose.pnp_reason);
+        add(task.status[0],"tower_pose_pnp_method",best_pose.pnp_method);
+        add(task.status[0],"tower_pose_depth_planes",std::to_string(best_pose_planes));
         if(best_pose.valid){
           add(task.status[0],"tower_pose_xyz_mm",cv::format("%.0f,%.0f,%.0f",best_pose.bottom.x()*1000.,best_pose.bottom.y()*1000.,best_pose.bottom.z()*1000.));
           add(task.status[0],"tower_pose_rpy_deg",cv::format("%.1f,%.1f,%.1f",best_pose.roll,best_pose.pitch,best_pose.yaw));
