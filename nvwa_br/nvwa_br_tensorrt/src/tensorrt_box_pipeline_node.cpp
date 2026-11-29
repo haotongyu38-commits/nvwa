@@ -1958,6 +1958,29 @@ private:
                 if(std::isfinite(z)&&z>q.center.z()+.27)++free;
               }
               missing_bottom=inside==9&&free>=8;
+              // A one-base tower resting on a table has no visible rays
+              // behind the hypothetical lower cube. Verify the support
+              // surface at the current base bottom, OUTSIDE its footprint.
+              // Require broad current depth support on both sides, not a
+              // missing depth pixel or the top of another cube.
+              if(!missing_bottom){
+                std::vector<cv::Point3d> floor;
+                for(double dx:{-.36,-.29,.29,.36})for(double dz:{-.28,-.36,-.44})
+                  if(q.center.z()+dz>.20)floor.emplace_back(q.center.x()+dx,q.center.y()+.175,q.center.z()+dz);
+                std::vector<cv::Point2d> fuv;
+                try{cv::projectPoints(floor,cv::Vec3d(),cv::Vec3d(),K,D,fuv);}catch(const cv::Exception&){fuv.clear();}
+                int left=0,right=0,visible=0;unsigned rows=0;
+                for(size_t k=0;k<fuv.size();++k){
+                  const auto& p=fuv[k];
+                  if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<2||p.y<2||p.x>=d.width-2||p.y>=d.height-2)continue;
+                  ++visible;const auto* ptr=d.data.data()+size_t(cvRound(p.y))*d.step+size_t(cvRound(p.x))*bytes;
+                  double z=0.;if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}else{float n;std::memcpy(&n,ptr,4);z=n;}
+                  if(!std::isfinite(z)||z<.20||std::abs(z-floor[k].z)>.025)continue;
+                  if(floor[k].x<q.center.x())++left;else ++right;
+                  rows|=1u<<std::clamp(int(std::lround((q.center.z()-floor[k].z-.28)/.08)),0,2);
+                }
+                missing_bottom=visible>=8&&left>=3&&right>=3&&left+right>=8&&(rows&(rows-1u));
+              }
             }
           }
           const bool metric_full=full&&std::all_of(chain.begin(),chain.end(),[&](size_t j){
@@ -1973,7 +1996,7 @@ private:
             return w.cube&&!w.inferred&&(stable[candidates[j]].id==layers[j].cls||
               w.observation.cls.id==layers[j].cls||w.observation.observed_color==layers[j].cls);
           });
-          const bool action_full=metric_full&&bases_confirmed&&(stable[top_i].id==2||anchor.pure_front_color>=0);
+          const bool action_full=metric_full&&bases_confirmed&&(stable[top_i].id==2||anchor.pure_front_color>=0||(anchor.metric_top&&anchor.direction>=0));
           if(action_full)tower_type="STANDARD "+compact;
           const std::string advisory=full&&!action_full?"UNKNOWN":(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayActionFromFront(action_full,anchor.direction,anchor.pure_front_color,flip_target_=="RED_UP"):"UNKNOWN";
           const uint64_t tower_id=stable[top_i].track;
