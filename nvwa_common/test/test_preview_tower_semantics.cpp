@@ -99,8 +99,12 @@ int main(){
  }
  assert(f.update({},t+=33333333LL).empty());
  a=step(crop);assert(a.value.id==crop_id&&a.value.remembered_full);
- for(int i=0;i<90;++i)a=step(crop);
- assert(!a.value.remembered_full&&a.visual_category=="PENDING");
+ const auto posterior_before=a.structure_p;
+ for(int i=0;i<1000;++i){
+   a=step(crop);
+   assert(a.value.id==crop_id&&a.value.remembered_full&&a.visual_category=="COMPLETE");
+   assert(a.current_veto&&a.value.action=="NO_ACT"&&a.structure_p==posterior_before);
+ }
  f.reset();a=step(crop);assert(!a.value.remembered_full&&a.value.type=="RT PARTIAL");
  f.reset();for(int i=0;i<3;++i)a=step(green);
  auto blue_crop=crop;blue_crop.type="BT PARTIAL";a=step(blue_crop);
