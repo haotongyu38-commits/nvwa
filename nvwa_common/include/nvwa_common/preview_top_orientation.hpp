@@ -12,7 +12,8 @@ struct PreviewTop {
   Eigen::Vector3d red_axis_optical=Eigen::Vector3d::Zero(); // signed toward pure red face; valid only on accepted orientation
   size_t color_faces=0;
   double red_fraction=0.,blue_fraction=0.;
-  size_t tested_faces=0;
+  size_t tested_faces=0,grazing_faces=0,soft_pending_faces=0;
+  double split_score=0.,split_margin=0.;
   bool mixed_material=false; // identity evidence independent of gravity/direction
   bool local_horizontal_candidate=false;
   std::string local_direct_color="UNKNOWN"; // not map-verified DIRECT_TOP_FACE
@@ -21,7 +22,7 @@ struct PreviewTop {
 // geometry as main, but tolerate realistic orange-red/cyan and missing pixels.
 // Require both colors in opposing halves, not just two arbitrary blobs.
 inline TopFaceState previewMixedFace(const cv::Mat& bgr,const cv::Mat& mask,
-    const std::array<cv::Point2f,4>& uv){
+    const std::array<cv::Point2f,4>& uv,double* score=nullptr,double* margin=nullptr){
   TopFaceState out;
   if(bgr.empty()||bgr.type()!=CV_8UC3||(!mask.empty()&&
       (mask.type()!=CV_8UC1||mask.size()!=bgr.size())))return out;
@@ -66,8 +67,31 @@ inline TopFaceState previewMixedFace(const cv::Mat& bgr,const cv::Mat& mask,
     right=supports(1,0)&&previewSplitCoherent(horizontal,1),
     top=supports(2,3)&&previewSplitCoherent(vertical,0),
     bottom=supports(3,2)&&previewSplitCoherent(vertical,1);
-  if(int(left)+int(right)+int(top)+int(bottom)!=1)return out;
-  out.orientation=left?"RED_LEFT":right?"RED_RIGHT":top?"RED_TOP":"RED_BOTTOM";
+  // Rank four physical directions on the rectified square. Unknown pixels
+  // are not opposite-color votes. Spatial support is mandatory on both sides.
+  std::array<double,4> scores{};int order[4]={0,1,2,3};
+  for(int h=0;h<4;++h){
+    const auto& bands=h<2?horizontal:vertical;const int r=h%2;
+    double sum=0.;int supported=0;
+    for(const auto& band:bands){
+      const auto& a=band[r];const auto& b=band[1-r];
+      const int ka=a.red+a.blue,kb=b.red+b.blue;
+      if(ka<100||kb<100||ka<.40*a.total||kb<.40*b.total)continue;
+      const double pa=double(a.red)/ka,pb=double(b.blue)/kb;
+      sum+=.5*(pa+pb);supported+=pa>=.75&&pb>=.75;
+    }
+    if(supported>=3)scores[h]=sum/4.;
+  }
+  std::sort(order,order+4,[&](int a,int b){return scores[a]>scores[b];});
+  if(score)*score=scores[order[0]];if(margin)*margin=scores[order[0]]-scores[order[1]];
+  const int strict=int(left)+int(right)+int(top)+int(bottom);
+  if(strict==1)out.orientation=left?"RED_LEFT":right?"RED_RIGHT":top?"RED_TOP":"RED_BOTTOM";
+  else {
+    if(strict>1||scores[order[0]]<.70||scores[order[0]]-scores[order[1]]<.20||
+       out.red_fraction<.20||out.blue_fraction<.20)return out;
+    const char* names[]={"RED_LEFT","RED_RIGHT","RED_TOP","RED_BOTTOM"};
+    out.orientation=names[order[0]];
+  }
   out.valid=true;out.confidence=out.red_fraction+out.blue_fraction;return out;
 }
 // Diagnostic local frame: optical x=right,y=down,z=forward; assumed level
@@ -102,7 +126,10 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
     if(!good)continue;
     ++out.tested_faces;
     const auto main_state=estimateTopFaceBgr(bgr,uv,64);
-    const auto fallback=previewMixedFace(bgr,mask,uv);
+    double score=0.,margin=0.;
+    const auto fallback=previewMixedFace(bgr,mask,uv,&score,&margin);
+    if(score>out.split_score){out.split_score=score;out.split_margin=margin;}
+    if(!fallback.valid&&score>0.)++out.soft_pending_faces;
     auto state=main_state;
     // Always require opposing-half evidence for a mixed direction, including
     // when main sees a split. Pure complete faces may corroborate the axis.
@@ -129,7 +156,7 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
     const bool valid_mask=!mask.empty()&&mask.type()==CV_8UC1&&mask.size()==bgr.size();
     const bool grazing_top=level_assumed&&complete&&valid_mask&&
       outward.y()<=-std::cos(5.*3.141592653589793/180.)&&std::abs(incidence)>1e-6;
-    if(std::abs(incidence)<.25&&!grazing_top)continue;
+    if(std::abs(incidence)<.25&&!grazing_top){++out.grazing_faces;continue;}
     Eigen::Vector3d axis=Eigen::Vector3d::Zero();
     bool is_mixed=false;
     if(state.orientation=="RED_UP")axis=outward;
@@ -185,6 +212,27 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
 // 200 mm CAD surface. Unlike a projected nominal rectangle it cannot read
 // color from an unobserved face or fill in missing depth. No flatness claim.
 struct ColoredDepthPoint {Eigen::Vector3d point;int color=-1;};
+// Pure red camera-facing SIDE, based on spatially distributed current CAD
+// surface samples. Never sets mixed_material or a certified red axis.
+inline bool previewPureRedFront(const LocalCube& cube,const std::vector<ColoredDepthPoint>& samples){
+ if(cube.inferred||std::abs(cube.edge-.20)>.001||cube.coverage<.80)return false;
+ for(int k=0;k<3;++k)for(int sign:{-1,1}){
+   const Eigen::Vector3d n=sign*cube.axes.col(k),fc=cube.center+.10*n;
+   if(std::abs(n.y())>.25||fc.norm()<.1||n.dot(fc.normalized())>-.65)continue;
+   PreviewColorCount count;unsigned bins=0;
+   for(const auto& s:samples){
+     if(!s.point.allFinite())continue;
+     const Eigen::Vector3d p=cube.axes.transpose()*(s.point-cube.center);
+     const int a=(k+1)%3,b=(k+2)%3;
+     if(std::abs(sign*p[k]-.10)>.012||std::abs(p[a])>.09||std::abs(p[b])>.09)continue;
+     count.add(s.color);
+     if(s.color==0)bins|=1u<<(std::clamp(int((p[a]+.10)*20),0,3)*4+std::clamp(int((p[b]+.10)*20),0,3));
+   }
+   int occupied=0;for(int i=0;i<16;++i)occupied+=(bins>>i)&1u;
+   if(count.total>=60&&count.red>=.80*count.total&&count.blue<=.05*count.total&&occupied>=9)return true;
+ }
+ return false;
+}
 inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
     const std::vector<ColoredDepthPoint>& samples,bool level_assumed,bool split_assumed,bool allow_partial=false){
   PreviewTop out;out.reason="CAD_SPLIT_NOT_SUPPORTED";
