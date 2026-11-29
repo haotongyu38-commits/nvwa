@@ -4,7 +4,7 @@ Only current observed data; never treat ambiguous-chain counts as dropout.
 Run with ROS Humble's Python after sourcing /opt/ros/humble/setup.bash.
 """
 import argparse
-from collections import defaultdict
+from collections import defaultdict, Counter
 import json
 import math
 import statistics
@@ -38,6 +38,9 @@ def analyze(frames):
     gaps = duplicate = 0
     previous = None
     modes = set()
+    color_frames, color_reasons = [], Counter()
+    tower_types, tower_actions = Counter(), Counter()
+    held_frames = 0
     for stamp, camera, rows in sorted(frames, key=lambda f:f[0]):
         if not rows or rows[0][0] != "b54/jitter/frame":
             continue
@@ -58,6 +61,7 @@ def analyze(frames):
         eligible_frames += int(a > 0)
         amb_frames += int(b > 0)
         modes.add(d.get("display_kalman_enabled", "unknown"))
+        held_frames += int(d.get("tower_display_held","0")) > 0
         next_kp, next_towers = {}, {}
         for name, row in rows[1:]:
             if name == "b54/jitter/pose":
@@ -78,7 +82,12 @@ def analyze(frames):
                             v = next_kp[key][j]
                             old = previous_kp[key][j]
                             g[label].append(tuple(v[i]-old[i] for i in range(2)))
+            elif name == "b54/jitter/color":
+                color_reasons[row.get("orientation_reason","NOT_RUN")] += 1
+                color_frames.append({"stamp_ns": stamp, "sequence": seq, "camera":camera, **row})
             elif name == "b54/jitter/tower":
+                tower_types[row.get("tower_display_type","MISSING")] += 1
+                tower_actions[row.get("tower_display_action","MISSING")] += 1
                 # Key by actual bottom-layer track, not GUI tower number.
                 key = epoch + (row["bottom_track_id"],)
                 if row["bottom_track_id"] == "0" or key in next_towers:
@@ -118,6 +127,9 @@ def analyze(frames):
             "tower_identity_losses": present_loss, "tower_identity_gains": present_gain,
             "all_towers_disappeared_events": complete_loss, "all_towers_reappeared_events": complete_gain,
             "tower_center_jump_samples": len(centers), "tower_center_jump_p95_mm": p95(centers),
+            "tower_held_frames": held_frames,
+            "tower_display_types": dict(tower_types), "tower_display_actions": dict(tower_actions),
+            "color_reasons": dict(color_reasons), "color_frames": color_frames,
             "keypoints": points}
 
 def load_bag(path, storage):
@@ -178,7 +190,7 @@ def main():
     if not frames:
         raise SystemExit("No jitter samples recorded")
     result = analyze(frames)
-    print(json.dumps({k:v for k,v in result.items() if k != "keypoints"}, indent=2))
+    print(json.dumps({k:v for k,v in result.items() if k not in ("keypoints","color_frames")}, indent=2))
     print("track class kp n raw_std_x/y filtered_std_x/y raw_delta_std_x/y filtered_delta_std_x/y")
     for r in result["keypoints"]:
         def fmt(key):
