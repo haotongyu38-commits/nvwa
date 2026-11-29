@@ -79,7 +79,11 @@ preview_dir=""
 preview_path=""
 declare -A child_names=()
 cleanup() {
+  local exit_code=$?
   trap - EXIT INT TERM
+  if [[ -n "${B54_DEBUG_SUPERVISOR:-}" ]]; then
+    printf 'launcher_exit=%s first_child=%s child_status=%s\n' "$exit_code" "${name:-startup_or_signal}" "${rc:-unknown}" > "$B54_DEBUG_SUPERVISOR"
+  fi
   if [[ -n "${debug_pid:-}" ]]; then kill -TERM "$debug_pid" 2>/dev/null || true; fi
   for p in "${pids[@]}"; do kill -INT -- "-$p" 2>/dev/null || true; done
   sleep 1
@@ -113,6 +117,19 @@ echo "[B53] Seg engine:  $seg"
 echo "[B53] Depth enabled: ${B53_ENABLE_DEPTH:-0}"
 echo "[B53] Debug window: $B53_SHOW_DEBUG | Console telemetry: $B53_CONSOLE_STATS"
 
+# Start diagnostics before hardware discovery. Empty/failed sessions are
+# kept as latest_attempt; only the recorder promotes a nonempty session.
+if [[ "${B54_LIVE:-0}" == 1 && "${B54_JITTER_AUDIT:-0}" == 1 ]]; then
+  debug_dir="$PWD/debug/b54"
+  mkdir -p "$debug_dir"
+  debug_file="$debug_dir/session_$(date +%Y%m%d_%H%M%S)_$.jsonl.gz"
+  export B54_DEBUG_SUPERVISOR="$debug_file.supervisor"
+  export B54_DEBUG_REVISION="$(git rev-parse HEAD 2>/dev/null || true)"
+  ln -sfn "$(basename "$debug_file")" "$debug_dir/latest_attempt.jsonl.gz"
+  setsid /usr/bin/python3 scripts/b54_debug_capture.py "$debug_file" >"$debug_dir/capture_status.log" 2>&1 &
+  debug_pid=$!
+  echo "[B54] Debug session: $debug_file"
+fi
 if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
   # Check component registration before starting the hardware.
   types="$(ros2 component types)"
@@ -173,19 +190,6 @@ if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
     echo "[B53] Component load failed; inspect the container log. B53_TRANSPORT=dds is the comparison mode." >&2
     exit 1
   fi
-fi
-# Automatic B54 debug session capture, separate from inference/render threads.
-if [[ "${B54_LIVE:-0}" == 1 && "${B54_JITTER_AUDIT:-0}" == 1 ]]; then
-  debug_dir="$PWD/debug/b54"
-  mkdir -p "$debug_dir"
-  debug_file="$debug_dir/session_$(date +%Y%m%d_%H%M%S)_$.jsonl.gz"
-  export B54_DEBUG_REVISION="$(git rev-parse HEAD 2>/dev/null || true)"
-  ln -sfn "$(basename "$debug_file")" "$debug_dir/latest.jsonl.gz"
-  # Recorder is deliberately not a supervised perception child: disk or
-  # diagnostics failure must not stop the camera or inference pipeline.
-  setsid /usr/bin/python3 scripts/b54_debug_capture.py "$debug_file" >"$debug_dir/capture_status.log" 2>&1 &
-  debug_pid=$!
-  echo "[B54] Debug file: $debug_dir/latest.jsonl.gz"
 fi
 # One raw-image subscription in the viewer, no duplicated full-resolution debug topic.
 # Exit and clean up if the camera, inference process, or GUI exits.
