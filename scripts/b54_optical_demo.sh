@@ -35,6 +35,7 @@ br)
   export B54_CAMERA_CONFIG="$camera_config"
   values="$(python3 scripts/b54_bringup_config.py "$camera_config")" || exit 2
   while IFS= read -r v; do [[ -n "$v" ]] && export "$v"; done <<< "$values"
+  if [[ "${B54_HEADLESS:-0}" == 1 ]]; then export B53_SHOW_DEBUG=0; fi
   [[ "$ROS_DOMAIN_ID" != 22 ]] || { echo "BR camera domain must differ from TR demo domain 22"; exit 2; }
   ros2 pkg prefix isaac_ros_apriltag >/dev/null || { echo "Source your existing Isaac ROS overlay first."; exit 1; }
   prefix="$(ros2 pkg prefix nvwa_optical_tag)"
@@ -44,18 +45,20 @@ br)
   done
   [[ "$B54_MODE" == dual || "$B54_MODE" == compare ]] || { echo "[B54] Joint SHM preview needs dual/compare; use --box-only for geometry." >&2; exit 2; }
   if [[ -n "${B54_STONE_ENGINE:-}" || -n "${B54_LOGO_ENGINE:-}" ]]; then
-    [[ "${B53_SHOW_DEBUG:-0}" == 1 ]] || { echo "[B54] Auxiliary desktop requires debug.show: true." >&2; exit 2; }
     [[ -n "${B54_AUX_SESSION:-}" ]] || { echo "[B54] Start enabled auxiliary models through b54_all_vision.sh." >&2; exit 2; }
   fi
-  raw_preview_dir="$(mktemp -d /dev/shm/nvwa-optical.XXXXXXXX)"
-  export B54_RAW_PREVIEW_SHM="$raw_preview_dir/rgb"
+  raw_preview_dir=""
+  unset B54_RAW_PREVIEW_SHM
+  if [[ "$B53_SHOW_DEBUG" == 1 ]]; then
+    raw_preview_dir="$(mktemp -d /dev/shm/nvwa-optical.XXXXXXXX)"
+    export B54_RAW_PREVIEW_SHM="$raw_preview_dir/rgb"
+  fi
   pids=()
   cleanup(){
     trap - EXIT INT TERM
     for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
     wait || true
-    rm -f -- "$B54_RAW_PREVIEW_SHM"
-    rmdir -- "$raw_preview_dir" || true
+    if [[ -n "$raw_preview_dir" ]]; then rm -f -- "$raw_preview_dir/rgb"; rmdir -- "$raw_preview_dir" || true; fi
   }
   trap cleanup EXIT
   trap 'exit 130' INT
@@ -63,7 +66,11 @@ br)
   echo "[B54] JOINT BR: box + CUDA AprilTag + shared-memory live preview (domain $ROS_DOMAIN_ID)"
   setsid bash scripts/b54_camera.sh --box-only "$camera_config" & pids+=("$!"); box_pid="$!"
   setsid ros2 launch "$PWD/scripts/b54_csv_tag.launch.py" & pids+=("$!"); optical_pid="$!"
-  echo "[B54] One combined Stone/Logo/AprilTag window; Box remains independent."
+  if [[ "$B53_SHOW_DEBUG" == 1 ]]; then
+    echo "[B54] One combined Stone/Logo/AprilTag window; Box remains independent."
+  else
+    echo "[B54] Headless: Box, Stone, Logo, AprilTag detector and receiver; no viewers or preview SHM."
+  fi
   rc=0; ended=""; wait -n -p ended "${pids[@]}" || rc=$?
   if [[ "$ended" == "$optical_pid" ]]; then echo "[B54] AprilTag launch exited (status $rc)." >&2
   elif [[ "$ended" == "$box_pid" ]]; then echo "[B54] Box launch exited (status $rc)." >&2; fi
