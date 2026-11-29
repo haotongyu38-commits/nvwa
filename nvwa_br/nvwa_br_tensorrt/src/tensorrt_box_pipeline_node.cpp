@@ -19,6 +19,7 @@
 #include <nvwa_common/physical_preview.hpp>
 #include <nvwa_common/acquisition_cache.hpp>
 #include <nvwa_common/geometry_fair_order.hpp>
+#include <nvwa_common/track_reference.hpp>
 #include <nvwa_common/rgbd_recovery_regions.hpp>
 #include <cstdlib>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -146,6 +147,8 @@ public:
     const auto envFlag=[](const char* key){const char* v=std::getenv(key);return v&&std::string(v)=="1";};
     level_assumed_=declare_parameter<bool>("preview_assume_level",envFlag("B53_ASSUME_LEVEL"));
     split_assumed_=declare_parameter<bool>("preview_assume_split_model",envFlag("B53_ASSUME_SPLIT_MODEL"));
+    const char* track_env=std::getenv("B54_TRACK_USE_ODOM");
+    track_use_odom_=declare_parameter<bool>("preview_track_use_odom",!track_env||std::string(track_env)!="0");
     const char* base_env=std::getenv("B54_FLIP_BASE_FRAME");
     flip_base_frame_=declare_parameter<std::string>("preview_flip_base_frame",base_env?base_env:"base_link");
     if(const char* preferred=std::getenv("B54_FLIP_PREFERRED_AXIS"))flip_preferred_y_=std::string(preferred)=="y";
@@ -659,7 +662,7 @@ private:
       if(merged_pose[i]||initial.pose_to_seg[i]>=0)continue;
       const auto& b=job.pose_boxes[i];offer({b.x1,b.y1,b.x2,b.y2});
     }
-    for(const auto& b:weighted_tracker_.recoveryBoxes(tick))offer(b);
+    for(const auto& b:weighted_tracker_.recoveryBoxes(job.stamp_ns))offer(b);
     // Round robin across local hints so a failing first ROI cannot own
     // every frame. Global search has its own 5 Hz deadline, independent
     // of unmatched Pose detections.
@@ -1172,6 +1175,7 @@ private:
   // inference or the live renderer. Snapshot retains its own matching RGB.
   void geometryLoop(){
     uint64_t geometry_epoch=0;
+    nvwa::TrackReference track_reference;
     const auto reset_consensus=[&](){
       geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
@@ -1204,11 +1208,35 @@ private:
         if(geometry_epoch!=active_epoch){reset_consensus();geometry_epoch=active_epoch;}
         if(r.job->rgbd.calibration_epoch!=active_epoch)
           r.job->rgbd=captureRgbd(*r.job->image,r.job->stamp_ns,"EPOCH_RECHECK");
+        // Query once at the original acquisition timestamp, with zero wait.
+        // Do not transform CAD/flip/display data: only association gets odom centers.
+        nvwa::TrackReferencePose track_pose;
+        if(track_use_odom_&&flip_tf_&&r.job->image->header.frame_id!="odom"){
+          try{
+            const auto tf=flip_tf_->lookupTransform("odom",r.job->image->header.frame_id,
+              rclcpp::Time(r.job->image->header.stamp,get_clock()->get_clock_type()),rclcpp::Duration::from_seconds(0.));
+            const auto& q=tf.transform.rotation;Eigen::Quaterniond rot(q.w,q.x,q.y,q.z);
+            const auto& t=tf.transform.translation;
+            if(rot.coeffs().allFinite()&&std::abs(rot.norm()-1.)<.01&&
+               std::isfinite(t.x)&&std::isfinite(t.y)&&std::isfinite(t.z)){
+              const Eigen::Matrix3d R=rot.normalized().toRotationMatrix();
+              for(int i=0;i<3;++i)for(int j=0;j<3;++j)track_pose.rotation[3*i+j]=R(i,j);
+              track_pose.translation={t.x,t.y,t.z};track_pose.valid=true;
+            }
+          }catch(const tf2::TransformException&){}
+        }
+        const auto reference=track_reference.update(r.job->stamp_ns,r.job->image->header.frame_id,"odom",track_pose);
+        if(reference.changed)reset_consensus();
         Array task;task.header=r.job->image->header;
         Status summary;summary.name="b53/frame";summary.hardware_id=task.header.frame_id;
         summary.level=Status::OK;summary.message="DIAGNOSTIC_ONLY";
         add(summary,"execution_authorized","false");
         add(summary,"sequence",std::to_string(r.job->sequence));
+        add(summary,"track_reference",reference.world?"ODOM":"OPTICAL_LOCAL");
+        add(summary,"track_reference_epoch",std::to_string(reference.epoch));
+        add(summary,"track_reference_reason",reference.reason);
+        add(summary,"track_odom_tf_valid",reference.world?"true":"false");
+        add(summary,"track_odom_enabled",track_use_odom_?"true":"false");
         add(summary,"merged_pose",std::to_string(std::count(r.merged_pose.begin(),r.merged_pose.end(),true)));
         add(summary,"merged_seg",std::to_string(std::count(r.merged_seg.begin(),r.merged_seg.end(),true)));
         add(summary,"seg_total",std::to_string(r.job->seg_frame.instances.size()));
@@ -1322,9 +1350,16 @@ private:
         // a bounded dormant identity may supply a future ROI hint only.
         if(!fresh(r.job->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
         std::vector<nvwa::FusionObservation> observations;
-        for(const auto& w:weighted)observations.push_back(w.observation);
+        for(const auto& w:weighted){
+          auto o=w.observation;
+          if(reference.world&&o.has_center){
+            o.center=track_pose.apply(o.center);
+            o.has_center=std::all_of(o.center.begin(),o.center.end(),[](double v){return std::isfinite(v);});
+          }
+          observations.push_back(std::move(o));
+        }
         if(r.job->rgbd.calibration_epoch!=calibration_epoch_->load()){reset_consensus();++geometry_calibration_changed_;continue;}
-        const auto stable=weighted_tracker_.update(observations,steadyNs());
+        const auto stable=weighted_tracker_.update(observations,r.job->stamp_ns,reference.world);
         auto get=[](const Status& s,const std::string& key){
           for(const auto& v:s.values)if(v.key==key)return v.value;return std::string{};
         };
@@ -1339,6 +1374,12 @@ private:
           const auto& st=stable[i];
           set(row,"class_id",std::to_string(st.id));
           add(row,"track_id",std::to_string(st.track));
+          add(row,"track_reference",reference.world?"ODOM":"OPTICAL_LOCAL");
+          add(row,"track_reference_epoch",std::to_string(reference.epoch));
+          add(row,"track_measurement_valid",observations[i].has_center?"true":"false");
+          if(observations[i].has_center){const auto& p=observations[i].center;
+            add(row,"track_measured_center_m",cv::format("%.4f,%.4f,%.4f",p[0],p[1],p[2]));}
+          add(row,"track_measurement_state","OBSERVED");
           add(row,"class_frames",std::to_string(st.count));
           add(row,"raw_up",get(row,"up"));
           set(row,"up","UNKNOWN");
@@ -1461,7 +1502,7 @@ private:
         add(task.status[0],"tower_sequence",best_sequence);
         for(size_t i=1;i<task.status.size();++i)
           if(get(task.status[i],"top_candidate")=="true")++top_count;
-        const auto now=steadyNs();
+        const auto now=r.job->stamp_ns;
         // Accumulate every independently observed top's local direction.
         // Do not let an unrelated top reset this track. Keep the original
         // global flip gate and summary semantics unchanged.
@@ -2090,7 +2131,7 @@ private:
   struct FlipAxisHistory {Eigen::Vector3d axis;std::string frame;int hits;int64_t stamp;Eigen::Vector3d selected=Eigen::Vector3d::Zero();};
   std::string last_flip_plan_key_;
   std::map<uint64_t,FlipAxisHistory> flip_axes_;
-  std::string flip_base_frame_,flip_target_="RED_UP";bool flip_preferred_y_=false;
+  std::string flip_base_frame_,flip_target_="RED_UP";bool flip_preferred_y_=false,track_use_odom_=true;
   std::shared_ptr<tf2_ros::Buffer> flip_tf_;
   std::shared_ptr<tf2_ros::TransformListener> flip_listener_;
   rclcpp::Publisher<Array>::SharedPtr task_pub_;
