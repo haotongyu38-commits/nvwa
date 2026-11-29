@@ -12,16 +12,16 @@
 - 下一阶段：抽出 GeometryObservation（采集标识、每实例几何、质量、拒绝原因、绘图图元），所有画笔移到消费者，确保关闭显示不做无用绘制。保留原三平面、棱线、角点、mask 及原始像素语义。
 - 验收：GUI 与 headless 分别稳定采样30秒，geometry_completed_total 增长、任务 sequence 更新、有效 RGB-D 匹配存在、geometry_errors 无增长；headless render_fps=0；同一静态场景比较尺寸、类别、方向、三平面结果。两种模式不应出现精度回退，GUI 仍两个窗口。
 
-## 2. P0 RGB-D 帧包和标定（本轮已提交 Box 第一阶段，待实机）
+## 2. P0 RGB-D 帧包和标定（联合匹配与动态标定版本已提交，待实机）
 - Box Job 在 dispatch 前尝试保存共享 RGB-D/CameraInfo；Pose+Seg 完成时尝试更完整/更近的匹配；仅不完整或三方不一致时在几何入口再次尝试。不等待深度；不把两个不同快照拼成一对；即使缓存覆盖，已持有的合法消息也不会丢失。
 - 记录 rgbd_bind_phase、原始 RGB/Depth/Info 时间差、同步状态。仍保持 12ms、同 frame_id、尺寸、编码、内参与畸变校验。
-- 尚未完成：Stone 使用同一公共帧包、标定 fingerprint/epoch、完整联合近邻配对、标定改变的失效机制。不得无条件缓存 CameraInfo。
+- 本轮实现：Box/Stone/Logo 共用三方联合匹配函数，在8×8有界缓存中寻找满足所有两两时间差的组合；Stone/Logo 同一次辅助 dispatch 共享早绑定快照，Box 独立 dispatch 使用同一匹配规则，尚非跨所有模型唯一冻结帧包。K/D/R/P、ROI、binning、frame 或分辨率变化时提升 epoch，清缓存并拒绝旧快照；Box 共识和辅助几何滤波重置。动态 CameraInfo 时间戳仍必须合法；静态标定未启用。时钟回退仅在旧时间戳已处于当前 ROS 时钟未来且新帧新鲜时重开 epoch，其他异常需诊断或重启。独立 RGB-only 模式仍沿用原标定缓存，不接入此次联合模式 epoch。
 - 下一步：定义 FrameBundleKey(camera_id, acquisition_stamp, sequence, calibration_epoch)，捕获的 RGB 与所有模型使用同一身份；单相机 Depth/Info 异步到达后，在有界预算内给几何消费者提供不可变快照；不阻塞 RGB 推理。逐帧与明确配置的静态标定分开。静态标定默认禁用；启用须检查身份、frame、尺寸、ROI、binning、K/D/R/P、畸变模型、版本，参数变化/断流/时间重置立即失效。
 - 验收：精确匹配、迟到、超容差、缓存覆盖、frame/尺寸错误、时钟回退、标定切换、仅 RGB。错误输入不能得到有效三维证据。同步误差单独记录，不能用重打时间戳掩盖延迟。实测 motion * delta 与任务容差匹配。
 
-## 3. P1 候选预算与公平调度（本轮完成第一批诊断）
+## 3. P1 候选预算与公平调度（主候选公平排序已提交，待实机）
 - 现有上限约24ms、8个候选；预处理物理 mask 约18ms、补检约7ms；单拟合不可抢占。保持预算，先记录候选总数、attempted、measured、budget/expired/invalid/depth_insufficient/no_plane/merged/background。前置物理重建与补检仍有独立预算，统计不能当作全阶段逐候选精确账本。
-- 下一步：建立任务相关性 + track 等待时间的调度评分，真实 TOP/当前指定目标优先、可信旧 track 次之、其他候选轮转；每个可信 track 保留最后一次处理时间，过期候选不能跨帧拿旧 mask 继续拟合。无任务目标时避免固定空间顺序。基础几何高频，重型精算在必要时执行，不减少完整三平面能力。
+- 本轮实现：只对实际 budget skip 的主候选增加等待债务，下一帧以互相唯一的 IoU≥0.50 关联传递，优先处理等待最多的目标，同债务保留原物理优先级。超过250ms、坐标帧切换或标定变更清空债务；无语义ID继承，不重用历史mask。独立 C++17 回归中10个分离候选每帧只能处理2个，5帧覆盖全部；重叠歧义、过期及frame变化测试通过。前置物理重建、恢复阶段和任务目标显式权重尚未优化。\n- 下一步：建立任务相关性 + track 等待时间的调度评分，真实 TOP/当前指定目标优先、可信旧 track 次之、其他候选轮转；每个可信 track 保留最后一次处理时间，过期候选不能跨帧拿旧 mask 继续拟合。无任务目标时避免固定空间顺序。基础几何高频，重型精算在必要时执行，不减少完整三平面能力。
 - 验收：单物体、4物体、8+物体、相邻同色、遮挡/背景误检，逐候选记录进入和跳过理由；建议以稳定场景连续2秒内每个持续可见可信目标至少获一次几何处理机会为初始目标，同时保证 Box 双模型接近30 FPS。记录达不到的场景，不能靠降低精度换取吞吐。
 
 ## 4. P1 单相机运动补偿与 Track
@@ -51,7 +51,7 @@
 - 验收目标：四模型接近30 Hz，锁超时/运行错误/过期/覆盖为0或明确可解释；辅助内部P95尽量≤6.5ms，Box Pose/Seg wall P95 对比基线不明显回退；几何不因预算长期饥饿。采样峰值GPU不代表持续饱和。34ms header 年龄继续通过 camera-probe 与独立物理延迟测量区分，不能改 stamp。
 - 现有 verify、camera-probe 保留。不得为了 PASS 放宽完整性。
 
-## 9. 当前 pull 后验收（先完成 P0，再进入 P1 算法）
+## 9. 当前 pull 后验收（先完成 P0/P1 第一阶段回归，再进入运动补偿）
 ```bash
 cd /data/workspace/nvwa_b54
 git pull --ff-only
@@ -66,4 +66,4 @@ B54_HEADLESS=1 bash scripts/b54_all_vision.sh
 bash scripts/b54_all_vision.sh verify --seconds 30
 bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 0
 ```
-geometry-audit 只订阅两个诊断话题，不读取 RGB；LIFECYCLE_PASS 仅代表采样期间几何独立存活、存在同步匹配且无新增几何异常，不代表算法精度、所有帧交付或全部同步成功。比较两次实际输出，若构建/生命周期/同步或精度退化先修复，不进入下一阶段。当前代码改动尚未完成 ROS/CUDA 实机编译；后续任务未实施，逐项提交与验收，不用推测代替测试。
+geometry-audit 只订阅两个诊断话题，不读取 RGB；LIFECYCLE_PASS 仅代表采样期间几何独立存活、存在同步匹配且无新增几何异常，不代表算法精度、所有帧交付或全部同步成功。比较两次实际输出，若构建/生命周期/同步或精度退化先修复，不进入下一阶段。联合匹配和公平调度的两个独立 C++17 测试已用 g++ -Wall -Wextra -Werror 编译运行，测试源和头文件的 Git blob SHA 与远端一致。当前整套 ROS/CUDA 和标定回调改动尚未完成实机编译；运动补偿等后续任务未实施，逐项提交与验收，不用推测代替测试。
