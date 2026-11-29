@@ -27,6 +27,19 @@ def command(*args):
     except (OSError, subprocess.SubprocessError):
         return ""
 
+def diagnostic_level(value):
+    # ROS2 Humble diagnostic_msgs/DiagnosticStatus.level is a byte.
+    # Python bindings may return bytes rather than an integer.
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        if len(raw) != 1:
+            raise ValueError("diagnostic level must contain one byte")
+        return raw[0]
+    n = int(value)
+    if not 0 <= n <= 255:
+        raise ValueError("diagnostic level out of byte range")
+    return n
+
 class Log:
     def __init__(self, path, meta, limit=LIMIT):
         self.path = Path(path)
@@ -35,6 +48,7 @@ class Log:
         self.limit = limit
         self.count = self.segment = 0
         self.counts = Counter()
+        self.record_errors = Counter()
         self.open()
 
     def open(self):
@@ -47,11 +61,22 @@ class Log:
         self.gz.write((json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
 
     def record(self, topic, msg):
+        rows = []
+        for s in msg.status:
+            row = {"name": s.name, "message": s.message,
+                   "values": [[v.key, v.value] for v in s.values]}
+            try:
+                row["level"] = diagnostic_level(s.level)
+            except (TypeError, ValueError, OverflowError) as exc:
+                # Keep all measurement keys even if severity metadata is bad.
+                row["level"] = None
+                row["level_error"] = str(exc)
+                row["level_raw"] = repr(s.level)
+                self.record_errors[topic] += 1
+            rows.append(row)
         self.emit({"kind": "diag", "topic": topic, "rx_monotonic_ns": time.monotonic_ns(),
                    "stamp_ns": msg.header.stamp.sec*10**9+msg.header.stamp.nanosec,
-                   "frame_id": msg.header.frame_id,
-                   "rows": [{"name": s.name, "level": int(s.level), "message": s.message,
-                             "values": [[v.key, v.value] for v in s.values]} for s in msg.status]})
+                   "frame_id": msg.header.frame_id, "rows": rows})
         self.count += 1
         self.counts[topic] += 1
 
@@ -67,7 +92,7 @@ class Log:
 
     def close(self, reason):
         self.emit({"kind": "end", "reason": reason, "received_total": self.count,
-                   "monotonic_ns": time.monotonic_ns(), "topic_counts": dict(self.counts)})
+                   "monotonic_ns": time.monotonic_ns(), "topic_counts": dict(self.counts), "record_errors": dict(self.record_errors)})
         self.gz.close()
         self.file.close()
 
@@ -78,7 +103,8 @@ def self_test():
         path = Path(folder)/"latest.jsonl.gz"
         log = Log(path, {"schema": 1}, 1)
         msg = S(header=S(stamp=S(sec=1,nanosec=23),frame_id="camera"),
-                status=[S(name="test",level=0,message="ok",values=[S(key="id",value="1"),S(key="id",value="2")])])
+                status=[S(name="test",level=level,message="ok",values=[S(key="id",value="1"),S(key="id",value="2")])
+                        for level in (b'\x00', b'\x01', b'\x02', b'\x03', 0, 1, bytearray([2]), memoryview(b'\x03'), b'')])
         log.record(TOPICS[0],msg)
         log.flush()
         log.record(TOPICS[1],msg)
@@ -87,10 +113,13 @@ def self_test():
             rows = [json.loads(x) for x in f]
         assert rows[0]["segment"] == 1 and rows[1]["stamp_ns"] == 1000000023
         assert rows[1]["rows"][0]["values"] == [["id","1"],["id","2"]]
+        assert [r["level"] for r in rows[1]["rows"]] == [0,1,2,3,0,1,2,3,None]
+        assert rows[1]["rows"][-1]["values"] == [["id","1"],["id","2"]]
         assert rows[-1]["received_total"] == 2
+        assert rows[-1]["record_errors"] == {TOPICS[0]:1, TOPICS[1]:1}
         with gzip.open(Path(folder)/"previous.jsonl.gz","rt") as f:
             assert json.loads(list(f)[-1])["reason"] == "rotation"
-    print("PASS: gzip JSONL, duplicate keys, timestamps, rotation and clean close")
+    print("PASS: Humble byte severity 0-3, integer severity, malformed severity preservation, gzip JSONL, rotation and clean close")
 
 def main():
     p = argparse.ArgumentParser()
@@ -142,7 +171,7 @@ def main():
     def health():
         publishers = {t: node.count_publishers(t) for t in TOPICS}
         log.emit({"kind":"health","monotonic_ns":time.monotonic_ns(),
-                  "publisher_counts":publishers,"topic_counts":dict(log.counts)})
+                  "publisher_counts":publishers,"topic_counts":dict(log.counts), "record_errors":dict(log.record_errors)})
         print("[B54] Debug messages:", log.count, "publishers:", publishers, flush=True)
     def publish_latest():
         # A failed/empty startup must not overwrite the last useful log.
