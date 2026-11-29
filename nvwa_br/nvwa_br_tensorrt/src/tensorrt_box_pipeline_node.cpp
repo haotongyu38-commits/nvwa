@@ -590,7 +590,10 @@ private:
     size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
-    size_t near_top_attempts=0,near_top_refined=0;
+    size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0;
+    const char* joint_env=std::getenv("B54_EXPERIMENTAL_JOINT_TOP");
+    const bool joint_enabled=joint_env&&std::string(joint_env)=="1";
+    add(summary,"joint_top_enabled",joint_enabled?"true":"false");
     const auto work_start=steadyNs();
     double max_length=0.;
     auto project=[&](const Eigen::Vector3d& p,bool inside=true)->std::optional<cv::Point>{
@@ -1005,6 +1008,25 @@ private:
         near_top=nvwa::refineNearTopCube(*top_cube,points);
         if(near_top){top_cube=near_top->cube;++near_top_refined;}
       }
+      std::optional<nvwa::PreviewJointTop> joint_top;
+      if(joint_enabled&&top_cube&&!base_cube&&!size.rejects_top&&
+         hints[si].source=="RAW_MASK"&&!hints[si].inferred&&!top_cube->inferred&&
+         size.outline_m<=.26&&size.supported_span_m<=.26&&joint_top_attempts<1&&
+         fresh(job.stamp_ns)&&steadyNs()-work_start<18000000LL){
+        ++joint_top_attempts;
+        auto depth_at=[&](int x,int y)->double{
+          if(x<0||y<0||x>=int(d.width)||y>=int(d.height))return 0.;
+          const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+          if(bytes==2){uint16_t raw;std::memcpy(&raw,ptr,2);return double(raw)*.001;}
+          float value;std::memcpy(&value,ptr,4);return double(value);
+        };
+        try{
+          joint_top=nvwa::previewJointTopTranslation(*top_cube,points,color_raw,full_mask,K,D,depth_at);
+          if(joint_top&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+            top_cube=joint_top->cube;++joint_top_refined;
+          }else joint_top.reset();
+        }catch(const cv::Exception&){joint_top.reset();}
+      }
       auto cube=base_cube?base_cube:top_cube;
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
       // Draw CAD-model edges only on camera-facing faces. Dotted = nominal
@@ -1144,6 +1166,15 @@ private:
       add(evidence,"inferred",inferred?"true":"false");
       add(evidence,"cad_edge_mm",cube?cv::format("%.0f",cube->edge*1000.):"--");
       add(evidence,"cad_coverage",cube?cv::format("%.2f",cube->coverage):"--");
+      add(evidence,"joint_top_refined",joint_top?"true":"false");
+      if(joint_top){
+        add(evidence,"joint_top_rgb_before_px",cv::format("%.3f",joint_top->rgb_before_px));
+        add(evidence,"joint_top_rgb_after_px",cv::format("%.3f",joint_top->rgb_after_px));
+        add(evidence,"joint_top_depth_before_mm",cv::format("%.3f",joint_top->depth_before_mm));
+        add(evidence,"joint_top_depth_after_mm",cv::format("%.3f",joint_top->depth_after_mm));
+        add(evidence,"joint_top_edges",std::to_string(joint_top->edges));
+        add(evidence,"joint_top_hits",std::to_string(joint_top->hits));
+      }
       add(evidence,"near_top_refined",near_top?"true":"false");
       if(near_top){
         add(evidence,"near_top_rms_before_mm",cv::format("%.3f",near_top->before_mm));
@@ -1317,6 +1348,8 @@ private:
      add(task.status[0],"front_rgb_recovered",std::to_string(front_rgb_recovered));
       add(task.status[0],"near_top_attempts",std::to_string(near_top_attempts));
       add(task.status[0],"near_top_refined",std::to_string(near_top_refined));
+      add(task.status[0],"joint_top_attempts",std::to_string(joint_top_attempts));
+      add(task.status[0],"joint_top_refined",std::to_string(joint_top_refined));
     add(task.status[0],"orthogonal_triples",std::to_string(triples));
     add(task.status[0],"edge_corners",std::to_string(edge_corners));
     return "D "+std::to_string(processed)+"/"+std::to_string(job.seg_frame.instances.size())+
