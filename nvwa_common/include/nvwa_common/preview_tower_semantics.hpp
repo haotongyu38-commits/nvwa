@@ -88,18 +88,33 @@ public:
  std::vector<TowerDisplayResult> update(const std::vector<TowerDisplaySample>& input,int64_t now){
    if(now<=0||input.size()>32){reset();return {};}
    if(now<=last_||now-last_>1000000000LL)reset();last_=now;
-   std::vector<int> assoc(input.size(),-1);
    std::vector<bool> used(tracks_.size(),false);
    auto unique=[&](size_t i){return valid(input[i])&&std::count_if(input.begin(),input.end(),[&](const auto& x){return x.id==input[i].id;})==1;};
-   // Exact current observation ID first. Reassociate a changed upstream ID
-   // only by mutually unique current 3D top anchor + image overlap.
-   for(size_t i=0;i<input.size();++i)if(unique(i))for(size_t j=0;j<tracks_.size();++j)
-     if(!used[j]&&now-tracks_[j].seen<=1000000000LL&&input[i].id==tracks_[j].raw.id&&
-        (overlap(input[i].box,tracks_[j].raw.box)>=.15||spatial(input[i],tracks_[j].raw))){assoc[i]=int(j);used[j]=true;break;}
-   std::vector<std::vector<size_t>> links(input.size());std::vector<int> reverse(tracks_.size(),0);
-   for(size_t i=0;i<input.size();++i)if(unique(i)&&assoc[i]<0)for(size_t j=0;j<tracks_.size();++j)
-     if(!used[j]&&now-tracks_[j].seen<=1000000000LL&&spatial(input[i],tracks_[j].raw)){links[i].push_back(j);++reverse[j];}
-   for(size_t i=0;i<input.size();++i)if(links[i].size()==1&&reverse[links[i][0]]==1){assoc[i]=int(links[i][0]);used[links[i][0]]=true;}
+   // Source IDs are hints only: CAD and fallback IDs live in different
+   // namespaces and must not become the object's permanent identity.
+   std::vector<std::vector<double>> costs(input.size(),std::vector<double>(tracks_.size(),1e6));
+   for(size_t i=0;i<input.size();++i)if(unique(i))for(size_t j=0;j<tracks_.size();++j){
+     const auto& s=input[i];const auto& e=tracks_[j];const auto& t=e.raw;
+     const auto age=now-e.seen;if(age>1000000000LL)continue;
+     const double iou=overlap(s.box,t.box);
+     const bool same=s.id==t.id,metric=s.anchor_valid&&t.anchor_valid;
+     double distance=0.;
+     if(metric){
+       for(int k=0;k<3;++k){const double d=s.anchor[k]-t.anchor[k];distance+=d*d;}
+       distance=std::sqrt(distance);
+       if(!std::isfinite(distance)||distance>.18)continue;
+     }
+     // A high-overlap current observation can bridge an upstream ID or
+     // namespace change. Weak-overlap candidates require metric support.
+     // No association from class strings alone.
+     if(iou<.15||(!same&&iou<.45&&(!metric||distance>.065)))continue;
+     if(!metric&&!same&&iou<.60)continue;
+     if(metric&&distance>.10&&iou<.60)continue;
+     costs[i][j]=.75*(1.-iou)+.22*(metric?std::min(1.,distance/.18):.65)+
+       .12*double(age)/1e9+(same?0.:.06);
+   }
+   const auto assoc=previewAssignment(costs);
+   for(int j:assoc)if(j>=0)used[size_t(j)]=true;
    std::vector<Entry> next;std::vector<TowerDisplayResult> out;
    for(size_t i=0;i<input.size();++i){
      if(!unique(i))continue;const auto& s=input[i];Entry e;
@@ -185,7 +200,7 @@ public:
    }
    for(size_t j=0;j<tracks_.size();++j){
      auto e=tracks_[j];if(used[j]||now-e.seen>1000000000LL||next.size()>=32)continue;
-     if(std::any_of(input.begin(),input.end(),[&](const auto& s){return valid(s)&&overlap(s.box,e.stable.box)>.25;}))continue;
+     // A nearby current object is not proof that a dormant identity vanished.
      // Dormant identity is retained only for reacquisition. Without a
      // current observation or motion-compensated projection, never draw.
      next.push_back(std::move(e));
