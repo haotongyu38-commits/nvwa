@@ -215,11 +215,11 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
       h.state=std::string(label)+"（局部）";
       h.color=da=="KEEP"?cv::Scalar(110,220,110):cv::Scalar(70,125,255);
       h.next=field(evidence,"flip_display_association")=="MATCHED_AMONG_MULTIPLE"?
-        "已关联当前塔顶；忽略无关候选":"方向共识有效；精确动作独立认证";
+        "目标已关联":"方向已确认；动作待认证";
       return h;
     }
     if(ds=="CONFIRMING"){
-      h.state="当前颜色方向确认中";
+      h.state="方向确认中";
       h.next="窗口支持 "+field(evidence,"flip_display_votes","0")+"/5";
       return h;
     }
@@ -241,10 +241,10 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     }
   }
   if(automatic&&state=="READY"&&!same_plan){
-    h.state="当前区域待确认";h.next="严格计划与局部方向分别复核";return h;
+    h.state="当前区域待确认";h.next="方向与计划不一致";return h;
   }
   if(state=="MULTIPLE"){
-    h.state="多个塔顶 · 未选目标";h.next="查看各ID方向，选择指定Track";return h;
+    h.state="多个塔顶，未选定";h.next="请选择目标 ID";return h;
   }
   // Color-only advisory for a unique visible physical top in automatic
   // mode. This is not the locked object's plan; never show an old axis.
@@ -255,23 +255,23 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     const auto current=visible_up=="RED_UP"?"红上":visible_up=="BLUE_UP"?"蓝上":visible_up=="MIXED"?"双色上":"未知";
     h.context="当前可见 ID"+visible+" · "+goal+" / "+current;
     if(visible_action=="KEEP"){
-      h.state="无需翻转（局部）";h.color={110,220,110};h.next="颜色已确认；未绑定操作目标";
+      h.state="无需翻转（局部）";h.color={110,220,110};h.next="方向已确认，未绑定目标";
     }else if(visible_action=="QUARTER_TURN"||visible_action=="HALF_TURN"){
       h.state=visible_action=="QUARTER_TURN"?"需要翻转90°（局部）":"需要翻转180°（局部）";
-      h.color={70,125,255};h.next="颜色已确认；等待三维旋转轴";
+      h.color={70,125,255};h.next="方向已确认，等待旋转轴";
     }else{
-      h.state="当前颜色方向确认中";
+      h.state="方向确认中";
       h.next="可见方向共识 "+field(evidence,"flip_visible_frames","0")+"/3";
     }
     return h;
   }
   if(state=="LOST"||state=="AMBIGUOUS"){
-    h.state="锁定塔顶丢失或冲突";h.next="自动模式限时释放；手动ID保持";return h;
+    h.state="目标丢失 / 冲突";h.next="自动重捕获 / 手动锁定";return h;
   }
   if(state=="DISABLED"){h.state="翻转目标选择已暂停";h.next="重新设置Track ID";return h;}
   if(state!="READY"){
-    h.state=state=="CONFIRMING"?"方向与动作确认中":"等待稳定塔顶证据";
-    h.next=state=="CONFIRMING"?"动作共识 "+field(evidence,"flip_preview_frames","0")+"/3":"等待有效尺寸、双色与旋转轴";
+    h.state=state=="CONFIRMING"?"方向与动作确认中":"等待塔顶确认";
+    h.next=state=="CONFIRMING"?"动作共识 "+field(evidence,"flip_preview_frames","0")+"/3":"等待几何证据";
     return h;
   }
   const Status* physical=nullptr;
@@ -295,7 +295,7 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     {"FRONT_LEFT","左前"},{"FRONT_RIGHT","右前"},{"REAR_LEFT","左后"},{"REAR_RIGHT","右后"}};
   const auto d=dirs.find(motion);
   if(action=="KEEP"){
-    h.state="无需翻转 · 0°";h.color={110,220,110};h.next="保持朝向，复核放平（局部）";
+    h.state="无需翻转 · 0°";h.color={110,220,110};h.next="保持朝向";
   }else if(action=="QUARTER_TURN"||action=="HALF_TURN"){
     h.state=action=="HALF_TURN"?"翻转 180°":"翻转 "+degrees+"°";h.color={70,125,255};
     h.next=body&&d!=dirs.end()?"原上表面向"+d->second+"翻（车体）":"相机轴("+axis+")；缺车体方向";
@@ -367,9 +367,9 @@ int main(int argc,char** argv){
       // Never require the experimental worker to publish before showing it.
       cv::Mat bottom=old_compare?old(cv::Rect(0,360,640,360)).clone():
         experimental_view&&fresh?lower.clone():raw?rawimg.clone():blank.clone();
-      cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,oldfresh?"原始双模型（独立帧）":"实时 RGB",oldfresh?"B53 YOLO / independent frame":"LIVE RGB",{8,20},17,{230,240,245});
+      cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,oldfresh?"模型识别（独立帧）":"实时 RGB",oldfresh?"Model detections / independent frame":"LIVE RGB",{8,20},17,{230,240,245});
       cv::rectangle(bottom,{0,0,640,26},{18,24,32},-1);text.put(bottom,
-        old_compare?"深度融合 · 棱线 / 角点 / 物料":experimental_view&&fresh?"实验局部平面候选":raw?"实时RGB · 尚无同步几何":"等待深度融合画面",
+        old_compare?"RGB-D 几何融合":experimental_view&&fresh?"实验局部平面候选":raw?"RGB · 等待融合":"等待融合",
         old_compare?"B53 DEPTH FUSION / EDGES / CORNERS":experimental_view&&fresh?"EXPERIMENTAL GEOMETRY":raw?"LIVE RGB / NO GEOMETRY":"WAIT DEPTH PREVIEW",
         {8,20},17,{230,240,245});
       if(begin-tick>=1s){double dt=std::chrono::duration<double>(begin-tick).count();auto n=node->received.load(),g=node->done.load();fps=(n-oldn)/dt;gfps=(g-oldg)/dt;oldn=n;oldg=g;tick=begin;}
@@ -380,18 +380,18 @@ int main(int argc,char** argv){
         was_fresh=fresh;
         next=begin+200ms;panel=cv::Mat(720,480,CV_8UC3,cv::Scalar(35,25,16));
         auto p=[&](int y,std::string zh,std::string en,int size=18,cv::Scalar c={230,240,245}){text.put(panel,zh,en,{18,y},size,c);};
-        p(38,"MEIC · B54 原生 C++","MEIC B54 native C++",25);p(65,"只读候选 / 非控制授权","READ ONLY / NO ACTUATION",15,{185,170,150});
+        p(38,"MEIC · 视觉识别","MEIC Vision",25);p(65,"只读预览","READ ONLY",15,{185,170,150});
         for(int y:{85,215,380})cv::rectangle(panel,{12,y,456,y==85?115:y==215?150:260},{53,39,26},-1);
-        p(112,"实时性能","PERFORMANCE",20,{220,210,100});
+        p(112,"帧率","PERFORMANCE",20,{220,210,100});
         if(!experimental_view){
           const auto camera=shortNumber(field(stats,"camera_input_fps")),geo=shortNumber(field(stats,"geometry_fps"));
           p(144,"RGB "+camera+"  深度融合 "+geo+" FPS","RGB "+camera+" GEO "+geo+" FPS");
         }else p(144,cv::format("RGB %.1f  实验几何 %.1f FPS",fps,gfps),cv::format("RGB %.1f EXP GEO %.1f FPS",fps,gfps));
         if(!experimental_view)p(173,"Pose "+shortNumber(field(stats,"pose_completed_fps"))+"  Seg "+shortNumber(field(stats,"seg_completed_fps"))+" FPS","Pose "+shortNumber(field(stats,"pose_completed_fps"))+" Seg "+shortNumber(field(stats,"seg_completed_fps"))+" FPS",15);
         else p(173,"覆盖/过期 "+std::to_string(node->dropped.load())+"  错误 "+std::to_string(node->errors.load()),"Dropped "+std::to_string(node->dropped.load())+" errors "+std::to_string(node->errors.load()),15);
-        p(243,"深度与重力","DEPTH / GRAVITY",20,{220,210,100});
-        p(273,node->gravity()?"外部向量或水平假设（未校验）":"缺重力：仅统计深度",node->gravity()?"Unverified up vector / level":"No gravity: quality only",15,{80,210,255});
-        p(407,"物料与整塔候选","MATERIAL / TOWER",20,{220,210,100});
+        p(243,"深度 / 姿态","DEPTH / GRAVITY",20,{220,210,100});
+        p(273,node->gravity()?"姿态参考未校验":"无重力参考",node->gravity()?"Unverified up vector / level":"No gravity: quality only",15,{80,210,255});
+        p(407,"物料 / 塔体","MATERIAL / TOWER",20,{220,210,100});
         if(!experimental_view){
           p(304,"深度计算 "+shortNumber(field(stats,"depth_preview_ms"))+" ms  同步 "+chineseSync(field(evidence,"rgbd_sync")),"Depth "+shortNumber(field(stats,"depth_preview_ms"))+" ms / "+field(evidence,"rgbd_sync"),15);
           p(333,"D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms","D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms",15);
@@ -449,8 +449,8 @@ int main(int argc,char** argv){
         p(633,hint.state,hint.state,23,hint.color);
         p(654,hint.next,hint.next,14,{230,240,245});
         if(node->experimental())p(676,"B 切换融合/实验  D 深度  A 平面  Q 退出","B fusion/exp D depth A planes Q quit",15);
-        else p(676,"默认完整深度融合 · Q退出","FULL DEPTH FUSION / Q quit",15);
-        p(701,"诊断证据独立时间戳 · 非执行授权","Independent diagnostic timestamps / no authority",15);
+        else p(676,"Q 退出","Q quit",15);
+        p(701,"仅供观察，不控制机器人","Preview only / no control",15);
       }
       cv::Mat left,out;cv::vconcat(upper,bottom,left);cv::hconcat(left,panel,out);cv::imshow(win,out);
       int key=cv::waitKey(1)&255;if(key==27||key=='q')break;if(node->experimental()){
