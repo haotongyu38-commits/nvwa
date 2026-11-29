@@ -209,4 +209,161 @@ inline std::vector<cv::Point2d> previewRefineFrontRgbQuad(
   return result;
 }
 
+
+// Experimental, independently implemented sparse RGB/depth refinement.
+// Inspiration: DLR ICG/M3T region + depth modalities and ViSP moving edges.
+// No third-party source copied. Keep orientation from the existing depth
+// fit: first stage solves translation only, not a new six-DoF tracker.
+// A fixed set of observed silhouette correspondences and depth samples is
+// evaluated both before and after. No filled or historical depth accepted.
+struct PreviewJointTop {
+  LocalCube cube;
+  double rgb_before_px=0.,rgb_after_px=0.,depth_before_mm=0.,depth_after_mm=0.;
+  size_t edges=0,hits=0;
+};
+template<class DepthAt>
+inline std::optional<PreviewJointTop> previewJointTopTranslation(
+    const LocalCube& seed,const std::vector<Eigen::Vector3d>& cloud,
+    const cv::Mat& rgb,const cv::Mat& mask,const cv::Mat& K,const cv::Mat& D,
+    DepthAt depth_at,double min_surface_z=.35){
+  if(seed.inferred||std::abs(seed.edge-.20)>.001||seed.coverage<.78||
+     !seed.center.allFinite()||!seed.axes.allFinite()||seed.center.z()>1.15||
+     cloud.size()<80||cloud.size()>1600||rgb.type()!=CV_8UC3||
+     mask.type()!=CV_8UC1||rgb.empty()||mask.size()!=rgb.size()||
+     (seed.axes.transpose()*seed.axes-Eigen::Matrix3d::Identity()).norm()>.001)
+    return std::nullopt;
+  constexpr double h=.10;
+  const auto vertices=seed.vertices();
+  std::vector<cv::Point3d> xyz;
+  for(const auto& v:vertices){
+    if(!v.allFinite()||v.z()<min_surface_z)return std::nullopt;
+    xyz.emplace_back(v.x(),v.y(),v.z());
+  }
+  std::vector<cv::Point2d> uv;
+  cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+  std::vector<cv::Point2f> hull_input;
+  cv::Point2d image_center(0,0);
+  for(const auto& p:uv){
+    if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<15||p.y<15||
+       p.x>=rgb.cols-15||p.y>=rgb.rows-15)return std::nullopt;
+    hull_input.emplace_back(float(p.x),float(p.y));image_center+=p*(1./8.);
+  }
+  std::vector<int> hull;
+  cv::convexHull(hull_input,hull,false,false);
+  if(hull.size()<4||hull.size()>6)return std::nullopt;
+  // Each sample comes from a real CAD silhouette segment, not a hidden edge.
+  struct Match{cv::Point3d p;cv::Point2d n,target;};
+  std::vector<Match> matches;
+  size_t edge_count=0;
+  const auto at=[&](const cv::Point2d& p){return cv::Point(cvRound(p.x),cvRound(p.y));};
+  const auto inside=[&](cv::Point p){return p.x>=0&&p.y>=0&&p.x<rgb.cols&&p.y<rgb.rows;};
+  for(size_t e=0;e<hull.size();++e){
+    const int i=hull[e],j=hull[(e+1)%hull.size()];
+    const cv::Point2d delta=uv[j]-uv[i];const double len=cv::norm(delta);
+    if(len<32.)continue;
+    cv::Point2d n(-delta.y/len,delta.x/len);
+    if(n.dot(image_center-(uv[i]+uv[j])*.5)>0.)n=-n;
+    std::vector<cv::Point3d> segment;
+    for(int k=0;k<12;++k){
+      const double t=.15+.70*k/11.;
+      const auto p=xyz[i]*(1.-t)+xyz[j]*t;segment.push_back(p);
+    }
+    std::vector<cv::Point2d> projected;
+    cv::projectPoints(segment,cv::Vec3d(),cv::Vec3d(),K,D,projected);
+    std::vector<Match> local;
+    for(size_t k=0;k<segment.size();++k){
+      const auto p=projected[k];
+      double best=0.,second=0.;int best_shift=0;
+      std::array<double,17> scores{};
+      for(int shift=-8;shift<=8;++shift){
+        const auto q=p+n*double(shift);
+        const auto a=at(q-n*3.),b=at(q+n*3.),d=at(q-n*7.);
+        if(!inside(a)||!inside(b)||!inside(d)||
+           !mask.at<uint8_t>(a)||mask.at<uint8_t>(b)||!mask.at<uint8_t>(d))continue;
+        const double z=depth_at(d.x,d.y);
+        if(!std::isfinite(z)||z<min_surface_z||std::abs(z-segment[k].z)>.035)continue;
+        const auto u=rgb.at<cv::Vec3b>(a),v=rgb.at<cv::Vec3b>(b);
+        const cv::Vec3d c(double(u[0])-v[0],double(u[1])-v[1],double(u[2])-v[2]);
+        // Favor a mask transition centered on the candidate, not the
+        // whole 6-pixel plateau of a strong step.
+        const auto aa=at(q-n),bb=at(q+n);
+        if(!inside(aa)||!inside(bb)||!mask.at<uint8_t>(aa)||mask.at<uint8_t>(bb))continue;
+        scores[shift+8]=cv::norm(c);
+        if(scores[shift+8]>best){best=scores[shift+8];best_shift=shift;}
+      }
+      for(int shift=-8;shift<=8;++shift)if(std::abs(shift-best_shift)>2)
+        second=std::max(second,scores[shift+8]);
+      if(best<25.||second>.80*best||std::abs(best_shift)==8)continue;
+      local.push_back({segment[k],n,p+n*double(best_shift)});
+    }
+    if(local.size()<7)continue;
+    ++edge_count;matches.insert(matches.end(),local.begin(),local.end());
+  }
+  if(edge_count<3||matches.size()<21)return std::nullopt;
+  // Depth observations assigned once to a real camera-facing face interior.
+  struct DepthHit{Eigen::Vector3d point,normal;};
+  std::vector<DepthHit> dh;
+  for(const auto& p:cloud){
+    if(!p.allFinite()||p.z()<min_surface_z)continue;
+    const Eigen::Vector3d v=seed.axes.transpose()*(p-seed.center);
+    int axis=-1,sgn=0;double best=.012;
+    for(int k=0;k<3;++k)for(int sign:{-1,1}){
+      const Eigen::Vector3d n=sign*seed.axes.col(k),fc=seed.center+h*n;
+      if(n.dot(fc.normalized())>-.25||std::abs(v[(k+1)%3])>h-.008||
+         std::abs(v[(k+2)%3])>h-.008)continue;
+      const double d=std::abs(sign*v[k]-h);
+      if(d<best){best=d;axis=k;sgn=sign;}
+    }
+    if(axis>=0)dh.push_back({p,sgn*seed.axes.col(axis)});
+  }
+  if(dh.size()<60)return std::nullopt;
+  std::vector<cv::Point3d> object;for(const auto& m:matches)object.push_back(m.p);
+  const auto residuals=[&](const Eigen::Vector3d& t){
+    std::vector<cv::Point2d> pred;
+    cv::projectPoints(object,cv::Vec3d(),cv::Vec3d(t.x(),t.y(),t.z()),K,D,pred);
+    double a=0.,b=0.;
+    for(size_t i=0;i<matches.size();++i){const double e=matches[i].n.dot(pred[i]-matches[i].target);a+=e*e;}
+    for(const auto& hit:dh){const double e=hit.normal.dot(hit.point-seed.center-t)-h;b+=e*e;}
+    return std::pair<double,double>{std::sqrt(a/matches.size()),std::sqrt(b/dh.size())};
+  };
+  const auto before=residuals(Eigen::Vector3d::Zero());
+  if(before.first<.75)return std::nullopt;
+  Eigen::Vector3d t=Eigen::Vector3d::Zero();
+  for(int iteration=0;iteration<2;++iteration){
+    std::vector<cv::Point2d> pred;cv::Mat jac;
+    cv::projectPoints(object,cv::Vec3d(),cv::Vec3d(t.x(),t.y(),t.z()),K,D,pred,jac);
+    Eigen::Matrix3d H=Eigen::Matrix3d::Zero();Eigen::Vector3d g=Eigen::Vector3d::Zero();
+    const auto accumulate=[&](const Eigen::Vector3d& j,double e,double count){
+      const double w=std::min(1.,1.5/std::max(1e-9,std::abs(e)))/count;
+      H.noalias()+=w*j*j.transpose();g.noalias()+=w*j*e;
+    };
+    for(size_t i=0;i<matches.size();++i){
+      const auto n=matches[i].n;
+      Eigen::Vector3d j;
+      for(int k=0;k<3;++k)j[k]=(n.x*jac.at<double>(2*i,k+3)+n.y*jac.at<double>(2*i+1,k+3))/2.;
+      accumulate(j,n.dot(pred[i]-matches[i].target)/2.,double(matches.size()));
+    }
+    for(const auto& hit:dh)accumulate(-hit.normal/.002,
+      (hit.normal.dot(hit.point-seed.center-t)-h)/.002,double(dh.size()));
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(H);
+    if(eig.info()!=Eigen::Success||eig.eigenvalues()[0]<1e-3*eig.eigenvalues()[2])return std::nullopt;
+    const Eigen::Vector3d step=-H.ldlt().solve(g);
+    if(!step.allFinite()||step.norm()>.008)return std::nullopt;
+    t+=step;
+  }
+  const auto after=residuals(t);
+  if(!t.allFinite()||t.norm()>.008||std::abs(t.z())>.003||
+     !std::isfinite(after.first)||!std::isfinite(after.second)||
+     after.first>.80*before.first||after.second>before.second+.0005)return std::nullopt;
+  LocalCube q=seed;q.center+=t;
+  size_t good=0;
+  for(const auto& p:cloud){
+    const Eigen::Vector3d d=(q.axes.transpose()*(p-q.center)).cwiseAbs();
+    if(d.maxCoeff()<=h+.025&&std::abs(d.maxCoeff()-h)<=.018)++good;
+  }
+  q.coverage=double(good)/cloud.size();
+  if(q.coverage<.78||q.coverage+.01<seed.coverage)return std::nullopt;
+  return PreviewJointTop{q,before.first,after.first,before.second*1000.,after.second*1000.,edge_count,matches.size()};
+}
+
 }
