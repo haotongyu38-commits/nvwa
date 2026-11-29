@@ -69,6 +69,9 @@ class AuxOverlay {
   double n=r.num("count");int count=std::isfinite(n)?int(std::clamp(n,0.,8.)):0;
   for(int i=0;i<count;++i){
    auto k="b"+std::to_string(i)+"_";double x=r.num(k+"x1"),y=r.num(k+"y1"),xx=r.num(k+"x2"),yy=r.num(k+"y2");
+   // Display-only threshold: preserve detection, geometry and tracking.
+   const double score=r.num(k+"score");
+   if(!logo&&(!std::isfinite(score)||score<.75))continue;
    if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(xx)||!std::isfinite(yy)||xx<=x||yy<=y)continue;
    auto a=pt(x,y),b=pt(xx,yy);cv::rectangle(im,a,b,col,2,cv::LINE_AA);
    put(f,im,std::string(logo?"标志 ":"五色石 ")+fmt(r.num(k+"score"),2),a.x,std::max(16,a.y-4),15,col);
