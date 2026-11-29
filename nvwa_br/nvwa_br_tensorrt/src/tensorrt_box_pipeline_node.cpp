@@ -173,7 +173,16 @@ public:
           std::lock_guard<std::mutex> l(depth_mutex_);
           const auto frame=m->header.frame_id;
           const auto stamp=int64_t(m->header.stamp.sec)*1000000000LL+m->header.stamp.nanosec;
-          if(frame.empty()||stamp<=0||stamp<=latest_info_stamp_)return;
+          if(frame.empty()||stamp<=0||m->header.stamp.nanosec>=1000000000u)return;
+          if(stamp<=latest_info_stamp_){
+            // A backward ROS clock jump may put the previous acquisition in
+            // the future. Accept a fresh new epoch only in that case, not
+            // an ordinary late/out-of-order CameraInfo.
+            if(stamp<latest_info_stamp_&&latest_info_stamp_>now().nanoseconds()&&fresh(stamp)){
+              infos_.clear();depths_.clear();latest_calibration_.reset();
+              calibration_since_ns_=stamp;latest_info_stamp_=0;
+            }else return;
+          }
           if(!latest_calibration_||!b54aux::sameCalibration(*latest_calibration_,*m)){
             // Initial calibration does not discard a preceding depth callback.
             if(latest_calibration_){depths_.clear();infos_.clear();calibration_since_ns_=stamp;}
@@ -843,7 +852,6 @@ private:
       // Prefer all visible instances in ordinary scenes; bound worst-case
       // CPU work and expose the number actually processed.
       if(!fresh(job.stamp_ns)){++expired_skipped;continue;}
-      if(processed>=8||(processed>0&&steadyNs()-work_start>24000000LL)){++budget_skipped;if(phase==0)deferred[si]=true;continue;}
       if(inst.mask.size()!=size_t(im.width)*im.height){++invalid_candidate;continue;}
       const auto& b=inst.box;
       if(!std::isfinite(b.x1)||!std::isfinite(b.y1)||!std::isfinite(b.x2)||!std::isfinite(b.y2)||
@@ -852,6 +860,7 @@ private:
       const int x1=std::min(int(im.width)-1,int(std::ceil(b.x2)));
       const int y1=std::min(int(im.height)-1,int(std::ceil(b.y2)));
       if(x1<=x0||y1<=y0){++invalid_candidate;continue;}
+      if(processed>=8||(processed>0&&steadyNs()-work_start>24000000LL)){++budget_skipped;if(phase==0)deferred[si]=true;continue;}
       ++processed;
       cv::Mat full_mask(int(im.height),int(im.width),CV_8UC1,
         const_cast<uint8_t*>(inst.mask.data())),small_mask;
