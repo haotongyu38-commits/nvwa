@@ -109,6 +109,13 @@ int main(){
   assert(filter.update(first,11,3,1000000000LL).valid);
   auto smoothed=filter.update(jitter,11,3,1033000000LL);
   assert(smoothed.bottom.x()>first.bottom.x()&&smoothed.bottom.x()<jitter.bottom.x());
+  // With the same bottom identity, an intermittently seen upper layer
+  // must not reset the preview position filter.
+  auto changed_layers=filter.update(jitter,11,2,1049000000LL);
+  assert(changed_layers.bottom.x()>first.bottom.x()&&changed_layers.bottom.x()<jitter.bottom.x());
+  auto single_mode=previewTowerPose(center,R,edge,kp,K,D,1280,720,true,.9,1,false);
+  auto multi_mode=previewTowerPose(center,R,edge,kp,K,D,1280,720,true,.9,3,false);
+  assert(std::abs(single_mode.pnp_weight-multi_mode.pnp_weight)<1e-12);
   auto motion=jitter;motion.bottom.x()+=.10;
   assert((filter.update(motion,11,3,1066000000LL).bottom-motion.bottom).norm()<1e-12);
   assert((filter.update(jitter,12,3,1099000000LL).bottom-jitter.bottom).norm()<1e-12);
