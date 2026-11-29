@@ -335,7 +335,12 @@ int main(int argc,char** argv){
             p(438,"塔 "+field(evidence,"tower_candidates")+"  "+field(evidence,"tower_layers")+"/3 "+field(evidence,"tower_sequence")+"  稳定 "+field(evidence,"weighted_stable"),"Towers "+field(evidence,"tower_candidates")+" "+field(evidence,"tower_layers")+"/3 "+field(evidence,"tower_sequence")+" stable "+field(evidence,"weighted_stable"),15);
             p(461,"局部方向 "+field(evidence,"local_flip_max_frames","0")+"/5  未决 "+field(evidence,"unresolved_top"),"Flip consensus "+field(evidence,"flip_frames")+"/5 unresolved "+field(evidence,"unresolved_top"),15);
             int row=0;
-            for(size_t i=1;i<evidence->status.size()&&row<5;++i){
+            std::vector<size_t> order;
+            for(size_t i=1;i<evidence->status.size();++i)order.push_back(i);
+            const auto rank=[&](size_t i){const auto& q=evidence->status[i];
+              return field(q,"flip_preview_selected")=="true"?0:field(q,"physical_top")=="true"?1:2;};
+            std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return rank(a)<rank(b);});
+            for(size_t i:order){if(row>=5)break;
               const auto& q=evidence->status[i];if(q.name.rfind("b53/instance/",0)!=0)continue;
               const auto id=field(q,"class_id"),src=field(q,"source"),mm=field(q,"outline_mm"),up=field(q,"up","UNKNOWN");
               const std::string name=id=="0"?"红块":id=="1"?"蓝块":id=="2"?"塔顶":"未知";
