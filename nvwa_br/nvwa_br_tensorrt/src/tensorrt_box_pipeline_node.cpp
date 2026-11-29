@@ -175,7 +175,10 @@ public:
     jitter_audit_enabled_=declare_parameter<bool>("preview_jitter_audit",envFlag("B54_JITTER_AUDIT"));
     RCLCPP_INFO(get_logger(),"B54 preview: target=%s KF=%d rigid_depth=%d joint_top=%d jitter_audit=%d",
       flip_target_.c_str(),int(display_kalman_enabled_),int(rigid_depth_track_),int(joint_top_enabled_),int(jitter_audit_enabled_));
-    if(jitter_audit_enabled_)jitter_pub_=create_publisher<Array>("/br/diagnostics/b54_jitter",rclcpp::QoS(20).best_effort());
+    if(jitter_audit_enabled_){
+      jitter_pub_=create_publisher<Array>("/br/diagnostics/b54_jitter",rclcpp::QoS(20).best_effort());
+      trace_pub_=create_publisher<Array>("/br/diagnostics/b54_trace",rclcpp::QoS(20).best_effort());
+    }
     const double sync_ms=declare_parameter<double>("rgbd_sync_tolerance_ms",12.);
     if(!std::isfinite(sync_ms)||sync_ms<0.||sync_ms>16.)
       throw std::invalid_argument("rgbd_sync_tolerance_ms must be 0..16 (30 FPS)");
@@ -2775,6 +2778,66 @@ private:
             audit.status.push_back(std::move(tower));
           }
           jitter_pub_->publish(audit);
+          // Trace all current candidates, including failures and items with
+          // no confirmed track. Keep the legacy compact jitter topic intact.
+          if(trace_pub_){
+            Array trace=task;
+            Status meta;meta.name="b54/trace/geometry";
+            add(meta,"sequence",std::to_string(r.job->sequence));
+            add(meta,"monotonic_ns",std::to_string(steadyNs()));
+            add(meta,"geometry_ms",cv::format("%.3f",ms));
+            add(meta,"detail",detail);
+            add(meta,"pose_ok",r.job->pose_ok?"true":"false");
+            add(meta,"seg_ok",r.job->seg_ok?"true":"false");
+            add(meta,"pose_count",std::to_string(r.job->pose_boxes.size()));
+            add(meta,"seg_count",std::to_string(r.job->seg_frame.instances.size()));
+            trace.status.push_back(std::move(meta));
+            for(size_t i=0;i<weighted.size();++i){
+              const auto& w=weighted[i];Status row;row.name="b54/trace/material";
+              add(row,"index",std::to_string(i));add(row,"evidence_row",std::to_string(w.row));
+              add(row,"track",std::to_string(stable[i].track));
+              add(row,"stable_class",std::to_string(stable[i].id));
+              add(row,"rigid_id",std::to_string(w.rigid_display_id));
+              add(row,"pose_rejected",w.rigid_display_rejected?"true":"false");
+              add(row,"pose_index",std::to_string(w.pose_index));add(row,"seg_index",std::to_string(w.seg_index));
+              add(row,"metric_top",w.metric_top?"true":"false");
+              add(row,"direction",std::to_string(w.direction));
+              add(row,"inferred",w.inferred?"true":"false");
+              const auto cubeRow=[&](const char* prefix,const auto& cube){
+                if(!cube)return;
+                const std::string k(prefix);
+                add(row,k+"_center",cv::format("%.6f,%.6f,%.6f",cube->center.x(),cube->center.y(),cube->center.z()));
+                std::string axes;for(int a=0;a<3;++a)for(int b=0;b<3;++b){
+                  if(!axes.empty())axes+=",";axes+=cv::format("%.6f",cube->axes(a,b));
+                }
+                add(row,k+"_axes",axes);add(row,k+"_edge",std::to_string(cube->edge));
+                add(row,k+"_coverage",std::to_string(cube->coverage));
+              };
+              cubeRow("raw",w.cube);cubeRow("shown",w.shown_cube);
+              add(row,"cad_box",cv::format("%.2f,%.2f,%.2f,%.2f",w.cad_display_box[0],w.cad_display_box[1],w.cad_display_box[2],w.cad_display_box[3]));
+              trace.status.push_back(std::move(row));
+            }
+            for(const auto& s:tower_display_input){
+              Status row;row.name="b54/trace/tower_input";
+              add(row,"id",std::to_string(s.id));add(row,"type",s.type);add(row,"action",s.action);
+              add(row,"metric_full",s.metric_full_observed?"true":"false");
+              add(row,"partial_supported",s.partial_supported?"true":"false");
+              add(row,"bottom_out_of_frame",s.bottom_out_of_frame?"true":"false");
+              add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",s.box[0],s.box[1],s.box[2],s.box[3]));
+              trace.status.push_back(std::move(row));
+            }
+            for(const auto& t:shown_towers){
+              const auto& s=t.value;Status row;row.name="b54/trace/tower_drawn";
+              add(row,"id",std::to_string(s.id));add(row,"type",s.type);add(row,"action",s.action);
+              add(row,"category",t.visual_category);add(row,"veto",t.current_veto?"true":"false");
+              add(row,"remembered",s.remembered_full?"true":"false");
+              add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",s.box[0],s.box[1],s.box[2],s.box[3]));
+              add(row,"structure_p",cv::format("%.6f,%.6f",t.structure_p[0],t.structure_p[1]));
+              add(row,"direction_p",cv::format("%.6f,%.6f,%.6f",t.direction_p[0],t.direction_p[1],t.direction_p[2]));
+              trace.status.push_back(std::move(row));
+            }
+            trace_pub_->publish(trace);
+          }
         }
         if((reference.changed||steadyNs()>=next_task_ns_||flip_state!=last_published_flip_||
             local_flip_state!=last_published_local_flip_||flip_plan_key!=last_flip_plan_key_)&&fresh(r.job->stamp_ns)&&
@@ -2983,6 +3046,7 @@ private:
           std::to_string(std::count(merged_pose.begin(),merged_pose.end(),true))+" E "+std::to_string(edge_boxes):
           "STALE FRAME";
         cv::putText(display,label,cv::Point(5,13),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
+        int64_t lower_stamp=0;uint64_t lower_sequence=0;bool lower_usable=false;
         if(depth_preview_) {
           GeometrySnapshot snap;
           {
@@ -2994,6 +3058,7 @@ private:
           const int64_t age_ns=now().nanoseconds()-snap.stamp;
           const bool usable=snap.calibration_epoch==calibration_epoch_->load()&&snap.stamp>0&&age_ns>=0&&age_ns<=500000000LL&&
             !snap.image.empty()&&snap.image.size()==display.size();
+          lower_stamp=snap.stamp;lower_sequence=snap.sequence;lower_usable=usable;
           cv::Mat panel=usable?snap.image.clone():cv::Mat(display.size(),display.type(),ink);
           cv::rectangle(panel,cv::Point(0,std::max(0,h-40)),cv::Point(w-1,h-1),ink,-1);
           const auto banner=usable?cv::format("DEPTH %.1f FPS seq=%llu age=%.0fms",
@@ -3019,6 +3084,38 @@ private:
           preview_pub_->publish(std::move(out));
         }
         ++render_completed_;
+        if(trace_pub_){
+          Array trace;trace.header=im.header;Status meta;meta.name="b54/trace/render";
+          add(meta,"sequence",std::to_string(job->sequence));
+          add(meta,"lower_sequence",std::to_string(lower_sequence));
+          add(meta,"lower_stamp_ns",std::to_string(lower_stamp));
+          add(meta,"lower_usable",lower_usable?"true":"false");
+          add(meta,"shm_ns",std::to_string(preview_shm_?preview_shm_->lastPublishedNs():0));
+          add(meta,"monotonic_ns",std::to_string(steadyNs()));
+          trace.status.push_back(std::move(meta));
+          for(size_t i=0;i<job->pose_boxes.size();++i){
+            const auto& p=job->pose_boxes[i];Status row;row.name="b54/trace/pose_raw";
+            add(row,"index",std::to_string(i));add(row,"class",std::to_string(p.class_id));add(row,"score",std::to_string(p.score));
+            add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",p.x1,p.y1,p.x2,p.y2));
+            if(i<upper_pose.size()){
+              const auto& f=upper_pose[i];add(row,"display_id",std::to_string(f.id));
+              add(row,"display_box",cv::format("%.2f,%.2f,%.2f,%.2f",f.sample.box[0],f.sample.box[1],f.sample.box[2],f.sample.box[3]));
+            }
+            for(size_t k=0;k<p.keypoints.size();++k){const auto& q=p.keypoints[k];
+              add(row,"kp"+std::to_string(k),cv::format("%.2f,%.2f,%.3f",q.x,q.y,q.confidence));
+              if(i<upper_pose.size()){const auto& f=upper_pose[i].sample.points[k];if(f.valid)
+                add(row,"shown_kp"+std::to_string(k),cv::format("%.2f,%.2f",f.x,f.y));}
+            }
+            trace.status.push_back(std::move(row));
+          }
+          for(size_t i=0;i<instances.size();++i){
+            const auto& p=instances[i].box;Status row;row.name="b54/trace/seg_raw";
+            add(row,"index",std::to_string(i));add(row,"class",std::to_string(p.class_id));add(row,"score",std::to_string(p.score));
+            add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",p.x1,p.y1,p.x2,p.y2));
+            trace.status.push_back(std::move(row));
+          }
+          trace_pub_->publish(trace);
+        }
       }catch(const std::exception& e){
         ++render_errors_;
         RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"Preview: %s",e.what());
@@ -3264,7 +3361,7 @@ private:
   std::string flip_base_frame_,flip_target_="RED_UP";bool flip_preferred_y_=false,track_use_odom_=true;
   std::shared_ptr<tf2_ros::Buffer> flip_tf_;
   std::shared_ptr<tf2_ros::TransformListener> flip_listener_;
-  rclcpp::Publisher<Array>::SharedPtr task_pub_,jitter_pub_;
+  rclcpp::Publisher<Array>::SharedPtr task_pub_,jitter_pub_,trace_pub_;
   int64_t next_task_ns_=0;
   std::mutex depth_mutex_;
   std::shared_ptr<std::atomic<uint64_t>> calibration_epoch_=std::make_shared<std::atomic<uint64_t>>(0);
