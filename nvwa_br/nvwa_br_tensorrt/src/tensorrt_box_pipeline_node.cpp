@@ -87,6 +87,7 @@ class BoxPipeline final:public rclcpp::Node {
     Image::ConstSharedPtr depth;
     sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
     int64_t depth_delta=0,info_delta=0;
+    bool cached_calibration=false;
     uint64_t calibration_epoch=0;
     std::string phase="NONE";
   };
@@ -375,6 +376,15 @@ private:
     const auto* k=pair.info;
     if(d){out.depth=d->value;out.depth_delta=d->stamp_ns-stamp;}
     if(k){out.info=k->value;out.info_delta=k->stamp_ns-stamp;}
+    // CameraInfo is calibration, not another exposure. In a fixed epoch
+    // use the already validated same-camera calibration when the per-frame
+    // metadata callback is missing. RGB/depth exposure gate is unchanged.
+    if(!out.info&&out.depth&&latest_calibration_&&
+       latest_calibration_->header.frame_id==image.header.frame_id&&
+       latest_calibration_->width==image.width&&latest_calibration_->height==image.height&&
+       stampNs(*latest_calibration_)<=stamp&&stamp>=calibration_since_ns_){
+      out.info=latest_calibration_;out.info_delta=0;out.cached_calibration=true;
+    }
     return out;
   }
   bool coherent(const RgbdMatch& m) const {
@@ -603,6 +613,7 @@ private:
     add(summary,"rgbd_sync_limit_ms",cv::format("%.1f",rgbd_sync_ns_*1e-6));
     add(summary,"rgbd_depth_delta_ms",depth?cv::format("%.2f",depth_delta*1e-6):"--");
     add(summary,"rgbd_info_delta_ms",info?cv::format("%.2f",info_delta*1e-6):"--");
+    add(summary,"rgbd_calibration_source",job.rgbd.cached_calibration?"SAME_EPOCH_CACHE":"ACQUISITION");
     if(!depth){add(summary,"rgbd_sync","NO_DEPTH");return "D NO_SYNC";}
     if(!info){add(summary,"rgbd_sync","NO_INFO");return "D NO_INFO_SYNC";}
     // All three timestamps must belong to one bounded acquisition window.
@@ -624,7 +635,7 @@ private:
        !std::all_of(info->d.begin(),info->d.end(),[](double x){return std::isfinite(x);})||
        (!info->d.empty()&&info->d.size()!=(info->distortion_model=="plumb_bob"?5u:8u)))
       {add(summary,"rgbd_sync","CALIB_INVALID");return "D CALIB_INVALID";}
-    add(summary,"rgbd_sync",depth_delta==0&&info_delta==0?"EXACT":"APPROX");
+    add(summary,"rgbd_sync",depth_delta==0&&info_delta==0&&!job.rgbd.cached_calibration?"EXACT":"APPROX");
     cv::Mat K(3,3,CV_64F,const_cast<double*>(k.data()));
     cv::Mat D=info->d.empty()?cv::Mat():cv::Mat(info->d,true);
     if(!job.seg_ok){job.seg_frame.instances.clear();merged_seg.clear();}
@@ -712,9 +723,11 @@ private:
     // Primary reconstruction/geometry is processed before optional recovery.
     add(task.status[0],"physical_merged",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.source=="MERGED_COLOR_HALVES";})));
     add(task.status[0],"physical_split",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.inferred;})));
+    std::map<size_t,nvwa::LocalCube> pose_recovered_cad;
     auto recover=[&](){
     size_t recovery_count=0,pose_guided=0,local_scans=0;
     bool scanned=false;
+    size_t top_attempted=0,top_rejected_size=0,top_rejected_fit=0,top_rejected_samples=0;
     const auto tick=steadyNs();
     const auto recovery_start=tick;
     // Primary geometry has already completed. Supplement only in the
@@ -727,7 +740,7 @@ private:
     if(job.pose_ok&&segs.size()<16)for(size_t i=0;i<job.pose_boxes.size();++i){
       if(!recoveryBudget()||recovery_count>=1)break;
       const auto& p=job.pose_boxes[i];
-      if(merged_pose[i]||p.class_id!=2||p.score<.65f||!nvwa::validMergeBox(p))continue;
+      if(merged_pose[i]||p.class_id!=2||p.score<pose_conf_||!nvwa::validMergeBox(p))continue;
       if(std::any_of(weighted.begin(),weighted.end(),[&](const auto& w){
         if(!w.cube)return false;
         nvwa::PoseBox b;b.x1=w.observation.box[0];b.y1=w.observation.box[1];b.x2=w.observation.box[2];b.y2=w.observation.box[3];
@@ -736,6 +749,7 @@ private:
       const int x0=std::clamp(int(std::ceil(p.x1)),1,int(im.width)-1),x1=std::clamp(int(std::floor(p.x2)),1,int(im.width)-1);
       const int y0=std::clamp(int(std::ceil(p.y1)),1,int(im.height)-1),y1=std::clamp(int(std::floor(p.y2)),1,int(im.height)-1);
       if(x1-x0<20||y1-y0<20||int64_t(x1-x0)*(y1-y0)>int64_t(im.width)*im.height/5)continue;
+      ++top_attempted;
       auto zAt=[&](int x,int y){
         const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
         if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);return .001*double(n);}
@@ -750,9 +764,10 @@ private:
         for(int x=x0+(x1-x0)/4;x<x1-(x1-x0)/4;x+=4){
           const double z=zAt(x,y);if(coloredAt(x,y)&&std::isfinite(z)&&z>.15&&z<4.)seed.push_back(z);
         }
-      if(seed.size()<12)continue;
+      if(seed.size()<12){++top_rejected_samples;continue;}
       std::nth_element(seed.begin(),seed.begin()+seed.size()/2,seed.end());const double center_z=seed[seed.size()/2];
       nvwa::SegInstance candidate;candidate.box=p;candidate.box.class_id=-1;candidate.box.score=0.;
+      candidate.box.x1=x0;candidate.box.y1=y0;candidate.box.x2=x1;candidate.box.y2=y1;
       candidate.mask.assign(size_t(im.width)*im.height,0);
       for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x){
         const double z=zAt(x,y);
@@ -760,18 +775,36 @@ private:
           candidate.mask[size_t(y)*im.width+x]=1;
       }
       auto samples=sample(candidate,0);
-      if(samples.size()<80||samples.size()>1600||!recoveryBudget())continue;
+      if(samples.size()<80||samples.size()>1600||!recoveryBudget()){++top_rejected_samples;continue;}
       const auto cloud=nvwa::physicalCloud(samples);
       auto measured=nvwa::measureVisibleEdges(cloud);
       const auto size=nvwa::previewSizeEvidence(measured);
       const Eigen::Vector3d up(0,-1,0);
-      const auto fit=nvwa::fitLocalCube(measured,cloud,.20,false,up);
-      if(!fit||size.rejects_top||size.outline_m>.26||size.supported_span_m>.26||
-         nvwa::fitLocalCube(measured,cloud,.35,false,up)||!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL)continue;
+      if(size.rejects_top||size.outline_m>.26||size.supported_span_m>.26||
+         nvwa::fitLocalCube(measured,cloud,.35,false,up)){++top_rejected_size;continue;}
+      auto fit=nvwa::fitLocalCube(measured,cloud,.20,false,up);
+      // Same metric face validator used by the normal Seg path, but use
+      // current ordered Pose points when Seg is absent. Never trust the
+      // network class alone; competing 350mm fits veto the candidate.
+      if(!fit&&measured.single_face&&p.keypoints.size()==8&&recoveryBudget()){
+        std::array<nvwa::TowerPoseKeypoint,8> kp{};
+        for(size_t k=0;k<8;++k)kp[k]={p.keypoints[k].x,p.keypoints[k].y,p.keypoints[k].confidence};
+        try{
+          auto t=nvwa::previewFrontFaceCube(measured,cloud,.20,kp,K,D,int(im.width),int(im.height));
+          auto b=nvwa::previewFrontFaceCube(measured,cloud,.35,kp,K,D,int(im.width),int(im.height));
+          if(t&&!b)fit=t;
+        }catch(const cv::Exception&){}
+      }
+      if(!fit||!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL){++top_rejected_fit;continue;}
+      pose_recovered_cad.emplace(segs.size(),*fit);
       segs.push_back(std::move(candidate));merged_seg.push_back(false);
       hints.push_back({"POSE_TOP_RGBD_RECOVERY",false,std::move(samples),std::move(measured)});
       ++recovery_count;++pose_guided;
     }
+    add(task.status[0],"pose_top_recovery_attempted",std::to_string(top_attempted));
+    add(task.status[0],"pose_top_recovery_size_reject",std::to_string(top_rejected_size));
+    add(task.status[0],"pose_top_recovery_fit_reject",std::to_string(top_rejected_fit));
+    add(task.status[0],"pose_top_recovery_sample_reject",std::to_string(top_rejected_samples));
     std::vector<cv::Rect> rois;
     auto offer=[&](const std::array<double,4>& b){
       if(!std::all_of(b.begin(),b.end(),[](double x){return std::isfinite(x);})||
@@ -1053,6 +1086,8 @@ private:
       const bool partial=level_assumed_&&b.y2>=im.height-10&&b.y1>5;
       auto base_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::base_edge,partial,up);
       auto top_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::top_edge,false,up);
+      const auto recovered_cad=pose_recovered_cad.find(si);
+      if(!base_cube&&!top_cube&&!size.rejects_top&&recovered_cad!=pose_recovered_cad.end())top_cube=recovered_cad->second;
       bool front_recovery=false,front_mask_recovery=false,front_rgb_recovery=false;
       if(!base_cube&&!top_cube&&measured.single_face&&pi>=0&&job.pose_ok&&
          pose_class>=0&&pose_class<=2&&size.outline_m<=.40&&size.supported_span_m<=.40&&
@@ -2178,11 +2213,15 @@ private:
           if(action_full)tower_type="STANDARD "+compact;
           const bool preview_full=action_full;
           const std::string advisory=(full||partial_full)&&!preview_full?"UNKNOWN":(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayActionFromFront(preview_full,anchor.direction,anchor.pure_front_color,flip_target_=="RED_UP"):"UNKNOWN";
-          const uint64_t tower_id=anchor.rigid_display_id?(uint64_t(1)<<63)|anchor.rigid_display_id:stable[top_i].track;
+          // The upper 350mm base survives RRT <-> RR when TOP Seg drops.
+          // Keep the same anchor instead of changing the tower identity.
+          const size_t identity_i=candidates[chain[layers[chain.front()].cls==2?1:0]];
+          const auto& identity=weighted[identity_i];
+          const uint64_t tower_id=identity.rigid_display_id?(uint64_t(1)<<63)|identity.rigid_display_id:stable[identity_i].track;
           for(auto j:chain)layer_owner[j]=tower_id;
           nvwa::TowerDisplaySample ui{tower_id,{x0,y0,x1,y1},tower_type,advisory,true};
-          if(anchor.cube&&!anchor.inferred&&!anchor.cube->inferred&&layers[chain.front()].cls==2){
-            const auto& p=anchor.cube->center;ui.anchor={p.x(),p.y(),p.z()};ui.anchor_valid=p.allFinite();
+          if(identity.cube&&!identity.inferred&&!identity.cube->inferred){
+            const auto& p=identity.cube->center;ui.anchor={p.x(),p.y(),p.z()};ui.anchor_valid=p.allFinite();
           }
           ui.rigid_box=partial_full||std::all_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].cad_display_valid;});
           ui.partial_supported=partial_full;
@@ -2361,7 +2400,8 @@ private:
             for(auto a:c)for(auto b:other)if(a==b)return true;return false;
           })!=1)continue;
           const size_t ti=candidates[c[0]];
-          const auto& top=weighted[ti];const auto id=top.rigid_display_id?(uint64_t(1)<<63)|top.rigid_display_id:stable[ti].track;
+          const auto& top=weighted[ti];const size_t mi=candidates[c[1]];const auto& mid=weighted[mi];
+          const auto id=mid.rigid_display_id?(uint64_t(1)<<63)|mid.rigid_display_id:stable[mi].track;
           if(!id||!top.metric_top)continue;
           if(std::any_of(c.begin(),c.end(),[&](size_t j){return used[j]&&layer_owner[j]!=id;}))continue;
           auto old=std::find_if(tower_display_input.begin(),tower_display_input.end(),[&](const auto& x){return x.id==id;});
@@ -2378,7 +2418,7 @@ private:
           }
           if(!ok)continue;
           std::string type="STANDARD ";for(int k=2;k>=0;--k)type+=layers[c[k]].cls==0?"R":layers[c[k]].cls==1?"B":"T";
-          const auto& p=top.cube->center;
+          const auto& p=mid.cube->center;
           nvwa::TowerDisplaySample sample{id,box,type,"UNKNOWN",true,{p.x(),p.y(),p.z()},p.allFinite(),true};
           if(old==tower_display_input.end())tower_display_input.push_back(std::move(sample));else *old=std::move(sample);
           ++soft_full_towers;
