@@ -147,6 +147,20 @@ int main(){
   assert(!previewCadSplitOrientation(cube,partial,true,true).mixed_material);
   for(auto& q:pts)q.color=0;
   assert(!previewCadSplitOrientation(cube,pts,true,true).mixed_material);
+  // Dense RGB split can restore identity when sparse depth colors are
+  // unknown, but only with actual spatial support of the visible face.
+  cv::Mat dense(200,200,CV_8UC3,cv::Scalar(255,0,0));
+  dense.rowRange(0,100).setTo(cv::Scalar(0,0,255));
+  cv::Mat dense_mask(dense.size(),CV_8UC1,cv::Scalar(1));
+  auto dense_project=[](const Eigen::Vector3d& p)->std::optional<cv::Point>{
+    return cv::Point(int(std::lround(100+400*p.x()/p.z())),int(std::lround(100+400*p.y()/p.z())));
+  };
+  for(auto& q:pts)q.color=-1;
+  auto rgb_split=previewSupportedCadRgbSplit(cube,pts,dense,dense_mask,dense_project,true,true);
+  assert(rgb_split.mixed_material&&rgb_split.up=="RED_UP");
+  assert(!previewSupportedCadRgbSplit(cube,partial,dense,dense_mask,dense_project,true,true).mixed_material);
+  dense.setTo(cv::Scalar(255,0,0));
+  assert(!previewSupportedCadRgbSplit(cube,pts,dense,dense_mask,dense_project,true,true).mixed_material);
   cube.edge=.35;
   assert(!previewCadSplitOrientation(cube,pts,true,true).mixed_material);
   measured.longest_m=.30;
