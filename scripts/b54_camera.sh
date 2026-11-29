@@ -10,7 +10,8 @@ else
   exec bash scripts/b54_optical_demo.sh br "${1:-configs/bringup/b54_camera.yaml}"
 fi
 # Read once at startup. No Python perception/GUI process is started.
-config="${1:-configs/bringup/b54_camera.yaml}"
+config="$(realpath -- "${1:-configs/bringup/b54_camera.yaml}")"
+export B54_CAMERA_CONFIG="$config"
 values="$(python3 scripts/b54_bringup_config.py "$config")" || exit 2
 while IFS= read -r assignment; do
   [[ -n "$assignment" ]] && export "$assignment"
