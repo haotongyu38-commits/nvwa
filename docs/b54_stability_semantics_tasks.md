@@ -15,3 +15,12 @@
 - 数值文字：XYZ 8mm 死区/5mm显示取整，RPY 2°死区/1°显示取整，尺寸5mm；原始字段不改。五色石单类模型的显示色来自当前中心 ROI，不能当作模型识别的颜色类别。
 - 实测独立 C++17：二维头文件 blob 2fc9d09956cc199b8e9af69bdf0476278fa2406c 的合成框 RMS 3.29633→0.793555px，角点 5.75857→1.0396px；三维头文件 blob 29d6abec0181a5b53b8c6e2f0f4f4591af8f670f 在最小 LocalCube 接口替身+真实 Eigen 下合成中心 RMS 3.29633→0.827141mm、角点 5.7116→1.13749mm、角度 0.75336→0.152287°。语义头文件 blob 46326e30a38d52cea33ce6cec6ffff647a153b31 的独立 C++测试通过。完整 ROS/OpenCV/CUDA 构建、整流及 PnP 回归和 D455 真机验收未完成。
 - 逐帧审计：B54_JITTER_AUDIT=1，录 /br/diagnostics/b54_jitter，b54_jitter_audit.py 的 --json 输出 color_frames、color_reasons、tower_display_types/actions、tower_held_frames；该 bag 是诊断而不是原图，不可重新跑严格颜色认证。
+
+## S1–S6：判决状态、大框与纯蓝塔顶回归（第二轮）
+- S1/S2/S3：结构、颜色类别、动作分开。结构窗口7帧中4票切换（初始缺证据到已观测结构2票）；已确认翻转建议5/7切换，首次3票确认，弱证据时最多600ms保留明确标注的历史建议，当前结构不足立即禁止当前建议。WRONG不再折入PENDING。持续缺层须有当前深度自由空间或底部支撑面证据；遮挡/未拍到单列PARTIAL。
+- S4：整塔外框来自当前CAD投影，独立中心/宽高常速度KF，短时缺层不更新高度；上游ID短时变化仅在真实塔顶3D中心距离<45mm及图像IoU≥0.55且双向唯一时重关联显示ID。最多350ms历史框，不是当前测量。近接触边界新增仅显示的三层链路（≤60mm高度差、≤85mm水平中心差，三个当前CAD且无共享竞争）；不改变严格接触判据和动作认证。
+- S5：实测角点状态短时保留，修正量限幅而非全局重置；绿色融合点显示使用同一滤波三维实测角点，原始二维融合诊断保留。小ROI（≤1600原生像素）使用stride=1采样，其他维持原自适应采样；不全图加密。
+- S6：纯红/纯蓝前侧使用对称的分布式深度色面判据。具有真实200mm CAD且无350mm尺寸否决时，物料预览身份独立于MIXED方向认证；红方两种纯色前侧均可产生90°局部建议（完整塔、无冲突），不伪造认证方向或动作轴。未确定朝向仍显示橙色三层塔。
+- E1：启动时显式警告level/split假设缺失；正常b54_all_vision.sh路径沿用YAML。B13仍为水平光学系假设，未标定的相机倾角/重力向量尚未补偿。1mm的LocalCube.edge检查是名义CAD尺寸不是测量误差；保留。严格颜色证据的0.85及唯一性认证不降低。
+- 独立C++17实测：从GitHub内容复制语义头文件（blob aa556fa5867e928debd810ed77a7bdf14c46c896）及测试（blob 5daa06eb2cb8afd08e1288efee6d3fcaa2b8044b），本地git hash-object核对一致；使用同一DisplayKalmanAxis算法摘录编译。80帧每4帧一异常/间歇未知、持续错误、重关联、失效、纯色前侧动作逻辑均通过；合成整塔左边界RMS 4.91129→0.552287px。纯蓝像素/深度回归源码、角点回归源码已更新，但本轮未执行完整Eigen/OpenCV/ROS/CUDA构建或D455实测，不能声称真实相机精度或FPS。
+- 开源参考：[ByteTrack](https://github.com/FoundationVision/ByteTrack) 整框中心状态跟踪和短时关联；[ICG/M3T](https://github.com/DLR-RM/3DObjectTracking) RGB与深度刚体跟踪。独立轻量实现，不引入完整库。
