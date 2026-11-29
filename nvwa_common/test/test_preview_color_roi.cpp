@@ -13,6 +13,25 @@ int main(){
   PreviewColorCount c{100,90,2};assert(c.pure()==0);
   c={100,10,85};assert(c.pure()==-1);
   c={79,79,0};assert(c.pure()==-1);
+  // Reflective pixels are unknown, not opposite-color evidence.
+  assert(previewChromaticBase({100,0,55})==1);
+  assert(previewChromaticBase({100,55,0})==0);
+  assert(previewChromaticBase({100,0,44})==-1);
+  assert(previewChromaticBase({100,5,60})==-1);
+  assert(previewChromaticBase({100,30,30})==-1);
+  PreviewDepthSplitGrid grid{};
+  for(int i=0;i<4;++i)for(int j=0;j<4;++j)
+    grid[i][j]=i<2?PreviewColorCount{10,6,0}:PreviewColorCount{10,0,6};
+  assert(previewPartialDepthSplit(grid)==0);
+  auto missing_strip=grid;
+  for(int i=0;i<4;++i)missing_strip[i][0]={};
+  assert(previewPartialDepthSplit(missing_strip)==0);
+  for(int i=0;i<4;++i)missing_strip[i][1]={};
+  assert(previewPartialDepthSplit(missing_strip)==-1);
+  auto conflicting=grid;conflicting[0][1]={10,0,10};conflicting[1][1]={10,0,10};
+  assert(previewPartialDepthSplit(conflicting)==-1);
+  for(auto& row:grid)for(auto& q:row)q={10,0,8};
+  assert(previewPartialDepthSplit(grid)==-1);
   PreviewSplitBands bands{};
   for(auto& band:bands){band[0]={338,310,0};band[1]={338,0,310};}
   assert(previewSplitCoherent(bands,0)&&!previewSplitCoherent(bands,1));
