@@ -33,5 +33,37 @@ int main(){
   auto optical=a;optical.frame="camera_optical";
   assert(step({optical},0,1).action=="UNKNOWN");
   assert(step({a},-1,1).state=="DISABLED");
+  // Auto-lock expires, but an explicit operator selection never does.
+  FlipPreviewTarget automatic;
+  automatic.update({a},t,0,0);
+  automatic.update({b},t+dt,0,0);
+  r=automatic.update({b},t+dt+250000000LL,0,0);
+  assert(r.track==22&&r.state=="CONFIRMING"&&r.action=="UNKNOWN");
+  r=automatic.update({b},t+dt+283000000LL,0,0);
+  r=automatic.update({b},t+dt+316000000LL,0,0);
+  assert(r.action=="HALF_TURN");
+  automatic.update({a},t+500000000LL,22,0);
+  r=automatic.update({a},t+1000000000LL,22,0);
+  assert(r.track==22&&r.state=="LOST"&&r.action=="UNKNOWN");
+  FlipPreviewTarget multiple;
+  multiple.update({a},t,0,0);
+  multiple.update({b},t+dt,0,0);
+  r=multiple.update({b,FlipPreviewCandidate{33,"KEEP","base_link"}},t+dt+250000000LL,0,0);
+  assert(r.track==0&&r.state=="MULTIPLE");
+  // Color-only advice is about the unique visible top, not a durable ID.
+  UniqueTopColorPreview v;
+  UniqueTopColorSample x{82,0,{10.,10.,100.,100.}};
+  auto u=v.update({x},t);assert(!u.ready&&u.count==1);
+  x.track=321;u=v.update({x},t+dt);assert(!u.ready&&u.count==2);
+  x.track=400;u=v.update({x},t+2*dt);assert(u.ready&&u.direction==0&&u.track==400);
+  x.direction=2;u=v.update({x},t+3*dt);assert(!u.ready&&u.count==1);
+  auto y=x;y.track=123;
+  u=v.update({x,y},t+4*dt);assert(!u.ready&&u.track==0);
+  u=v.update({x},t+5*dt);assert(!u.ready&&u.count==1);
+  x.box={200.,200.,300.,300.};
+  u=v.update({x},t+6*dt);assert(!u.ready&&u.count==1);
+  u=v.update({x},t+20*dt);assert(!u.ready&&u.count==1);
+  v.reset();assert(!v.update({},t+21*dt).ready);
+  std::cout<<"PASS auto lock expiry, explicit binding and unique visible color consensus\\n";
   std::cout<<"PASS sticky flip target, ambiguity, loss, conflict, rearm and frame changes\n";
 }
