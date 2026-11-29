@@ -846,10 +846,15 @@ private:
           }
         }
       }
-      if(!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL||!recoveryBudget()){
+      // Keep the original admission rule for a successful fit; the 7 ms
+      // sub-budget only gates optional extra work, not a completed fit.
+      if(!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL){
         ++top_rejected_budget;continue;
       }
-      if(!fit){++top_rejected_fit;continue;}
+      if(!fit){
+        if(!recoveryBudget())++top_rejected_budget;else ++top_rejected_fit;
+        continue;
+      }
       pose_recovered_cad.emplace(segs.size(),*fit);
       segs.push_back(std::move(candidate));merged_seg.push_back(false);
       hints.push_back({"POSE_TOP_RGBD_RECOVERY",false,std::move(samples),std::move(measured)});
