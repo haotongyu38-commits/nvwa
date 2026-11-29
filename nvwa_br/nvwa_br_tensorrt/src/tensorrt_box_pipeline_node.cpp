@@ -1199,7 +1199,12 @@ private:
       add(evidence,"raw_fused_class",std::to_string(cls.id));
       add(evidence,"fusion_reason",cls.id<0?"WEIGHT_UNCERTAIN":(!base_cube&&span_quality>0.&&cls.id<2)?"SIZE_COLOR_RECLASSIFIED":"WEIGHTED");
       add(evidence,"fusion_scores",cv::format("%.2f/%.2f/%.2f",cls.scores[0],cls.scores[1],cls.scores[2]));
-      add(evidence,"top_candidate",!veto_top&&(top||cls.id==2||mixed_material||oriented_top)?"true":"false");
+      add(evidence,"top_candidate",!veto_top&&(top||top_quality>=.78||cls.id==2||mixed_material||oriented_top)?"true":"false");
+      // Expose the missing evidence rather than silently losing a 200 mm
+      // candidate when the network's class or visible color is uncertain.
+      add(evidence,"top_missing_evidence",veto_top?"SIZE_VETO":
+        top_quality<.78?"SIZE_SUPPORT":!mixed_material?"COLOR_SPLIT":
+        cls.id!=2?"CLASS_CONFLICT":"NONE");
       add(evidence,"physical_top",cls.id==2&&mixed_material&&!veto_top?"true":"false");
       std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
