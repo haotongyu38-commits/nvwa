@@ -13,12 +13,13 @@ struct TowerDisplaySample {
  std::string type,action; bool current=false;
  std::array<double,3> anchor{}; bool anchor_valid=false;
 };
-struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;};
+struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;};
 class TowerSemanticDisplay {
  struct Entry {
    TowerDisplaySample stable,raw;
    int64_t seen=0,box_seen=0,type_seen=0,action_seen=0;
    std::deque<std::string> types,actions;
+   std::string visual_category;int64_t visual_seen=0;
    std::array<DisplayKalmanAxis,4> filter;
  };
  std::vector<Entry> tracks_;int64_t last_=0;uint64_t serial_=0;
@@ -38,9 +39,9 @@ class TowerSemanticDisplay {
    return den>0.?inter/den:0.;
  }
  static bool spatial(const TowerDisplaySample& a,const TowerDisplaySample& b){
-   if(!a.anchor_valid||!b.anchor_valid||overlap(a.box,b.box)<.55)return false;
+   if(!a.anchor_valid||!b.anchor_valid||overlap(a.box,b.box)<.40)return false;
    double d=0.;for(int i=0;i<3;++i){const double v=a.anchor[i]-b.anchor[i];d+=v*v;}
-   return std::isfinite(d)&&d<.045*.045;
+   return std::isfinite(d)&&d<.065*.065;
  }
  static void push(std::deque<std::string>& q,const std::string& s,size_t max){
    q.push_back(s);if(q.size()>max)q.pop_front();
@@ -62,17 +63,17 @@ public:
  void reset(){tracks_.clear();last_=0;}
  std::vector<TowerDisplayResult> update(const std::vector<TowerDisplaySample>& input,int64_t now){
    if(now<=0||input.size()>32){reset();return {};}
-   if(now<=last_||now-last_>350000000LL)reset();last_=now;
+   if(now<=last_||now-last_>1000000000LL)reset();last_=now;
    std::vector<int> assoc(input.size(),-1);
    std::vector<bool> used(tracks_.size(),false);
    auto unique=[&](size_t i){return valid(input[i])&&std::count_if(input.begin(),input.end(),[&](const auto& x){return x.id==input[i].id;})==1;};
    // Exact current observation ID first. Reassociate a changed upstream ID
    // only by mutually unique current 3D top anchor + image overlap.
    for(size_t i=0;i<input.size();++i)if(unique(i))for(size_t j=0;j<tracks_.size();++j)
-     if(!used[j]&&now-tracks_[j].seen<=350000000LL&&input[i].id==tracks_[j].raw.id){assoc[i]=int(j);used[j]=true;break;}
+     if(!used[j]&&now-tracks_[j].seen<=1000000000LL&&input[i].id==tracks_[j].raw.id){assoc[i]=int(j);used[j]=true;break;}
    std::vector<std::vector<size_t>> links(input.size());std::vector<int> reverse(tracks_.size(),0);
    for(size_t i=0;i<input.size();++i)if(unique(i)&&assoc[i]<0)for(size_t j=0;j<tracks_.size();++j)
-     if(!used[j]&&now-tracks_[j].seen<=350000000LL&&spatial(input[i],tracks_[j].raw)){links[i].push_back(j);++reverse[j];}
+     if(!used[j]&&now-tracks_[j].seen<=1000000000LL&&spatial(input[i],tracks_[j].raw)){links[i].push_back(j);++reverse[j];}
    for(size_t i=0;i<input.size();++i)if(links[i].size()==1&&reverse[links[i][0]]==1){assoc[i]=int(links[i][0]);used[links[i][0]]=true;}
    std::vector<Entry> next;std::vector<TowerDisplayResult> out;
    for(size_t i=0;i<input.size();++i){
@@ -86,7 +87,7 @@ public:
      if(s.type==e.stable.type)e.type_seen=now;
      else if((count(e.types,s.type)>=4&&count(e.types,s.type)*2>int(e.types.size()))||
              (old_kind==1&&new_kind!=1&&count(e.types,s.type)>=2)||
-             now-e.type_seen>600000000LL){
+             (new_kind!=1&&now-e.type_seen>1000000000LL)){
        e.stable.type=s.type;e.type_seen=now;changed=true;
      }
      const bool structure_change=changed&&old_kind!=kind(e.stable.type);
@@ -106,28 +107,39 @@ public:
          }
        }
      }else push(e.actions,"UNKNOWN",7);
-     if(knownAction(e.stable.action)&&now-e.action_seen>600000000LL)e.stable.action="UNKNOWN";
+     if(knownAction(e.stable.action)&&now-e.action_seen>1000000000LL)e.stable.action="UNKNOWN";
      auto shown=e.stable;shown.current=true;
      // A current confirmed missing layer always vetoes the suggestion,
      // regardless of the smoothed category. A mere partial view is history.
      if(kind(shown.type)==2||kind(shown.type)==1)shown.action="NO_ACT";
      const bool action_held=knownAction(shown.action)&&(!current_structure||s.action!=shown.action||s.type!=shown.type);
      const bool confirming=s.type!=shown.type||!current_structure;
-     out.push_back({shown,false,confirming,action_held,new_kind!=3});
+     // Color represents the last supported structural/orientation class, not
+     // instantaneous freshness. Freshness is carried separately in text.
+     const std::string proposed=kind(shown.type)==2?"WRONG":kind(shown.type)==3?
+       (shown.action=="KEEP"?"COMPLETE":"THREE_LAYER"):"PENDING";
+     if(e.visual_category.empty()||structure_change||proposed=="WRONG"||
+       (current_structure&&knownAction(s.action)&&s.action==shown.action)){
+       e.visual_category=proposed;e.visual_seen=now;
+     }
+     // No green forever if all direction evidence is lost.
+     if(e.visual_category=="COMPLETE"&&now-e.visual_seen>1500000000LL)
+       e.visual_category="THREE_LAYER";
+     out.push_back({shown,false,confirming,action_held,new_kind!=3,e.visual_category});
      e.raw=s;e.seen=now;next.push_back(std::move(e));
    }
    for(size_t j=0;j<tracks_.size();++j){
-     auto e=tracks_[j];if(used[j]||now-e.seen>350000000LL||next.size()>=32)continue;
+     auto e=tracks_[j];if(used[j]||now-e.seen>1000000000LL||next.size()>=32)continue;
      if(std::any_of(input.begin(),input.end(),[&](const auto& s){return valid(s)&&overlap(s.box,e.stable.box)>.25;}))continue;
      auto shown=e.stable;shown.current=false;shown.action="UNKNOWN";
-     out.push_back({shown,true,false,false,true});next.push_back(std::move(e));
+     out.push_back({shown,true,false,false,true,e.visual_category});next.push_back(std::move(e));
    }
    tracks_=std::move(next);return out;
  }
 };
 // Structural class is independent of transient direction confirmation.
 inline std::string towerDisplayCategory(const std::string& type,const std::string& action,bool held,bool confirming){
- if(held)return "HISTORY";
+ if(held)return "HISTORY"; // legacy stateless helper; tracked visual_category preserves hue
  if(type.find(" WRONG")!=std::string::npos)return "WRONG";
  if(type.rfind("STANDARD ",0)==0)return action=="KEEP"?"COMPLETE":"THREE_LAYER";
  return "PENDING";
