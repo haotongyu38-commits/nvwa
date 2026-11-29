@@ -2026,6 +2026,7 @@ private:
           if(anchor.cube&&!anchor.inferred&&!anchor.cube->inferred&&layers[chain.front()].cls==2){
             const auto& p=anchor.cube->center;ui.anchor={p.x(),p.y(),p.z()};ui.anchor_valid=p.allFinite();
           }
+          ui.rigid_box=std::all_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].cad_display_valid;});
           tower_display_input.push_back(std::move(ui));
           // Pose origin is the bottom of the lowest visible base, not a
           // fabricated ground contact for an incomplete tower.
@@ -2183,7 +2184,7 @@ private:
           if(!ok)continue;
           std::string type="STANDARD ";for(int k=2;k>=0;--k)type+=layers[c[k]].cls==0?"R":layers[c[k]].cls==1?"B":"T";
           const auto& p=top.cube->center;
-          nvwa::TowerDisplaySample sample{id,box,type,"UNKNOWN",true,{p.x(),p.y(),p.z()},p.allFinite()};
+          nvwa::TowerDisplaySample sample{id,box,type,"UNKNOWN",true,{p.x(),p.y(),p.z()},p.allFinite(),true};
           if(old==tower_display_input.end())tower_display_input.push_back(std::move(sample));else *old=std::move(sample);
           ++soft_full_towers;
         }
@@ -2247,6 +2248,7 @@ private:
           add(task.status[0],"tower_display_category",t.visual_category.empty()?nvwa::towerDisplayCategory(t.value.type,t.value.action,t.held,t.confirming):t.visual_category);
           add(task.status[0],"tower_display_action",t.value.action);
           add(task.status[0],"tower_display_current_veto",t.current_veto?"true":"false");
+          add(task.status[0],"tower_display_rigid_box",t.value.rigid_box?"true":"false");
           add(task.status[0],"tower_display_state",t.held?"HISTORY":t.action_held?"ACTION_HISTORY":t.confirming?"CONFIRMING":"CURRENT");
         }
         add(task.status[0],"tower_no_cad",std::to_string(no_cad));
