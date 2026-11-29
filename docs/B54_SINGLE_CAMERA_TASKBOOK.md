@@ -1,0 +1,69 @@
+# B54 单相机视觉精进任务书
+
+基线：b07fbf9e（塔顶翻转编译修复）；只在 B54-slot-geometry 增量提交。范围：当前唯一 D455 RGB-D，1280×720 RGB 30 Hz / 848×480 Depth 30 Hz，Pose+Seg+Stone+Logo TensorRT、AprilTag CUDA。双相机、跨相机关联、第二相机采购/配置全部延期。不得改变 A/C/main、强推、替换模型、无条件放宽几何门禁或改变 Debug 布局/SHM 协议；不得授权运动。当前相机平视，不能要求看到背面或塔顶正上方，腕部无旋转机构。
+
+## 0. 基线及裁定
+用户已报告完整 C++ 构建通过、Graph + 并行每轮 4.68 ms vs 原 6.77 ms；联合检测四模型曾约 30 Hz、辅助流水线内部 P95 6.11/6.38 ms，图像进入辅助流水线前 header 年龄约 34 ms，偶发 rejected 原因需继续采样。上述是历史实测，不是本次性能验收。保留 CUDA Graph、页锁定缓冲和并行策略。报告关于几何依赖 render、同步、跟踪、候选预算、规则证据的风险有源码依据；不能从源码直接认定实车漏检率、真实曝光延迟或最优动作耗时。
+
+## 1. P0 生命周期解耦（本轮已提交第一阶段，待实机）
+- 输入：原 Job，完成 Pose+Seg 后直接将共享指针交给 geometry worker；最新槽容量一，仍按 30ms 门控，保留覆盖、门控、过期计数。
+- depth_preview 控制深度、CameraInfo、TF、几何线程；render_preview/debug.show 只控制外部预览及渲染线程。诊断分割解码模式保持原样，严格分割发布契约不变。
+- 现有 drawDepthGeometry 依然含内部绘图、缩放和投影证据，暂不删；窗口关闭不运行上层渲染线程、不启动 viewer/SHM、不保存几何图快照。几何 worker 自己构造与原先同尺寸的内部画布，独立计算合并标记；窗口开启时合并判断有重复计算，后续测量后共享不可变预计算。此阶段是生命周期解耦，不是纯几何核心全部抽离。
+- 下一阶段：抽出 GeometryObservation（采集标识、每实例几何、质量、拒绝原因、绘图图元），所有画笔移到消费者，确保关闭显示不做无用绘制。保留原三平面、棱线、角点、mask 及原始像素语义。
+- 验收：GUI 与 headless 分别稳定采样30秒，geometry_completed_total 增长、任务 sequence 更新、有效 RGB-D 匹配存在、geometry_errors 无增长；headless render_fps=0；同一静态场景比较尺寸、类别、方向、三平面结果。两种模式不应出现精度回退，GUI 仍两个窗口。
+
+## 2. P0 RGB-D 帧包和标定（本轮已提交 Box 第一阶段，待实机）
+- Box Job 在 dispatch 前尝试保存共享 RGB-D/CameraInfo；Pose+Seg 完成时尝试更完整/更近的匹配；仅不完整或三方不一致时在几何入口再次尝试。不等待深度；不把两个不同快照拼成一对；即使缓存覆盖，已持有的合法消息也不会丢失。
+- 记录 rgbd_bind_phase、原始 RGB/Depth/Info 时间差、同步状态。仍保持 12ms、同 frame_id、尺寸、编码、内参与畸变校验。
+- 尚未完成：Stone 使用同一公共帧包、标定 fingerprint/epoch、完整联合近邻配对、标定改变的失效机制。不得无条件缓存 CameraInfo。
+- 下一步：定义 FrameBundleKey(camera_id, acquisition_stamp, sequence, calibration_epoch)，捕获的 RGB 与所有模型使用同一身份；单相机 Depth/Info 异步到达后，在有界预算内给几何消费者提供不可变快照；不阻塞 RGB 推理。逐帧与明确配置的静态标定分开。静态标定默认禁用；启用须检查身份、frame、尺寸、ROI、binning、K/D/R/P、畸变模型、版本，参数变化/断流/时间重置立即失效。
+- 验收：精确匹配、迟到、超容差、缓存覆盖、frame/尺寸错误、时钟回退、标定切换、仅 RGB。错误输入不能得到有效三维证据。同步误差单独记录，不能用重打时间戳掩盖延迟。实测 motion * delta 与任务容差匹配。
+
+## 3. P1 候选预算与公平调度（本轮完成第一批诊断）
+- 现有上限约24ms、8个候选；预处理物理 mask 约18ms、补检约7ms；单拟合不可抢占。保持预算，先记录候选总数、attempted、measured、budget/expired/invalid/depth_insufficient/no_plane/merged/background。前置物理重建与补检仍有独立预算，统计不能当作全阶段逐候选精确账本。
+- 下一步：建立任务相关性 + track 等待时间的调度评分，真实 TOP/当前指定目标优先、可信旧 track 次之、其他候选轮转；每个可信 track 保留最后一次处理时间，过期候选不能跨帧拿旧 mask 继续拟合。无任务目标时避免固定空间顺序。基础几何高频，重型精算在必要时执行，不减少完整三平面能力。
+- 验收：单物体、4物体、8+物体、相邻同色、遮挡/背景误检，逐候选记录进入和跳过理由；建议以稳定场景连续2秒内每个持续可见可信目标至少获一次几何处理机会为初始目标，同时保证 Box 双模型接近30 FPS。记录达不到的场景，不能靠降低精度换取吞吐。
+
+## 4. P1 单相机运动补偿与 Track
+- 当前 WeightedMaterialTracker 主要在相机坐标中使用中心距离约85mm、120/150ms时间窗。移动时固定门限可能断轨。
+- 在采集时间查 TF camera optical -> odom（无 odom 时只保留局部 track）；base_link 随车移动，不作为静止世界。TF 不可用或重定位跳变时分离/重置坐标 epoch，禁止混合状态。
+- 位置、协方差、速度和 bbox 分开维护。先运动补偿 + 一对一门控，再按质量自适应的 CV Kalman；遮挡预测标为 PREDICTED、不可作为当前测量，恢复需重新确认。不得无限延长旧 track，有冲突的同色目标保留多候选。只用可靠可观测的颜色轴，纯色块对称等价旋转不乱交换关键点。
+- 验收：静止、车平移/转动、目标交叉、遮挡再现、抓放、TF断流/跳变。对比 ID switch、重捕获时间、位置 RMS/P95、错误证据继承；旧预测不得授权翻转。
+
+## 5. P1 类别、颜色和困难目标
+- 保留350mm块的尺寸否决和TOP独立双色结构门禁。把网络候选、物理尺寸、颜色区域、方向、可见性、状态原因分别发布；单纯可见纯色不能认定200mm TOP，也不能宣称不是TOP。
+- 对实例 mask 腐蚀去边缘、曝光/饱和度质量、HSV/Lab 红蓝稳定性、颜色区域连通与同物理面一致性做消融；拒绝相邻红蓝块合并成假TOP。保留颜色轴连续值与置信质量。按真实视角测试，不要求背面。
+- 使用已计划的2000张困难样本专项微调作独立对照，保留 v1.5 权重/Engine；现场真实图单独测试，不以合成 mAP 替代实车。
+- 验收：350mm误检TOP、仅纯色可见的真实TOP、深色、同色接缝、边缘裁切、杂色方向、遮挡恢复，记录混淆矩阵/拒绝理由/召回/精度；零假阳性不能靠全部 UNKNOWN。
+
+## 6. P1 整塔与翻转证据
+- 把物体 track_id、塔 site_id、相机证据、定位/标定 epoch 分离。同一塔可以跨帧分层观察，缺失层标 UNKNOWN，不凭几何补全计分。不依赖强制绕塔。
+- 实际 TF/重力优先，assume_level 只作标记的实验降级；使用采集时刻方向。不改上一轮 KEEP/90/180 的几何候选规则，输出方向/轴/角/残差/候选质量；核对实际 native br_b54_live 的显示字段，而非只改旧 Python panel。
+- 按报告所述 V3 规则，翻转需原塔绑定与放回；正式规则细节须和原规则文件核对。记录操作前 site/top、取起/在手、放回位姿、放置后重新观测、释放证据以及有效期；未观察、TF丢失、目标冲突则未知。C 线负责可达性、碰撞、机械动作与授权；B 不伪造实际最快动作，也不把当前几何建议当成得分。
+- 验收：红/蓝正确0°、杂色四方位及斜放、错误色180°四候选、倾斜、原塔/其他塔、释放未知、目标丢失。所有诊断 execution_authorized=false。
+
+## 7. P2 Stone/Logo 多目标及来源
+- 当前单候选唯一测距保护合理；新增 per-instance track、像素中心与主点偏差、PnP/球面/单目来源、残差、深度覆盖/半径、原始采集时间戳。独立身份/滤波，任务选择可缺省为 UNKNOWN，不强制最大框。保留 Logo 九色点、Stone 无中心连线；多目标计算有界。
+- 验收：两 Logo/两球、遮挡交叉、纯RGB缺深度、标定无效、目标切换；不得把单目估距当RGB-D实测。
+
+## 8. P2 GPU 联合性能与长期稳定
+- 保留已验证 CUDA Graph + 并行；四组 Box-only/Box+Stone/Box+Logo/全开 A/B，同一分辨率、同场景、每组至少60秒，再做复杂场景长时间运行。
+- 验收目标：四模型接近30 Hz，锁超时/运行错误/过期/覆盖为0或明确可解释；辅助内部P95尽量≤6.5ms，Box Pose/Seg wall P95 对比基线不明显回退；几何不因预算长期饥饿。采样峰值GPU不代表持续饱和。34ms header 年龄继续通过 camera-probe 与独立物理延迟测量区分，不能改 stamp。
+- 现有 verify、camera-probe 保留。不得为了 PASS 放宽完整性。
+
+## 9. 当前 pull 后验收（先完成 P0，再进入 P1 算法）
+```bash
+cd /data/workspace/nvwa_b54
+git pull --ff-only
+bash scripts/b54_all_vision.sh build
+bash scripts/b54_all_vision.sh
+# 另一个终端，等待稳定后
+bash scripts/b54_all_vision.sh verify --seconds 30
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 1
+# Ctrl+C 停止第一套程序后，启动同一个相机的无窗口版本
+B54_HEADLESS=1 bash scripts/b54_all_vision.sh
+# 另一个终端
+bash scripts/b54_all_vision.sh verify --seconds 30
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 0
+```
+geometry-audit 只订阅两个诊断话题，不读取 RGB；LIFECYCLE_PASS 仅代表采样期间几何独立存活、存在同步匹配且无新增几何异常，不代表算法精度、所有帧交付或全部同步成功。比较两次实际输出，若构建/生命周期/同步或精度退化先修复，不进入下一阶段。当前代码改动尚未完成 ROS/CUDA 实机编译；后续任务未实施，逐项提交与验收，不用推测代替测试。
