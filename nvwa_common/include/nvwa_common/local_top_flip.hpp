@@ -63,9 +63,10 @@ inline LocalTopFlip localTopFlip(const Eigen::Vector3d& red,const Eigen::Vector3
   }
   if(out.options.empty()){out.reason="NO_SUPPORTED_HALF_TURN_AXIS";return out;}
   std::sort(out.options.begin(),out.options.end(),[](const auto& a,const auto& b){
-    if(std::abs(a.alignment-b.alignment)>1e-6)return a.alignment>b.alignment;
+    const auto ar=std::lround(a.alignment*1000000.),br=std::lround(b.alignment*1000000.);
+    if(ar!=br)return ar>br;
     // canonical signed ordering, independent of cuboid axis sign/permutation.
-    for(int k=0;k<3;++k)if(std::abs(a.axis[k]-b.axis[k])>1e-6)return a.axis[k]>b.axis[k];
+    for(int k=0;k<3;++k){const auto av=std::lround(a.axis[k]*1000000.),bv=std::lround(b.axis[k]*1000000.);if(av!=bv)return av>bv;}
     return false;
   });
   out.action="HALF_TURN";out.reason="GEOMETRIC_AXIS_RANK_ONLY";return out;
