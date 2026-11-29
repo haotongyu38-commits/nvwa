@@ -225,6 +225,16 @@ RANSAC原始平面数保留在实例 planes，另增加 supported_faces（有真
 
 后续数据集采集待办（暂不修改当前训练）：低机位向上看、塔顶被上层塔基部分遮挡、底层近距离出画、顶灯强反光与暗蓝材质、不同距离与观察角度，以及相邻塔体遮挡。待新TOP模型训练结束后，单独比较旧/新权重，在相同几何代码和相同场景下记录逐类召回、误检与融合帧率。B54当前Pose接口必须为三类、8关键点、31通道；单类TOP权重不能直接替换现有三类Pose engine。
 
+### B54 历史最佳与 ICG/ViSP 联合优化实验
+
+- 用户认可的源码基准：分支 `B54-historical-best-20261129`，提交 `1974f77f6797a6092ff56c91b96416e8754a0dd8`。该分支保留，不随 B54 开发更新。模型、相机本地配置及其他 Git 忽略文件需要另行备份。
+- 参考 DLR [ICG/M3T](https://github.com/DLR-RM/3DObjectTracking) 的区域与深度残差联合优化，以及 [ViSP](https://github.com/lagadic/visp) moving-edge 的法向对应搜索；近距有效深度门限参考 RealSense 的有效测距与边缘质量原则。这里是独立轻量实现，未引入这些库或复制上游源码，也未引入 FoundationPose。
+- 默认保持历史最佳行为。运行 `B54_EXPERIMENTAL_JOINT_TOP=1 bash scripts/b54_all_vision.sh` 启用实验。不改模型、传感器配置、RGB/深度采集线程或 A/C 线。
+- 第一阶段仅修正已认证、原始实例 mask 支持、未裁切的近距离 TOP200 的 XYZ 平移，保留现有点云姿态旋转；不是完整 SE(3) 联合跟踪。对 CAD 凸包可见外轮廓每边采样12点，±8px 法向搜索；要求 RGB 对比度、mask 边界及当前邻近真实深度一致，至少3条边各7个匹配。暂采用保守的0.35m光学表面深度门限，非标定后的D455绝对误差界限。
+- 采用原始分辨率重投影雅可比与深度点到可见面的残差，2次鲁棒加权迭代。最大平移8mm、Z修正3mm、轮廓残差至少改善20%、深度RMS增加不超过0.5mm、覆盖率不下降超过0.01且仍不低于0.78，否则保持原位姿。每帧最多一次尝试，18ms前启动、24ms前接纳，不是硬实时保证。
+- 独立 Python/OpenCV 等价数值验证：三组合成正面图像，轮廓RMS 3.354→0.521、3.354→0.345、3.082→0.255 px；无对比边缘及无效深度拒绝。新增 C++ 回归源码，但完整 C++/ROS/CUDA 构建和真机测试尚未运行。这些合成数据不能代表实机精度。
+- 通过 geometry-audit 对比 `joint_top_enabled`、`joint_top_attempts`、`joint_top_refined`、`joint_top_rgb_before_px`、`joint_top_rgb_after_px`、`joint_top_depth_before_mm`、`joint_top_depth_after_mm` 与原有 FPS、帧龄和塔顶状态。实际指标未验证前不改变默认算法。
+
 ### 已有验证及边界
 
 | 证据 | 结果 | 范围 |
