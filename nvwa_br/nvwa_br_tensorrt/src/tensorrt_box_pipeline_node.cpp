@@ -2797,7 +2797,24 @@ private:
             add(meta,"seg_ok",r.job->seg_ok?"true":"false");
             add(meta,"pose_count",std::to_string(r.job->pose_boxes.size()));
             add(meta,"seg_count",std::to_string(r.job->seg_frame.instances.size()));
+            add(meta,"width",std::to_string(im.width));add(meta,"height",std::to_string(im.height));
             trace.status.push_back(std::move(meta));
+            for(size_t i=0;i<r.job->pose_boxes.size();++i){
+              const auto& p=r.job->pose_boxes[i];Status row;row.name="b54/trace/geometry_pose_input";
+              add(row,"index",std::to_string(i));add(row,"class",std::to_string(p.class_id));add(row,"score",std::to_string(p.score));
+              add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",p.x1,p.y1,p.x2,p.y2));
+              add(row,"merged",i<r.merged_pose.size()&&r.merged_pose[i]?"true":"false");
+              for(size_t k=0;k<p.keypoints.size();++k){const auto& q=p.keypoints[k];
+                add(row,"kp"+std::to_string(k),cv::format("%.2f,%.2f,%.3f",q.x,q.y,q.confidence));}
+              trace.status.push_back(std::move(row));
+            }
+            for(size_t i=0;i<r.job->seg_frame.instances.size();++i){
+              const auto& p=r.job->seg_frame.instances[i].box;Status row;row.name="b54/trace/geometry_seg_input";
+              add(row,"index",std::to_string(i));add(row,"class",std::to_string(p.class_id));add(row,"score",std::to_string(p.score));
+              add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",p.x1,p.y1,p.x2,p.y2));
+              add(row,"merged",i<r.merged_seg.size()&&r.merged_seg[i]?"true":"false");
+              trace.status.push_back(std::move(row));
+            }
             for(size_t i=0;i<weighted.size();++i){
               const auto& w=weighted[i];Status row;row.name="b54/trace/material";
               add(row,"index",std::to_string(i));add(row,"evidence_row",std::to_string(w.row));
@@ -3103,6 +3120,8 @@ private:
             const auto& p=job->pose_boxes[i];Status row;row.name="b54/trace/pose_raw";
             add(row,"index",std::to_string(i));add(row,"class",std::to_string(p.class_id));add(row,"score",std::to_string(p.score));
             add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",p.x1,p.y1,p.x2,p.y2));
+            add(row,"merged",merged_pose[i]?"true":"false");
+            add(row,"stable_class",std::to_string(stable_classes[i]));
             if(i<upper_pose.size()){
               const auto& f=upper_pose[i];add(row,"display_id",std::to_string(f.id));
               add(row,"display_box",cv::format("%.2f,%.2f,%.2f,%.2f",f.sample.box[0],f.sample.box[1],f.sample.box[2],f.sample.box[3]));
