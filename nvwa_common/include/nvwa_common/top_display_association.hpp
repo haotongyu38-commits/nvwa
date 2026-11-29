@@ -49,6 +49,7 @@ public:
     }
     if(in.size()==1&&last_&&n!=1){
       // A genuinely different local region/depth cannot inherit votes.
+      if(confirmed){out.reason="OTHER_REGION";return out;}
       if(valid(in.front())){reset();out.reset=true;}
     }
     const auto& o=in[in.size()==1?0:index];
