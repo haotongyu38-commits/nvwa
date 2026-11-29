@@ -1,0 +1,127 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
+#include <utility>
+
+namespace nvwa {
+// Independent position/velocity Kalman block. All estimates are for drawing,
+// never used as new depth observations or to authorize motion.
+struct DisplayKalmanAxis {
+  double x=0.,v=0.,pp=0.,pv=0.,vv=0.;
+  bool valid=false;
+  void reset(){*this={};}
+  double update(double z,double dt,double sigma,double accel,double velocity_sigma,double jump){
+    if(!std::isfinite(z)){reset();return z;}
+    const double R=sigma*sigma;
+    const auto init=[&](){x=z;v=0.;pp=R;pv=0.;vv=velocity_sigma*velocity_sigma;valid=true;return x;};
+    if(!valid||dt<=0.||dt>.12)return init();
+    const double p=x+v*dt,d2=dt*dt,d3=d2*dt,d4=d2*d2,q=accel*accel;
+    const double a=pp+2.*dt*pv+d2*vv+q*d4*.25,b=pv+dt*vv+q*d3*.5,c=vv+q*d2;
+    const double S=a+R,e=z-p;
+    if(!std::isfinite(S)||S<=0.||std::abs(e)>jump)return init();
+    // Moderate innovations increase process uncertainty for real motion.
+    const double extra=std::max(0.,e*e-9.*S)*.35;
+    const double A=a+extra,den=A+R,k=A/den,l=b/den;
+    x=p+k*e;v+=l*e;
+    pp=(1.-k)*(1.-k)*A+k*k*R;
+    pv=(1.-k)*(b-l*A)+k*l*R;
+    vv=c-2.*l*b+l*l*A+l*l*R;
+    if(!std::isfinite(x)||!std::isfinite(v)||pp<0.||vv<0.)return init();
+    // Never display a large lag behind a currently observed target.
+    x=std::clamp(x,z-jump*.30,z+jump*.30);
+    return x;
+  }
+};
+struct DisplayKeypoint {double x=0.,y=0.,confidence=0.;bool valid=false;};
+struct DisplayBoxSample {
+  std::array<double,4> box{};
+  std::array<DisplayKeypoint,8> points{};
+  int cls=-1; double score=0.;bool valid=false;
+};
+struct DisplayBoxResult {DisplayBoxSample sample;uint64_t id=0;bool continued=false;};
+class PreviewDisplayKalman {
+  struct Track {
+    uint64_t id=0;DisplayBoxSample raw;int64_t stamp=0;
+    std::array<DisplayKalmanAxis,4> box;
+    std::array<std::array<DisplayKalmanAxis,2>,8> points;
+  };
+  std::vector<Track> last_;
+  int64_t stamp_=0;uint64_t next_=0;
+  static double iou(const std::array<double,4>& a,const std::array<double,4>& b){
+    const double inter=std::max(0.,std::min(a[2],b[2])-std::max(a[0],b[0]))*
+      std::max(0.,std::min(a[3],b[3])-std::max(a[1],b[1]));
+    const double u=(a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-inter;
+    return u>0.?inter/u:0.;
+  }
+  static bool valid(const DisplayBoxSample& s){
+    return s.valid&&std::all_of(s.box.begin(),s.box.end(),[](double x){return std::isfinite(x);})&&
+      s.box[2]-s.box[0]>=4.&&s.box[3]-s.box[1]>=4.;
+  }
+  struct Best {
+    int i=-1;double a=0.,b=0.;
+    void offer(int j,double v){if(v>a){b=a;a=v;i=j;}else b=std::max(b,v);}
+    bool unique()const{return i>=0&&a>=.30&&a-b>=.08;}
+  };
+public:
+  void reset(){last_.clear();stamp_=0;}
+  std::vector<DisplayBoxResult> update(const std::vector<DisplayBoxSample>& samples,int64_t stamp,bool match_class=true){
+    std::vector<DisplayBoxResult> out(samples.size());
+    for(size_t i=0;i<samples.size();++i)out[i].sample=samples[i];
+    if(stamp<=0||samples.size()>100){reset();return out;}
+    if(stamp<=stamp_||stamp-stamp_>120000000LL)reset();
+    stamp_=stamp;
+    std::vector<Best> f(samples.size()),r(last_.size());
+    for(size_t i=0;i<samples.size();++i)if(valid(samples[i]))
+      for(size_t j=0;j<last_.size();++j){
+        if(match_class&&samples[i].cls!=last_[j].raw.cls)continue;
+        const double v=iou(samples[i].box,last_[j].raw.box);
+        if(v>=.30){f[i].offer(int(j),v);r[j].offer(int(i),v);}
+      }
+    std::vector<Track> next;next.reserve(samples.size());
+    for(size_t i=0;i<samples.size();++i){
+      const auto& s=samples[i];if(!valid(s))continue;
+      Track t;const int j=f[i].i;
+      bool cont=f[i].unique()&&r[size_t(j)].unique()&&r[size_t(j)].i==int(i);
+      if(cont)t=last_[size_t(j)];else t.id=++next_;
+      double dt=cont?(stamp-t.stamp)*1e-9:0.;
+      const double w=s.box[2]-s.box[0],h=s.box[3]-s.box[1];
+      const double scale=std::max(w,h),jump=std::clamp(scale*.13,12.,60.);
+      const double confidence=std::isfinite(s.score)?std::clamp(s.score,0.,1.):0.;
+      const double sigma=2.+4.*(1.-confidence);
+      // A coherent, large box motion is followed immediately rather than
+      // allowing independently reset sides to distort the rectangle.
+      if(cont){
+        const auto& b=t.raw.box;
+        const double dx=(s.box[0]+s.box[2]-b[0]-b[2])*.5;
+        const double dy=(s.box[1]+s.box[3]-b[1]-b[3])*.5;
+        if(std::hypot(dx,dy)>jump||std::abs(w-(b[2]-b[0]))>jump||
+           std::abs(h-(b[3]-b[1]))>jump){t.box={};t.points={};dt=0.;}
+      }
+      auto& o=out[i];o.id=t.id;o.continued=cont&&dt>0.;
+      const std::array<double,4> z{{(s.box[0]+s.box[2])*.5,(s.box[1]+s.box[3])*.5,w,h}};
+      std::array<double,4> q{};
+      for(size_t k=0;k<4;++k)q[k]=t.box[k].update(z[k],dt,sigma,280.,90.,jump);
+      q[2]=std::max(4.,q[2]);q[3]=std::max(4.,q[3]);
+      o.sample.box={q[0]-q[2]*.5,q[1]-q[3]*.5,q[0]+q[2]*.5,q[1]+q[3]*.5};
+      for(size_t k=0;k<8;++k){
+        const auto& p=s.points[k];auto& a=t.points[k];
+        if(!p.valid||!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.confidence)||p.confidence<.35){a={};continue;}
+        // Filter the local keypoint offset around the raw box center.
+        // This shares fast box motion without averaging different IDs.
+        const double noise=3.+8.*(1.-std::clamp(p.confidence,0.,1.));
+        const double ox=a[0].update(p.x-z[0],dt,noise,250.,70.,jump);
+        const double oy=a[1].update(p.y-z[1],dt,noise,250.,70.,jump);
+        auto& v=o.sample.points[k];v.x=q[0]+ox;v.y=q[1]+oy;
+        if(std::hypot(v.x-p.x,v.y-p.y)>jump*.45){a={};v=p;}
+      }
+      t.raw=s;t.stamp=stamp;next.push_back(std::move(t));
+    }
+    last_=std::move(next); // no current detection -> no current drawing
+    return out;
+  }
+};
+} // namespace nvwa
