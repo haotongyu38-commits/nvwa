@@ -19,7 +19,11 @@ def main():
                    help="require the selected tracking reference for all sampled task frames")
     p.add_argument("--require-filter", action="store_true",
                    help="require at least one observed-only metric motion estimate")
+    p.add_argument("--expect-flip-track", type=int,
+                   help="require a selected local track without retargeting; at least one READY sample")
     a = p.parse_args()
+    if a.expect_flip_track is not None and a.expect_flip_track<=0:
+        p.error("expect-flip-track must be positive")
     if not math.isfinite(a.seconds) or not 5 <= a.seconds <= 120:
         p.error("seconds must be 5..120")
     import yaml
@@ -69,7 +73,8 @@ def main():
             vals=numeric(stats,k)
             print("  %s delta=%s"%(k,int(vals[-1]-vals[0]) if len(vals)>=2 else "--"))
         for k in ("rgbd_sync","rgbd_bind_phase","calibration_epoch","track_reference",
-                  "track_reference_epoch","track_reference_reason","track_odom_tf_valid"):
+                  "track_reference_epoch","track_reference_reason","track_odom_tf_valid",
+                  "flip_preview_track_id","flip_preview_state","flip_preview_action"):
             print("  %s=%s"%(k,dict(Counter(r.get(k,"MISSING") for r in frames))))
         for k in ("rgbd_depth_delta_ms","rgbd_info_delta_ms","_age_ms","geometry_candidates","geometry_attempted",
                   "geometry_measured","geometry_budget_skipped","geometry_expired_skipped","geometry_invalid_candidate",
@@ -94,6 +99,16 @@ def main():
             track_ok = track_ok and any(v>0 for v in numeric(frames,"track_filtered_count"))
         if a.expect_track_reference or a.require_filter:
             print("[track] "+("REFERENCE_CHECK_PASS" if track_ok else "REFERENCE_CHECK_FAIL"))
+        selected=[r.get("flip_preview_track_id","MISSING") for r in frames]
+        actions=[r.get("flip_preview_action","MISSING") for r in frames]
+        print("  flip_selected_id_transitions=%s"%sum(a!=b for a,b in zip(selected,selected[1:])))
+        print("  flip_action_transitions=%s"%sum(a!=b for a,b in zip(actions,actions[1:])))
+        if a.expect_flip_track is not None:
+            flip_ok = bool(frames) and all(x==str(a.expect_flip_track) for x in selected)
+            flip_ok = flip_ok and any(r.get("flip_preview_state")=="READY" and
+                r.get("flip_preview_action") in ("KEEP","QUARTER_TURN","HALF_TURN") for r in frames)
+            print("[flip] "+("TARGET_CHECK_PASS" if flip_ok else "TARGET_CHECK_FAIL"))
+            track_ok = track_ok and flip_ok
         print("[geometry] "+("LIFECYCLE_PASS" if ok else "LIFECYCLE_FAIL"))
         print("This is a sampled diagnostic lifecycle check, not an accuracy or full-frame delivery certification.")
         return 0 if ok and track_ok else 1
