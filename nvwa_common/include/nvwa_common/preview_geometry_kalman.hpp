@@ -15,6 +15,7 @@ struct DisplayCubeEstimate {
   bool depth_tracked=false,pose_rejected=false;double depth_rms_mm=0.,raw_rms_mm=0.;uint64_t track_id=0;
   std::array<Eigen::Vector3d,8> anchors{},corrections{};
   std::array<bool,8> supported{};
+  const char* trace_reason="NOT_RUN";int trace_matches=0;
   Eigen::Vector3d map(const Eigen::Vector3d& p)const{
     if(!filtered)return p;
     return shown.center+shown.axes*(raw.axes.transpose()*(p-raw.center));
@@ -95,18 +96,22 @@ public:
     for(auto& p:out.corrections)p.setZero();
     if(stamp_<=0||raw.inferred||raw.coverage<.78||!raw.center.allFinite()||!raw.axes.allFinite()||
        (raw.axes.transpose()*raw.axes-Eigen::Matrix3d::Identity()).norm()>.001||
-       raw.axes.determinant()<.999)return out;
+       raw.axes.determinant()<.999){
+      out.trace_reason=stamp_<=0?"NO_STAMP":raw.inferred?"INFERRED":raw.coverage<.78?"LOW_COVERAGE":"INVALID_POSE_BASIS";
+      return out;
+    }
     Entry e;e.source=id;e.stamp=stamp_;e.edge=raw.edge;
     auto compatible=[&](const Entry& x){return std::abs(x.edge-raw.edge)<.001&&
       ((x.raw_center-raw.center).norm()<.055||(id&&id==x.source&&(x.shown.center-raw.center).norm()<.12))&&stamp_>x.stamp&&stamp_-x.stamp<=450000000LL;};
     auto consumed=[&](const Entry& x){return std::any_of(next_.begin(),next_.end(),[&](const auto& v){return v.id==x.id;});};
     auto it=last_.end();int matches=0;
     for(auto p=last_.begin();p!=last_.end();++p)if(compatible(*p)&&!consumed(*p)){it=p;++matches;}
+    out.trace_matches=matches;out.trace_reason=matches==0?"NO_MATCH":matches>1?"AMBIGUOUS_MATCH":"CONTINUED";
     bool cont=matches==1;
     Eigen::Matrix3d aligned=raw.axes;
     if(cont){
       aligned=align(raw.axes,it->raw_axes);
-      if(log(it->raw_axes.transpose()*aligned).norm()>.65)cont=false;
+      if(log(it->raw_axes.transpose()*aligned).norm()>.65){cont=false;out.trace_reason="ROTATION_GATE";}
     }
     if(cont)e=*it;else {aligned=raw.axes;e.id=++next_id_;}
     e.source=id;
@@ -123,12 +128,12 @@ public:
         else e.pending_count=1;
         e.pending_pose=raw;e.pending_pose.axes=aligned;
         if(e.pending_count<3){
-          out.raw.axes=aligned;out.shown=e.shown;out.filtered=true;out.pose_rejected=true;
+          out.raw.axes=aligned;out.shown=e.shown;out.filtered=true;out.pose_rejected=true;out.trace_reason="POSE_OUTLIER_HELD";
           e.stamp=stamp_;next_.push_back(std::move(e));return out;
         }
         // Coherent new pose for three acquisitions: reacquire, keep ID.
         e.center={};e.angle={};e.corner={};e.corner_stamp={};e.corner_kind={};
-        cont=false;
+        cont=false;out.trace_reason="COHERENT_REACQUIRE";
       }
     }
     e.pending_count=0;
