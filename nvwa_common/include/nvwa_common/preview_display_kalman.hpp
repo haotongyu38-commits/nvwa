@@ -48,6 +48,7 @@ class PreviewDisplayKalman {
     uint64_t id=0;DisplayBoxSample raw;int64_t stamp=0;
     std::array<DisplayKalmanAxis,4> box;
     std::array<std::array<DisplayKalmanAxis,2>,8> points;
+    std::array<int64_t,8> point_stamp{};
   };
   std::vector<Track> last_;
   int64_t stamp_=0;uint64_t next_=0;
@@ -77,6 +78,7 @@ public:
     std::vector<Best> f(samples.size()),r(last_.size());
     for(size_t i=0;i<samples.size();++i)if(valid(samples[i]))
       for(size_t j=0;j<last_.size();++j){
+        if(stamp-last_[j].stamp>120000000LL)continue;
         if(match_class&&samples[i].cls!=last_[j].raw.cls)continue;
         const double v=iou(samples[i].box,last_[j].raw.box);
         if(v>=.30){f[i].offer(int(j),v);r[j].offer(int(i),v);}
@@ -109,18 +111,27 @@ public:
       o.sample.box={q[0]-q[2]*.5,q[1]-q[3]*.5,q[0]+q[2]*.5,q[1]+q[3]*.5};
       for(size_t k=0;k<8;++k){
         const auto& p=s.points[k];auto& a=t.points[k];
-        if(!p.valid||!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.confidence)||p.confidence<.35){a={};continue;}
+        if(!p.valid||!std::isfinite(p.x)||!std::isfinite(p.y)||!std::isfinite(p.confidence)||p.confidence<.35){
+          if(stamp-t.point_stamp[k]>100000000LL)a={};continue;
+        }
         // Filter the local keypoint offset around the raw box center.
         // This shares fast box motion without averaging different IDs.
-        const double noise=3.+8.*(1.-std::clamp(p.confidence,0.,1.));
-        const double ox=a[0].update(p.x-z[0],dt,noise,160.,70.,jump);
-        const double oy=a[1].update(p.y-z[1],dt,noise,160.,70.,jump);
+        const double noise=4.+10.*(1.-std::clamp(p.confidence,0.,1.));
+        const double kpdt=cont&&t.point_stamp[k]>0?(stamp-t.point_stamp[k])*1e-9:0.;
+        t.point_stamp[k]=stamp;
+        const double ox=a[0].update(p.x-z[0],kpdt,noise,100.,50.,jump);
+        const double oy=a[1].update(p.y-z[1],kpdt,noise,100.,50.,jump);
         auto& v=o.sample.points[k];v.x=q[0]+ox;v.y=q[1]+oy;
-        if(std::hypot(v.x-p.x,v.y-p.y)>jump*.45){a={};v=p;}
+        const double d=std::hypot(v.x-p.x,v.y-p.y);
+        if(d>jump*.55){const double f=jump*.55/d;v.x=p.x+(v.x-p.x)*f;v.y=p.y+(v.y-p.y)*f;}
       }
       t.raw=s;t.stamp=stamp;next.push_back(std::move(t));
     }
-    last_=std::move(next); // no current detection -> no current drawing
+    // Retain missed state for short reacquisition only. No ghost drawing.
+    for(auto& t:last_)if(stamp-t.stamp<=100000000LL&&next.size()<100&&
+      std::none_of(next.begin(),next.end(),[&](const auto& q){return q.id==t.id||iou(q.raw.box,t.raw.box)>.25;}))
+      next.push_back(std::move(t));
+    last_=std::move(next);
     return out;
   }
 };
