@@ -590,6 +590,7 @@ private:
     size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
+    size_t near_top_attempts=0,near_top_refined=0;
     const auto work_start=steadyNs();
     double max_length=0.;
     auto project=[&](const Eigen::Vector3d& p,bool inside=true)->std::optional<cv::Point>{
@@ -993,6 +994,17 @@ private:
         }catch(const cv::Exception&){/* no replacement without evidence */}
       }
       if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
+      std::optional<nvwa::NearTopRefinement> near_top;
+      // Tight local correction, not a recovery or classification path.
+      // Existing BASE and invalid / far TOP hypotheses are untouched.
+      if(top_cube&&!base_cube&&!size.rejects_top&&!hints[si].inferred&&
+         !top_cube->inferred&&top_cube->center.z()>=.25&&top_cube->center.z()<=1.15&&
+         size.outline_m<=.26&&size.supported_span_m<=.26&&near_top_attempts<2&&
+         fresh(job.stamp_ns)&&steadyNs()-work_start<20000000LL){
+        ++near_top_attempts;
+        near_top=nvwa::refineNearTopCube(*top_cube,points);
+        if(near_top){top_cube=near_top->cube;++near_top_refined;}
+      }
       auto cube=base_cube?base_cube:top_cube;
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
       // Draw CAD-model edges only on camera-facing faces. Dotted = nominal
@@ -1132,6 +1144,15 @@ private:
       add(evidence,"inferred",inferred?"true":"false");
       add(evidence,"cad_edge_mm",cube?cv::format("%.0f",cube->edge*1000.):"--");
       add(evidence,"cad_coverage",cube?cv::format("%.2f",cube->coverage):"--");
+      add(evidence,"near_top_refined",near_top?"true":"false");
+      if(near_top){
+        add(evidence,"near_top_rms_before_mm",cv::format("%.3f",near_top->before_mm));
+        add(evidence,"near_top_rms_after_mm",cv::format("%.3f",near_top->after_mm));
+        add(evidence,"near_top_shift_mm",cv::format("%.3f",near_top->shift_mm));
+        add(evidence,"near_top_angle_deg",cv::format("%.3f",near_top->angle_deg));
+        add(evidence,"near_top_faces",std::to_string(near_top->faces));
+        add(evidence,"near_top_samples",std::to_string(near_top->samples));
+      }
       add(evidence,"top_rejected",top&&veto_top?"true":"false");
       add(evidence,"up","UNKNOWN");
       add(evidence,"color_original",std::to_string(original_material));
@@ -1294,6 +1315,8 @@ private:
     add(task.status[0],"front_mask_recovered",std::to_string(front_mask_recovered));
      add(task.status[0],"front_rgb_attempts",std::to_string(front_rgb_attempts));
      add(task.status[0],"front_rgb_recovered",std::to_string(front_rgb_recovered));
+      add(task.status[0],"near_top_attempts",std::to_string(near_top_attempts));
+      add(task.status[0],"near_top_refined",std::to_string(near_top_refined));
     add(task.status[0],"orthogonal_triples",std::to_string(triples));
     add(task.status[0],"edge_corners",std::to_string(edge_corners));
     return "D "+std::to_string(processed)+"/"+std::to_string(job.seg_frame.instances.size())+
