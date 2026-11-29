@@ -390,7 +390,7 @@ int main(int argc,char** argv){
         if(!experimental_view)p(173,"Pose "+shortNumber(field(stats,"pose_completed_fps"))+"  Seg "+shortNumber(field(stats,"seg_completed_fps"))+" FPS","Pose "+shortNumber(field(stats,"pose_completed_fps"))+" Seg "+shortNumber(field(stats,"seg_completed_fps"))+" FPS",15);
         else p(173,"覆盖/过期 "+std::to_string(node->dropped.load())+"  错误 "+std::to_string(node->errors.load()),"Dropped "+std::to_string(node->dropped.load())+" errors "+std::to_string(node->errors.load()),15);
         p(243,"深度 / 塔位姿","DEPTH / TOWER POSE",20,{220,210,100});
-        p(273,field(evidence,"tower_pose_valid")=="true"?"相机坐标 · 水平假设":node->gravity()?"姿态参考未校验":"无重力参考",node->gravity()?"Unverified up vector / level":"No gravity: quality only",15,{80,210,255});
+        p(273,(field(evidence,"tower_pose_valid")=="true"||field(evidence,"tower_visible_anchor_valid")=="true")?"相机坐标 · 水平假设":node->gravity()?"姿态参考未校验":"无重力参考",node->gravity()?"Unverified up vector / level":"No gravity: quality only",15,{80,210,255});
         p(407,"物料 / 塔体","MATERIAL / TOWER",20,{220,210,100});
         if(!experimental_view){
           p(304,"深度计算 "+shortNumber(field(stats,"depth_preview_ms"))+" ms  同步 "+chineseSync(field(evidence,"rgbd_sync")),"Depth "+shortNumber(field(stats,"depth_preview_ms"))+" ms / "+field(evidence,"rgbd_sync"),15);
@@ -402,9 +402,14 @@ int main(int argc,char** argv){
             p(333,"塔"+number+" XYZ(mm) "+xyz,"T"+number+" XYZ(mm) "+xyz,15);
             const auto planes=field(evidence,"tower_pose_depth_planes");
             const auto method=field(evidence,"tower_pose_pnp_method");
-            const std::string kind=planes=="1"?"单面":"多面";
+            const std::string kind=planes=="1"?"单面":planes=="2"?"双面":planes=="3"?"三面":"面数待测";
             p(355,"RPY(°) "+rpy+" "+kind+(source=="DEPTH_PNP"?"融合":"深度"),
               "RPY(deg) "+rpy+" "+source+" "+method,14,{220,210,100});
+          }else if(field(evidence,"tower_visible_anchor_valid")=="true"){
+            const auto xyz=field(evidence,"tower_visible_anchor_xyz_mm");
+            const auto rpy=field(evidence,"tower_visible_anchor_rpy_deg");
+            p(333,"可见层 XYZ(mm) "+xyz,"Visible layer XYZ(mm) "+xyz,15);
+            p(355,"RPY(°) "+rpy+" 底部未测","RPY(deg) "+rpy+" bottom unknown",14,{80,210,255});
           }else{
             p(333,"D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms","D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms",15);
             p(355,"塔位姿待测","Tower pose unavailable",14,{185,170,150});
