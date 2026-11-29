@@ -1835,14 +1835,12 @@ private:
             const cv::Point at(std::clamp(int(b[0]*r.sx),0,std::max(0,r.base.cols-110)),
               std::clamp(int(b[1]*r.sy)+13,47,r.base.rows-8));
             const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
-            const std::string zh=w.pure_front_color>=0?(w.pure_front_color==0?"200塔顶 红面朝前":"200塔顶 蓝面朝前"):std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
+            const std::string zh=w.pure_front_color>=0?(w.pure_front_color==0?"200塔顶 红面朝前":"200塔顶 蓝面朝前"):w.metric_top?"塔顶200 尺寸支持":std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
             const cv::Scalar hatch=shown==0?cv::Scalar(65,65,255):shown==1?cv::Scalar(255,255,0):shown==2||w.pure_front_color>=0?cv::Scalar(0,240,255):cv::Scalar(150,150,150);
             b54::hatchBox(r.base,{int(b[0]*r.sx),int(b[1]*r.sy)},{int(b[2]*r.sx),int(b[3]*r.sy)},hatch,6);
             const auto ts=overlayExtent(zh,label,.36);
             cv::rectangle(r.base,at+cv::Point(0,-ts.height-1),at+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
-            overlayText(r.base,zh,label,at,.36,
-              st.id==0?cv::Scalar(65,65,255):st.id==1?cv::Scalar(255,255,0):
-              st.id==2?cv::Scalar(0,240,255):cv::Scalar(180,180,180));
+            overlayText(r.base,zh,label,at,.36,hatch);
           }
           if(st.id==2&&w.direction>=0&&get(row,"top_candidate")=="true"){
             top_track=st.track;top_direction=w.direction;top_angle=w.red_angle;top_row=w.row;
