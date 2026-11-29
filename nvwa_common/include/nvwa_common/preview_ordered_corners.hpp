@@ -2,6 +2,7 @@
 #include <nvwa_common/physical_cad.hpp>
 #include <nvwa_common/yolo_pose_decode.hpp>
 #include <opencv2/core.hpp>
+#include <opencv2/calib3d.hpp>
 #include <limits>
 namespace nvwa {
 struct OrderedCornerAlignment {
@@ -36,5 +37,68 @@ inline std::optional<OrderedCornerAlignment> alignOrderedCorners(
  }
  if(!std::isfinite(best)||best>gate||second-best<std::max(2.,.15*gate))return std::nullopt;
  result.rms=best;result.margin=second-best;result.count=n;return result;
+}
+struct OrderedCadRefinement {LocalCube cube;double before_px=0.,after_px=0.,depth_before_mm=0.,depth_after_mm=0.;};
+// Use ordered model corners as one rigid PnP object, initialized by the
+// current depth CAD. Accept only a small correction that also respects
+// the observed depth surfaces. No reflection or color-axis relabeling.
+inline std::optional<OrderedCadRefinement> refineOrderedCad(
+ const LocalCube& seed,const PoseBox& pose,const std::vector<Eigen::Vector3d>& cloud,
+ const cv::Mat& K,const cv::Mat& D,int w,int h){
+ if(seed.inferred||seed.coverage<.80||cloud.size()<80||cloud.size()>1600||
+    !seed.center.allFinite()||!seed.axes.allFinite()||
+    (seed.axes.transpose()*seed.axes-Eigen::Matrix3d::Identity()).norm()>.001||
+    seed.axes.determinant()<.999)return std::nullopt;
+ auto model=cuboidCorners(seed.edge);const auto vs=seed.vertices();
+ std::vector<cv::Point3d> xyz;for(const auto& p:vs){
+  if(!p.allFinite()||p.z()<.20)return std::nullopt;
+  xyz.emplace_back(p.x(),p.y(),p.z());
+ }
+ std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+ std::array<cv::Point2d,8> projected{};std::copy(uv.begin(),uv.end(),projected.begin());
+ PoseBox valid=pose;
+ for(auto& p:valid.keypoints)if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<0||p.y<0||p.x>=w||p.y>=h)p.confidence=0.;
+ const auto aligned=alignOrderedCorners(projected,valid,18.);
+ if(!aligned||aligned->count<4)return std::nullopt;
+ std::vector<cv::Point3d> object;std::vector<cv::Point2d> image;
+ for(int i=0;i<8;++i){
+  const auto& k=valid.keypoints[i];if(k.confidence<.60||!std::isfinite(k.confidence))continue;
+  const int j=aligned->index[i];const Eigen::Vector3d p=model[j]-Eigen::Vector3d(0,0,seed.edge*.5);
+  if(cv::norm(projected[j]-cv::Point2d(k.x,k.y))>20.)continue;
+  object.emplace_back(p.x(),p.y(),p.z());image.emplace_back(k.x,k.y);
+ }
+ if(object.size()<4)return std::nullopt;
+ cv::Mat R(3,3,CV_64F);for(int i=0;i<3;++i)for(int j=0;j<3;++j)R.at<double>(i,j)=seed.axes(i,j);
+ cv::Mat rv,tv=(cv::Mat_<double>(3,1)<<seed.center.x(),seed.center.y(),seed.center.z());cv::Rodrigues(R,rv);
+ const auto rms=[&](const cv::Mat& a,const cv::Mat& b){
+  std::vector<cv::Point2d> pred;cv::projectPoints(object,a,b,K,D,pred);
+  double sum=0.;for(size_t i=0;i<pred.size();++i){const double e=cv::norm(pred[i]-image[i]);sum+=e*e;}
+  return std::sqrt(sum/image.size());
+ };
+ const double before=rms(rv,tv);if(before<.8||!std::isfinite(before))return std::nullopt;
+ cv::solvePnPRefineLM(object,image,K,D,rv,tv,cv::TermCriteria(cv::TermCriteria::COUNT+cv::TermCriteria::EPS,4,1e-6));
+ const double after=rms(rv,tv);if(!std::isfinite(after)||after>.85*before)return std::nullopt;
+ LocalCube q=seed;cv::Rodrigues(rv,R);
+ for(int i=0;i<3;++i)for(int j=0;j<3;++j)q.axes(i,j)=R.at<double>(i,j);
+ q.center=Eigen::Vector3d(tv.at<double>(0),tv.at<double>(1),tv.at<double>(2));
+ if(!q.center.allFinite()||!q.axes.allFinite()||(q.center-seed.center).norm()>.008||
+    Eigen::AngleAxisd(q.axes*seed.axes.transpose()).angle()>.05236)return std::nullopt;
+ const double half=seed.edge*.5;double da=0.,db=0.;size_t used=0,good=0;
+ for(const auto& p:cloud){
+  if(!p.allFinite())continue;
+  const Eigen::Vector3d v=seed.axes.transpose()*(p-seed.center);
+  Eigen::Index k=0;v.cwiseAbs().maxCoeff(&k);const double sign=v[k]>0?1.:-1.;
+  const Eigen::Vector3d normal=sign*seed.axes.col(k),fc=seed.center+half*normal;
+  if(fc.norm()>.1&&normal.dot(fc.normalized())<-.25&&std::abs(sign*v[k]-half)<.015&&
+     std::abs(v[(k+1)%3])<half-.008&&std::abs(v[(k+2)%3])<half-.008){
+   const double a=sign*v[k]-half,b=sign*q.axes.col(k).dot(p-q.center)-half;da+=a*a;db+=b*b;++used;
+  }
+  const auto b=(q.axes.transpose()*(p-q.center)).cwiseAbs().eval();
+  if(b.maxCoeff()<=half+.025&&std::abs(b.maxCoeff()-half)<=.018)++good;
+ }
+ if(used<60)return std::nullopt;
+ da=std::sqrt(da/used);db=std::sqrt(db/used);q.coverage=double(good)/cloud.size();
+ if(db>da+.0005||q.coverage<.78||q.coverage+.01<seed.coverage)return std::nullopt;
+ return OrderedCadRefinement{q,before,after,da*1000.,db*1000.};
 }
 }
