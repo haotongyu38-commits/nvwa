@@ -616,6 +616,7 @@ private:
     cv::resize(color_raw,color_clean,display.size(),0,0,cv::INTER_AREA);
     if(im.encoding=="rgb8")cv::cvtColor(color_clean,color_clean,cv::COLOR_RGB2BGR);
     cv::Mat hsv;cv::cvtColor(color_clean,hsv,cv::COLOR_BGR2HSV);
+    cv::Mat original_bgr; // lazily materialized only for rectified color evidence
     size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
@@ -625,7 +626,7 @@ private:
     add(summary,"joint_top_enabled",joint_enabled?"true":"false");
     const auto work_start=steadyNs();
     double max_length=0.;
-    auto project=[&](const Eigen::Vector3d& p,bool inside=true)->std::optional<cv::Point>{
+    auto projectFull=[&](const Eigen::Vector3d& p,bool inside=true)->std::optional<cv::Point2d>{
       if(!p.allFinite()||p.z()<=.1)return std::nullopt;
       std::vector<cv::Point3d> xyz{{p.x(),p.y(),p.z()}};
       std::vector<cv::Point2d> uv;
@@ -633,7 +634,11 @@ private:
       if(uv.empty()||!std::isfinite(uv[0].x)||!std::isfinite(uv[0].y)||
          std::abs(uv[0].x)>4.*im.width||std::abs(uv[0].y)>4.*im.height||
          (inside&&(uv[0].x<0||uv[0].x>=im.width||uv[0].y<0||uv[0].y>=im.height)))return std::nullopt;
-      return cv::Point(int(std::lround(uv[0].x*sx)),int(std::lround(uv[0].y*sy)));
+      return uv[0];
+    };
+    auto project=[&](const Eigen::Vector3d& p,bool inside=true)->std::optional<cv::Point>{
+      const auto uv=projectFull(p,inside);if(!uv)return std::nullopt;
+      return cv::Point(int(std::lround(uv->x*sx)),int(std::lround(uv->y*sy)));
     };
     const auto sample=[&](const nvwa::SegInstance& inst,int requested){
       std::vector<nvwa::PhysicalSample> result;
@@ -1205,7 +1210,7 @@ private:
         const int color=nvwa::previewPhysicalColor(h[0],h[1],h[2],v[0],v[1],v[2],true);
         local_color.add(color);colored.push_back({q.point,color});
       }
-      const bool pure_red_front=top_cube&&!veto_top&&!inferred&&top_quality>=.80&&
+      const bool pure_red_front=level_assumed_&&split_assumed_&&top_cube&&!veto_top&&!inferred&&top_quality>=.80&&
         hints[si].source=="RAW_MASK"&&nvwa::previewPureRedFront(*top_cube,colored);
       const int local_pure=local_color.pure();
       // Dark pure color can resolve an already physically supported BASE;
@@ -1282,7 +1287,10 @@ private:
       bool oriented_top=false,mixed_material=false;
       int direction=-1;double red_angle=-1.;Eigen::Vector3d red_axis=Eigen::Vector3d::Zero();
       if((top||top_quality>0.)&&!veto_top){
-        auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_,small_mask);
+        if(original_bgr.empty()){
+          if(im.encoding=="rgb8")cv::cvtColor(color_raw,original_bgr,cv::COLOR_RGB2BGR);else original_bgr=color_raw;
+        }
+        auto state=nvwa::previewTopOrientation(measured,original_bgr,projectFull,level_assumed_,split_assumed_,full_mask);
         const auto rectified=state;
         // A fragmented/eroded outline can miss the split although the same
         // current depth samples already support a valid top CAD. Recover
@@ -1380,8 +1388,8 @@ private:
         std::array<cv::Point2d,8> projected{};bool ok=true;
         const auto vs=cube->vertices();
         for(int j=0;j<8;++j){
-          const auto q=project(vs[j],false);
-          if(!q){ok=false;break;}projected[j]={q->x/sx,q->y/sy};
+          const auto q=projectFull(vs[j],false);
+          if(!q){ok=false;break;}projected[j]=*q;
         }
         if(ok)ordered=nvwa::alignOrderedCorners(projected,job.pose_boxes[size_t(pi)],corner_gate);
         if(ordered){
