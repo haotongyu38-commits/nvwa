@@ -3,6 +3,15 @@
 #include <iostream>
 using namespace nvwa;
 int main(){
+ assert(towerDisplayCategory("STANDARD RRT","KEEP",false,false)=="COMPLETE");
+ assert(towerDisplayCategory("STANDARD RBT","QUARTER_TURN",false,false)=="THREE_LAYER");
+ assert(towerDisplayCategory("STANDARD BRT","UNKNOWN",false,false)=="THREE_LAYER");
+ assert(towerDisplayCategory("RT WRONG","NO_ACT",false,false)=="WRONG");
+ assert(towerDisplayCategory("RT PARTIAL","NO_ACT",false,false)=="PENDING");
+ assert(towerDisplayCategory("STANDARD RRT","KEEP",true,false)=="HISTORY");
+ assert(towerDisplayCategory("STANDARD RRT","KEEP",false,true)=="THREE_LAYER");
+ assert(towerDisplayCategory("RT WRONG","NO_ACT",false,true)=="PENDING");
+
  assert(towerDisplayAction(true,-1,true,true)=="QUARTER_TURN");
  assert(towerDisplayAction(true,0,true,true)=="UNKNOWN");
  assert(towerDisplayAction(false,1,true,true)=="NO_ACT");
