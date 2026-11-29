@@ -6,14 +6,15 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <deque>
 namespace nvwa {
 struct TowerDisplaySample {
  uint64_t id=0; std::array<double,4> box{};
  std::string type,action; bool current=false;
 };
-struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false;};
+struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false;};
 class TowerSemanticDisplay {
- struct Entry {TowerDisplaySample stable,pending;int type_votes=0,action_votes=0;int64_t seen=0;bool confirmed=false;std::array<DisplayKalmanAxis,4> filter;std::array<double,4> raw_box{};};
+ struct Entry {TowerDisplaySample stable,pending;int type_votes=0;int64_t seen=0,action_seen=0;std::deque<std::string> actions;bool confirmed=false;std::array<DisplayKalmanAxis,4> filter;std::array<double,4> raw_box{};};
  std::vector<Entry> tracks_;int64_t last_=0;
  static bool same(const TowerDisplaySample& a,const TowerDisplaySample& b){return a.type==b.type&&a.action==b.action;}
  static bool valid(const TowerDisplaySample& s){
@@ -45,22 +46,44 @@ public:
  if(old!=tracks_.end()&&now-old->seen<=350000000LL)e=*old;
  else {e.stable=s;e.stable.action="UNKNOWN";}
  if(e.type_votes&&e.pending.type==s.type)++e.type_votes;else e.type_votes=1;
- if(e.action_votes&&e.pending.action==s.action&&e.pending.type==s.type)++e.action_votes;
- else e.action_votes=1;
+ 
  e.pending=s;
  const bool shape_change=e.stable.type!=s.type&&e.type_votes>=3;
  const bool shape_pending=e.confirmed&&e.stable.type!=s.type&&!shape_change;
  if(!shape_pending)updateBox(e,s,now,shape_change);
- else for(auto& axis:e.filter)axis.reset();
+ // Do not reset filter on a single incomplete observation.
  e.seen=now;
  if(e.type_votes>=3){e.stable.type=s.type;e.confirmed=true;e.type_votes=3;}
- if(e.action_votes>=3&&e.stable.type==s.type){e.stable.action=s.action;e.action_votes=3;}
- const bool confirming=!e.confirmed||!same(e.stable,s);
+ if(shape_change){e.actions.clear();e.stable.action="UNKNOWN";e.action_seen=0;}
+ // Unknown/weak observation is not an opposing vote. A confirmed wrong
+ // structure immediately vetoes history. A short partial observation
+ // retains last label, but cannot be interpreted as a current action.
+ const bool same_type=e.stable.type==s.type;
+ const bool wrong=s.type.find(" WRONG")!=std::string::npos;
+ const bool observed_action=s.action=="KEEP"||s.action=="QUARTER_TURN"||s.action=="HALF_TURN";
+ const bool prior_valid=e.stable.action=="KEEP"||e.stable.action=="QUARTER_TURN"||e.stable.action=="HALF_TURN";
+ if(wrong){e.actions.clear();e.stable.action="NO_ACT";e.action_seen=0;}
+ else if(same_type&&observed_action){
+   if(s.action==e.stable.action)e.action_seen=now;
+   e.actions.push_back(s.action);
+   if(e.actions.size()>7)e.actions.pop_front();
+   const int votes=int(std::count(e.actions.begin(),e.actions.end(),s.action));
+   if(votes>=(prior_valid?5:3)&&votes*2>int(e.actions.size())){
+     e.stable.action=s.action;e.action_seen=now;
+   }
+ }else {
+   e.actions.push_back("UNKNOWN");if(e.actions.size()>7)e.actions.pop_front();
+ }
+ const bool confirming=!e.confirmed||!same_type;
  auto shown=e.stable;
- if(confirming)shown.action="UNKNOWN";
- // A measured incomplete structure immediately vetoes any old advice.
- if(s.action=="NO_ACT")shown.action="NO_ACT";
- out.push_back({shown,false,confirming});next.push_back(e);
+ if(wrong||(!same_type&&s.action=="NO_ACT"))shown.action="NO_ACT";
+ else if(e.action_seen<=0||now-e.action_seen>600000000LL){
+   shown.action="UNKNOWN";e.stable.action="UNKNOWN";
+ }
+ if(same_type&&s.action=="NO_ACT"&&!observed_action)shown.action="NO_ACT";
+ const bool action_held=(shown.action=="KEEP"||shown.action=="QUARTER_TURN"||shown.action=="HALF_TURN")&&
+   (!same_type||s.action!=shown.action);
+ out.push_back({shown,false,confirming,action_held});next.push_back(e);
  }
  for(auto e:tracks_){
  if(!e.confirmed||now-e.seen>350000000LL||next.size()>=32||
@@ -69,7 +92,7 @@ public:
  for(const auto& s:input)if(valid(s)&&s.id!=e.stable.id){const auto& b=s.box;
  const double inter=std::max(0.,std::min(a[2],b[2])-std::max(a[0],b[0]))*std::max(0.,std::min(a[3],b[3])-std::max(a[1],b[1]));
  if(inter>.25*std::min((a[2]-a[0])*(a[3]-a[1]),(b[2]-b[0])*(b[3]-b[1])))competing=true;}
- if(competing)continue;e.type_votes=0;e.action_votes=0;auto shown=e.stable;shown.current=false;shown.action="UNKNOWN";out.push_back({shown,true,false});next.push_back(e);
+ if(competing)continue;e.type_votes=0;e.actions.clear();auto shown=e.stable;shown.current=false;shown.action="UNKNOWN";out.push_back({shown,true,false});next.push_back(e);
  }
  tracks_=std::move(next);return out;
  }
