@@ -644,13 +644,19 @@ private:
       const auto uv=projectFull(p,inside);if(!uv)return std::nullopt;
       return cv::Point(int(std::lround(uv->x*sx)),int(std::lround(uv->y*sy)));
     };
+    size_t dense_small_roi_samples=0;
     const auto sample=[&](const nvwa::SegInstance& inst,int requested){
       std::vector<nvwa::PhysicalSample> result;
       const auto& b=inst.box;
       const int x0=std::max(1,int(std::ceil(b.x1))),y0=std::max(1,int(std::ceil(b.y1)));
       const int x1=std::min(int(im.width)-1,int(std::ceil(b.x2)));
       const int y1=std::min(int(im.height)-1,int(std::ceil(b.y2)));
-      const int stride=requested?requested:std::max(2,int(std::ceil(std::sqrt(double(std::max(0,x1-x0))*std::max(0,y1-y0)/1000.))));
+      const double area=double(std::max(0,x1-x0))*std::max(0,y1-y0);
+      // The native aligned depth grid may already be sparse at distance.
+      // Densify only small ROIs (<=1600 examined pixels), not full frames.
+      // Keep existing mask erosion and explicit sampling modes unchanged.
+      const int stride=requested?requested:area<=1600.?1:std::max(2,int(std::ceil(std::sqrt(area/1000.))));
+      if(!requested&&stride==1)++dense_small_roi_samples;
       std::vector<cv::Point2d> uv,norm;std::vector<double> z;
       for(int y=y0;y<y1;y+=stride)for(int x=x0;x<x1;x+=stride){
         const size_t q=size_t(y)*im.width+x;
@@ -1509,6 +1515,7 @@ private:
       if(phase==0){std::vector<bool> debt;for(auto i:original_order)debt.push_back(deferred[i]);geometry_fair_.finish(debt);}
     } // primary and optional recovery phases
     add(task.status[0],"display_kalman_cubes",std::to_string(display_filtered_cubes));
+    add(task.status[0],"dense_small_roi_samples",std::to_string(dense_small_roi_samples));
     add(task.status[0],"geometry_candidates",std::to_string(job.seg_frame.instances.size()));
     add(task.status[0],"geometry_attempted",std::to_string(processed));
     add(task.status[0],"geometry_measured",std::to_string(std::count(measured_ok.begin(),measured_ok.end(),true)));
@@ -1937,6 +1944,7 @@ private:
           // bottom. Project the hypothetical lower volume and require real
           // depth BEHIND its far side at distributed points.
           bool missing_bottom=false;
+          std::string missing_bottom_source="NOT_OBSERVED";
           if(two_with_top&&!weighted[candidates[chain.back()]].inferred&&r.job->rgbd.info&&r.job->rgbd.depth){
             const auto& q=*weighted[candidates[chain.back()]].cube;
             const auto& d=*r.job->rgbd.depth;const auto& info=*r.job->rgbd.info;
@@ -1958,6 +1966,7 @@ private:
                 if(std::isfinite(z)&&z>q.center.z()+.27)++free;
               }
               missing_bottom=inside==9&&free>=8;
+              if(missing_bottom)missing_bottom_source="FREE_SPACE";
               // A one-base tower resting on a table has no visible rays
               // behind the hypothetical lower cube. Verify the support
               // surface at the current base bottom, OUTSIDE its footprint.
@@ -1980,6 +1989,7 @@ private:
                   rows|=1u<<std::clamp(int(std::lround((q.center.z()-floor[k].z-.28)/.08)),0,2);
                 }
                 missing_bottom=visible>=8&&left>=3&&right>=3&&left+right>=8&&(rows&(rows-1u));
+                if(missing_bottom)missing_bottom_source="SUPPORT_SURFACE";
               }
             }
           }
@@ -2072,6 +2082,7 @@ private:
           add(pose_row,"tower_display_action",advisory);
           add(pose_row,"tower_display_track",std::to_string(tower_id));
           add(pose_row,"missing_bottom_depth_clear",missing_bottom?"true":"false");
+          add(pose_row,"missing_bottom_source",missing_bottom_source);
           add(pose_row,"structure_inferred",inferred?"true":"false");
           add(pose_row,"valid",pose.valid?"true":"false");
           add(pose_row,"source",pose.source);
