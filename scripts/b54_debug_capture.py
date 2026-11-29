@@ -146,8 +146,8 @@ def main():
         print("[B54] Debug messages:", log.count, "publishers:", publishers, flush=True)
     def publish_latest():
         # A failed/empty startup must not overwrite the last useful log.
-        link = path.parent/"latest.jsonl.gz"
-        temp = path.parent/(".latest."+str(os.getpid()))
+        link = path.parent/"last_valid.jsonl.gz"
+        temp = path.parent/(".last_valid."+str(os.getpid()))
         try:
             temp.symlink_to(path.name)
             os.replace(temp,link)
