@@ -382,7 +382,7 @@ private:
     if(!out.info&&out.depth&&latest_calibration_&&
        latest_calibration_->header.frame_id==image.header.frame_id&&
        latest_calibration_->width==image.width&&latest_calibration_->height==image.height&&
-       stampNs(*latest_calibration_)<=stamp&&stamp>=calibration_since_ns_){
+       (int64_t(latest_calibration_->header.stamp.sec)*1000000000LL+latest_calibration_->header.stamp.nanosec)<=stamp&&stamp>=calibration_since_ns_){
       out.info=latest_calibration_;out.info_delta=0;out.cached_calibration=true;
     }
     return out;
@@ -2217,7 +2217,7 @@ private:
           // Keep the same anchor instead of changing the tower identity.
           const size_t identity_i=candidates[chain[layers[chain.front()].cls==2?1:0]];
           const auto& identity=weighted[identity_i];
-          const uint64_t tower_id=identity.rigid_display_id?(uint64_t(1)<<63)|identity.rigid_display_id:stable[identity_i].track;
+          const uint64_t tower_id=stable[identity_i].track; // upstream hint, single namespace
           for(auto j:chain)layer_owner[j]=tower_id;
           nvwa::TowerDisplaySample ui{tower_id,{x0,y0,x1,y1},tower_type,advisory,true};
           if(identity.cube&&!identity.inferred&&!identity.cube->inferred){
@@ -2401,7 +2401,7 @@ private:
           })!=1)continue;
           const size_t ti=candidates[c[0]];
           const auto& top=weighted[ti];const size_t mi=candidates[c[1]];const auto& mid=weighted[mi];
-          const auto id=mid.rigid_display_id?(uint64_t(1)<<63)|mid.rigid_display_id:stable[mi].track;
+          const auto id=stable[mi].track;
           if(!id||!top.metric_top)continue;
           if(std::any_of(c.begin(),c.end(),[&](size_t j){return used[j]&&layer_owner[j]!=id;}))continue;
           auto old=std::find_if(tower_display_input.begin(),tower_display_input.end(),[&](const auto& x){return x.id==id;});
@@ -2908,6 +2908,8 @@ private:
               Status row;row.name="b54/trace/tower_input";
               add(row,"id",std::to_string(s.id));add(row,"type",s.type);add(row,"action",s.action);
               add(row,"metric_full",s.metric_full_observed?"true":"false");
+              add(row,"anchor_valid",s.anchor_valid?"true":"false");
+              add(row,"anchor",cv::format("%.6f,%.6f,%.6f",s.anchor[0],s.anchor[1],s.anchor[2]));
               add(row,"partial_supported",s.partial_supported?"true":"false");
               add(row,"bottom_out_of_frame",s.bottom_out_of_frame?"true":"false");
               add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",s.box[0],s.box[1],s.box[2],s.box[3]));
