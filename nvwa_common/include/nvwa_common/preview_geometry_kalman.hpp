@@ -12,7 +12,7 @@ struct DisplayObservedCorner {Eigen::Vector3d point;int kind=0;};
 struct DisplayCubeEstimate {
   LocalCube raw,shown;
   bool filtered=false;
-  bool depth_tracked=false;double depth_rms_mm=0.,raw_rms_mm=0.;uint64_t track_id=0;
+  bool depth_tracked=false,pose_rejected=false;double depth_rms_mm=0.,raw_rms_mm=0.;uint64_t track_id=0;
   std::array<Eigen::Vector3d,8> anchors{},corrections{};
   std::array<bool,8> supported{};
   Eigen::Vector3d map(const Eigen::Vector3d& p)const{
@@ -48,7 +48,7 @@ struct DisplayCubeEstimate {
 class PreviewGeometryKalman {
   struct Entry {
     uint64_t id=0,source=0;int64_t stamp=0;double edge=0.;
-    LocalCube shown;
+    LocalCube shown,pending_pose;int pending_count=0;
     Eigen::Vector3d raw_center=Eigen::Vector3d::Zero();
     Eigen::Matrix3d raw_axes=Eigen::Matrix3d::Identity(),rotation=Eigen::Matrix3d::Identity();
     std::array<DisplayKalmanAxis,3> center,angle;
@@ -98,7 +98,7 @@ public:
        raw.axes.determinant()<.999)return out;
     Entry e;e.source=id;e.stamp=stamp_;e.edge=raw.edge;
     auto compatible=[&](const Entry& x){return std::abs(x.edge-raw.edge)<.001&&
-      (x.raw_center-raw.center).norm()<.055&&stamp_>x.stamp&&stamp_-x.stamp<=450000000LL;};
+      ((x.raw_center-raw.center).norm()<.055||(id&&id==x.source&&(x.shown.center-raw.center).norm()<.12))&&stamp_>x.stamp&&stamp_-x.stamp<=450000000LL;};
     auto consumed=[&](const Entry& x){return std::any_of(next_.begin(),next_.end(),[&](const auto& v){return v.id==x.id;});};
     auto it=last_.end();int matches=0;
     for(auto p=last_.begin();p!=last_.end();++p)if(compatible(*p)&&!consumed(*p)){it=p;++matches;}
@@ -106,11 +106,32 @@ public:
     Eigen::Matrix3d aligned=raw.axes;
     if(cont){
       aligned=align(raw.axes,it->raw_axes);
-      if(log(it->raw_axes.transpose()*aligned).norm()>.35)cont=false;
+      if(log(it->raw_axes.transpose()*aligned).norm()>.65)cont=false;
     }
     if(cont)e=*it;else {aligned=raw.axes;e.id=++next_id_;}
     e.source=id;
     out.track_id=e.id;
+    // Gate the entire rigid observation before any coordinate is updated.
+    // An isolated bad fit must not reset a track or pull the overlay toward
+    // the bad raw fit via the later correction bounds.
+    if(cont){
+      const double distance=(raw.center-e.shown.center).norm();
+      const double angle=log(e.shown.axes.transpose()*aligned).norm();
+      if(distance>.035||angle>.16){
+        if(e.pending_count&&(raw.center-e.pending_pose.center).norm()<.035&&
+           log(e.pending_pose.axes.transpose()*aligned).norm()<.14)++e.pending_count;
+        else e.pending_count=1;
+        e.pending_pose=raw;e.pending_pose.axes=aligned;
+        if(e.pending_count<3){
+          out.raw.axes=aligned;out.shown=e.shown;out.filtered=true;out.pose_rejected=true;
+          e.stamp=stamp_;next_.push_back(std::move(e));return out;
+        }
+        // Coherent new pose for three acquisitions: reacquire, keep ID.
+        e.center={};e.angle={};e.corner={};e.corner_stamp={};e.corner_kind={};
+        cont=false;
+      }
+    }
+    e.pending_count=0;
     const double dt=cont?std::min(.10,(stamp_-e.stamp)*1e-9):0.;
     LocalCube measurement=raw;measurement.axes=aligned;
     if(cont&&!cloud.empty()){
