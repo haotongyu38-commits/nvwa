@@ -37,6 +37,7 @@ class PreviewGeometryKalman {
     std::array<DisplayKalmanAxis,3> center,angle;
     std::array<std::array<DisplayKalmanAxis,3>,8> corner;
     std::array<int,8> corner_kind{};
+    std::array<int64_t,8> corner_stamp{};
   };
   std::vector<Entry> last_,next_;
   int64_t stamp_=0;
@@ -76,7 +77,7 @@ public:
     Entry e;e.id=id;e.stamp=stamp_;e.edge=raw.edge;
     const auto it=std::find_if(last_.begin(),last_.end(),[&](const auto& x){return x.id==id;});
     bool cont=it!=last_.end()&&std::abs(it->edge-raw.edge)<.001&&
-      (it->raw_center-raw.center).norm()<.035&&stamp_>it->stamp&&stamp_-it->stamp<=120000000LL;
+      (it->raw_center-raw.center).norm()<.050&&stamp_>it->stamp&&stamp_-it->stamp<=120000000LL;
     Eigen::Matrix3d aligned=raw.axes;
     if(cont){
       aligned=align(raw.axes,it->raw_axes);
@@ -85,16 +86,16 @@ public:
     if(cont)e=*it;
     else aligned=raw.axes;
     const double dt=cont?(stamp_-e.stamp)*1e-9:0.;
-    const double sigma=.003+.009*(1.-std::clamp(raw.coverage,0.,1.));
+    const double sigma=.004+.012*(1.-std::clamp(raw.coverage,0.,1.));
     const Eigen::Matrix3d basis=cont?e.rotation:aligned;
     const Eigen::Vector3d innovation=log(basis.transpose()*aligned);
     Eigen::Vector3d corrected,ang;
     for(int k=0;k<3;++k){
-      corrected[k]=e.center[k].update(raw.center[k],dt,sigma,.8,.08,.035);
+      corrected[k]=e.center[k].update(raw.center[k],dt,sigma,.40,.08,.045);
       // Each angular block is re-centered on the last filtered orientation.
       // This is a local error-coordinate KF, not a full coupled SE(3) EKF.
       auto& a=e.angle[k];if(cont)a.x=0.;
-      ang[k]=a.update(innovation[k],dt,.022,3.,.25,.14);
+      ang[k]=a.update(innovation[k],dt,.030,1.6,.25,.14);
     }
     e.rotation=basis*exp(ang);
     if((corrected-raw.center).norm()>.012||log(e.rotation.transpose()*aligned).norm()>.055){
@@ -119,17 +120,24 @@ public:
       if(selected[i]<0||p.kind>observed[size_t(selected[i])].kind)selected[i]=int(j);
     }
     for(int i=0;i<8;++i){
-      if(selected[i]<0){e.corner[i]={};e.corner_kind[i]=0;continue;}
+      if(selected[i]<0){
+        if(stamp_-e.corner_stamp[i]>100000000LL){e.corner[i]={};e.corner_kind[i]=0;e.corner_stamp[i]=0;}
+        continue;
+      }
       const auto& p=observed[size_t(selected[i])];
-      if(e.corner_kind[i]!=p.kind)e.corner[i]={};
       const Eigen::Vector3d local=aligned.transpose()*(p.point-raw.center);
+      if(e.corner_kind[i]!=p.kind&&e.corner[i][0].valid){
+        const Eigen::Vector3d prev(e.corner[i][0].x,e.corner[i][1].x,e.corner[i][2].x);
+        if((prev-local).norm()>.012)e.corner[i]={};
+      }
+      const double corner_dt=e.corner_stamp[i]>0?(stamp_-e.corner_stamp[i])*1e-9:0.;
       Eigen::Vector3d smoothed;
-      const double sigma=p.kind==3?.003:p.kind==2?.004:.006;
-      for(int k=0;k<3;++k)smoothed[k]=e.corner[i][k].update(local[k],dt,sigma,.5,.05,.020);
+      const double sigma=p.kind==3?.004:p.kind==2?.006:.008;
+      for(int k=0;k<3;++k)smoothed[k]=e.corner[i][k].update(local[k],corner_dt,sigma,.25,.04,.025);
       Eigen::Vector3d delta=e.rotation*(smoothed-local);
       if(delta.norm()>.006){e.corner[i]={};delta.setZero();}
       out.anchors[i]=p.point;out.corrections[i]=delta;out.supported[i]=true;
-      e.corner_kind[i]=p.kind;
+      e.corner_kind[i]=p.kind;e.corner_stamp[i]=stamp_;
     }
     e.raw_center=raw.center;e.raw_axes=aligned;e.stamp=stamp_;next_.push_back(std::move(e));
     return out;
