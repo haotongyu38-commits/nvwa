@@ -3,7 +3,7 @@
 #include <cstdint>
 namespace nvwa {
 // Current-observation-only preview, never a historical measurement or an
-// execution pose. A missing frame, changed layer count or target clears it.
+// execution pose. A missing frame or changed bottom target clears it.
 class TowerPoseDisplayFilter {
   TowerPosePreview previous_;
   uint64_t track_=0;
@@ -14,7 +14,7 @@ public:
   TowerPosePreview update(const TowerPosePreview& raw,uint64_t track,size_t layers,int64_t stamp){
     if(!raw.valid||!track||stamp<=0){reset();return raw;}
     TowerPosePreview out=raw;
-    if(previous_.valid&&track_==track&&layers_==layers&&stamp>stamp_&&stamp-stamp_<=120000000LL){
+    if(previous_.valid&&track_==track&&stamp>stamp_&&stamp-stamp_<=120000000LL){
       const Eigen::Matrix3d aligned=towerUprightAxes(raw.rotation,previous_.rotation.col(0));
       const double distance=(raw.bottom-previous_.bottom).norm();
       const double angle=towerRotationDifference(previous_.rotation,aligned);
@@ -24,6 +24,12 @@ public:
         const double alpha=std::clamp(std::max(distance/.035,angle/6.),.35,1.);
         out.bottom=(1.-alpha)*previous_.bottom+alpha*raw.bottom;
         out.rotation=Eigen::Quaterniond(previous_.rotation).slerp(alpha,Eigen::Quaterniond(aligned)).normalized().toRotationMatrix();
+        towerPoseAngles(out);
+      }
+      else {
+        // Preserve a consistent square-symmetry representative even when
+        // real motion bypasses the low-pass filter.
+        out.rotation=aligned;
         towerPoseAngles(out);
       }
       // Choose the nearest equivalent square heading for display only.
