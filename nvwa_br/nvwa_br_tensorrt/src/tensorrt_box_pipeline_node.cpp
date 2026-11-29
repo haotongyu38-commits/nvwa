@@ -568,6 +568,7 @@ private:
     bool metric_top=false;
     std::optional<nvwa::LocalCube> shown_cube;
     uint64_t rigid_display_id=0;
+    bool rigid_display_rejected=false;
   };
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
@@ -1406,7 +1407,7 @@ private:
         }
         cad_box_valid=cad_box_valid&&cad_box[2]>cad_box[0]&&cad_box[3]>cad_box[1];
       }
-      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,display_cube?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0});
+      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,display_cube?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0,display_cube&&display_cube->pose_rejected});
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -2029,6 +2030,7 @@ private:
             const auto& p=anchor.cube->center;ui.anchor={p.x(),p.y(),p.z()};ui.anchor_valid=p.allFinite();
           }
           ui.rigid_box=std::all_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].cad_display_valid;});
+          if(std::any_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].rigid_display_rejected;}))ui.action=full?"UNKNOWN":"NO_ACT";
           tower_display_input.push_back(std::move(ui));
           // Pose origin is the bottom of the lowest visible base, not a
           // fabricated ground contact for an incomplete tower.
