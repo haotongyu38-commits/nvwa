@@ -546,7 +546,7 @@ private:
     for(size_t i=0;i<job.pose_boxes.size();++i)
       input.push_back(displaySample(job.pose_boxes[i],int(job.image->width),int(job.image->height),
         job.pose_ok&&(i>=merged.size()||!merged[i])));
-    if(enabled)return filter.update(input,job.stamp_ns);
+    if(enabled)return filter.update(input,job.stamp_ns,false); // geometry identity is not the transient YOLO class
     filter.reset();std::vector<nvwa::DisplayBoxResult> out(input.size());
     for(size_t i=0;i<input.size();++i)out[i].sample=input[i];return out;
   }
@@ -1176,7 +1176,8 @@ private:
       // two-/three-plane intersections. Suppress image-border corner claims.
       for(const auto& face:measured.outlines){
         for(size_t i=0;i<4;++i){
-          auto a=drawMeasuredProject(face.corners[i]),z=drawMeasuredProject(face.corners[(i+1)%4]);
+          const auto edge=display_cube?display_cube->mapEdge(face.corners[i],face.corners[(i+1)%4]):std::make_pair(face.corners[i],face.corners[(i+1)%4]);
+          auto a=project(edge.first),z=project(edge.second);
           if(!a||!z||!face.side_supported[i])continue;
           cv::line(display,*a,*z,outline_color,1,cv::LINE_AA);
           ++outline_edges;
@@ -1497,7 +1498,7 @@ private:
       const bool conflict=top&&veto_top;
       if(conflict)++top_conflicts;
       for(const auto& e:measured.edges){
-        const auto segment=display_cube?display_cube->mapEdge(e.a,e.b):std::make_pair(e.a,e.b);
+        const auto segment=display_cube?display_cube->mapEdge(e.a,e.b):std::make_pair(Eigen::Vector3d(e.a),Eigen::Vector3d(e.b));
         auto a=project(segment.first),z=project(segment.second);if(!a||!z)continue;
         cv::line(display,*a,*z,black,3);cv::line(display,*a,*z,white,1,cv::LINE_AA);
         const auto at=(*a+*z)*.5;
