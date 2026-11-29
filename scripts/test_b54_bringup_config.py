@@ -19,6 +19,12 @@ class BringupConfig(unittest.TestCase):
         self.assertEqual(self.parse(self.cfg)["B53_TARGET_UP"],"BLUE_UP")
         other=copy.deepcopy(self.cfg);other["team_color"]="red"
         self.assertEqual(self.parse(other)["B53_TARGET_UP"],"RED_UP")
+    def test_flip_config(self):
+        self.assertEqual(self.parse(self.cfg)["B54_FLIP_BASE_FRAME"],"base_link")
+        other=copy.deepcopy(self.cfg);other["geometry"].update(flip_base_frame="br/base_link",flip_preferred_axis="y")
+        self.assertEqual(self.parse(other)["B54_FLIP_PREFERRED_AXIS"],"y")
+        other["geometry"]["flip_preferred_axis"]="z"
+        with self.assertRaises(ValueError):self.parse(other)
     def test_invalid(self):
         for key,value in [("team_color","green"),("target_tower",9),("mode","unknown"),("ros_domain_id",True)]:
             with self.subTest(key=key):
