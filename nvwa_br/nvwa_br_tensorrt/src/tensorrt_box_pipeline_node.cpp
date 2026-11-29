@@ -1365,7 +1365,7 @@ private:
             }
           }catch(const tf2::TransformException&){}
         }
-        const Eigen::Vector3d plan_up=basis*optical_up;
+        const Eigen::Vector3d plan_up=base_valid?Eigen::Vector3d(0,0,1):optical_up;
         const std::string plan_frame=base_valid?flip_base_frame_:r.job->image->header.frame_id;
         std::map<uint64_t,FlipAxisHistory> next_axes;
         std::string flip_plan_key;
@@ -1401,12 +1401,12 @@ private:
               // Near a tie, retain the previous *signed* half-turn axis if
               // it remains a current valid candidate. Never reuse old geometry.
               if(plan.action=="HALF_TURN"&&!plan.options.empty()&&h.hits>1&&it!=flip_axes_.end()&&it->second.selected.norm()>.9){
-                auto best=plan.options.begin();
-                for(auto j=plan.options.begin();j!=plan.options.end();++j)
+                auto best=plan.options.end();
+                for(auto j=plan.options.begin();j!=plan.options.end();++j
                   if(j->alignment>=plan.options.front().alignment-.05&&
                      j->axis.dot(it->second.selected)>=std::cos(10.*3.141592653589793/180.)&&
-                     (best==plan.options.begin()||j->axis.dot(it->second.selected)>best->axis.dot(it->second.selected)))best=j;
-                if(best!=plan.options.begin())std::rotate(plan.options.begin(),best,best+1);
+                     (best==plan.options.end()||j->axis.dot(it->second.selected)>best->axis.dot(it->second.selected)))best=j;
+                if(best!=plan.options.end()&&best!=plan.options.begin())std::rotate(plan.options.begin(),best,best+1);
               }
               if(plan.action=="HALF_TURN"&&!plan.options.empty())next_axes.at(track).selected=plan.options.front().axis;
               flip_plan_key+=std::to_string(track)+":"+plan_frame+":"+plan.action+";";
@@ -1415,9 +1415,20 @@ private:
               add(row,"flip_option_count",std::to_string(plan.options.size()));
               for(size_t j=0;j<plan.options.size();++j){const auto& a=plan.options[j];const auto prefix="flip_option_"+std::to_string(j)+"_";
                 add(row,prefix+"axis",cv::format("%.3f,%.3f,%.3f",a.axis.x(),a.axis.y(),a.axis.z()));
-                add(row,prefix+"deg",cv::format("%.1f",a.degrees));add(row,prefix+"residual_deg",cv::format("%.1f",a.residual_deg));}
+                add(row,prefix+"deg",cv::format("%.1f",a.degrees));add(row,prefix+"residual_deg",cv::format("%.1f",a.residual_deg));
+                if(base_valid)add(row,prefix+"upper_motion",nvwa::flipHorizontalDirection(a.upper_motion));
+                add(row,prefix+"alignment",cv::format("%.3f",a.alignment));}
               if(!plan.options.empty()){
                 const auto& a=plan.options.front();add(row,"flip_angle_deg",cv::format("%.1f",a.degrees));
+                add(row,"flip_residual_deg",cv::format("%.2f",a.residual_deg));
+                add(row,"flip_rank_basis",plan.action=="HALF_TURN"?"PREFERRED_AXIS_GEOMETRY_ONLY":"MINIMUM_COLOR_ROTATION");
+                if(base_valid){
+                  add(row,"flip_upper_motion",nvwa::flipHorizontalDirection(a.upper_motion));
+                  add(row,"flip_axis_direction",nvwa::flipHorizontalDirection(a.axis));
+                  const Eigen::Vector3d n=(flip_target_=="RED_UP"?1.:-1.)*axis;
+                  add(row,"flip_target_face_direction",plan.action=="KEEP"?"UP":plan.action=="HALF_TURN"?"DOWN":nvwa::flipHorizontalDirection(n));
+                  flip_plan_key+=nvwa::flipHorizontalDirection(a.upper_motion)+";";
+                }
                 add(row,"flip_axis",cv::format("%.2f,%.2f,%.2f",a.axis.x(),a.axis.y(),a.axis.z()));
                 if(plan.action=="QUARTER_TURN"){
                   const Eigen::Vector3d n=(flip_target_=="RED_UP"?1.:-1.)*axis;
