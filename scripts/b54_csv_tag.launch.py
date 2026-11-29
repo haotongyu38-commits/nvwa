@@ -31,7 +31,11 @@ def generate_launch_description():
                     "detections_topic":p["detections_topic"],"fixed_tag_edge_m":float(p["fixed_tag_edge_m"])}],
         output="screen")
     # Do not leave the joint session appearing healthy if the preview or receiver dies.
+    watched=[(receiver,"AprilTag receiver")]
+    nodes=[detector,receiver]
+    if os.environ.get("B53_SHOW_DEBUG","1")=="1":
+        watched.append((viewer,"AprilTag preview"));nodes.append(viewer)
     guards=[RegisterEventHandler(OnProcessExit(target_action=node,
         on_exit=[EmitEvent(event=Shutdown(reason=name+" exited"))]))
-        for node,name in ((viewer,"AprilTag preview"),(receiver,"AprilTag receiver"))]
-    return LaunchDescription([*guards,detector,receiver,viewer])
+        for node,name in watched]
+    return LaunchDescription([*guards,*nodes])
