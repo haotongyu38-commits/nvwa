@@ -75,7 +75,7 @@ from pathlib import Path
 from scripts.c_joint_acceptance import assess
 p=Path(sys.argv[1]);f=p/"probe.json"
 d=json.loads(f.read_text()) if f.is_file() else {}
-result=assess(d.get("sensor_counts",{}),int(sys.argv[2]),d.get("live"))
+result=assess(d.get("sensor_counts",{}),int(sys.argv[2]),d.get("live"),streams=d.get("streams"),window_seconds=d.get("window_seconds"))
 (p/"acceptance.json").write_text(json.dumps(result,indent=2))
 print(json.dumps(result,indent=2))
 key=["L1_concurrent","L2_live_fusion","L3_spatial_accuracy"][int(sys.argv[3])-1]
@@ -117,7 +117,7 @@ export B54_C_JOINT=1
 unset B54_C_CALIBRATION
 if [[ -n "$calibration" ]]; then
   [[ -n "$identity" ]] || { echo "Calibration requires --identity current-rig.json" >&2; exit 2; }
-  B54_C_CALIBRATION="$(/usr/bin/python3 scripts/c_joint_calibration.py "$calibration" --identity "$identity")" || exit 2
+  B54_C_CALIBRATION="$(/usr/bin/python3 scripts/c_joint_calibration.py "$calibration" --identity "$identity" --live)" || exit 2
   export B54_C_CALIBRATION
   echo "[C] User-supplied fixed-mount calibration accepted for local tracking experiment; physical validation NOT_RUN."
 else

@@ -2,7 +2,7 @@
 """Validate a real, versioned rigid IMU-to-D455 calibration bundle.
 Checks evidence consistency, not physical truth. No automatic L3 certification.
 """
-import argparse, hashlib, json, math, re
+import argparse, hashlib, json, math, re, subprocess
 from pathlib import Path
 import yaml
 
@@ -55,7 +55,15 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("calibration",type=Path)
     p.add_argument("--identity",type=Path,required=True,help="current rig identity observation JSON, explicitly checked by operator")
+    p.add_argument("--live",action="store_true",help="verify connected D455 serial via librealsense enumeration")
     a=p.parse_args()
     ids=json.loads(a.identity.read_text())
+    if a.live:
+        result=subprocess.run(["rs-enumerate-devices","-s"],capture_output=True,text=True,check=True,timeout=10)
+        serial=token(ids.get("d455_serial"))
+        if not any("D455" in line and re.search(r"(?<![A-Za-z0-9])"+re.escape(serial)+r"(?![A-Za-z0-9])",line) for line in result.stdout.splitlines()):
+            raise ValueError("current D455 serial not found in librealsense enumeration; refuse calibrated fusion")
+        # Vendor driver does not expose MID360 serial through a ROS identity message.
+        # MID360 identity must be checked independently by operator against Viewer/export and profile IP.
     print(validate(yaml.safe_load(a.calibration.read_text()),a.calibration.resolve().parent,ids))
 if __name__=="__main__":main()

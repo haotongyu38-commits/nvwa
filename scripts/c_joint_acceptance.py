@@ -1,9 +1,17 @@
 """Desktop acceptance is deliberately tiered; no topic-only fusion PASS."""
-def assess(sensor_counts, vision_rc=None, live=None, physical=None):
+def assess(sensor_counts, vision_rc=None, live=None, physical=None, streams=None, window_seconds=None):
     required=("rgb","depth","imu","raw_lio","lidar")
     missing=[k for k in required if sensor_counts.get(k,0)<2]
-    l1={"status":"PASS" if not missing and vision_rc==0 else "NOT_RUN" if vision_rc is None else "FAIL",
-        "missing_streams":missing,"vision_rc":vision_rc,"scope":"concurrent sensor/vision transport only"}
+    rates={"rgb":10,"depth":10,"imu":50,"raw_lio":5,"lidar":5}
+    unstable=[]
+    if streams is not None:
+        for k,min_hz in rates.items():
+            s=streams.get(k,{})
+            if (s.get("arrival_hz") or 0)<min_hz or (s.get("window_span_s") or 0)<.8*(window_seconds or 0) or s.get("end_gap_s",99)>.5:
+                unstable.append(k)
+    else: unstable=list(required)
+    l1={"status":"PASS" if not missing and not unstable and vision_rc==0 else "NOT_RUN" if vision_rc is None else "FAIL",
+        "missing_streams":missing,"unstable_streams":unstable,"vision_rc":vision_rc,"scope":"concurrent sensor/vision transport only"}
     l2={"status":"NOT_RUN","reason":"NO_LIVE_FUSION_EVIDENCE"}
     if live is not None:
         total=live.get("rgb_total",0)

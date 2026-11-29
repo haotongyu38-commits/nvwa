@@ -50,7 +50,7 @@ def main():
     from livox_ros_driver2.msg import CustomMsg
     from nvwa_interfaces.msg import LocalizationHealth,RegistrationEvidence
     rclpy.init();n=rclpy.create_node("c_joint_probe_"+str(os.getpid()))
-    start=time.monotonic();end=start+a.seconds
+    start=time.monotonic();end=start+a.seconds;start_ns=time.monotonic_ns()
     streams={};frames=Counter();results={};spatial=[];snapshots=[];health=Counter();reg=[]
     def cb(m,key,header=False):
         if time.monotonic()>end:return
@@ -84,7 +84,7 @@ def main():
         for key,rows in streams.items():
             report[key]={"samples":len(rows),"arrival_hz":(len(rows)-1)/((rows[-1][2]-rows[0][2])/1e9) if len(rows)>1 and rows[-1][2]>rows[0][2] else None,
                 "header_age_ms":stats([(x[1]-x[0])/1e6 for x in rows if x[0]>0]),
-                "nonincreasing":sum(y[0]<=x[0] for x,y in zip(rows,rows[1:]))}
+                "nonincreasing":sum(y[0]<=x[0] for x,y in zip(rows,rows[1:])),"window_span_s":(rows[-1][2]-rows[0][2])/1e9,"start_delay_s":(rows[0][2]-start_ns)/1e9,"end_gap_s":max(0.,a.seconds-(rows[-1][2]-start_ns)/1e9)}
         rgb=streams.get("rgb",[])
         keys={(x[0],x[3]) for x in rgb}
         last=snapshots[-1] if snapshots else {};first=snapshots[0] if snapshots else {}
@@ -102,12 +102,12 @@ def main():
                     if x["track_id"]==a.fixed_track:groups.setdefault((d["session_id"],d["epoch"],d["calibration_version"]),[]).append(x["center_m"])
         live=dict(rgb_total=len(rgb),rgb_valid=len(valid),spatial_valid=len(sv),calibration_valid=last.get("calibration_valid") is True,
             healthy_at_end=same_session and last.get("healthy_at_end") is True,wait_p95_ms=wait["p95"] if wait else 1e9)
-        output=dict(streams=report,frames={str(k):v for k,v in frames.items()},sensor_counts={k:len(v) for k,v in streams.items()},
+        output=dict(window_seconds=a.seconds,streams=report,frames={str(k):v for k,v in frames.items()},sensor_counts={k:len(v) for k,v in streams.items()},
             posthoc_rgb_lio_bracket=bracket([x[0] for x in rgb],[x[0] for x in streams.get("raw_lio",[])]),
             live=live,live_coverage=len(valid)/len(rgb) if rgb else None,live_result_missing=max(0,len(rgb)-len(matching)),
             live_immediate=reasons.get("IMMEDIATE",0),live_waited=reasons.get("WAITED",0),live_reasons=dict(reasons),wait_ms=wait,
             counter_window_delta=delta,counter_last=last,localization_health={str(k):v for k,v in health.items()},
-            registration_last=reg[-1] if reg else "UNKNOWN",fixed_target_repeatability={str(k):fixed_metrics(v) for k,v in groups.items()},
+            registration_last=reg[-1] if reg else "UNKNOWN",fixed_target_repeatability={str(k):fixed_metrics(v) for k,v in groups.items()},fixed_target_samples_m={str(k):v for k,v in groups.items()},
             physical_accuracy="NOT_RUN",global_certification="NOT_EVALUATED",gravity="UNVERIFIED",
             note="Coverage denominator is RGB headers received by probe; missing result counts against coverage. Posthoc ignores arrival deadlines; header age is not physical latency. Fixed target must be independently confirmed stationary; groups never span LIO epochs.")
         if a.out:a.out.write_text(json.dumps(output,indent=2,allow_nan=False))
