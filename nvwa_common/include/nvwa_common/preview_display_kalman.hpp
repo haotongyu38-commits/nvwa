@@ -104,15 +104,7 @@ public:
       const double scale=std::max(w,h),jump=std::clamp(scale*.13,12.,60.);
       const double confidence=std::isfinite(s.score)?std::clamp(s.score,0.,1.):0.;
       const double sigma=3.+5.*(1.-confidence);
-      // A coherent, large box motion is followed immediately rather than
-      // allowing independently reset sides to distort the rectangle.
-      if(cont){
-        const auto& b=t.raw.box;
-        const double dx=(s.box[0]+s.box[2]-b[0]-b[2])*.5;
-        const double dy=(s.box[1]+s.box[3]-b[1]-b[3])*.5;
-        if(std::hypot(dx,dy)>jump||std::abs(w-(b[2]-b[0]))>jump||
-           std::abs(h-(b[3]-b[1]))>jump){/* Axis innovation gates handle abrupt observations. */}
-      }
+      // No unconditional reset on a large observation; each axis gates innovations.
       auto& o=out[i];o.id=t.id;o.continued=cont&&dt>0.;
       const std::array<double,4> z{{(s.box[0]+s.box[2])*.5,(s.box[1]+s.box[3])*.5,w,h}};
       std::array<double,4> q{};
