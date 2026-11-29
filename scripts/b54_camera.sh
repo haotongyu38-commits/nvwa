@@ -15,6 +15,7 @@ values="$(python3 scripts/b54_bringup_config.py "$config")" || exit 2
 while IFS= read -r assignment; do
   [[ -n "$assignment" ]] && export "$assignment"
 done <<< "$values"
+if [[ "${B54_HEADLESS:-0}" == 1 ]]; then export B53_SHOW_DEBUG=0; fi
 export B53_INSTALL_SETUP="$PWD/install/setup.bash"
 export B54_LIVE=1 B53_ENABLE_DEPTH=1 B53_VIEW=rendered B53_PREVIEW_TRANSPORT=shm
 case "$B54_MODE" in
