@@ -715,6 +715,57 @@ private:
     // remaining frame budget. The individual fit is not preemptible.
     const auto recoveryBudget=[&](){return fresh(job.stamp_ns)&&
       steadyNs()-work_start<24000000LL&&steadyNs()-recovery_start<7000000LL;};
+    // Prioritize a visible TOP pose with missing/fragmented Seg geometry.
+    // Use RGB-D pixels inside its current box, never the rectangle itself
+    // as geometry. Require a metric full 200mm fit and reject 350mm support.
+    if(job.pose_ok&&segs.size()<16)for(size_t i=0;i<job.pose_boxes.size();++i){
+      if(!recoveryBudget()||recovery_count>=1)break;
+      const auto& p=job.pose_boxes[i];
+      if(merged_pose[i]||p.class_id!=2||p.score<.65f||!nvwa::validMergeBox(p))continue;
+      if(std::any_of(weighted.begin(),weighted.end(),[&](const auto& w){
+        if(!w.cube)return false;
+        nvwa::PoseBox b;b.x1=w.observation.box[0];b.y1=w.observation.box[1];b.x2=w.observation.box[2];b.y2=w.observation.box[3];
+        return nvwa::bboxIoU(p,b)>.40;
+      }))continue;
+      const int x0=std::clamp(int(std::ceil(p.x1)),1,int(im.width)-1),x1=std::clamp(int(std::floor(p.x2)),1,int(im.width)-1);
+      const int y0=std::clamp(int(std::ceil(p.y1)),1,int(im.height)-1),y1=std::clamp(int(std::floor(p.y2)),1,int(im.height)-1);
+      if(x1-x0<20||y1-y0<20||int64_t(x1-x0)*(y1-y0)>int64_t(im.width)*im.height/5)continue;
+      auto zAt=[&](int x,int y){
+        const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+        if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);return .001*double(n);}
+        float n;std::memcpy(&n,ptr,4);return double(n);
+      };
+      auto coloredAt=[&](int x,int y){
+        const auto v=hsv.at<cv::Vec3b>(std::min(hsv.rows-1,int(y*sy)),std::min(hsv.cols-1,int(x*sx)));
+        return v[1]>=55&&v[2]>=45&&(v[0]<=18||v[0]>=165||(v[0]>=90&&v[0]<=140));
+      };
+      std::vector<double> seed;
+      for(int y=y0+(y1-y0)/4;y<y1-(y1-y0)/4;y+=4)
+        for(int x=x0+(x1-x0)/4;x<x1-(x1-x0)/4;x+=4){
+          const double z=zAt(x,y);if(coloredAt(x,y)&&std::isfinite(z)&&z>.15&&z<4.)seed.push_back(z);
+        }
+      if(seed.size()<12)continue;
+      std::nth_element(seed.begin(),seed.begin()+seed.size()/2,seed.end());const double center_z=seed[seed.size()/2];
+      nvwa::SegInstance candidate;candidate.box=p;candidate.box.class_id=-1;candidate.box.score=0.;
+      candidate.mask.assign(size_t(im.width)*im.height,0);
+      for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x){
+        const double z=zAt(x,y);
+        if(std::isfinite(z)&&std::abs(z-center_z)<.22&&coloredAt(x,y))
+          candidate.mask[size_t(y)*im.width+x]=1;
+      }
+      auto samples=sample(candidate,0);
+      if(samples.size()<80||samples.size()>1600||!recoveryBudget())continue;
+      const auto cloud=nvwa::physicalCloud(samples);
+      auto measured=nvwa::measureVisibleEdges(cloud);
+      const auto size=nvwa::previewSizeEvidence(measured);
+      const Eigen::Vector3d up(0,-1,0);
+      const auto fit=nvwa::fitLocalCube(measured,cloud,.20,false,up);
+      if(!fit||size.rejects_top||size.outline_m>.26||size.supported_span_m>.26||
+         nvwa::fitLocalCube(measured,cloud,.35,false,up)||!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL)continue;
+      segs.push_back(std::move(candidate));merged_seg.push_back(false);
+      hints.push_back({"POSE_TOP_RGBD_RECOVERY",false,std::move(samples),std::move(measured)});
+      ++recovery_count;++pose_guided;
+    }
     std::vector<cv::Rect> rois;
     auto offer=[&](const std::array<double,4>& b){
       if(!std::all_of(b.begin(),b.end(),[](double x){return std::isfinite(x);})||
@@ -989,7 +1040,7 @@ private:
       const auto size=nvwa::previewSizeEvidence(measured);
       const int pi=fused.seg_to_pose[si];
       const int pose_class=pi>=0&&job.pose_ok?job.pose_boxes[size_t(pi)].class_id:-1;
-      const bool recovery=hints[si].source=="POSE_RGBD_RECOVERY"||hints[si].source=="RGBD_RECOVERY";
+      const bool recovery=hints[si].source=="POSE_RGBD_RECOVERY"||hints[si].source=="RGBD_RECOVERY"||hints[si].source=="POSE_TOP_RGBD_RECOVERY";
       const int original_material=nvwa::materialColor(hsv,small_mask);
       int material=original_material;
       const Eigen::Vector3d up(0,-1,0);
@@ -1236,9 +1287,9 @@ private:
         local_color.add(color);colored.push_back({q.point,color});
       }
       const int pure_front_color=level_assumed_&&split_assumed_&&top_cube&&!veto_top&&!inferred&&top_quality>=.78&&
-        hints[si].source=="RAW_MASK"?nvwa::previewPureFrontColor(*top_cube,colored):-1;
+        (hints[si].source=="RAW_MASK"||hints[si].source=="POSE_TOP_RGBD_RECOVERY")?nvwa::previewPureFrontColor(*top_cube,colored):-1;
       const bool metric_top=top_cube&&!veto_top&&!inferred&&top_quality>=.78&&
-        (hints[si].source=="RAW_MASK"||front_recovery||front_mask_recovery);
+        (hints[si].source=="RAW_MASK"||hints[si].source=="MERGED_COLOR_HALVES"||recovery||front_recovery||front_mask_recovery);
       const int local_pure=local_color.pure();
       // Dark pure color can resolve an already physically supported BASE;
       // it can never prove a TOP or promote a network-only detection.
@@ -1879,7 +1930,7 @@ private:
           // structure hint. It is never promoted into stable material/flip.
           if(w.metric_top&&w.cube&&!w.observation.veto_top)layer_class=2;
           if(!w.cube){++no_cad;continue;}
-          if(layer_class<0&&w.cube&&!w.inferred&&!w.cube->inferred&&w.cube->edge>.30&&w.cube->coverage>=.78&&
+          if(layer_class<0&&w.cube&&(!w.inferred||(w.cube->inferred&&w.observation.box[3]>=im.height-10))&&w.cube->edge>.30&&w.cube->coverage>=.78&&
              w.observation.observed_color>=0&&w.observation.observed_color<=1&&!w.observation.mixed)
             layer_class=w.observation.observed_color;
           if(layer_class<0){++no_class;continue;}
@@ -2028,7 +2079,7 @@ private:
           const bool action_full=metric_full&&bases_confirmed&&(stable[top_i].id==2||anchor.pure_front_color>=0||(anchor.metric_top&&anchor.direction>=0));
           if(action_full)tower_type="STANDARD "+compact;
           const std::string advisory=full&&!action_full?"UNKNOWN":(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayActionFromFront(action_full,anchor.direction,anchor.pure_front_color,flip_target_=="RED_UP"):"UNKNOWN";
-          const uint64_t tower_id=stable[top_i].track;
+          const uint64_t tower_id=anchor.rigid_display_id?(uint64_t(1)<<63)|anchor.rigid_display_id:stable[top_i].track;
           for(auto j:chain)layer_owner[j]=tower_id;
           nvwa::TowerDisplaySample ui{tower_id,{x0,y0,x1,y1},tower_type,advisory,true};
           if(anchor.cube&&!anchor.inferred&&!anchor.cube->inferred&&layers[chain.front()].cls==2){
@@ -2175,7 +2226,7 @@ private:
             for(auto a:c)for(auto b:other)if(a==b)return true;return false;
           })!=1)continue;
           const size_t ti=candidates[c[0]];
-          const auto& top=weighted[ti];const auto id=stable[ti].track;
+          const auto& top=weighted[ti];const auto id=top.rigid_display_id?(uint64_t(1)<<63)|top.rigid_display_id:stable[ti].track;
           if(!id||!top.metric_top)continue;
           if(std::any_of(c.begin(),c.end(),[&](size_t j){return used[j]&&layer_owner[j]!=id;}))continue;
           auto old=std::find_if(tower_display_input.begin(),tower_display_input.end(),[&](const auto& x){return x.id==id;});
