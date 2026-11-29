@@ -220,6 +220,15 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     h.context="目标："+goal+" · "+b54::towerCategoryLabel(type,category);
     h.color=b54::towerCategoryColor(category);
     if(ds_tower=="HISTORY"){h.state="历史塔 · 复核";h.next="非当前测量，不翻动";return h;}
+    if(field(evidence,"tower_display_remembered_full")=="true"){
+      h.state="底层出画 · 保留塔型";h.next="历史完整结构 · 不翻动";return h;
+    }
+    if(field(evidence,"tower_display_partial_bottom")=="true"){
+      h.state="三层塔 · 底层局部";h.next="当前局部深度支持 · 不翻动";return h;
+    }
+    if(field(evidence,"tower_display_current_veto")=="true"&&act_tower!="NO_ACT"){
+      h.state="方向复核 · 不翻动";h.next="保留类别，当前证据不足";return h;
+    }
     if(act_tower=="NO_ACT"){h.state="不翻动";h.next=type.find("WRONG")!=std::string::npos?"已观察到错误结构":type.find("PARTIAL")!=std::string::npos?"可见两层 · 缺层未证实":"当前结构证据不足";return h;}
     if(ds_tower=="ACTION_HISTORY"){
       h.state=act_tower=="QUARTER_TURN"?"需要翻转90°":act_tower=="HALF_TURN"?"需要翻转180°":"无需翻转";
