@@ -1,3 +1,4 @@
+#include <map>
 #include "b54_geometry.hpp"
 #include "preview_shm.hpp"
 #include <rclcpp/rclcpp.hpp>
@@ -175,7 +176,7 @@ static std::string chineseSync(const std::string& s){
 }
 // Read-only task hint. Target color is explicit configuration, not
 // inferred from the box colors. Global flip readiness is deliberately
-// unchanged; per-track consensus alone cannot select a physical target.
+// unchanged; local preview is explicitly bound to a track, never a site.
 struct TaskHint {
   std::string context="目标未设置", state="等待观测", next="请保持塔体在视野内";
   cv::Scalar color{80,210,255};
@@ -191,65 +192,50 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
   if(!evidence){h.state="等待有效深度";h.next="保持观察，暂不翻转";return h;}
   const auto sync=field(evidence,"rgbd_sync");
   if(sync!="EXACT"&&sync!="APPROX"){h.state="深度证据无效";h.next="检查深度与标定同步";return h;}
-  const Status* physical=nullptr;size_t tops=0,candidates=0;
+  if(!requested_tower.empty()&&requested_tower!="0"){
+    h.state="目标塔尚未绑定";h.next="局部Track不是正式塔号";return h;
+  }
+  const auto state=field(evidence,"flip_preview_state"),track=field(evidence,"flip_preview_track_id","0");
+  const auto action=field(evidence,"flip_preview_action");
+  if(track!="0")h.context="目标："+goal+" · ID "+track;
+  if(state=="MULTIPLE"){
+    h.state="多个塔顶 · 未选目标";h.next="查看各ID方向，选择指定Track";return h;
+  }
+  if(state=="LOST"||state=="AMBIGUOUS"){
+    h.state="锁定塔顶丢失或冲突";h.next="暂停建议，不自动切换其他塔";return h;
+  }
+  if(state=="DISABLED"){h.state="翻转目标选择已暂停";h.next="重新设置Track ID";return h;}
+  if(state!="READY"){
+    h.state=state=="CONFIRMING"?"方向与动作确认中":"等待稳定塔顶证据";
+    h.next=state=="CONFIRMING"?"动作共识 "+field(evidence,"flip_preview_frames","0")+"/3":"等待有效尺寸、双色与旋转轴";
+    return h;
+  }
+  const Status* physical=nullptr;
   for(size_t i=1;i<evidence->status.size();++i){
     const auto& q=evidence->status[i];
-    if(field(q,"top_candidate")=="true")++candidates;
-    if(field(q,"physical_top")=="true"){physical=&q;++tops;}
-  }
-  if(!requested_tower.empty()&&requested_tower!="0"){
-    h.state="目标塔尚未绑定";h.next="确认目标塔身份后再判断";return h;
-  }
-  // Network-only proposals are not additional physical tops. They still
-  // block the stricter global gate, not this single-object advisory.
-  if(tops>1){h.state="多个已识别塔顶";h.next="各塔独立跟踪，不自动选塔";return h;}
-  if(!physical){
-    h.state=candidates?"塔顶缺双色或尺寸证据":"未检测到塔顶";
-    h.next=candidates?"调整观察位置，查看红蓝分界":"保持塔体在视野内";
-    return h;
-  }
-  auto valid=[](const std::string& x){return x=="RED_UP"||x=="BLUE_UP"||x=="MIXED";};
-  const auto up=field(*physical,"up","UNKNOWN"),local=field(*physical,"local_up","UNKNOWN");
-  const auto raw=field(*physical,"current_local_up","UNKNOWN");
-  const auto observed=valid(up)?up:valid(local)?local:raw;
-  const std::string current=observed=="RED_UP"?"红上":observed=="BLUE_UP"?"蓝上":observed=="MIXED"?"双色上":"未知";
-  h.context="目标："+goal+"  当前："+current;
-  if(!valid(observed)){
-    h.state="塔顶已识别 · 方向未知";
-    const auto why=field(*physical,"orientation_reason");
-    h.next=why=="UP_AXIS_UNCERTAIN"?"颜色轴倾斜，观察另一可见侧面":
-      why=="COLOR_AXIS_CONFLICT"||why=="DIRECT_COLOR_CONFLICT"?"颜色证据冲突，重新观测":
-      why=="ASSUMPTIONS_NOT_ENABLED"?"缺重力或双色模型配置":"未取得有效双色方向";
-    return h;
-  }
-  const bool confirmed=valid(up)&&field(evidence,"flip_ready")=="true";
-  const bool local_ready=valid(local);
-  const std::string prefix=confirmed?"":local_ready?"局部：":"初判：";
-  if(observed==target){h.state=prefix+"无需翻转";h.color={110,220,110};}
-  else if(observed=="MIXED"){h.state=prefix+"需要调整塔顶";h.color={70,125,255};}
-  else {h.state=prefix+"需要翻转塔顶";h.color={70,125,255};}
-  if(!confirmed&&!local_ready){
-    h.color={80,210,255};
-    h.next="方向共识 "+field(*physical,"local_flip_frames","0")+"/5，继续观测";
-  }else if(observed==target)h.next="保持朝向，复核放平";
-  else {
-    const auto action=field(*physical,"flip_action"),why=field(*physical,"flip_plan_reason");
-    const bool body=field(*physical,"flip_base_valid")=="true";
-    const auto degrees=field(*physical,"flip_angle_deg"),axis=field(*physical,"flip_axis");
-    if(field(*physical,"flip_target_color")!=target||action.empty()){
-      h.next="等待三维色轴稳定 "+field(*physical,"flip_axis_frames","0")+"/3";
-    }else if(action=="QUARTER_TURN"){
-      h.state=prefix+"翻转 "+degrees+"°";
-      h.next=(body?"车体":"相机光学")+std::string("轴(")+axis+")；目标侧 "+field(*physical,"flip_target_side");
-    }else if(action=="HALF_TURN"){
-      h.state=prefix+"翻转 180°";
-      h.next=(body?"候选车体轴(":"候选光学轴(")+axis+")；"+field(*physical,"flip_option_count")+"方案";
-    }else{
-      h.next=why=="NO_MEASURED_SIDE_AXES"?"缺可靠侧面轴，暂不选180°方向":why=="TILT_RECHECK"?"塔顶倾斜，先确认放平":"三维轴证据不足，暂不选方向";
+    if(field(q,"track_id")==track&&field(q,"flip_preview_selected")=="true"&&
+       field(q,"physical_top")=="true"&&field(q,"class_id")=="2"){
+      if(physical){h.state="目标身份冲突";return h;}physical=&q;
     }
   }
-  // This remains a local advisory, never a target binding or permission.
-  if(!confirmed&&local_ready&&observed==target)h.next+="（局部）";
+  if(!physical||field(*physical,"flip_target_color")!=target||field(*physical,"flip_action")!=action){
+    h.state="当前计划无效";h.next="重新确认目标与方向";return h;
+  }
+  const auto local=field(*physical,"local_up","UNKNOWN");
+  const std::string current=local=="RED_UP"?"红上":local=="BLUE_UP"?"蓝上":local=="MIXED"?"双色上":"未知";
+  h.context="ID "+track+" · "+goal+" / "+current;
+  const bool body=field(*physical,"flip_base_valid")=="true";
+  const auto degrees=field(*physical,"flip_angle_deg"),axis=field(*physical,"flip_axis");
+  const auto motion=field(*physical,"flip_upper_motion");
+  const std::map<std::string,std::string> dirs={{"FORWARD","前"},{"BACK","后"},{"LEFT","左"},{"RIGHT","右"},
+    {"FRONT_LEFT","左前"},{"FRONT_RIGHT","右前"},{"REAR_LEFT","左后"},{"REAR_RIGHT","右后"}};
+  const auto d=dirs.find(motion);
+  if(action=="KEEP"){
+    h.state="无需翻转 · 0°";h.color={110,220,110};h.next="保持朝向，复核放平（局部）";
+  }else if(action=="QUARTER_TURN"||action=="HALF_TURN"){
+    h.state=action=="HALF_TURN"?"翻转 180°":"翻转 "+degrees+"°";h.color={70,125,255};
+    h.next=body&&d!=dirs.end()?"原上表面向"+d->second+"翻（车体）":"相机轴("+axis+")；缺车体方向";
+  }else{h.state="方向未确认";h.next="暂不翻转";}
   return h;
 }
 static std::string shortNumber(const std::string& s){
@@ -357,6 +343,11 @@ int main(int argc,char** argv){
               const auto local=field(q,"local_up","");
               std::string extra=direction;
               if(extra.empty()&&(local=="RED_UP"||local=="BLUE_UP"||local=="MIXED"))extra=local=="RED_UP"?"局部红上":local=="BLUE_UP"?"局部蓝上":"局部双色";
+              if(field(q,"physical_top")=="true"){
+                const auto a=field(q,"flip_preview_action");
+                extra="ID"+field(q,"track_id")+(a=="KEEP"?" 保持":a=="QUARTER_TURN"?" 90°":a=="HALF_TURN"?" 180°":" 待定");
+                if(field(q,"flip_preview_selected")=="true")extra+=" *";
+              }
               if(field(q,"top_rejected")=="true")extra="尺寸否决塔顶";
               p(486+row*24,name+" "+mm+" mm "+chineseSource(src)+" "+extra,
                 (id=="0"?"RED":id=="1"?"BLUE":id=="2"?"TOP":"UNKNOWN")+std::string(" ")+mm+" mm "+src+" "+(up!="UNKNOWN"?up:local),14);
