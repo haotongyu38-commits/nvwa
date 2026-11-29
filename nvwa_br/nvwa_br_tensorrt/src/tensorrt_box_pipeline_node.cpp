@@ -2161,7 +2161,7 @@ private:
           });
           const bool action_full=metric_full&&bases_confirmed&&(stable[top_i].id==2||anchor.pure_front_color>=0||(anchor.metric_top&&anchor.direction>=0));
           if(action_full)tower_type="STANDARD "+compact;
-          const bool preview_full=action_full||partial_full;
+          const bool preview_full=action_full;
           const std::string advisory=(full||partial_full)&&!preview_full?"UNKNOWN":(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayActionFromFront(preview_full,anchor.direction,anchor.pure_front_color,flip_target_=="RED_UP"):"UNKNOWN";
           const uint64_t tower_id=anchor.rigid_display_id?(uint64_t(1)<<63)|anchor.rigid_display_id:stable[top_i].track;
           for(auto j:chain)layer_owner[j]=tower_id;
@@ -2171,6 +2171,39 @@ private:
           }
           ui.rigid_box=partial_full||std::all_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].cad_display_valid;});
           ui.partial_supported=partial_full;
+          ui.metric_full_observed=metric_full;
+          const auto& lowest=weighted[candidates[chain.back()]];
+          ui.bottom_out_of_frame=two_with_top&&!missing_bottom&&!partial_full&&!inferred&&
+            (lowest.observation.box[3]>=double(im.height)-6.||
+             (cropped_box[2]>cropped_box[0]&&cropped_box[3]>=double(im.height)-2.));
+          // Reproject the remembered lower layer from the CURRENT filtered
+          // middle pose. The result is used only after identity/history match.
+          if(ui.bottom_out_of_frame&&lowest.shown_cube&&!lowest.rigid_display_rejected&&
+             r.job->rgbd.info&&lowest.cad_display_valid&&anchor.cad_display_valid){
+            auto lower=*lowest.shown_cube;
+            int vertical=0;for(int k=1;k<3;++k)if(std::abs(lower.axes(1,k))>std::abs(lower.axes(1,vertical)))vertical=k;
+            Eigen::Vector3d down=lower.axes.col(vertical);if(down.y()<0.)down=-down;
+            lower.center+=down*.35;
+            const auto& info=*r.job->rgbd.info;
+            const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
+            const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
+            std::vector<cv::Point3d> xyz;bool valid=true;
+            for(const auto& p:lower.vertices()){
+              if(!p.allFinite()||p.z()<=.15){valid=false;break;}
+              xyz.emplace_back(p.x(),p.y(),p.z());
+            }
+            std::vector<cv::Point2d> uv;
+            if(valid)try{cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);}catch(const cv::Exception&){uv.clear();}
+            auto extent=ui.box;valid=uv.size()==8;
+            for(const auto& p:uv){
+              if(!std::isfinite(p.x)||!std::isfinite(p.y)){valid=false;break;}
+              extent[0]=std::min(extent[0],std::clamp(p.x,0.,double(im.width)));
+              extent[1]=std::min(extent[1],std::clamp(p.y,0.,double(im.height)));
+              extent[2]=std::max(extent[2],std::clamp(p.x,0.,double(im.width)));
+              extent[3]=std::max(extent[3],std::clamp(p.y,0.,double(im.height)));
+            }
+            ui.cropped_extent_valid=valid;ui.cropped_extent=extent;
+          }
           if(std::any_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].rigid_display_rejected;}))ui.action=full?"UNKNOWN":"NO_ACT";
           tower_display_input.push_back(std::move(ui));
           // Pose origin is the bottom of the lowest visible base, not a
@@ -2348,7 +2381,7 @@ private:
           const std::string zh=b54::towerCategoryLabel(v.type,category);
           const std::string action=t.held?"历史复核":v.action=="NO_ACT"?"不翻动":
             (v.action=="QUARTER_TURN"?"翻转90°":v.action=="HALF_TURN"?"翻转180°":v.action=="KEEP"?"无需翻转":"方向待查")+
-            std::string(v.partial_supported?"(底层局部)":t.action_held?(t.current_veto?"(历史·不执行)":"(历史)"):t.confirming?"(复核)":"");
+            std::string(v.remembered_full?"(底层出画)":v.partial_supported?"(底层局部)":t.action_held?(t.current_veto?"(历史·不执行)":"(历史)"):t.confirming?"(复核)":"");
           const std::string label="ID"+std::to_string(v.id)+" "+zh+" "+action;
           const auto ts=overlayExtent(label,label,.40);
           const cv::Point pos(std::clamp(a.x,0,std::max(0,r.base.cols-ts.width-2)),std::clamp(a.y-4,48,r.base.rows-8));
@@ -2396,6 +2429,7 @@ private:
           add(task.status[0],"tower_display_current_veto",t.current_veto?"true":"false");
           add(task.status[0],"tower_display_rigid_box",t.value.rigid_box?"true":"false");
           add(task.status[0],"tower_display_partial_bottom",t.value.partial_supported?"true":"false");
+          add(task.status[0],"tower_display_remembered_full",t.value.remembered_full?"true":"false");
           add(task.status[0],"tower_structure_p",cv::format("%.4f,%.4f",t.structure_p[0],t.structure_p[1]));
           add(task.status[0],"tower_direction_p",cv::format("%.4f,%.4f,%.4f",t.direction_p[0],t.direction_p[1],t.direction_p[2]));
           add(task.status[0],"tower_display_state",t.held?"HISTORY":t.action_held?"ACTION_HISTORY":t.confirming?"CONFIRMING":"CURRENT");
