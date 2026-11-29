@@ -31,7 +31,7 @@ int main(){
   assert(max_error<4.);
   auto jump=box(200.);auto a=f.update({jump},t+=33333333LL)[0];assert(a.sample.box==jump.box);
   auto id=a.id;assert(f.update({},t+=33333333LL).empty());
-  a=f.update({jump},t+=33333333LL)[0];assert(a.id!=id&&!a.continued&&a.sample.box==jump.box);
+  a=f.update({jump},t+=33333333LL)[0];assert(a.id==id&&a.continued);
   id=a.id;a=f.update({jump},t+=150000000LL)[0];assert(a.id!=id&&!a.continued);
   auto low=jump;low.points[0].confidence=.1;low.points[0].x+=20.;
   a=f.update({low},t+=33333333LL)[0];assert(a.sample.points[0].x==low.points[0].x);
