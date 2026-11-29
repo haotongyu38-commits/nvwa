@@ -619,7 +619,7 @@ private:
     size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
-    size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0;
+    size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
     const char* joint_env=std::getenv("B54_EXPERIMENTAL_JOINT_TOP");
     const bool joint_enabled=joint_env&&std::string(joint_env)=="1";
     add(summary,"joint_top_enabled",joint_enabled?"true":"false");
@@ -1067,6 +1067,23 @@ private:
           }else joint_top.reset();
         }catch(const cv::Exception&){joint_top.reset();}
       }
+      std::optional<nvwa::OrderedCadRefinement> ordered_fit;
+      if((base_cube||top_cube)&&pi>=0&&job.pose_ok&&size_t(pi)<job.pose_boxes.size()&&
+         !hints[si].inferred&&hints[si].source=="RAW_MASK"&&
+         ordered_attempts<2&&fresh(job.stamp_ns)&&steadyNs()-work_start<18000000LL){
+        const auto& seed=base_cube?*base_cube:*top_cube;
+        // Never use a TOP-class partial pose to pull a physical base.
+        if((seed.edge<.25)==(pose_class==2)){
+          ++ordered_attempts;
+          try{
+            ordered_fit=nvwa::refineOrderedCad(seed,job.pose_boxes[size_t(pi)],points,K,D,int(im.width),int(im.height));
+            if(ordered_fit&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+              if(base_cube)base_cube=ordered_fit->cube;else top_cube=ordered_fit->cube;
+              ++ordered_refined;
+            }else ordered_fit.reset();
+          }catch(const cv::Exception&){ordered_fit.reset();}
+        }
+      }
       auto cube=base_cube?base_cube:top_cube;
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
       std::optional<nvwa::DisplayCubeEstimate> display_cube;
@@ -1228,6 +1245,13 @@ private:
       add(evidence,"inferred",inferred?"true":"false");
       add(evidence,"cad_edge_mm",cube?cv::format("%.0f",cube->edge*1000.):"--");
       add(evidence,"cad_coverage",cube?cv::format("%.2f",cube->coverage):"--");
+      add(evidence,"ordered_pnp_refined",ordered_fit?"true":"false");
+      if(ordered_fit){
+        add(evidence,"ordered_pnp_before_px",cv::format("%.3f",ordered_fit->before_px));
+        add(evidence,"ordered_pnp_after_px",cv::format("%.3f",ordered_fit->after_px));
+        add(evidence,"ordered_pnp_depth_before_mm",cv::format("%.3f",ordered_fit->depth_before_mm));
+        add(evidence,"ordered_pnp_depth_after_mm",cv::format("%.3f",ordered_fit->depth_after_mm));
+      }
       add(evidence,"joint_top_refined",joint_top?"true":"false");
       if(joint_top){
         add(evidence,"joint_top_rgb_before_px",cv::format("%.3f",joint_top->rgb_before_px));
@@ -1473,6 +1497,8 @@ private:
       add(task.status[0],"near_top_refined",std::to_string(near_top_refined));
       add(task.status[0],"joint_top_attempts",std::to_string(joint_top_attempts));
       add(task.status[0],"joint_top_refined",std::to_string(joint_top_refined));
+      add(task.status[0],"ordered_pnp_attempts",std::to_string(ordered_attempts));
+      add(task.status[0],"ordered_pnp_refined",std::to_string(ordered_refined));
     add(task.status[0],"orthogonal_triples",std::to_string(triples));
     add(task.status[0],"edge_corners",std::to_string(edge_corners));
     return "D "+std::to_string(processed)+"/"+std::to_string(job.seg_frame.instances.size())+
@@ -1763,13 +1789,13 @@ private:
           {
             if(st.id>=0)++verified;
             if(st.id==2)++stable_tops;
-            const int shown=st.id>=0?st.id:st.display_id>=0?st.display_id:w.observation.cls.id;
+            const int shown=w.pure_red_front?2:st.id>=0?st.id:st.display_id>=0?st.display_id:w.observation.cls.id;
             const char* name=shown==0?"RED350":shown==1?"BLUE350":shown==2?"TOP200":"UNKNOWN";
             const auto& b=w.display_box;
             const cv::Point at(std::clamp(int(b[0]*r.sx),0,std::max(0,r.base.cols-110)),
               std::clamp(int(b[1]*r.sy)+13,47,r.base.rows-8));
             const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
-            const std::string zh=std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
+            const std::string zh=w.pure_red_front&&flip_target_=="RED_UP"?"200塔顶 红面朝前":std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
             const cv::Scalar hatch=shown==0?cv::Scalar(65,65,255):shown==1?cv::Scalar(255,255,0):shown==2||w.pure_red_front?cv::Scalar(0,240,255):cv::Scalar(150,150,150);
             b54::hatchBox(r.base,{int(b[0]*r.sx),int(b[1]*r.sy)},{int(b[2]*r.sx),int(b[3]*r.sy)},hatch,6);
             const auto ts=overlayExtent(zh,label,.36);
@@ -1906,7 +1932,7 @@ private:
           // confirmed colors; no incomplete tower receives an action.
           const bool bases_confirmed=full&&std::all_of(chain.begin()+1,chain.end(),[&](size_t j){return stable[candidates[j]].id==layers[j].cls;});
           const bool action_full=metric_full&&bases_confirmed&&(stable[top_i].id==2||anchor.pure_red_front);
-          const std::string advisory=nvwa::towerDisplayAction(action_full,anchor.direction,anchor.pure_red_front,flip_target_=="RED_UP");
+          const std::string advisory=(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayAction(action_full,anchor.direction,anchor.pure_red_front,flip_target_=="RED_UP"):"UNKNOWN";
           const uint64_t tower_id=stable[top_i].track;
           tower_display_input.push_back({tower_id,{x0,y0,x1,y1},tower_type,advisory,true});
           // Pose origin is the bottom of the lowest visible base, not a
