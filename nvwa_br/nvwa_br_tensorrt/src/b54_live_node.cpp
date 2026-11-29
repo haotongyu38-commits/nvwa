@@ -397,8 +397,8 @@ int main(int argc,char** argv){
           if(field(evidence,"tower_pose_valid")=="true"){
             const auto number=field(evidence,"tower_pose_number");
             const auto source=field(evidence,"tower_pose_source");
-            const auto xyz=field(evidence,"tower_pose_xyz_mm");
-            const auto rpy=field(evidence,"tower_pose_rpy_deg");
+            const auto xyz=field(evidence,"tower_pose_display_xyz_mm",field(evidence,"tower_pose_xyz_mm"));
+            const auto rpy=field(evidence,"tower_pose_display_rpy_deg",field(evidence,"tower_pose_rpy_deg"));
             p(333,"塔"+number+" XYZ(mm) "+xyz,"T"+number+" XYZ(mm) "+xyz,15);
             const auto planes=field(evidence,"tower_pose_depth_planes");
             const auto method=field(evidence,"tower_pose_pnp_method");
