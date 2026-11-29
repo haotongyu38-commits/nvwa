@@ -33,9 +33,8 @@ render_preview=0
 old_geometry=1
 if [[ "${B54_LIVE:-0}" == 1 ]]; then old_geometry="${B54_OLD_GEOMETRY:-1}"; fi
 [[ "$old_geometry" == 0 || "$old_geometry" == 1 ]] || exit 2
-# Geometry is currently fed by the internal render worker. Headless RGB-D
-# still needs it, even though no image output or viewer is requested.
-if [[ "$B53_MODE" == box ]] && { [[ "$B53_SHOW_DEBUG" == 1 && "$B53_VIEW" == rendered ]] || [[ "${B53_ENABLE_DEPTH:-0}" == 1 && "$B53_SHOW_DEBUG" == 0 ]]; }; then
+# Geometry is independently scheduled from paired inference, including headless.
+if [[ "$B53_MODE" == box && "$B53_SHOW_DEBUG" == 1 && "$B53_VIEW" == rendered ]]; then
   render_preview=1
 fi
 export B53_TRANSPORT="${B53_TRANSPORT:-ipc}"
