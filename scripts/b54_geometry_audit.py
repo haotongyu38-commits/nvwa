@@ -37,6 +37,7 @@ def main():
     node = rclpy.create_node("b54_geometry_audit_" + str(os.getpid()))
     stats, frames = [], []
     instance_reasons = Counter()
+    near_top_samples = []
     qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
     def on_stats(m):
         for s in m.status:
@@ -54,6 +55,8 @@ def main():
                 row = fields(status)
                 for k in ("orientation_reason","color_source","fusion_reason","size_reject_reason","top_missing_evidence"):
                     instance_reasons[(k,row.get(k,"MISSING"))] += 1
+                if row.get("near_top_refined") == "true":
+                    near_top_samples.append(row)
                 if row.get("class_id") == "-1":
                     instance_reasons[("unknown_orientation_reason",row.get("orientation_reason","NOT_RUN"))] += 1
     def numeric(rows,key):
@@ -89,7 +92,7 @@ def main():
             print("  %s=%s"%(k,dict(Counter(r.get(k,"MISSING") for r in frames))))
         for k in ("rgbd_depth_delta_ms","rgbd_info_delta_ms","_age_ms","geometry_candidates","geometry_attempted",
                   "geometry_measured","geometry_budget_skipped","geometry_expired_skipped","geometry_invalid_candidate",
-                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped","geometry_fair_max_debt","track_filtered_count","track_projected_roi_hints","flip_visible_frames","flip_display_votes","flip_display_candidate_count","front_face_attempts","front_face_recovered","front_mask_attempts","front_mask_recovered","front_rgb_attempts","front_rgb_recovered","tower_pose_ms","tower_pose_pnp_weight","tower_pose_aligned_bases"):
+                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped","geometry_fair_max_debt","track_filtered_count","track_projected_roi_hints","flip_visible_frames","flip_display_votes","flip_display_candidate_count","front_face_attempts","front_face_recovered","front_mask_attempts","front_mask_recovered","front_rgb_attempts","front_rgb_recovered","near_top_attempts","near_top_refined","tower_pose_ms","tower_pose_pnp_weight","tower_pose_aligned_bases"):
             print("  %s p50/p95=%s"%(k,describe(frames,k)))
         print("  tower_pose_pnp_rms_px p50/p95=%s"%describe([r for r in frames if r.get("tower_pose_source")=="DEPTH_PNP"],"tower_pose_pnp_rms_px"))
         if frames:
@@ -98,6 +101,9 @@ def main():
         print("  frontal_rgb_refinement_samples=%d / %d"%(sum(v>0 for v in numeric(frames,"front_rgb_recovered")),sum(v>0 for v in numeric(frames,"front_rgb_attempts"))))
         for key in ("orientation_reason","color_source","fusion_reason","size_reject_reason","top_missing_evidence","unknown_orientation_reason"):
             print("  instance_%s=%s"%(key,dict((v,n) for (k,v),n in instance_reasons.items() if k==key)))
+        print("  near_top_refined_samples=%d"%len(near_top_samples))
+        for k in ("near_top_rms_before_mm","near_top_rms_after_mm","near_top_shift_mm","near_top_angle_deg","near_top_faces","near_top_samples"):
+            print("  %s p50/p95=%s"%(k,describe(near_top_samples,k)))
         done=numeric(stats,"geometry_completed_total")
         errors=numeric(stats,"geometry_errors_total")
         seq=numeric(frames,"sequence")
