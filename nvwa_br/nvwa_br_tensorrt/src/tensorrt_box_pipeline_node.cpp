@@ -2173,7 +2173,8 @@ private:
           ui.partial_supported=partial_full;
           ui.metric_full_observed=metric_full;
           const auto& lowest=weighted[candidates[chain.back()]];
-          ui.bottom_out_of_frame=two_with_top&&!missing_bottom&&!partial_full&&!inferred&&
+          ui.bottom_out_of_frame=two_with_top&&!missing_bottom&&!partial_full&&anchor.metric_top&&
+            lowest.cube&&!lowest.inferred&&!lowest.cube->inferred&&
             (lowest.observation.box[3]>=double(im.height)-6.||
              (cropped_box[2]>cropped_box[0]&&cropped_box[3]>=double(im.height)-2.));
           // Reproject the remembered lower layer from the CURRENT filtered
