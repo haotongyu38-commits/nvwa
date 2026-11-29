@@ -2115,7 +2115,8 @@ private:
             cv::Point pos,const cv::Scalar& color){
           int baseline=0;const auto ext=overlayExtent(zh,english,.4,&baseline);
           pos.x=std::clamp(pos.x,0,std::max(0,w-ext.width-2));
-          pos.y=std::clamp(pos.y,std::min(19+ext.height+2,h-1),std::max(std::min(19+ext.height+2,h-1),h-5));
+          const int min_y=std::min(27+ext.height+2,h-1);
+          pos.y=std::clamp(pos.y,min_y,std::max(min_y,h-5));
           cv::rectangle(display,{pos.x,std::max(0,pos.y-ext.height-2)},
             {std::min(w-1,pos.x+ext.width+2),std::min(h-1,pos.y+baseline+1)},ink,-1);
           overlayText(display,zh,english,pos,.4,color);
@@ -2203,7 +2204,13 @@ private:
             std::string("DEPTH SNAPSHOT WAITING / EXPIRED");
           const auto zh_banner=usable?cv::format("深度 %.1f FPS 序号=%llu 帧龄=%.0fms",geometry_fps_.load(),static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):std::string("等待深度结果 / 已过期");
           overlayText(panel,zh_banner,banner,{5,std::max(12,h-27)},.38,{255,255,255});
-          overlayText(display,"实时 RGB","LIVE RGB",{5,std::max(12,h-7)},.38,{255,255,255});
+          const std::string raw_counts=valid?
+            "S "+(job->seg_ok?std::to_string(instances.size())+" / TOP "+std::to_string(seg_top):"--")+
+            "   P "+(job->pose_ok?std::to_string(job->pose_boxes.size())+" / TOP "+std::to_string(pose_top):"--"):
+            "STALE";
+          cv::rectangle(display,{0,std::max(0,h-18)},{w-1,h-1},ink,-1);
+          overlayText(display,raw_counts+"  未认证",raw_counts+"  RAW / UNVERIFIED",
+            {5,std::max(12,h-5)},.38,{255,255,255});
           cv::Mat combined;cv::vconcat(display,panel,combined);display=std::move(combined);
         }
         if(!fresh(job->stamp_ns)){++render_dropped_;continue;}
