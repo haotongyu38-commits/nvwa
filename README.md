@@ -235,6 +235,15 @@ RANSAC原始平面数保留在实例 planes，另增加 supported_faces（有真
 - 独立 Python/OpenCV 等价数值验证：三组合成正面图像，轮廓RMS 3.354→0.521、3.354→0.345、3.082→0.255 px；无对比边缘及无效深度拒绝。新增 C++ 回归源码，但完整 C++/ROS/CUDA 构建和真机测试尚未运行。这些合成数据不能代表实机精度。
 - 通过 geometry-audit 对比 `joint_top_enabled`、`joint_top_attempts`、`joint_top_refined`、`joint_top_rgb_before_px`、`joint_top_rgb_after_px`、`joint_top_depth_before_mm`、`joint_top_depth_after_mm` 与原有 FPS、帧龄和塔顶状态。实际指标未验证前不改变默认算法。
 
+### B54 显示 Kalman 与 P0 抖动量化
+
+- 当前默认开启 `B54_DISPLAY_KALMAN=1`（设为 0 关闭），仅改变 Debug 的框、Pose 关键点、当前已拟合 CAD 的投影、受支持的实测角点及整塔绘制边界。原始检测、分类、点云、几何尺寸认证、塔层关联、PnP、方向和原有执行接口不使用滤波结果。Seg 原始掩膜不做时域混合。二维滤波为独立常速度位置/速度 KF，按观测置信度设置噪声；三维旋转采用立方体对称性对齐后的局部角误差 KF，并非完整 SE(3) EKF。120ms 以上间隔、歧义匹配、目标尺寸冲突、快速位移和缺失观测重置相应状态。无当前观测不新增历史点。参数为初始工程值。
+- 二维实际 C++17 回归（头文件 blob SHA 3627733d81a14f56050ac4828b9e1a1add03bf3f）：合成静止序列 box RMS 3.29633→0.940416 px，keypoint RMS 5.75857→1.24054 px；匀速、突变、丢失、间隔、低置信度、目标顺序变化和歧义断言通过。新增三维 C++ 回归源码，完整 ROS/CUDA/Eigen 构建与 D455 实测尚未运行。
+- 开启独立逐完成采集帧审计：`B54_JITTER_AUDIT=1 B54_DISPLAY_KALMAN=1 bash scripts/b54_all_vision.sh`。保持联合 TOP 实验开关一致。普通任务摘要约10Hz，不作为本轮逐帧统计依据。
+- 另一终端 source ROS Humble，设置与 bringup YAML 一致的 ROS_DOMAIN_ID（默认21），运行 `ros2 bag record -o b54_jitter_baseline /br/diagnostics/b54_jitter`，静止采样至少10秒后 Ctrl+C。离线运行 `/usr/bin/python3 scripts/b54_jitter_audit.py b54_jitter_baseline --json b54_jitter_baseline.json`；脚本另支持 `--self-test`。
+- 审计输出：已关联且有效的 Pose 每个关键点原始/滤波像素坐标及连续帧位移的 x/y 标准差；同一底层 track 的层数变化率；组装歧义尝试率及有组装尝试帧的歧义比例；整塔输出消失/恢复次数；同一底层 track、层数不变、未推断 CAD 包围盒中心的相邻采集 P95 位移（mm）。缺帧/标定或参考系 epoch 变化不计入相邻帧统计。当前仅记录诊断 bag，不包含 RGB-D 原图，不能用于重新运行几何算法。歧义比例不是 dropout 比例。
+- P1 暂未改变 ambiguous 丢弃条件，待真实 P0 统计确认后再做带当前证据的降级、迟滞和离散投票。历史候选如需保持，应单独标注为非当前测量，绝不自动认证或执行。
+
 ### 已有验证及边界
 
 | 证据 | 结果 | 范围 |
