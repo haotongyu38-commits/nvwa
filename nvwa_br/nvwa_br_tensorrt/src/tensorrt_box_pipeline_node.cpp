@@ -545,6 +545,7 @@ private:
     if(im.encoding=="rgb8")cv::cvtColor(color_clean,color_clean,cv::COLOR_RGB2BGR);
     cv::Mat hsv;cv::cvtColor(color_clean,hsv,cv::COLOR_BGR2HSV);
     size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
+    size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0;
     const auto work_start=steadyNs();
     double max_length=0.;
@@ -811,18 +812,19 @@ private:
     // Limit the debug work per frame. No depth processing in GPU workers.
     for(size_t si:order){
       const auto& inst=job.seg_frame.instances[si];
-      if(si<merged_seg.size()&&merged_seg[si])continue;
+      if(si<merged_seg.size()&&merged_seg[si]){++merged_skipped;continue;}
       // Prefer all visible instances in ordinary scenes; bound worst-case
       // CPU work and expose the number actually processed.
-      if(processed>=8||!fresh(job.stamp_ns)||(processed>0&&steadyNs()-work_start>24000000LL))break;
-      if(inst.mask.size()!=size_t(im.width)*im.height)continue;
+      if(!fresh(job.stamp_ns)){++expired_skipped;continue;}
+      if(processed>=8||(processed>0&&steadyNs()-work_start>24000000LL)){++budget_skipped;continue;}
+      if(inst.mask.size()!=size_t(im.width)*im.height){++invalid_candidate;continue;}
       const auto& b=inst.box;
       if(!std::isfinite(b.x1)||!std::isfinite(b.y1)||!std::isfinite(b.x2)||!std::isfinite(b.y2)||
-         b.x1<0||b.y1<0||b.x2>im.width||b.y2>im.height||b.x2<=b.x1||b.y2<=b.y1)continue;
+         b.x1<0||b.y1<0||b.x2>im.width||b.y2>im.height||b.x2<=b.x1||b.y2<=b.y1){++invalid_candidate;continue;}
       const int x0=std::max(1,int(std::ceil(b.x1))),y0=std::max(1,int(std::ceil(b.y1)));
       const int x1=std::min(int(im.width)-1,int(std::ceil(b.x2)));
       const int y1=std::min(int(im.height)-1,int(std::ceil(b.y2)));
-      if(x1<=x0||y1<=y0)continue;
+      if(x1<=x0||y1<=y0){++invalid_candidate;continue;}
       ++processed;
       cv::Mat full_mask(int(im.height),int(im.width),CV_8UC1,
         const_cast<uint8_t*>(inst.mask.data())),small_mask;
@@ -832,12 +834,12 @@ private:
       // measured geometry, rather than running RANSAC twice per mask.
       const auto& hint=hints[si];
       const auto samples=hint.measured?hint.samples:sample(inst,0);
-      if(samples.size()<80||samples.size()>1600)continue;
+      if(samples.size()<80||samples.size()>1600){++depth_insufficient;continue;}
       const auto points=nvwa::physicalCloud(samples);
       std::vector<double> zs;zs.reserve(samples.size());
       for(const auto& q:samples)zs.push_back(q.point.z());
       const auto measured=hint.measured?*hint.measured:nvwa::measureVisibleEdges(points);
-      if(!measured.plane_count)continue;
+      if(!measured.plane_count){++no_plane;continue;}
       measured_ok[si]=true;
       triples+=measured.orthogonal_triples;
       const auto size=nvwa::previewSizeEvidence(measured);
@@ -1090,6 +1092,15 @@ private:
       }
     }
     } // primary and optional recovery phases
+    add(task.status[0],"geometry_candidates",std::to_string(job.seg_frame.instances.size()));
+    add(task.status[0],"geometry_attempted",std::to_string(processed));
+    add(task.status[0],"geometry_measured",std::to_string(std::count(measured_ok.begin(),measured_ok.end(),true)));
+    add(task.status[0],"geometry_budget_skipped",std::to_string(budget_skipped));
+    add(task.status[0],"geometry_expired_skipped",std::to_string(expired_skipped));
+    add(task.status[0],"geometry_invalid_candidate",std::to_string(invalid_candidate));
+    add(task.status[0],"geometry_depth_insufficient",std::to_string(depth_insufficient));
+    add(task.status[0],"geometry_no_plane",std::to_string(no_plane));
+    add(task.status[0],"geometry_merged_skipped",std::to_string(merged_skipped));
     add(task.status[0],"background_skipped",std::to_string(background));
     add(task.status[0],"orthogonal_triples",std::to_string(triples));
     add(task.status[0],"edge_corners",std::to_string(edge_corners));
