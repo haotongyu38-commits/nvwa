@@ -389,12 +389,23 @@ int main(int argc,char** argv){
         }else p(144,cv::format("RGB %.1f  实验几何 %.1f FPS",fps,gfps),cv::format("RGB %.1f EXP GEO %.1f FPS",fps,gfps));
         if(!experimental_view)p(173,"Pose "+shortNumber(field(stats,"pose_completed_fps"))+"  Seg "+shortNumber(field(stats,"seg_completed_fps"))+" FPS","Pose "+shortNumber(field(stats,"pose_completed_fps"))+" Seg "+shortNumber(field(stats,"seg_completed_fps"))+" FPS",15);
         else p(173,"覆盖/过期 "+std::to_string(node->dropped.load())+"  错误 "+std::to_string(node->errors.load()),"Dropped "+std::to_string(node->dropped.load())+" errors "+std::to_string(node->errors.load()),15);
-        p(243,"深度 / 姿态","DEPTH / GRAVITY",20,{220,210,100});
-        p(273,node->gravity()?"姿态参考未校验":"无重力参考",node->gravity()?"Unverified up vector / level":"No gravity: quality only",15,{80,210,255});
+        p(243,"深度 / 塔位姿","DEPTH / TOWER POSE",20,{220,210,100});
+        p(273,node->gravity()?"相机参考 · 水平未校验":"无重力参考",node->gravity()?"Unverified up vector / level":"No gravity: quality only",15,{80,210,255});
         p(407,"物料 / 塔体","MATERIAL / TOWER",20,{220,210,100});
         if(!experimental_view){
           p(304,"深度计算 "+shortNumber(field(stats,"depth_preview_ms"))+" ms  同步 "+chineseSync(field(evidence,"rgbd_sync")),"Depth "+shortNumber(field(stats,"depth_preview_ms"))+" ms / "+field(evidence,"rgbd_sync"),15);
-          p(333,"D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms","D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms",15);
+          if(field(evidence,"tower_pose_valid")=="true"){
+            const auto number=field(evidence,"tower_pose_number");
+            const auto source=field(evidence,"tower_pose_source");
+            const auto xyz=field(evidence,"tower_pose_xyz_mm");
+            const auto rpy=field(evidence,"tower_pose_rpy_deg");
+            p(333,"塔"+number+" XYZ(mm) "+xyz,"T"+number+" XYZ(mm) "+xyz,15);
+            p(355,"RPY(°) "+rpy+(source=="DEPTH_PNP"?" 融合":" 深度"),
+              "RPY(deg) "+rpy+" "+source,14,{220,210,100});
+          }else{
+            p(333,"D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms","D "+field(evidence,"rgbd_depth_delta_ms")+" / K "+field(evidence,"rgbd_info_delta_ms")+" ms",15);
+            p(355,"塔位姿待测","Tower pose unavailable",14,{185,170,150});
+          }
           if(evidence){
             p(438,"塔 "+field(evidence,"tower_candidates")+"  "+field(evidence,"tower_layers")+"/3 "+field(evidence,"tower_sequence")+"  稳定 "+field(evidence,"weighted_stable"),"Towers "+field(evidence,"tower_candidates")+" "+field(evidence,"tower_layers")+"/3 "+field(evidence,"tower_sequence")+" stable "+field(evidence,"weighted_stable"),15);
             p(461,"局部方向 "+field(evidence,"local_flip_max_frames","0")+"/5  未决 "+field(evidence,"unresolved_top"),"Flip consensus "+field(evidence,"flip_frames")+"/5 unresolved "+field(evidence,"unresolved_top"),15);
