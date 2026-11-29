@@ -1,5 +1,6 @@
 """Startup configuration adapter ONLY; no image processing or runtime node."""
 import math
+import os
 import sys
 import yaml
 from pathlib import Path
@@ -45,7 +46,7 @@ def read(path):
     if not isinstance(up,list) or len(up) not in (0,3): raise ValueError("optical_up must be [] or a 3-vector")
     u=",".join(number(x,-1.,1.) for x in up)
     if up and sum(x*x for x in up)<1e-8: raise ValueError("optical_up is zero")
-    team=choice(cfg["team_color"],["red","blue"])
+    team=choice(os.environ.get("B54_TEAM_COLOR",cfg["team_color"]),["red","blue"])
     return dict(B53_TARGET_UP=team.upper()+"_UP",B53_TARGET_TOWER=number(cfg["target_tower"],0,8,True),
       B54_MODE=choice(cfg["mode"],["dual","compare","geometry"]),ROS_DOMAIN_ID=number(cfg["ros_domain_id"],0,232,True),
       B53_TRANSPORT=choice(cfg["transport"],["ipc","dds"]),B53_COLOR_PROFILE=profile(c["color_profile"]),
