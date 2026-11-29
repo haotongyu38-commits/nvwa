@@ -32,3 +32,9 @@
 - 可选 `B54_RIGID_DEPTH_TRACK=1` 启用当前点云上的有界Huber point-to-plane tracking，以旧稳定姿态作为初值，至多3轮，预算约束；默认关闭，便于对照。不将历史点云混为当前证据。
 - 独立C++17实际测试（本地git hash-object核对：标量头0edf830e8ca4fb7de8a1ac8871eb828bf206c64c，语义头e27bdce60db01fbdd5569058bd6b5335e87bd459，categorical头5d498382150317a05920d12ecc8a821624c4ca42）：120帧中36个孤立标量离群值全拒绝；3帧一致重捕获；120帧弱证据保色、历史及持续真实变化测试通过；100次CAD外框精确透传。HMM单个相反方向证据后概率0.0605771，120次无证据后验不变，8次持续反向后0.995058。
 - 独立真实Eigen测试：几何头5dd12d843107ba22a2226bc37e590c0e94ca8417，刚体深度头8d05fc87a4df449a341cacd0be28b0ae58da6ce4，均核对Git blob；使用最小LocalCube接口替身。120帧内36个孤立80mm+0.25rad异常均拒绝，同源CAD边端点一致；3次连续新位姿重捕获且ID不变；理想平面点云残差4mm→数值零。真实点云、完整ROS/OpenCV/TensorRT构建及全部CTest未运行；不把合成结果当真机精度。
+
+## S8：编译修复与固定启动命令
+- 修复2463c301实机编译失败：构造函数局部 envFlag 不可在 drawDepthGeometry 调用，改为启动时缓存的 ROS 参数；右下角坐标轴 inset_selected 与后续翻转目标 selected 分离。TensorRT deprecated 警告无需重装库。
+- 统一使用 configs/bringup/b54_camera.yaml：team_color 默认 red，stability 下 display_kalman=true、rigid_depth_track=false、experimental_joint_top=false、jitter_audit=true。YAML 优先，不再需要手写环境变量；旧 YAML 缺 stability 时使用兼容默认值。实验点云跟踪保留关闭默认，修改 YAML 重启即可。
+- 固定命令：`bash scripts/b54_all_vision.sh build` 和 `bash scripts/b54_all_vision.sh`。上述新配置覆盖文档旧的环境变量启动示例。保留本地相机配置，不要求重导出引擎。
+- 本地 Python 实际执行配置适配器（git hash-object 2cc954251c8748fa0e9ca5770b037ff2bf2cc790，与仓库 blob 一致）：旧配置默认值、YAML覆盖旧环境变量、显式开关、非法布尔值及未知键拒绝全部通过。已静态复核两处编译错误；完整ROS/CUDA构建仍待用户环境验证。
