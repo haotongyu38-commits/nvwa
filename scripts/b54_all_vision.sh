@@ -9,6 +9,13 @@ fi
 if [[ "$mode" == rgb-build ]]; then
   exec bash scripts/b54_build.sh
 fi
+if [[ "$mode" == geometry-audit ]]; then
+  set +u
+  source /opt/ros/humble/setup.bash
+  source install/setup.bash
+  set -u
+  exec /usr/bin/python3 scripts/b54_geometry_audit.py "${@:2}"
+fi
 if [[ "$mode" == camera-probe ]]; then
   set +u
   source /opt/ros/humble/setup.bash
@@ -28,7 +35,7 @@ if [[ "$mode" == models ]]; then
   exit 0
 fi
 if [[ "$mode" != run && "$mode" != prepare && "$mode" != rgb ]]; then
-  echo "usage: bash scripts/b54_all_vision.sh [build|rgb-build|prepare|models|run|rgb|verify|verify-rgb|camera-probe]" >&2; exit 2
+  echo "usage: bash scripts/b54_all_vision.sh [build|rgb-build|prepare|models|run|rgb|verify|verify-rgb|camera-probe|geometry-audit]" >&2; exit 2
 fi
 values="$(python3 - "$cfg" <<'PY'
 import sys,yaml
