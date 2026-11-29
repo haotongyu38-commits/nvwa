@@ -201,8 +201,27 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
   if(state=="MULTIPLE"){
     h.state="多个塔顶 · 未选目标";h.next="查看各ID方向，选择指定Track";return h;
   }
+  // Color-only advisory for a unique visible physical top in automatic
+  // mode. This is not the locked object's plan; never show an old axis.
+  const auto visible=field(evidence,"flip_visible_track_id","0");
+  const auto visible_up=field(evidence,"flip_visible_up");
+  const auto visible_action=field(evidence,"flip_visible_action");
+  if(state!="READY"&&visible!="0"&&field(evidence,"flip_visible_target_color")==target){
+    const auto current=visible_up=="RED_UP"?"红上":visible_up=="BLUE_UP"?"蓝上":visible_up=="MIXED"?"双色上":"未知";
+    h.context="当前可见 ID"+visible+" · "+goal+" / "+current;
+    if(visible_action=="KEEP"){
+      h.state="无需翻转（局部）";h.color={110,220,110};h.next="颜色已确认；未绑定操作目标";
+    }else if(visible_action=="QUARTER_TURN"||visible_action=="HALF_TURN"){
+      h.state=visible_action=="QUARTER_TURN"?"需要翻转90°（局部）":"需要翻转180°（局部）";
+      h.color={70,125,255};h.next="颜色已确认；等待三维旋转轴";
+    }else{
+      h.state="当前颜色方向确认中";
+      h.next="可见方向共识 "+field(evidence,"flip_visible_frames","0")+"/3";
+    }
+    return h;
+  }
   if(state=="LOST"||state=="AMBIGUOUS"){
-    h.state="锁定塔顶丢失或冲突";h.next="暂停建议，不自动切换其他塔";return h;
+    h.state="锁定塔顶丢失或冲突";h.next="自动模式限时释放；手动ID保持";return h;
   }
   if(state=="DISABLED"){h.state="翻转目标选择已暂停";h.next="重新设置Track ID";return h;}
   if(state!="READY"){
