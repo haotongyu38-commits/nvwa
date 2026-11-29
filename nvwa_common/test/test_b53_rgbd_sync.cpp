@@ -15,5 +15,23 @@ int main(){
   assert(c.nearest("camera",t,12*ms)->value==4);
   assert(!c.insert("camera",t,5));
   c.clear();assert(!c.nearest("camera",t,12*ms));
-  std::cout<<"PASS bounded RGB-D cache"<<std::endl;
+  nvwa::AcquisitionCache<int> depth(8),info(8);
+  depth.insert("camera",t-7*ms,11);
+  depth.insert("camera",t+10*ms,12);
+  info.insert("camera",t+7*ms,21);
+  info.insert("other",t,99);
+  auto p=nvwa::matchAcquisition(depth,info,"camera",t,12*ms);
+  assert(p.coherent&&p.depth->value==12&&p.info->value==21);
+  int pinned=p.depth->value;
+  depth.clear();
+  assert(pinned==12);
+  depth.insert("camera",t-7*ms,11);
+  p=nvwa::matchAcquisition(depth,info,"camera",t,12*ms);
+  assert(!p.coherent&&p.depth&&p.info);
+  assert(!nvwa::matchAcquisition(depth,info,"other",t,12*ms).coherent);
+  assert(!nvwa::matchAcquisition(depth,info,"camera",t,0).coherent);
+  depth.insert("camera",t,13);info.insert("camera",t,22);
+  p=nvwa::matchAcquisition(depth,info,"camera",t,12*ms);
+  assert(p.coherent&&p.depth->value==13&&p.info->value==22);
+  std::cout<<"PASS bounded RGB-D cache and coherent triplet"<<std::endl;
 }
