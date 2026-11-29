@@ -17,6 +17,7 @@ def manifest(root):
         result[k]={"sha256":digest(p),"size":p.stat().st_size}
     return result
 def sync(src,dst):
+    if dst.resolve()!=dst.absolute():raise ValueError("refuse symlinked destination root")
     if src.resolve()==dst.resolve():raise ValueError("source and destination must differ")
     wanted=manifest(src)
     dst.mkdir(parents=True,exist_ok=True)
@@ -38,11 +39,13 @@ def sync(src,dst):
     os.replace(tmp,m)
     return wanted
 def check(dst):
+    if dst.resolve()!=dst.absolute():raise ValueError("refuse symlinked destination root")
     m=json.loads((dst/"c_joint_manifest.json").read_text())
     actual=manifest(dst)
     if actual!=m["models"]:raise ValueError("engine differs from manifest; resync B54")
     src=Path(m["source"])
-    if src.is_dir() and manifest(src)!=actual:raise ValueError("B54 source changed; resync before launch")
+    if not src.is_dir():raise ValueError("authoritative B54 source unavailable; cannot verify current engines")
+    if manifest(src)!=actual:raise ValueError("B54 source changed; resync before launch")
     return actual
 def main():
     p=argparse.ArgumentParser(description=__doc__)
