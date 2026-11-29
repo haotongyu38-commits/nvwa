@@ -1,4 +1,8 @@
 #include <map>
+#include <iomanip>
+#include <cmath>
+#include <vector>
+#include "b54_hatch.hpp"
 #include "b54_geometry.hpp"
 #include "preview_shm.hpp"
 #include <rclcpp/rclcpp.hpp>
@@ -177,6 +181,13 @@ static std::string chineseSync(const std::string& s){
 // Read-only task hint. Target color is explicit configuration, not
 // inferred from the box colors. Global flip readiness is deliberately
 // unchanged; local preview is explicitly bound to a track, never a site.
+static std::string towerTypeLabel(std::string s){
+  if(s.rfind("STANDARD ",0)==0)return "标准塔 "+s.substr(9);
+  if(s.rfind("PENDING ",0)==0)return "结构待确认 "+s.substr(8);
+  if(s.find(" WRONG")!=std::string::npos)return "错误塔 "+s;
+  if(s.find(" PARTIAL")!=std::string::npos)return s.substr(0,s.find(" PARTIAL"))+" 底层待查";
+  return s;
+}
 struct TaskHint {
   std::string context="目标未设置", state="等待观测", next="请保持塔体在视野内";
   cv::Scalar color{80,210,255};
@@ -205,7 +216,7 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     h.state="多塔独立判断";h.next="每座塔的建议见图中标签";return h;
   }
   if(count=="1"&&!type.empty()){
-    h.context="目标："+goal+" · "+type;
+    h.context="目标："+goal+" · "+towerTypeLabel(type);
     if(ds_tower=="HISTORY"){h.state="历史塔 · 复核";h.next="非当前测量，不翻动";return h;}
     if(act_tower=="NO_ACT"){h.state="不翻动";h.next=type.find("WRONG")!=std::string::npos?"错误结构":"结构或当前证据不足";return h;}
     if(ds_tower=="CONFIRMING"){h.state="塔体 / 方向复核中";h.next="保持观测";return h;}
@@ -377,6 +388,26 @@ int main(int argc,char** argv){
     uint64_t oldstamp=0,oldn=0,oldg=0;double fps=0,gfps=0;auto tick=Clock::now(),next=Clock::now();
     std::shared_ptr<Snapshot> last;Image::ConstSharedPtr rawlast;cv::Mat rawimg=blank.clone();
     bool depth=false,all=false,compare=!path.empty(),seen=false,was_fresh=false,was_task_fresh=false;
+    struct NumericText{std::vector<double> values;std::string label;Clock::time_point stamp;};
+    std::map<std::string,NumericText> numeric_text;
+    // Numeric-only hysteresis; missing/invalid measurements are never held.
+    const auto stableNumbers=[&](const std::string& key,const std::string& raw,double deadband,double step){
+      if(raw.empty()||raw=="--"){numeric_text.erase(key);return raw;}
+      if(numeric_text.size()>128)numeric_text.clear();
+      std::vector<double> values;std::stringstream in(raw);std::string item;
+      try{while(std::getline(in,item,',')){size_t pos=0;double n=std::stod(item,&pos);
+        if(pos!=item.size()||!std::isfinite(n))throw std::invalid_argument("number");values.push_back(n);}
+      }catch(...){numeric_text.erase(key);return raw;}
+      if(values.empty())return raw;
+      const auto now=Clock::now();auto it=numeric_text.find(key);
+      if(it!=numeric_text.end()&&it->second.values.size()==values.size()&&now-it->second.stamp<1000ms){
+        bool changed=false;for(size_t i=0;i<values.size();++i)changed=changed||std::abs(values[i]-it->second.values[i])>=deadband;
+        if(!changed||now-it->second.stamp<200ms){return it->second.label;}
+      }
+      std::ostringstream out;out<<std::fixed<<std::setprecision(step>=1.?0:1);
+      for(size_t i=0;i<values.size();++i){if(i)out<<",";out<<std::round(values[i]/step)*step;}
+      numeric_text[key]={values,out.str(),now};return out.str();
+    };
     while(rclcpp::ok()){
       const auto begin=Clock::now();mailbox.read(old,oldstamp);
       auto raw=node->raw();if(raw&&raw!=rawlast){try{cv::resize(rgbMat(*raw),rawimg,{640,360});}catch(...){rawimg=blank.clone();}rawlast=raw;}
@@ -400,6 +431,7 @@ int main(int argc,char** argv){
       auto evidence=node->task();
       if(panel.empty()||begin>=next||fresh!=was_fresh||bool(evidence)!=was_task_fresh){
         was_task_fresh=bool(evidence);
+        if(!evidence)numeric_text.clear();
         auto stats=node->stats();
         was_fresh=fresh;
         next=begin+200ms;panel=cv::Mat(720,480,CV_8UC3,cv::Scalar(35,25,16));
@@ -421,8 +453,8 @@ int main(int argc,char** argv){
           if(field(evidence,"tower_pose_valid")=="true"){
             const auto number=field(evidence,"tower_pose_number");
             const auto source=field(evidence,"tower_pose_source");
-            const auto xyz=field(evidence,"tower_pose_display_xyz_mm",field(evidence,"tower_pose_xyz_mm"));
-            const auto rpy=field(evidence,"tower_pose_display_rpy_deg",field(evidence,"tower_pose_rpy_deg"));
+            const auto xyz=stableNumbers("XYZ"+field(evidence,"tower_pose_bottom_track_id"),field(evidence,"tower_pose_display_xyz_mm",field(evidence,"tower_pose_xyz_mm")),8.,5.);
+            const auto rpy=stableNumbers("RPY"+field(evidence,"tower_pose_bottom_track_id"),field(evidence,"tower_pose_display_rpy_deg",field(evidence,"tower_pose_rpy_deg")),2.,1.);
             p(333,"塔"+number+" XYZ(mm) "+xyz,"T"+number+" XYZ(mm) "+xyz,15);
             const auto planes=field(evidence,"tower_pose_depth_planes");
             const auto method=field(evidence,"tower_pose_pnp_method");
@@ -430,8 +462,8 @@ int main(int argc,char** argv){
             p(355,"RPY(°) "+rpy+" "+kind+(source=="DEPTH_PNP"?"融合":"深度"),
               "RPY(deg) "+rpy+" "+source+" "+method,14,{220,210,100});
           }else if(field(evidence,"tower_visible_anchor_valid")=="true"){
-            const auto xyz=field(evidence,"tower_visible_anchor_xyz_mm");
-            const auto rpy=field(evidence,"tower_visible_anchor_rpy_deg");
+            const auto xyz=stableNumbers("ANCHOR_XYZ"+field(evidence,"tower_visible_anchor_track_id"),field(evidence,"tower_visible_anchor_xyz_mm"),8.,5.);
+            const auto rpy=stableNumbers("ANCHOR_RPY"+field(evidence,"tower_visible_anchor_track_id"),field(evidence,"tower_visible_anchor_rpy_deg"),2.,1.);
             p(333,"可见层 XYZ(mm) "+xyz,"Visible layer XYZ(mm) "+xyz,15);
             p(355,"RPY(°) "+rpy+" 底部未测","RPY(deg) "+rpy+" bottom unknown",14,{80,210,255});
           }else{
@@ -439,17 +471,17 @@ int main(int argc,char** argv){
             p(355,"塔位姿待测","Tower pose unavailable",14,{185,170,150});
           }
           if(evidence){
-            p(438,"塔 "+field(evidence,"tower_display_count",field(evidence,"tower_candidates"))+"  "+field(evidence,"tower_display_type",field(evidence,"tower_sequence"))+"  历史 "+field(evidence,"tower_display_held","0"),"Towers "+field(evidence,"tower_display_count",field(evidence,"tower_candidates"))+" "+field(evidence,"tower_display_type",field(evidence,"tower_sequence")),15);
+            p(438,"塔 "+field(evidence,"tower_display_count",field(evidence,"tower_candidates"))+"  "+towerTypeLabel(field(evidence,"tower_display_type",field(evidence,"tower_sequence")))+"  历史 "+field(evidence,"tower_display_held","0"),"Towers "+field(evidence,"tower_display_count",field(evidence,"tower_candidates"))+" "+field(evidence,"tower_display_type",field(evidence,"tower_sequence")),15);
             p(461,"局部方向 "+field(evidence,"local_flip_max_frames","0")+"/5  未决 "+field(evidence,"unresolved_top"),"Flip consensus "+field(evidence,"flip_frames")+"/5 unresolved "+field(evidence,"unresolved_top"),15);
             int row=0;
             std::vector<size_t> order;
             for(size_t i=1;i<evidence->status.size();++i)order.push_back(i);
             const auto rank=[&](size_t i){const auto& q=evidence->status[i];
-              return field(q,"flip_preview_selected")=="true"?0:field(q,"physical_top")=="true"?1:2;};
-            std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return rank(a)<rank(b);});
+              return field(q,"flip_preview_selected")=="true"?0:field(q,"physical_top")=="true"||field(q,"pure_red_front")=="true"?1:2;};
+            std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){if(rank(a)!=rank(b))return rank(a)<rank(b);return field(evidence->status[a],"track_id")<field(evidence->status[b],"track_id");});
             for(size_t i:order){if(row>=5)break;
               const auto& q=evidence->status[i];if(q.name.rfind("b53/instance/",0)!=0)continue;
-              const auto id=field(q,"class_id"),src=field(q,"source"),mm=field(q,"outline_mm"),up=field(q,"up","UNKNOWN");
+              const auto id=field(q,"display_class_id",field(q,"class_id")),src=field(q,"source"),mm=stableNumbers("SIZE"+field(q,"track_id"),field(q,"outline_mm"),5.,5.),up=field(q,"up","UNKNOWN");
               const std::string name=id=="0"?"红块":id=="1"?"蓝块":id=="2"?"塔顶":"未知";
               const std::string direction=up=="RED_UP"?"红上":up=="BLUE_UP"?"蓝上":up=="MIXED"?"双色上":"";
               const auto local=field(q,"local_up","");
