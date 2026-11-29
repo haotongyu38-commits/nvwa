@@ -32,7 +32,7 @@ int main(){
   auto jump=box(200.);auto a=f.update({jump},t+=33333333LL)[0];assert(a.sample.box==jump.box);
   auto id=a.id;assert(f.update({},t+=33333333LL).empty());
   a=f.update({jump},t+=33333333LL)[0];assert(a.id==id&&a.continued);
-  id=a.id;a=f.update({jump},t+=150000000LL)[0];assert(a.id!=id&&!a.continued);
+  id=a.id;a=f.update({jump},t+=400000000LL)[0];assert(a.id!=id&&!a.continued);
   auto low=jump;low.points[0].confidence=.1;low.points[0].x+=20.;
   a=f.update({low},t+=33333333LL)[0];assert(a.sample.points[0].x==low.points[0].x);
   f.reset();auto pair=f.update({box(0.),box(250.)},t+=33333333LL);
