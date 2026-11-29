@@ -692,7 +692,7 @@ private:
     std::vector<nvwa::DisplayBoxResult> display_tracks;
     if(display_kf)display_tracks=geometry_box_kalman_.update(display_samples,job.stamp_ns,false);
     else geometry_box_kalman_.reset();
-    size_t display_filtered_cubes=0,rigid_depth_tracks=0;
+    size_t display_filtered_cubes=0,rigid_depth_tracks=0,rigid_pose_rejected=0;
     rejected.resize(primary_count,false);measured_ok.resize(primary_count,false);
     const auto initial=nvwa::fusePreviewInstances(job.pose_boxes,segs,merged_pose,merged_seg,int(im.width),int(im.height));
     auto fused=initial;
@@ -1115,6 +1115,7 @@ private:
         if(track_budget)display_cube=geometry_display_kalman_.update(display_id,*cube,observed,points);
         else display_cube=geometry_display_kalman_.update(display_id,*cube,observed);
         if(display_cube->depth_tracked)++rigid_depth_tracks;
+        if(display_cube->pose_rejected)++rigid_pose_rejected;
         if(display_cube->filtered)++display_filtered_cubes;
       }
       // Only the render projection is transformed; project() remains the
@@ -1525,6 +1526,7 @@ private:
     } // primary and optional recovery phases
     add(task.status[0],"display_kalman_cubes",std::to_string(display_filtered_cubes));
     add(task.status[0],"rigid_depth_tracks",std::to_string(rigid_depth_tracks));
+    add(task.status[0],"rigid_pose_rejected",std::to_string(rigid_pose_rejected));
     add(task.status[0],"dense_small_roi_samples",std::to_string(dense_small_roi_samples));
     add(task.status[0],"geometry_candidates",std::to_string(job.seg_frame.instances.size()));
     add(task.status[0],"geometry_attempted",std::to_string(processed));
