@@ -103,8 +103,7 @@ public:
      push(e.types,s.type,7);
      const int old_kind=kind(e.stable.type),new_kind=kind(s.type);
      // A partial view is missing evidence, not an independent full/absent vote.
-     if(new_kind==2||s.metric_full_observed)e.structure.observe(new_kind==3?0:1,.78);
-     if(new_kind==3&&s.metric_full_observed){e.measured_full_type=s.type;e.measured_full_at=now;}
+     if(new_kind==2||s.metric_full_observed||(new_kind==3&&s.partial_supported))e.structure.observe(new_kind==3?0:1,.78);
      bool changed=false;
      if(s.type==e.stable.type)e.type_seen=now;
      else if(new_kind!=1&&(
@@ -112,6 +111,7 @@ public:
        (old_kind==new_kind&&count(e.types,s.type)>=4&&count(e.types,s.type)*2>int(e.types.size())))){
        e.stable.type=s.type;e.type_seen=now;changed=true;
      }
+     if(new_kind==3&&s.metric_full_observed&&s.type==e.stable.type){e.measured_full_type=s.type;e.measured_full_at=now;}
      const bool structure_change=changed&&old_kind!=kind(e.stable.type);
      if(structure_change){e.direction.reset();e.stable.action="UNKNOWN";e.action_seen=0;if(new_kind==2){e.measured_full_type.clear();e.measured_full_at=0;}}
      // Hold the whole extent during a short missing-layer observation.
@@ -164,8 +164,8 @@ public:
        shown.action="NO_ACT";
      }else if(s.bottom_out_of_frame&&new_kind==1){
        shown.type=s.type;shown.action="NO_ACT";hue="PENDING";
-     }else if(s.partial_supported){shown.action="NO_ACT";}
-     const bool limited=crop_memory||s.partial_supported||(s.bottom_out_of_frame&&new_kind==1);
+     }else if(s.partial_supported||(new_kind==3&&!s.metric_full_observed)){shown.action="NO_ACT";}
+     const bool limited=crop_memory||s.partial_supported||(new_kind==3&&!s.metric_full_observed)||(s.bottom_out_of_frame&&new_kind==1);
      out.push_back({shown,false,confirming||limited,action_held&&!limited,
        new_kind!=3||action_held||limited||!s.metric_full_observed,hue,e.direction.p,e.structure.p});
      e.raw=s;e.seen=now;next.push_back(std::move(e));
