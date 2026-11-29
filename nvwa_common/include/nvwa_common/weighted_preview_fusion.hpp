@@ -47,6 +47,12 @@ inline WeightedClass weightedMaterial(int pose,double ps,int seg,double ss,
     out.id=color;out.scores[color]=1.;out.scores[1-color]=.45*base/(.45*base+.15);
     out.support=.45*base+.15;return out;
   }
+  // A current independently supported 200 mm face and coherent red/blue
+  // split identify TOP irrespective of the raw network's red/blue label.
+  // No exception to the physical veto, and never promote color alone.
+  if(!veto_top&&base<=0.&&top>=.78&&mixed){
+    out.id=2;out.scores[2]=1.;out.support=.45*top+.15;return out;
+  }
   auto net=[&](int cls,double confidence,double weight){
     if(cls<0||cls>2)return;
     // A physically contradicted TOP vote cannot dilute valid BASE evidence.
