@@ -216,14 +216,16 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     h.state="多塔独立判断";h.next="每座塔的建议见图中标签";return h;
   }
   if(count=="1"&&!type.empty()){
-    h.context="目标："+goal+" · "+towerTypeLabel(type);
+    const auto category=field(evidence,"tower_display_category");
+    h.context="目标："+goal+" · "+b54::towerCategoryLabel(type,category);
+    h.color=b54::towerCategoryColor(category);
     if(ds_tower=="HISTORY"){h.state="历史塔 · 复核";h.next="非当前测量，不翻动";return h;}
     if(act_tower=="NO_ACT"){h.state="不翻动";h.next=type.find("WRONG")!=std::string::npos?"错误结构":"结构或当前证据不足";return h;}
     if(ds_tower=="CONFIRMING"){h.state="塔体 / 方向复核中";h.next="保持观测";return h;}
     if(act_tower=="QUARTER_TURN"||act_tower=="HALF_TURN"||act_tower=="KEEP"){
       h.state=act_tower=="QUARTER_TURN"?"需要翻转90°":act_tower=="HALF_TURN"?"需要翻转180°":"无需翻转";
       h.next="局部建议 · 不授权动作";
-      h.color=act_tower=="KEEP"?cv::Scalar(110,220,110):cv::Scalar(70,125,255);return h;
+      return h;
     }
     h.state="方向待查";h.next="不翻动，等待证据";return h;
   }
@@ -473,7 +475,14 @@ int main(int argc,char** argv){
             p(355,"塔位姿待测","Tower pose unavailable",14,{185,170,150});
           }
           if(evidence){
-            p(438,"塔 "+field(evidence,"tower_display_count",field(evidence,"tower_candidates"))+"  "+towerTypeLabel(field(evidence,"tower_display_type",field(evidence,"tower_sequence")))+"  历史 "+field(evidence,"tower_display_held","0"),"Towers "+field(evidence,"tower_display_count",field(evidence,"tower_candidates"))+" "+field(evidence,"tower_display_type",field(evidence,"tower_sequence")),15);
+            if(field(evidence,"tower_display_category").empty()){
+              p(438,"完全 "+field(evidence,"tower_display_complete","0")+"  三层 "+field(evidence,"tower_display_three_layer","0")+"  错误 "+field(evidence,"tower_display_wrong","0"),
+                "Complete "+field(evidence,"tower_display_complete","0")+" / Three "+field(evidence,"tower_display_three_layer","0")+" / Wrong "+field(evidence,"tower_display_wrong","0"),15);
+            }else{
+              const auto category=field(evidence,"tower_display_category");
+              const auto type=field(evidence,"tower_display_type");
+              p(438,b54::towerCategoryLabel(type,category),"Tower "+category+" "+type,15,b54::towerCategoryColor(category));
+            }
             p(461,"局部方向 "+field(evidence,"local_flip_max_frames","0")+"/5  未决 "+field(evidence,"unresolved_top"),"Flip consensus "+field(evidence,"flip_frames")+"/5 unresolved "+field(evidence,"unresolved_top"),15);
             int row=0;
             std::vector<size_t> order;
