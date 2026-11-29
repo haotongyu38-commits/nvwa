@@ -1205,7 +1205,7 @@ private:
         r.job=std::make_shared<Job>(*request);
         mergeFlags(*r.job,r.merged_seg,r.merged_pose);
         const auto active_epoch=calibration_epoch_->load();
-        if(geometry_epoch!=active_epoch){reset_consensus();geometry_epoch=active_epoch;}
+        if(geometry_epoch!=active_epoch){reset_consensus();track_reference.reset();geometry_epoch=active_epoch;}
         if(r.job->rgbd.calibration_epoch!=active_epoch)
           r.job->rgbd=captureRgbd(*r.job->image,r.job->stamp_ns,"EPOCH_RECHECK");
         // Query once at the original acquisition timestamp, with zero wait.
@@ -1379,7 +1379,7 @@ private:
           add(row,"track_measurement_valid",observations[i].has_center?"true":"false");
           if(observations[i].has_center){const auto& p=observations[i].center;
             add(row,"track_measured_center_m",cv::format("%.4f,%.4f,%.4f",p[0],p[1],p[2]));}
-          add(row,"track_measurement_state","OBSERVED");
+          add(row,"track_measurement_state",observations[i].has_center?"OBSERVED":"NO_3D");
           add(row,"class_frames",std::to_string(st.count));
           add(row,"raw_up",get(row,"up"));
           set(row,"up","UNKNOWN");
@@ -1662,7 +1662,7 @@ private:
           if(render_enabled_)geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence,r.job->rgbd.calibration_epoch};
         }
         ++geometry_completed_;
-        if((steadyNs()>=next_task_ns_||flip_state!=last_published_flip_||
+        if((reference.changed||steadyNs()>=next_task_ns_||flip_state!=last_published_flip_||
             local_flip_state!=last_published_local_flip_||flip_plan_key!=last_flip_plan_key_)&&fresh(r.job->stamp_ns)&&
             r.job->rgbd.calibration_epoch==calibration_epoch_->load()){
           next_task_ns_=steadyNs()+100000000LL;
