@@ -18,7 +18,6 @@ struct TowerDisplaySample {
  bool metric_full_observed=false,bottom_out_of_frame=false;
  bool cropped_extent_valid=false;std::array<double,4> cropped_extent{};
  bool remembered_full=false; // output only; not new structure evidence
- bool top_supported=false; // current projected TOP with Pose + distributed depth support
 };
 struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;std::array<double,3> direction_p{};std::array<double,2> structure_p{};};
 // Semantic state belongs to the associated object, not the current rectangle.
@@ -121,11 +120,10 @@ public:
      const bool fresh=assoc[i]<0;
      if(!fresh)e=tracks_[size_t(assoc[i])];
      else {e.stable=s;e.stable.id=++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}
-     if(s.metric_full_observed||s.partial_supported||s.top_supported||kind(s.type)==2)push(e.types,s.type,7);
+     if(s.metric_full_observed||s.partial_supported||kind(s.type)==2)push(e.types,s.type,7);
      const int old_kind=kind(e.stable.type),new_kind=kind(s.type);
      // A partial view is missing evidence, not an independent full/absent vote.
      if(new_kind==2||s.metric_full_observed||(new_kind==3&&s.partial_supported))e.structure.observe(new_kind==3?0:1,.78);
-     else if(new_kind==3&&s.top_supported)e.structure.observe(0,.65);
      bool changed=false;
      if(s.type==e.stable.type)e.type_seen=now;
      else if(new_kind!=1&&(
@@ -143,7 +141,6 @@ public:
      if(s.rigid_box||fresh||kind(e.stable.type)==new_kind)updateBox(e,s,now,structure_change);
      else {e.stable.box=s.box;e.stable.rigid_box=false;e.filter={};}
      e.stable.partial_supported=s.partial_supported;
-     e.stable.top_supported=s.top_supported;
      const bool current_structure=kind(e.stable.type)==new_kind&&new_kind!=1;
      if(new_kind==2&&kind(e.stable.type)==2){e.direction.reset();e.stable.action="NO_ACT";e.action_seen=0;}
      else if(current_structure&&new_kind==3&&s.metric_full_observed&&knownAction(s.action)){
@@ -181,11 +178,6 @@ public:
      const bool crop_memory=s.bottom_out_of_frame&&new_kind==1&&matching_suffix&&
        e.measured_full_at>0&&kind(e.stable.type)==3;
      auto hue=e.visual_category;
-     if(s.top_supported&&new_kind==3&&!s.metric_full_observed){
-       // A compatible current TOP proposal extends the two measured bases.
-       // Preserve confirmed hue, but never output a current flip action.
-       shown.action="NO_ACT";
-     }
      if(crop_memory){
        shown.type=e.measured_full_type;shown.remembered_full=true;
        if(s.cropped_extent_valid){shown.box=s.cropped_extent;shown.rigid_box=true;}
@@ -193,7 +185,7 @@ public:
      }else if(s.bottom_out_of_frame&&new_kind==1){
        shown.type=s.type;shown.action="NO_ACT";hue="PENDING";
      }else if(s.partial_supported||(new_kind==3&&!s.metric_full_observed)){shown.action="NO_ACT";}
-     const bool limited=crop_memory||s.partial_supported||s.top_supported||(new_kind==3&&!s.metric_full_observed)||(s.bottom_out_of_frame&&new_kind==1);
+     const bool limited=crop_memory||s.partial_supported||(new_kind==3&&!s.metric_full_observed)||(s.bottom_out_of_frame&&new_kind==1);
      out.push_back({shown,false,confirming||limited,action_held&&!limited,
        new_kind!=3||action_held||limited||!s.metric_full_observed,hue,e.direction.p,e.structure.p});
      e.raw=s;e.seen=now;next.push_back(std::move(e));
