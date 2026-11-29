@@ -27,6 +27,8 @@ struct MeasuredCuboid {
   size_t plane_count=0;
   double longest_m=0.;
   bool exceeds_top=false;
+  // Dominant single visible plane for front-face RGB-D fallback; indices refer to the same cloud.
+  std::optional<PlaneFit> single_face;
 };
 // Estimate visible planar boundary in metric plane coordinates. A neighboring
 // perpendicular plane provides a direction when available; otherwise search
@@ -99,6 +101,9 @@ inline MeasuredCuboid measureVisibleEdges(const std::vector<Eigen::Vector3d>& po
   if(points.size()<80||points.size()>1600)return out;
   const auto planes=extractPlanes(points,3,.006,40,120);
   out.plane_count=planes.size();
+  if(planes.size()==1&&planes.front().inliers.size()>=80&&
+     planes.front().inliers.size()>=.80*points.size()&&planes.front().rmse<=.006)
+    out.single_face=planes.front();
   for(size_t i=0;i<planes.size();++i)
     if(auto outline=fitVisibleOutline(points,planes,i))out.outlines.push_back(*outline);
   for(size_t i=0;i<planes.size();++i)for(size_t j=i+1;j<planes.size();++j){
