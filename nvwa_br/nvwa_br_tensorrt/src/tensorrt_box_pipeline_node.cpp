@@ -1402,7 +1402,7 @@ private:
               // it remains a current valid candidate. Never reuse old geometry.
               if(plan.action=="HALF_TURN"&&!plan.options.empty()&&h.hits>1&&it!=flip_axes_.end()&&it->second.selected.norm()>.9){
                 auto best=plan.options.end();
-                for(auto j=plan.options.begin();j!=plan.options.end();++j
+                for(auto j=plan.options.begin();j!=plan.options.end();++j)
                   if(j->alignment>=plan.options.front().alignment-.05&&
                      j->axis.dot(it->second.selected)>=std::cos(10.*3.141592653589793/180.)&&
                      (best==plan.options.end()||j->axis.dot(it->second.selected)>best->axis.dot(it->second.selected)))best=j;
