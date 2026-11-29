@@ -203,6 +203,10 @@ bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 1 --e
 
 当前观测有效且底层Track和层数不变、间隔≤120ms、位置变化≤35mm、姿态差≤6°时，Debug 使用自适应低通抑制小抖动，超过门限直接使用新测量。缺帧、换目标、标定/参考系重置清除历史；显示偏航选最近90°等价分支。原始每塔位姿及 XYZ/RPY 诊断保留，新增 tower_pose_display_xyz_mm / tower_pose_display_rpy_deg、tower_pose_pnp_weight、tower_pose_aligned_bases。不是实际误差协方差或执行认证。新增回归源码，完整 C++/ROS/CUDA 构建及实机验收待运行。
 
+### B54 正面 Seg 轮廓后备
+
+仅当普通 CAD 与原 Pose 四角后备均未恢复有效 CAD、当前为单个主深度平面、原始 Seg mask 未经合成恢复时，新增第三条路径：凸包四边形、轮廓凸实率≥94%、与原 mask IoU≥91%、远离图像边界，四条射线与当前深度平面求交，并用200/350mm边长、实际点云四边支持、16格覆盖及 CAD 表面覆盖独立检查。普通两面/三面拟合及已成功的单面路径不变；不将 mask 角点冒充 PnP 索引关键点，不放宽双色身份和尺寸否决。每帧最多新增2个实例尝试，启动前检查21ms几何预算（非硬实时耗时保证）；诊断 front_mask_attempts/front_mask_recovered，实例来源 FRONT_MASK_DEPTH。Python OpenCV 等价轮廓与射线投影测试通过18个合成场景（200/350mm、0/5/15°、0.8/1.2/2.0m）及孔洞/遮挡拒绝；新增 C++ 测试尚未编译运行，实际深度覆盖、ROS/CUDA、真实召回与性能仍需实机验收。
+
 ### 已有验证及边界
 
 | 证据 | 结果 | 范围 |
