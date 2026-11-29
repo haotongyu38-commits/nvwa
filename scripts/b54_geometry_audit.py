@@ -36,6 +36,7 @@ def main():
     rclpy.init()
     node = rclpy.create_node("b54_geometry_audit_" + str(os.getpid()))
     stats, frames = [], []
+    instance_reasons = Counter()
     qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
     def on_stats(m):
         for s in m.status:
@@ -47,6 +48,14 @@ def main():
             stamp = m.header.stamp.sec*10**9 + m.header.stamp.nanosec
             d["_age_ms"] = (node.get_clock().now().nanoseconds - stamp)/1e6
             frames.append(d)
+            for status in m.status[1:]:
+                if not status.name.startswith("b53/instance/"):
+                    continue
+                row = fields(status)
+                for k in ("orientation_reason","color_source","fusion_reason","size_reject_reason"):
+                    instance_reasons[(k,row.get(k,"MISSING"))] += 1
+                if row.get("class_id") == "-1":
+                    instance_reasons[("unknown_orientation_reason",row.get("orientation_reason","NOT_RUN"))] += 1
     def numeric(rows,key):
         out=[]
         for row in rows:
@@ -76,7 +85,7 @@ def main():
                   "track_reference_epoch","track_reference_reason","track_odom_tf_valid",
                   "flip_preview_track_id","flip_preview_state","flip_preview_action",
                   "flip_visible_up","flip_visible_action","flip_display_state","flip_display_action","flip_display_association",
-                  "tower_pose_valid","tower_pose_source","tower_pose_pnp_method","tower_pose_pnp_reason","tower_pose_depth_planes","tower_pose_depth_planes_raw"):
+                  "tower_pose_valid","tower_pose_source","tower_pose_pnp_method","tower_pose_pnp_reason","tower_pose_depth_planes","tower_pose_depth_planes_raw","tower_visible_anchor_valid"):
             print("  %s=%s"%(k,dict(Counter(r.get(k,"MISSING") for r in frames))))
         for k in ("rgbd_depth_delta_ms","rgbd_info_delta_ms","_age_ms","geometry_candidates","geometry_attempted",
                   "geometry_measured","geometry_budget_skipped","geometry_expired_skipped","geometry_invalid_candidate",
@@ -87,6 +96,8 @@ def main():
             print("  tower_pose_valid_fraction=%.3f"%(sum(r.get("tower_pose_valid")=="true" for r in frames)/len(frames)))
         print("  frontal_mask_recovery_samples=%d / %d"%(sum(v>0 for v in numeric(frames,"front_mask_recovered")),sum(v>0 for v in numeric(frames,"front_mask_attempts"))))
         print("  frontal_rgb_refinement_samples=%d / %d"%(sum(v>0 for v in numeric(frames,"front_rgb_recovered")),sum(v>0 for v in numeric(frames,"front_rgb_attempts"))))
+        for key in ("orientation_reason","color_source","fusion_reason","size_reject_reason","unknown_orientation_reason"):
+            print("  instance_%s=%s"%(key,dict((v,n) for (k,v),n in instance_reasons.items() if k==key)))
         done=numeric(stats,"geometry_completed_total")
         errors=numeric(stats,"geometry_errors_total")
         seq=numeric(frames,"sequence")
