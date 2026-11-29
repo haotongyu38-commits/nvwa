@@ -1109,6 +1109,9 @@ private:
       add(evidence,"bbox",cv::format("%.0f,%.0f,%.0f,%.0f",b.x1,b.y1,b.x2,b.y2));
       add(evidence,"longest_mm",cv::format("%.0f",measured.longest_m*1000.));
       add(evidence,"planes",std::to_string(measured.plane_count));
+      const size_t supported_faces=!measured.corners.empty()&&measured.edges.size()>=2?3:
+        !measured.edges.empty()?2:(cube||measured.single_face||!measured.outlines.empty()?1:0);
+      add(evidence,"supported_faces",std::to_string(supported_faces));
       add(evidence,"outline_mm",cv::format("%.0f",size.outline_m*1000.));
       add(evidence,"supported_span_mm",cv::format("%.0f",size.supported_span_m*1000.));
       add(evidence,"size_reject_reason",oversized?"OVERSIZE_REGION":size.reason);
@@ -1139,6 +1142,12 @@ private:
             state.reason=="NO_COMPLETE_COLOR_FACE")){
           const auto fallback=nvwa::previewCadSplitOrientation(*top_cube,colored,level_assumed_,split_assumed_);
           if(fallback.mixed_material)state=fallback;
+          if(!state.mixed_material&&!inferred&&hints[si].source=="RAW_MASK"&&
+             steadyNs()-work_start<22000000LL){
+            const auto rgb_split=nvwa::previewSupportedCadRgbSplit(*top_cube,colored,color_clean,
+              small_mask,project,level_assumed_,split_assumed_);
+            if(rgb_split.mixed_material)state=rgb_split;
+          }
         }
         for(auto& v:evidence.values)if(v.key=="up"){v.value=state.up;break;}
         add(evidence,"orientation_reason",state.reason);
@@ -1183,7 +1192,7 @@ private:
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
       observation.observed_color=material;observation.mixed=mixed_material;
       if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;observation.edge=cube->edge;}
-      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,measured.plane_count});
+      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces});
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -1307,9 +1316,10 @@ private:
     nvwa::FlipColorDisplayFilter flip_color_display;
     nvwa::TopDisplayAssociation top_display_association;
     nvwa::TowerPoseDisplayFilter tower_pose_display;
+    nvwa::PreviewFaceModeFilter tower_face_mode;
     int64_t display_rearm=0;
     const auto reset_consensus=[&](){
-      tower_pose_display.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
+      tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
       std::shared_ptr<Job> request;
@@ -1740,7 +1750,9 @@ private:
         add(task.status[0],"tower_pose_source",best_pose.source);
         add(task.status[0],"tower_pose_pnp_reason",best_pose.pnp_reason);
         add(task.status[0],"tower_pose_pnp_method",best_pose.pnp_method);
-        add(task.status[0],"tower_pose_depth_planes",std::to_string(best_pose_planes));
+        add(task.status[0],"tower_pose_depth_planes_raw",std::to_string(best_pose_planes));
+        const auto shown_faces=tower_face_mode.update(best_pose.valid?best_pose_track:0,best_pose_planes,r.job->stamp_ns);
+        add(task.status[0],"tower_pose_depth_planes",std::to_string(shown_faces));
         const auto displayed_pose=tower_pose_display.update(best_pose,best_pose_track,best_layers,r.job->stamp_ns);
         add(task.status[0],"tower_pose_bottom_track_id",std::to_string(best_pose_track));
         add(task.status[0],"tower_pose_pnp_weight",cv::format("%.3f",best_pose.pnp_weight));
