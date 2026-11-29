@@ -26,6 +26,55 @@ struct PreviewColorCount {
    return -1;
  }
 };
+// Unknown/specular pixels are not votes for either material. This is a
+// fallback for an already metrically supported base, never a size test.
+inline int previewChromaticBase(const PreviewColorCount& c){
+ const int known=c.red+c.blue;
+ if(c.total<80||known<48||known<.45*c.total)return -1;
+ if(c.red>=.95*known&&c.blue<=.025*c.total)return 0;
+ if(c.blue>=.95*known&&c.red<=.025*c.total)return 1;
+ return -1;
+}
+// On a validated 200 mm face, recognize a coherent red/blue split even
+// when glare/occlusion leaves some cells unknown. Each transverse strip
+// requires observed chromatic support on BOTH sides; two separated blobs
+// or one pure half cannot pass. Counts refer to actual RGB-D samples.
+using PreviewDepthSplitGrid=std::array<std::array<PreviewColorCount,4>,4>;
+inline int previewPartialDepthSplit(const PreviewDepthSplitGrid& grid){
+ PreviewColorCount total;
+ for(const auto& row:grid)for(const auto& c:row){
+   total.total+=c.total;total.red+=c.red;total.blue+=c.blue;
+ }
+ if(total.total<64||total.red<16||total.blue<16||
+    total.red+total.blue<.55*total.total)return -1;
+ int winner=-1;
+ for(int dim=0;dim<2;++dim)for(int red_half=0;red_half<2;++red_half){
+   int supported=0,contradicted=0;PreviewColorCount halves[2]{};
+   for(int strip=0;strip<4;++strip){
+     PreviewColorCount side[2]{};
+     for(int along=0;along<4;++along){
+       const auto& c=dim?grid[strip][along]:grid[along][strip];
+       auto& a=side[along/2];a.total+=c.total;a.red+=c.red;a.blue+=c.blue;
+     }
+     for(int k=0;k<2;++k){
+       halves[k].total+=side[k].total;halves[k].red+=side[k].red;halves[k].blue+=side[k].blue;
+     }
+     const auto& a=side[red_half];const auto& b=side[1-red_half];
+     const int ka=a.red+a.blue,kb=b.red+b.blue;
+     if(ka>=5&&kb>=5){
+       if(a.red>=.90*ka&&b.blue>=.90*kb&&ka>=.45*a.total&&kb>=.45*b.total)
+         ++supported;
+       else if(a.blue>=.35*ka||b.red>=.35*kb)++contradicted;
+     }
+   }
+   const auto& a=halves[red_half];const auto& b=halves[1-red_half];
+   if(supported<3||contradicted||a.red<.90*(a.red+a.blue)||
+      b.blue<.90*(b.red+b.blue))continue;
+   if(winner>=0)return -1;
+   winner=2*dim+red_half;
+ }
+ return winner;
+}
 // Additional spatial gate for rectified mixed faces. Both halves must
 // retain the same color polarity across at least three of four transverse
 // bands. This rejects disconnected corner patches and checker-like masks;
