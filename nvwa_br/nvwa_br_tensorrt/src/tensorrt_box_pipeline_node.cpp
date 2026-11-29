@@ -2063,31 +2063,33 @@ private:
           }
         }
         const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns);
-        size_t held_towers=0;
+        size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
         for(const auto& t:shown_towers){
           const auto& v=t.value;held_towers+=t.held;
-          const cv::Scalar col=t.held||t.confirming?cv::Scalar(155,155,155):v.type.find("WRONG")!=std::string::npos?cv::Scalar(65,65,255):cv::Scalar(255,205,65);
+          const auto category=nvwa::towerDisplayCategory(v.type,v.action,t.held,t.confirming);
+          const auto col=b54::towerCategoryColor(category);
+          complete_towers+=category=="COMPLETE";three_layer_towers+=category=="THREE_LAYER";wrong_towers+=category=="WRONG";
           const cv::Point a(std::clamp(int(v.box[0]*r.sx)-5,0,r.base.cols-1),std::clamp(int(v.box[1]*r.sy)-5,36,r.base.rows-1));
           const cv::Point b(std::clamp(int(v.box[2]*r.sx)+5,0,r.base.cols-1),std::clamp(int(v.box[3]*r.sy)+5,36,r.base.rows-1));
           b54::hatchBox(r.base,a,b,col,8);
-          std::string zh=v.type;
-          if(zh.rfind("STANDARD ",0)==0)zh="标准塔 "+zh.substr(9);
-          else if(zh.rfind("PENDING ",0)==0)zh="结构待确认 "+zh.substr(8);
-          else if(zh.find("PARTIAL")!=std::string::npos)zh=zh.substr(0,zh.find(" PARTIAL"))+" 底层待查";
-          else if(zh.find("WRONG")!=std::string::npos)zh="错误塔 "+zh;
+          const std::string zh=b54::towerCategoryLabel(v.type,category);
           const std::string action=t.held?"历史复核":v.action=="NO_ACT"?"不翻动":t.confirming?"复核中":
             v.action=="QUARTER_TURN"?"翻转90°":v.action=="HALF_TURN"?"翻转180°":v.action=="KEEP"?"无需翻转":"方向待查";
           const std::string label="ID"+std::to_string(v.id)+" "+zh+" "+action;
           const auto ts=overlayExtent(label,label,.40);
           const cv::Point pos(std::clamp(a.x,0,std::max(0,r.base.cols-ts.width-2)),std::clamp(a.y-4,48,r.base.rows-8));
           cv::rectangle(r.base,pos+cv::Point(0,-ts.height-2),pos+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
-          overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+v.type+" "+(t.held?"HISTORY":v.action),pos,.40,col);
+          overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+category+" "+v.type+" "+(t.held?"HISTORY":v.action),pos,.40,col);
         }
         add(task.status[0],"tower_display_count",std::to_string(shown_towers.size()));
         add(task.status[0],"tower_display_held",std::to_string(held_towers));
+        add(task.status[0],"tower_display_complete",std::to_string(complete_towers));
+        add(task.status[0],"tower_display_three_layer",std::to_string(three_layer_towers));
+        add(task.status[0],"tower_display_wrong",std::to_string(wrong_towers));
         if(shown_towers.size()==1){
           const auto& t=shown_towers.front();
           add(task.status[0],"tower_display_type",t.value.type);
+          add(task.status[0],"tower_display_category",nvwa::towerDisplayCategory(t.value.type,t.value.action,t.held,t.confirming));
           add(task.status[0],"tower_display_action",t.value.action);
           add(task.status[0],"tower_display_state",t.held?"HISTORY":t.confirming?"CONFIRMING":"CURRENT");
         }
