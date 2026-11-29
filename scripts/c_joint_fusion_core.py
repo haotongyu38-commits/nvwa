@@ -115,10 +115,10 @@ class Fusion:
         self.counters[kind+"_reason_"+reason]+=1
         if kind=="rgb" and ok!=self.last_mode:
             self.counters["mode_switches"]+=1;self.last_mode=ok
-        result=dict(kind=kind,stamp=x["stamp"],source_frame=x["frame"],epoch=x["epoch"],valid=ok,reason=reason,wait_ms=max(0.,(arrival-x["arrival"])/MS))
+        result=dict(kind=kind,stamp=x["stamp"],source_frame=x["frame"],reference_frame="camera_init" if ok else None,epoch=x["epoch"],valid=ok,reason=reason,wait_ms=max(0.,(arrival-x["arrival"])/MS))
         if ok:
             p,q,gap=pose
-            result.update(reference_frame="camera_init",position_m=p,quaternion_xyzw=q,bracket_ms=gap,
+            result.update(position_m=p,quaternion_xyzw=q,bracket_ms=gap,
                 targets=[dict(track_id=k,center_m=plus(p,rotate(q,center))) for k,center in x["targets"]])
         return result
 

@@ -59,7 +59,7 @@ def main():
           n.create_subscription(DiagnosticArray,"/br/c_joint/optical_targets",geometry,qos_profile_sensor_data)]
     def timer(): emit(f.drain(now(),tick()))
     def report():
-        msg=String();msg.data=json.dumps(dict(f.counters,epoch=f.epoch,pending=len(f.pending),calibration_valid=cal is not None,healthy_at_end=f.healthy(now(),tick()),mode="CAMERA_INIT" if f.last_mode else "OPTICAL_LOCAL"))
+        msg=String();msg.data=json.dumps(dict(f.counters,epoch=f.epoch,pending=len(f.pending),calibration_valid=cal is not None,healthy_at_end=f.healthy(now(),tick()),mode="CAMERA_INIT" if f.last_mode else "OPTICAL_LOCAL",reference_frame="camera_init" if f.last_mode else None))
         summary.publish(msg)
     # Wall/steady timers keep deadlines bounded even when simulation clock pauses.
     from rclpy.clock import Clock, ClockType
