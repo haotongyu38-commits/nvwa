@@ -367,7 +367,7 @@ int main(int argc,char** argv){
       // Never require the experimental worker to publish before showing it.
       cv::Mat bottom=old_compare?old(cv::Rect(0,360,640,360)).clone():
         experimental_view&&fresh?lower.clone():raw?rawimg.clone():blank.clone();
-      cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,oldfresh?"原始模型 · S分割 / P关键点":"实时 RGB",oldfresh?"RAW MODELS: S SEG / P POSE":"LIVE RGB",{8,20},17,{230,240,245});
+      cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,oldfresh?"模型识别（独立帧）":"实时 RGB",oldfresh?"Model detections / independent frame":"LIVE RGB",{8,20},17,{230,240,245});
       cv::rectangle(bottom,{0,0,640,26},{18,24,32},-1);text.put(bottom,
         old_compare?"RGB-D 几何融合":experimental_view&&fresh?"实验局部平面候选":raw?"RGB · 等待融合":"等待融合",
         old_compare?"B53 DEPTH FUSION / EDGES / CORNERS":experimental_view&&fresh?"EXPERIMENTAL GEOMETRY":raw?"LIVE RGB / NO GEOMETRY":"WAIT DEPTH PREVIEW",
