@@ -79,7 +79,7 @@ int main(){
   auto moved=c;moved.center.x()+=.003;
   moved.axes=Eigen::AngleAxisd(3.141592653589793/2.,Eigen::Vector3d::UnitZ()).toRotationMatrix()*c.axes;
   kf.begin(1033333333LL);
-  auto next=kf.update(1,moved,{{vertex+Eigen::Vector3d(.003,0,0),3}});kf.finish();
+  auto next=kf.update(99,moved,{{vertex+Eigen::Vector3d(.003,0,0),3}});kf.finish();
   assert(next.filtered&&next.shown.center.x()>0.&&next.shown.center.x()<.003);
   assert((next.shown.axes-c.axes).norm()<1e-9);
   assert((next.map(vertex+Eigen::Vector3d(.003,0,0))-
