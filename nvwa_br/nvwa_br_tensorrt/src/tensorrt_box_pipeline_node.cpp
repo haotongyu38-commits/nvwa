@@ -9,6 +9,7 @@
 #include <nvwa_common/preview_top_orientation.hpp>
 #include <nvwa_common/local_top_flip.hpp>
 #include <nvwa_common/flip_preview_target.hpp>
+#include <nvwa_common/flip_color_display.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <map>
@@ -1225,8 +1226,10 @@ private:
     nvwa::TrackMotionFilter motion_filter;
     nvwa::FlipPreviewTarget flip_preview_target;
     nvwa::UniqueTopColorPreview unique_top_color;
+    nvwa::FlipColorDisplayFilter flip_color_display;
+    int64_t display_rearm=0;
     const auto reset_consensus=[&](){
-      unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
+      flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
       std::shared_ptr<Job> request;
@@ -1713,6 +1716,19 @@ private:
         // Not a physical identity or a motion plan; explicit selections
         // and multiple candidates retain the stricter selected-track path.
         if(requested!=0)unique_color_samples.clear();
+        if(requested!=0||display_rearm!=rearm){flip_color_display.reset();display_rearm=rearm;}
+        const auto display_color=flip_color_display.update(unique_color_samples,now);
+        const std::string display_up=display_color.direction==0?"RED_UP":display_color.direction==1?"MIXED":display_color.direction==2?"BLUE_UP":"UNKNOWN";
+        const std::string display_action=display_color.direction<0||(flip_target_!="RED_UP"&&flip_target_!="BLUE_UP")?"UNKNOWN":
+          display_up==flip_target_?"KEEP":display_color.direction==1?"QUARTER_TURN":"HALF_TURN";
+        add(task.status[0],"flip_display_state",display_color.state);
+        add(task.status[0],"flip_display_action",display_action);
+        add(task.status[0],"flip_display_up",display_up);
+        add(task.status[0],"flip_display_target_color",flip_target_);
+        add(task.status[0],"flip_display_track_id",std::to_string(display_color.track));
+        add(task.status[0],"flip_display_age_ns",std::to_string(display_color.age_ns));
+        add(task.status[0],"flip_display_votes",std::to_string(display_color.count));
+        flip_plan_key+="DISPLAY:"+display_color.state+":"+display_action+";";
         const auto color=unique_top_color.update(unique_color_samples,now);
         const auto color_up=color.direction==0?"RED_UP":color.direction==1?"MIXED":color.direction==2?"BLUE_UP":"UNKNOWN";
         const std::string color_action=!color.ready||(flip_target_!="RED_UP"&&flip_target_!="BLUE_UP")?"UNKNOWN":
