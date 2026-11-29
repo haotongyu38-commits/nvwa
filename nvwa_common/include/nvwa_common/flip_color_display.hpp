@@ -49,7 +49,8 @@ public:
     if(single){
       const auto& s=samples.front();
       int count=0;int64_t first=stamp;
-      for(const auto& v:votes_)if(v.dir==s.direction){++count;first=std::min(first,v.stamp);}
+      for(const auto& v:votes_)if(v.dir==s.direction&&
+          (direction_<0||direction_==s.direction||v.stamp>confirmed_)){++count;first=std::min(first,v.stamp);}
       const bool initial=direction_<0&&count>=3&&stamp-first>=60000000LL;
       const bool change=direction_>=0&&direction_!=s.direction&&count>=4&&stamp-first>=90000000LL;
       if(initial||change||direction_==s.direction){
