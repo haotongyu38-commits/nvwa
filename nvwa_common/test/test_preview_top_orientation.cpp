@@ -161,6 +161,14 @@ int main(){
   assert(!previewSupportedCadRgbSplit(cube,partial,dense,dense_mask,dense_project,true,true).mixed_material);
   dense.setTo(cv::Scalar(255,0,0));
   assert(!previewSupportedCadRgbSplit(cube,pts,dense,dense_mask,dense_project,true,true).mixed_material);
+  // Low-angle glare: remove chromatic evidence, not the underlying depth.
+  // Strict dense-color path rejects it; explicit partial path can recover.
+  for(size_t i=0;i<pts.size();++i)
+    pts[i].color=i%5<2?-1:(pts[i].point.y()<0?0:1);
+  assert(!previewCadSplitOrientation(cube,pts,true,true).mixed_material);
+  const auto occluded_color=previewCadSplitOrientation(cube,pts,true,true,true);
+  assert(occluded_color.mixed_material&&occluded_color.up=="RED_UP");
+  assert(!previewCadSplitOrientation(cube,partial,true,true,true).mixed_material);
   cube.edge=.35;
   assert(!previewCadSplitOrientation(cube,pts,true,true).mixed_material);
   measured.longest_m=.30;
