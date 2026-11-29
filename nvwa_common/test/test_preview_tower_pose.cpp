@@ -1,4 +1,5 @@
 #include <nvwa_common/preview_front_face.hpp>
+#include <nvwa_common/preview_ordered_corners.hpp>
 #include <nvwa_common/tower_pose_display_filter.hpp>
 #include <cassert>
 #include <iostream>
@@ -167,5 +168,17 @@ int main(){
   const auto f2=filter.update(across,13,3,2033000000LL);
   assert(std::abs(f2.yaw-f1.yaw)<3.);
   std::cout<<"PASS tower basis, quality weighting, aligned-base correction and display jitter gates\\n";
+  // Same ordered label set, a legal 90-degree whole-cube permutation.
+  {
+    std::array<cv::Point2d,8> projected{{{110,280},{290,280},{330,225},{150,225},
+      {100,100},{300,100},{350,55},{140,55}}};
+    PoseBox box;const int permutation[8]={1,2,3,0,5,6,7,4};
+    for(int i=0;i<8;++i)box.keypoints[i]={float(projected[permutation[i]].x),float(projected[permutation[i]].y),.95f};
+    auto aligned=alignOrderedCorners(projected,box,18.);
+    assert(aligned&&aligned->count==8&&aligned->rms<.01);
+    for(int i=0;i<8;++i)assert(aligned->index[i]==permutation[i]);
+    std::swap(box.keypoints[0],box.keypoints[1]); // not a rigid symmetry
+    assert(!alignOrderedCorners(projected,box,18.));
+  }
   std::cout<<"PASS front-face depth support, IPPE, EPNP, insufficient corners and conflict gates\n";
 }
