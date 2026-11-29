@@ -165,6 +165,7 @@ public:
     declare_parameter<int64_t>("preview_flip_rearm",0);
     if(depth_preview_){flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);}
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
+    if(envFlag("B54_JITTER_AUDIT"))jitter_pub_=create_publisher<Array>("/br/diagnostics/b54_jitter",rclcpp::QoS(20).best_effort());
     const double sync_ms=declare_parameter<double>("rgbd_sync_tolerance_ms",12.);
     if(!std::isfinite(sync_ms)||sync_ms<0.||sync_ms>16.)
       throw std::invalid_argument("rgbd_sync_tolerance_ms must be 0..16 (30 FPS)");
@@ -1766,6 +1767,7 @@ private:
         std::vector<size_t> starts;
         for(size_t i=0;i<layers.size();++i)if(layers[i].cls==2)starts.push_back(i);
         for(size_t i=0;i<layers.size();++i)if(layers[i].cls<2)starts.push_back(i);
+        size_t assembly_attempts=0,assembly_ambiguous=0,assembly_short=0;
         for(size_t a:starts){
           if(used[a])continue;
           if(layers[a].cls<2){
@@ -1773,6 +1775,7 @@ private:
             for(size_t j=0;j<layers.size();++j)if(supports(a,j)){has_upper=true;break;}
             if(has_upper)continue;
           }
+          ++assembly_attempts;
           std::vector<size_t> chain{a};bool ambiguous=false;
           for(int step=0;step<(layers[a].cls==2?2:1);++step){
             int match=-1;
@@ -1787,7 +1790,8 @@ private:
             if(ambiguous)break;
             chain.push_back(size_t(match));
           }
-          if(ambiguous||chain.size()<2)continue;
+          if(ambiguous){++assembly_ambiguous;continue;}
+          if(chain.size()<2){++assembly_short;continue;}
           ++towers;bool inferred=false;double x0=im.width,y0=im.height,x1=0,y1=0;
           for(auto j:chain){
             used[j]=true;inferred=inferred||layers[j].inferred;
@@ -1870,6 +1874,15 @@ private:
           add(pose_row,"pnp_weight",cv::format("%.3f",pose.pnp_weight));
           add(pose_row,"aligned_base_layers",std::to_string(pose.valid?pose.aligned_base_layers:0));
           add(pose_row,"bottom_track_id",std::to_string(stable[candidates[chain.back()]].track));
+          if(jitter_pub_&&!inferred){
+            Eigen::Vector3d lo=Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+            Eigen::Vector3d hi=-lo;
+            for(auto j:chain)for(const auto& v:weighted[candidates[j]].cube->vertices()){
+              lo=lo.cwiseMin(v);hi=hi.cwiseMax(v);
+            }
+            const Eigen::Vector3d center=(lo+hi)*.5;
+            if(center.allFinite())add(pose_row,"audit_tower_center_m",cv::format("%.6f,%.6f,%.6f",center.x(),center.y(),center.z()));
+          }
           add(pose_row,"pnp_rms_px",cv::format("%.2f",pose.pnp_rms));
           add(pose_row,"depth_pnp_delta_m",cv::format("%.4f",pose.center_delta));
           add(pose_row,"depth_pnp_axis_delta_deg",cv::format("%.2f",pose.axis_delta));
@@ -1918,6 +1931,9 @@ private:
         add(task.status[0],"tower_nominal_contact_pairs",std::to_string(nominal_contact_pairs));
         add(task.status[0],"tower_contact_pairs",std::to_string(contact_pairs));
         add(task.status[0],"tower_candidates",std::to_string(towers));
+        add(task.status[0],"assembly_attempts",std::to_string(assembly_attempts));
+        add(task.status[0],"assembly_ambiguous",std::to_string(assembly_ambiguous));
+        add(task.status[0],"assembly_short",std::to_string(assembly_short));
         add(task.status[0],"tower_layers",std::to_string(best_layers));
         add(task.status[0],"tower_inferred",best_inferred?"true":"false");
         add(task.status[0],"tower_sequence",best_sequence);
@@ -2177,6 +2193,46 @@ private:
           if(render_enabled_)geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence,r.job->rgbd.calibration_epoch};
         }
         ++geometry_completed_;
+        // Opt-in per-completed-acquisition audit, separate from the ordinary
+        // throttled task topic. Nothing here changes certification.
+        if(jitter_pub_){
+          Array audit;audit.header=task.header;
+          Status frame;frame.name="b54/jitter/frame";
+          add(frame,"sequence",std::to_string(r.job->sequence));
+          add(frame,"epoch",std::to_string(r.job->rgbd.calibration_epoch));
+          add(frame,"reference_epoch",std::to_string(reference.epoch));
+          add(frame,"assembly_attempts",std::to_string(assembly_attempts));
+          add(frame,"assembly_ambiguous",std::to_string(assembly_ambiguous));
+          add(frame,"assembly_short",std::to_string(assembly_short));
+          add(frame,"towers",std::to_string(towers));
+          add(frame,"display_kalman_enabled",display_kf?"true":"false");
+          audit.status.push_back(std::move(frame));
+          for(size_t i=0;i<weighted.size();++i){
+            const auto& w=weighted[i];
+            if(!stable[i].track||w.pose_index<0||size_t(w.pose_index)>=r.job->pose_boxes.size()||
+               !r.job->pose_ok)continue;
+            const auto pi=size_t(w.pose_index);
+            Status row;row.name="b54/jitter/pose";
+            add(row,"track",std::to_string(stable[i].track));
+            add(row,"class",std::to_string(r.job->pose_boxes[pi].class_id));
+            for(size_t j=0;j<8;++j){
+              const auto& p=r.job->pose_boxes[pi].keypoints[j];
+              const auto& f=lower_pose[pi].sample.points[j];
+              if(!f.valid||p.confidence<.5f)continue;
+              add(row,"raw_"+std::to_string(j),cv::format("%.3f,%.3f",p.x,p.y));
+              add(row,"filtered_"+std::to_string(j),cv::format("%.3f,%.3f",f.x,f.y));
+            }
+            audit.status.push_back(std::move(row));
+          }
+          for(const auto& row:task.status)if(row.name.rfind("b54/tower_pose/",0)==0){
+            Status tower;tower.name="b54/jitter/tower";
+            for(const char* key:{"bottom_track_id","layers","audit_tower_center_m","structure_inferred","valid","xyz_m"}){
+              const auto v=get(row,key);if(!v.empty())add(tower,key,v);
+            }
+            audit.status.push_back(std::move(tower));
+          }
+          jitter_pub_->publish(audit);
+        }
         if((reference.changed||steadyNs()>=next_task_ns_||flip_state!=last_published_flip_||
             local_flip_state!=last_published_local_flip_||flip_plan_key!=last_flip_plan_key_)&&fresh(r.job->stamp_ns)&&
             r.job->rgbd.calibration_epoch==calibration_epoch_->load()){
@@ -2663,7 +2719,7 @@ private:
   std::string flip_base_frame_,flip_target_="RED_UP";bool flip_preferred_y_=false,track_use_odom_=true;
   std::shared_ptr<tf2_ros::Buffer> flip_tf_;
   std::shared_ptr<tf2_ros::TransformListener> flip_listener_;
-  rclcpp::Publisher<Array>::SharedPtr task_pub_;
+  rclcpp::Publisher<Array>::SharedPtr task_pub_,jitter_pub_;
   int64_t next_task_ns_=0;
   std::mutex depth_mutex_;
   std::shared_ptr<std::atomic<uint64_t>> calibration_epoch_=std::make_shared<std::atomic<uint64_t>>(0);
