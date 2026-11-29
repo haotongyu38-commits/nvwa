@@ -1,6 +1,7 @@
 #pragma once
 // Compact metadata only. Shared by the joint optical viewer and RGB-only viewer.
 #include "b54_chinese_text.hpp"
+#include "b54_hatch.hpp"
 #include "raw_preview_shm.hpp"
 #include <rclcpp/rclcpp.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
@@ -73,8 +74,30 @@ class AuxOverlay {
    const double score=r.num(k+"score");
    if(!logo&&(!std::isfinite(score)||score<.75))continue;
    if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(xx)||!std::isfinite(yy)||xx<=x||yy<=y)continue;
-   auto a=pt(x,y),b=pt(xx,yy);cv::rectangle(im,a,b,col,2,cv::LINE_AA);
-   put(f,im,std::string(logo?"标志 ":"五色石 ")+fmt(r.num(k+"score"),2),a.x,std::max(16,a.y-4),15,col);
+   auto a=pt(x,y),b=pt(xx,yy);
+   cv::Scalar shown=col;
+   // Stone TRT has one class; use a small current central ROI, not an
+   // invented five-class neural output. Low saturation stays neutral.
+   if(!logo){
+     const cv::Rect rect=cv::Rect(a,b)&cv::Rect(0,0,im.cols,im.rows);
+     if(rect.width>=8&&rect.height>=8){
+       const cv::Rect center(rect.x+rect.width/4,rect.y+rect.height/4,
+         std::max(1,rect.width/2),std::max(1,rect.height/2));
+       cv::Mat tiny,hsv;cv::resize(im(center),tiny,{16,16},0,0,cv::INTER_AREA);
+       cv::cvtColor(tiny,hsv,cv::COLOR_BGR2HSV);
+       int votes[5]{};
+       for(int yy=0;yy<hsv.rows;++yy)for(int xx=0;xx<hsv.cols;++xx){
+         const auto p=hsv.at<cv::Vec3b>(yy,xx);if(p[1]<65||p[2]<55)continue;
+         const int h=p[0];int k=h<12||h>=168?0:h<38?1:h<88?2:h<139?3:4;
+         ++votes[k];
+       }
+       const int k=int(std::max_element(votes,votes+5)-votes);
+       const cv::Scalar colors[5]={{65,65,255},{0,230,255},{70,225,70},{255,125,40},{225,70,225}};
+       if(votes[k]>=140)shown=colors[k];
+     }
+   }
+   b54::hatchBox(im,a,b,shown,6);
+   put(f,im,std::string(logo?"标志 ":"五色石 ")+fmt(r.num(k+"score"),2),a.x,std::max(16,a.y-4),15,shown);
    if(logo){
     static const std::array<cv::Scalar,9> kp{{{60,60,255},{45,175,255},{30,240,255},{50,235,75},{230,220,30},{255,130,30},{255,60,140},{235,60,235},{245,245,245}}};
     for(int j=0;j<9;++j){double u=r.num(k+"u"+std::to_string(j)),v=r.num(k+"v"+std::to_string(j));if(std::isfinite(u)&&std::isfinite(v)){
