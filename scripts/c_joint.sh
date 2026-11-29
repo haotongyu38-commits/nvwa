@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Isolated C desktop integration: no Nav2/control or TR network.
+set -Eeuo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+root="$PWD"
+mode="${1:-}"
+if [[ $# -gt 0 ]]; then shift; fi
+profile=""
+calibration=""
+seconds=20
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile) profile="${2:?missing profile}"; shift 2;;
+    --calibration) calibration="${2:?missing calibration file}"; shift 2;;
+    --seconds) seconds="${2:?missing seconds}"; shift 2;;
+    *) echo "Unknown argument: $1" >&2; exit 2;;
+  esac
+done
+if [[ "$mode" == help || -z "$mode" ]]; then
+  echo "Usage: bash scripts/c_joint.sh build | dry-run --profile NAME | lidar --profile NAME | vision | run --profile NAME [--calibration FILE] | verify [--seconds 20]"
+  exit 0
+fi
+if [[ ! -r /opt/ros/humble/setup.bash ]]; then echo "ROS 2 Humble missing" >&2; exit 1; fi
+set +u
+source /opt/ros/humble/setup.bash
+set -u
+export ROS_DOMAIN_ID="$(/usr/bin/python3 -c 'import yaml; print(yaml.safe_load(open("configs/bringup/b54_camera.yaml"))["ros_domain_id"])')"
+[[ "$ROS_DOMAIN_ID" == 21 ]] || { echo "C desktop requires BR domain 21" >&2; exit 2; }
+export ROS_LOCALHOST_ONLY=1
+check_overlay(){
+  local pkg="$1" prefix
+  if prefix="$(ros2 pkg prefix "$pkg" 2>/dev/null)"; then
+    case "$(realpath "$prefix")" in "$root/install"|"$root/install/"*) ;; *) echo "Wrong NVWA overlay ($pkg): $prefix; open clean shell" >&2; return 1;; esac
+  fi
+}
+for pkg in nvwa_interfaces nvwa_common nvwa_br_tensorrt nvwa_lidar_bringup; do check_overlay "$pkg"; done
+if [[ "$mode" == build ]]; then
+  # The external Isaac ROS overlay may be sourced by the caller; never an A/B NVWA overlay.
+  ros2 pkg prefix isaac_ros_apriltag_interfaces >/dev/null || { echo "Source your external Isaac ROS overlay first (not A or B workspace)." >&2; exit 1; }
+  colcon build --symlink-install --packages-up-to nvwa_lidar_bringup livox_ros_driver2 point_lio_adapter nvwa_localization_health nvwa_br_tensorrt --cmake-args -DNVWA_BUILD_TENSORRT=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+  bash scripts/b54_all_vision.sh build
+  exit
+fi
+[[ -r install/setup.bash ]] || { echo "Run bash scripts/c_joint.sh build first" >&2; exit 1; }
+set +u
+source install/setup.bash
+set -u
+for pkg in nvwa_interfaces nvwa_common nvwa_br_tensorrt nvwa_lidar_bringup; do check_overlay "$pkg"; done
+if [[ "$mode" == verify ]]; then
+  bash scripts/b54_all_vision.sh verify --seconds "$seconds"
+  exec /usr/bin/python3 scripts/c_joint_probe.py --seconds "$seconds"
+fi
+if [[ "$mode" == vision ]]; then
+  unset B54_C_JOINT B54_C_CALIBRATION
+  exec bash scripts/b54_all_vision.sh
+fi
+if [[ "$mode" != run && "$mode" != lidar && "$mode" != dry-run ]]; then echo "Unknown mode: $mode" >&2; exit 2; fi
+[[ -n "$profile" ]] || { echo "Explicit --profile required (mid360 / confirmed mid360_19)" >&2; exit 2; }
+[[ "$profile" == mid360 || "$profile" == mid360_19 ]] || { echo "C joint supports one MID360 at the calibrated mount only" >&2; exit 2; }
+if [[ "$mode" == dry-run ]]; then
+  exec ros2 launch nvwa_lidar_bringup lidar_driver.launch.py profile:="$profile" dry_run:=true
+fi
+# Check source and installed profile (symlink install or rebuilt) before starting.
+ros2 run nvwa_lidar_bringup lidar_netcheck.py --profile "$profile"
+# Strict exact host check; the A netcheck permits a merely overlapping subnet.
+export C_PROFILE="$profile"
+/usr/bin/python3 - <<'PY'
+import os, json, subprocess, yaml, ipaddress
+from ament_index_python.packages import get_package_share_directory
+from pathlib import Path
+p=Path(get_package_share_directory("nvwa_lidar_bringup"))/"config/lidar_profiles.yaml"
+d=yaml.safe_load(p.read_text())["profiles"][os.environ["C_PROFILE"]]
+host=d["host_ip"]; lidar=d["lidar_ip"]
+from scripts.c_joint_lidar_config import valid_pair
+rows=json.loads(subprocess.check_output(["ip","-j","-4","addr","show"],text=True))
+valid_pair(host,lidar,[f"{a['local']}/{a['prefixlen']}" for row in rows for a in row.get("addr_info",[]) if a.get("family")=="inet"])
+subprocess.run(["ping","-I",host,"-c","1","-W","2",lidar],check=True)
+PY
+export B54_C_JOINT=1
+unset B54_C_CALIBRATION
+if [[ -n "$calibration" ]]; then
+  export B54_C_CALIBRATION="$(/usr/bin/python3 scripts/c_joint_calibration.py "$calibration")"
+  echo "[C] User-supplied fixed-mount calibration accepted for local tracking experiment; physical validation NOT_RUN."
+else
+  echo "[C] EXTRINSIC_UNKNOWN: local optical tracking only; no fake TF, no global binding."
+fi
+pids=()
+cleanup(){
+  trap - EXIT INT TERM
+  for pid in "${pids[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
+  for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+start(){ setsid "$@" & pids+=("$!"); }
+start ros2 launch nvwa_lidar_bringup lidar_driver.launch.py profile:="$profile" preflight:=false
+start ros2 launch nvwa_lidar_bringup br_lidar_odometry.launch.py
+start ros2 run point_lio_adapter point_lio_adapter_node --ros-args -p mode:=odom_only -p odom_topic:=/aft_mapped_to_init
+start ros2 run nvwa_localization_health nvwa_localization_health_node --ros-args -p require_global_localization:=false
+if [[ "$mode" == run ]]; then start bash scripts/b54_all_vision.sh; fi
+echo "[C] domain=$ROS_DOMAIN_ID localhost-only; odom-only, no Nav2, no motor control, no global certification."
+rc=0
+wait -n "${pids[@]}" || rc=$?
+echo "[C] A child exited ($rc); stopping this test's processes." >&2
+exit "$rc"

@@ -1,0 +1,14 @@
+# All physical values are UNKNOWN; do not set verified before actual calibration.
+verified: false
+rigid_mount: false
+version: UNKNOWN
+device_identity:
+  mid360_serial: UNKNOWN
+  d455_serial: UNKNOWN
+source_report: UNKNOWN
+# Point-LIO's body is the IMU state, not the front_mid360 shell or chassis.
+parent_frame: body
+optical_frame: UNKNOWN
+translation_m: null
+quaternion_xyzw: null
+# Only local tracking can be enabled; gravity is always an unverified diagnostic.

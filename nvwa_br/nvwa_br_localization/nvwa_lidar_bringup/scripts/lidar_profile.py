@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import os
+import json
+import ipaddress
 import sys
 
 import yaml
@@ -90,6 +92,16 @@ def resolve_profile(name: str | None = None,
         raise ValueError(f"profile {key!r} 尚未确认真实 IP；先运行 scripts/c_joint_lidar_config.py")
     profile["user_config_path"] = resolve_config_json(
         str(profile.get("config_json", "")))
+    if profile.get("requires_confirmation"):
+        host = ipaddress.IPv4Address(profile.get("host_ip", "0.0.0.0"))
+        lidar = ipaddress.IPv4Address(profile.get("lidar_ip", "0.0.0.0"))
+        if host.is_unspecified or lidar.is_unspecified or host == lidar or lidar not in ipaddress.IPv4Network(f"{host}/24", strict=False):
+            raise ValueError("confirmed profile still contains invalid IPs")
+        with open(profile["user_config_path"], encoding="utf-8") as handle:
+            data = json.load(handle)
+        hosts = [v for k,v in data["Mid360s"]["host_net_info"].items() if k.endswith("_ip") and v]
+        if not hosts or any(v != str(host) for v in hosts) or len(data["lidar_configs"]) != 1 or data["lidar_configs"][0]["ip"] != str(lidar):
+            raise ValueError("profile and JSON IPs disagree; rerun explicit configuration")
     for field in ("frame_id", "lid_topic", "imu_topic"):
         if not profile.get(field):
             raise ValueError(f"profile {key!r} 缺少必填字段 {field}")
