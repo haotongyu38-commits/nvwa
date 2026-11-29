@@ -80,6 +80,7 @@ preview_path=""
 declare -A child_names=()
 cleanup() {
   trap - EXIT INT TERM
+  if [[ -n "${debug_pid:-}" ]]; then kill -TERM "$debug_pid" 2>/dev/null || true; fi
   for p in "${pids[@]}"; do kill -INT -- "-$p" 2>/dev/null || true; done
   sleep 1
   for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
@@ -172,6 +173,19 @@ if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
     echo "[B53] Component load failed; inspect the container log. B53_TRANSPORT=dds is the comparison mode." >&2
     exit 1
   fi
+fi
+# Automatic B54 debug session capture, separate from inference/render threads.
+if [[ "${B54_LIVE:-0}" == 1 && "${B54_JITTER_AUDIT:-0}" == 1 ]]; then
+  debug_dir="$PWD/debug/b54"
+  mkdir -p "$debug_dir"
+  debug_file="$debug_dir/session_$(date +%Y%m%d_%H%M%S)_$.jsonl.gz"
+  export B54_DEBUG_REVISION="$(git rev-parse HEAD 2>/dev/null || true)"
+  ln -sfn "$(basename "$debug_file")" "$debug_dir/latest.jsonl.gz"
+  # Recorder is deliberately not a supervised perception child: disk or
+  # diagnostics failure must not stop the camera or inference pipeline.
+  setsid /usr/bin/python3 scripts/b54_debug_capture.py "$debug_file" >"$debug_dir/capture_status.log" 2>&1 &
+  debug_pid=$!
+  echo "[B54] Debug file: $debug_dir/latest.jsonl.gz"
 fi
 # One raw-image subscription in the viewer, no duplicated full-resolution debug topic.
 # Exit and clean up if the camera, inference process, or GUI exits.
