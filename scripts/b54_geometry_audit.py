@@ -75,11 +75,11 @@ def main():
         for k in ("rgbd_sync","rgbd_bind_phase","calibration_epoch","track_reference",
                   "track_reference_epoch","track_reference_reason","track_odom_tf_valid",
                   "flip_preview_track_id","flip_preview_state","flip_preview_action",
-                  "flip_visible_up","flip_visible_action"):
+                  "flip_visible_up","flip_visible_action","flip_display_state","flip_display_action"):
             print("  %s=%s"%(k,dict(Counter(r.get(k,"MISSING") for r in frames))))
         for k in ("rgbd_depth_delta_ms","rgbd_info_delta_ms","_age_ms","geometry_candidates","geometry_attempted",
                   "geometry_measured","geometry_budget_skipped","geometry_expired_skipped","geometry_invalid_candidate",
-                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped","geometry_fair_max_debt","track_filtered_count","track_projected_roi_hints","flip_visible_frames"):
+                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped","geometry_fair_max_debt","track_filtered_count","track_projected_roi_hints","flip_visible_frames","flip_display_votes"):
             print("  %s p50/p95=%s"%(k,describe(frames,k)))
         done=numeric(stats,"geometry_completed_total")
         errors=numeric(stats,"geometry_errors_total")
@@ -104,6 +104,9 @@ def main():
         actions=[r.get("flip_preview_action","MISSING") for r in frames]
         print("  flip_selected_id_transitions=%s"%sum(a!=b for a,b in zip(selected,selected[1:])))
         print("  flip_action_transitions=%s"%sum(a!=b for a,b in zip(actions,actions[1:])))
+        display=[r.get("flip_display_action","MISSING") for r in frames]
+        print("  flip_display_action_transitions=%s"%sum(a!=b for a,b in zip(display,display[1:])))
+        print("  flip_display_hold_age_ms p50/p95=%s"%describe([{"age":float(r["flip_display_age_ns"])/1e6} for r in frames if r.get("flip_display_state","").startswith("HOLD_") and r.get("flip_display_age_ns","").isdigit()],"age"))
         if a.expect_flip_track is not None:
             flip_ok = bool(frames) and all(x==str(a.expect_flip_track) for x in selected)
             flip_ok = flip_ok and any(r.get("flip_preview_state")=="READY" and
