@@ -174,6 +174,8 @@ int main(){
   assert(!previewPureRedFront(cube,partial));
   for(auto& q:pts)q.color=1;
   assert(!previewPureRedFront(cube,pts));
+  assert(previewPureBlueFront(cube,pts));
+  assert(!previewPureBlueFront(cube,partial));
   cube.edge=.35;
   for(auto& q:pts)q.color=0;
   assert(!previewPureRedFront(cube,pts));
