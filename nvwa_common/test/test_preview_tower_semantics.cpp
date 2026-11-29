@@ -65,6 +65,31 @@ int main(){
  auto turned=green;turned.action="QUARTER_TURN";
  for(int i=0;i<8;++i)a=step(turned);
  assert(a.visual_category=="THREE_LAYER"&&a.value.action=="QUARTER_TURN");
+ // Global assignment must solve a conflict that mutual-best matching loses.
+ assert(previewAssignment({{.10,.20},{.11,1e6}})==std::vector<int>({1,0}));
+ assert(previewAssignment({{1e6},{1e6}})==std::vector<int>({-1,-1}));
+ PreviewDisplayKalman boxes;DisplayBoxSample left,right;
+ left.valid=right.valid=true;left.score=right.score=.9;
+ left.box={0,0,100,100};right.box={40,0,140,100};
+ auto pair=boxes.update({left,right},1000000000LL,false);
+ const auto left_id=pair[0].id,right_id=pair[1].id;
+ assert(left_id&&right_id&&left_id!=right_id);
+ for(int i=1;i<=100;++i){
+   pair=boxes.update(i%2?std::vector<DisplayBoxSample>{right,left}:std::vector<DisplayBoxSample>{left,right},
+      1000000000LL+i*33333333LL,false);
+   assert(pair[i%2].id==left_id&&pair[1-i%2].id==right_id);
+ }
+ // Source ID/namespace changes and a missing TOP are not new towers.
+ f.reset();for(int i=0;i<3;++i)a=step(green);
+ const auto stable_id=a.value.id;const auto stable_p=a.structure_p;
+ auto bases=green;bases.type="RR PARTIAL";bases.action="NO_ACT";
+ bases.metric_full_observed=false;bases.box={0,60,100,200};
+ for(int i=0;i<120;++i){
+   bases.id=(i%2?uint64_t(1)<<63:0)+100+i;
+   a=step(bases);assert(a.value.id==stable_id&&a.structure_p==stable_p);
+   assert(a.visual_category=="COMPLETE"&&a.current_veto);
+ }
+ assert(f.update({},t+=33333333LL).empty());
  // Separate tower must not inherit direction from a previous identity.
  f.reset();for(int i=0;i<3;++i)step(full);
  auto other=full;other.id=8;other.anchor[0]=.3;other.box={300,0,400,200};
