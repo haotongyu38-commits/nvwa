@@ -8,6 +8,7 @@ namespace nvwa {
 struct PreviewTop {
   std::string up="UNKNOWN",reason="NO_COMPLETE_COLOR_FACE";
   double red_angle=-1,blue_angle=-1;
+  Eigen::Vector3d red_axis_optical=Eigen::Vector3d::Zero(); // signed toward pure red face; valid only on accepted orientation
   size_t color_faces=0;
   double red_fraction=0.,blue_fraction=0.;
   size_t tested_faces=0;
@@ -183,7 +184,7 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
     out.local_direct_color=direct==0?"RED_UP":direct==2?"BLUE_UP":"MIXED";
   }
   out.up=dir==0?"RED_UP":dir==2?"BLUE_UP":"MIXED";
-  out.reason="LOCAL_TILT_CANDIDATE";return out;
+  out.red_axis_optical=red.normalized();out.reason="LOCAL_TILT_CANDIDATE";return out;
 }
 // Fallback uses only current, mask-supported RGB-D points on a validated
 // 200 mm CAD surface. Unlike a projected nominal rectangle it cannot read
@@ -252,6 +253,6 @@ inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
   const int dir=colorAxisDirection(out.red_angle);
   if(dir<0){out.reason="UP_AXIS_UNCERTAIN";return out;}
   out.up=dir==0?"RED_UP":dir==2?"BLUE_UP":"MIXED";
-  out.reason="CAD_DEPTH_COLOR_AXIS";return out;
+  out.red_axis_optical=red.normalized();out.reason="CAD_DEPTH_COLOR_AXIS";return out;
 }
 } // namespace nvwa
