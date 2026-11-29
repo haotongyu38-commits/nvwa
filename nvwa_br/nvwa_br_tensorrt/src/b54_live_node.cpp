@@ -353,6 +353,7 @@ static cv::Mat annotate(const Snapshot& s,bool depth,bool all){
     std::vector<cv::Point> hull;for(auto q:p.hull)hull.push_back(pt(q));
     if(hull.size()>2)cv::polylines(img,std::vector<std::vector<cv::Point>>{hull},true,col,p.kind?2:1,cv::LINE_AA);
     const auto a=pt(p.box.tl());
+    b54::hatchBox(img,a,pt(p.box.br()),col,6);
     const std::string name=p.kind==1?"TOP?":p.kind==2?"BASE?":p.kind==3?"2BASE INF":"PLANE";
     cv::putText(img,name+cv::format(" %.0fx%.0f",p.width*1000,p.height*1000)+(p.horizontal?" H":""),{a.x,std::max(40,a.y-4)},cv::FONT_HERSHEY_SIMPLEX,.4,col,1,cv::LINE_AA);
     if(p.split_line.size()==2){
@@ -362,6 +363,7 @@ static cv::Mat annotate(const Snapshot& s,bool depth,bool all){
   }
   for(const auto& t:s.result.towers){
     auto a=pt(t.box.tl()),b=pt(t.box.br());cv::Scalar col(255,220,40);
+    b54::hatchBox(img,a,b,col,8);
     for(int dx:{-1,1})for(int dy:{-1,1}){cv::Point q(dx==1?a.x:b.x,dy==1?a.y:b.y);
       for(auto v:{cv::Point(dx,0),cv::Point(0,dy)})for(int k=0;k<18;k+=t.inferred?6:18)cv::line(img,q+v*k,q+v*(k+(t.inferred?3:18)),col,2,cv::LINE_AA);}
     cv::putText(img,"T "+std::to_string(t.layers)+"/3"+(t.inferred?" INF":""),{a.x,std::min(350,b.y+14)},cv::FONT_HERSHEY_SIMPLEX,.5,col,2);
