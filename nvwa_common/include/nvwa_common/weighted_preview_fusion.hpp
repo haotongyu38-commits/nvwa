@@ -85,6 +85,8 @@ struct FusionObservation {
   bool has_center=false;
   double edge=0.;
   int observed_color=-1;bool mixed=false;
+  std::array<std::array<double,3>,8> recovery_vertices{};
+  bool recovery_vertices_valid=false;
 };
 struct StableMaterial {int id=-1;uint64_t track=0;int count=0;int display_id=-1;};
 class WeightedMaterialTracker {
@@ -140,6 +142,15 @@ public:
     std::vector<std::array<double,4>> out;
     if(world_||last_<=0||now<last_||now-last_>120000000LL)return out;
     for(const auto& t:prev_)if(t.obs.has_center&&t.obs.edge>0.&&t.seen>0&&now-t.seen<=150000000LL&&t.obs.cls.id>=0&&out.size()<8)out.push_back(t.obs.box);
+    return out;
+  }
+  // Historical measured CAD vertices, for current-image search only.
+  // Do not carry any previous class, mask or pose into new evidence.
+  std::vector<std::array<std::array<double,3>,8>> recoveryWorldVertices(int64_t now)const{
+    std::vector<std::array<std::array<double,3>,8>> out;
+    if(!world_||last_<=0||now<=last_||now-last_>120000000LL)return out;
+    for(const auto& t:prev_)if(t.obs.recovery_vertices_valid&&t.obs.cls.id>=0&&
+      t.seen>0&&now-t.seen<=150000000LL&&out.size()<8)out.push_back(t.obs.recovery_vertices);
     return out;
   }
   std::vector<StableMaterial> update(const std::vector<FusionObservation>& obs,int64_t now,bool world=false){
