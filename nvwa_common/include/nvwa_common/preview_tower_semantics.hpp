@@ -20,15 +20,20 @@ struct TowerDisplaySample {
  bool remembered_full=false; // output only; not new structure evidence
 };
 struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;std::array<double,3> direction_p{};std::array<double,2> structure_p{};};
-class TowerSemanticDisplay {
- struct Entry {
-   TowerDisplaySample stable,raw;
-   int64_t seen=0,box_seen=0,type_seen=0,action_seen=0;
+// Semantic state belongs to the associated object, not the current rectangle.
+ // Evidence timestamps describe freshness; they never erase an associated model.
+ struct TowerModel {
    std::deque<std::string> types;
    PreviewCategoricalFilter<2> structure;
    PreviewCategoricalFilter<3> direction;
-   std::string visual_category;int64_t visual_seen=0;
-   std::string measured_full_type;int64_t measured_full_at=0;
+   std::string visual_category;
+   std::string measured_full_type;
+   int64_t type_seen=0,action_seen=0,visual_seen=0,measured_full_at=0;
+ };
+class TowerSemanticDisplay {
+ struct Entry : TowerModel {
+   TowerDisplaySample stable,raw;
+   int64_t seen=0,box_seen=0;
    std::array<DisplayKalmanAxis,4> filter;
  };
  std::vector<Entry> tracks_;int64_t last_=0;uint64_t serial_=0;
@@ -100,7 +105,7 @@ public:
      const bool fresh=assoc[i]<0;
      if(!fresh)e=tracks_[size_t(assoc[i])];
      else {e.stable=s;e.stable.id=++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}
-     push(e.types,s.type,7);
+     if(s.metric_full_observed||s.partial_supported||kind(s.type)==2)push(e.types,s.type,7);
      const int old_kind=kind(e.stable.type),new_kind=kind(s.type);
      // A partial view is missing evidence, not an independent full/absent vote.
      if(new_kind==2||s.metric_full_observed||(new_kind==3&&s.partial_supported))e.structure.observe(new_kind==3?0:1,.78);
@@ -150,13 +155,13 @@ public:
      // color vote. The historical action is explicitly marked stale.
      // Recover a previously measured sequence only for an associated,
      // currently observed top+middle chain with the same visible suffix.
-     // The 10s clock is refreshed by measured full structures only.
+     // The associated object's structure is not erased by lack of evidence.
      const auto suffix=s.type.substr(0,s.type.find(' '));
      const bool matching_suffix=suffix.size()==2&&suffix.back()=='T'&&
        e.measured_full_type.size()>=suffix.size()&&
        e.measured_full_type.compare(e.measured_full_type.size()-suffix.size(),suffix.size(),suffix)==0;
      const bool crop_memory=s.bottom_out_of_frame&&new_kind==1&&matching_suffix&&
-       e.measured_full_at>0&&now-e.measured_full_at<=10000000000LL&&kind(e.stable.type)==3;
+       e.measured_full_at>0&&kind(e.stable.type)==3;
      auto hue=e.visual_category;
      if(crop_memory){
        shown.type=e.measured_full_type;shown.remembered_full=true;
