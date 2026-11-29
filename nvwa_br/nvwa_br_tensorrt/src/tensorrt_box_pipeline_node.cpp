@@ -932,20 +932,22 @@ private:
       bool front_recovery=false,front_mask_recovery=false,front_rgb_recovery=false;
       if(!base_cube&&!top_cube&&measured.single_face&&pi>=0&&job.pose_ok&&
          pose_class>=0&&pose_class<=2&&size.outline_m<=.40&&size.supported_span_m<=.40&&
-         !(pose_class==2&&size.rejects_top)&&front_attempts<2&&steadyNs()-work_start<21000000LL&&
+         front_attempts<2&&steadyNs()-work_start<21000000LL&&
          (size_t(pi)>=merged_pose.size()||!merged_pose[size_t(pi)])&&
          job.pose_boxes[size_t(pi)].keypoints.size()==8){
         ++front_attempts;
         std::array<nvwa::TowerPoseKeypoint,8> kp{};
         const auto& points2d=job.pose_boxes[size_t(pi)].keypoints;
         for(size_t j=0;j<8;++j)kp[j]={points2d[j].x,points2d[j].y,points2d[j].confidence};
-        std::optional<nvwa::LocalCube> q;
-        try{q=nvwa::previewFrontFaceCube(measured,points,pose_class==2?.20:.35,kp,K,D,int(im.width),int(im.height));}
-        catch(const cv::Exception&){/* Preserve the original geometry result. */}
-        if(q){
-          front_recovery=true;++front_recovered;
-          if(pose_class==2)top_cube=q;else base_cube=q;
-        }
+        // Network label is not a metric size measurement.
+        try{
+          auto a=nvwa::previewFrontFaceCube(measured,points,.35,kp,K,D,int(im.width),int(im.height));
+          auto t=size.rejects_top?std::optional<nvwa::LocalCube>{}:
+            nvwa::previewFrontFaceCube(measured,points,.20,kp,K,D,int(im.width),int(im.height));
+          if(bool(a)!=bool(t)){
+            base_cube=a;top_cube=t;front_recovery=true;++front_recovered;
+          }
+        }catch(const cv::Exception&){/* Preserve the original geometry result. */}
       }
       // A frontal mask can be a much better boundary than an unstable
       // indexed Pose prediction. Do not use synthetic/recovered masks
@@ -962,7 +964,7 @@ private:
               nvwa::previewFrontQuadCube(measured,points,.20,quad,K,D,true);
             // Refine only the raw frontal silhouette in the original RGB grid.
              // Keep the original certified result if refinement fails.
-             if(front_rgb_attempts<2&&steadyNs()-work_start<20000000LL){
+             if(!a&&!t&&front_rgb_attempts<2&&steadyNs()-work_start<20000000LL){
                ++front_rgb_attempts;
                try{
                  const auto refined=nvwa::previewRefineFrontRgbQuad(color_raw,quad);
@@ -1151,7 +1153,7 @@ private:
         mixed_material=state.mixed_material;
         // Classification may have valid color/size evidence even when
         // gravity or the direction angle is not observable.
-        if(mixed_material)top_quality=std::max(top_quality,.8);
+        // Mixed color proves identity, not physical size; keep measured quality.
         if(state.up!="UNKNOWN"){
           oriented_top=true;
           direction=state.up=="RED_UP"?0:state.up=="BLUE_UP"?2:state.up=="MIXED"?1:-1;
