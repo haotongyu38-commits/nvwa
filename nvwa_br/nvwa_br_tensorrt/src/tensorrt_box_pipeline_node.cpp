@@ -1211,8 +1211,8 @@ private:
     add(task.status[0],"geometry_no_plane",std::to_string(no_plane));
     add(task.status[0],"geometry_merged_skipped",std::to_string(merged_skipped));
     add(task.status[0],"background_skipped",std::to_string(background));
-    add(summary,"front_face_attempts",std::to_string(front_attempts));
-    add(summary,"front_face_recovered",std::to_string(front_recovered));
+    add(task.status[0],"front_face_attempts",std::to_string(front_attempts));
+    add(task.status[0],"front_face_recovered",std::to_string(front_recovered));
     add(task.status[0],"orthogonal_triples",std::to_string(triples));
     add(task.status[0],"edge_corners",std::to_string(edge_corners));
     return "D "+std::to_string(processed)+"/"+std::to_string(job.seg_frame.instances.size())+
