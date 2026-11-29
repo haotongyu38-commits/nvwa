@@ -165,6 +165,7 @@ public:
         [this](Image::ConstSharedPtr m){
           std::lock_guard<std::mutex> l(depth_mutex_);
           const auto frame=m->header.frame_id;const auto stamp=stampNs(*m);
+          if(stamp<calibration_since_ns_)return;
           depths_.insert(frame,stamp,std::move(m));
         },dopt);
       info_sub_=create_subscription<sensor_msgs::msg::CameraInfo>(info_topic,rclcpp::SensorDataQoS().keep_last(4),
@@ -1156,7 +1157,7 @@ private:
   struct GeometrySnapshot {
     cv::Mat image;
     int64_t stamp=0;
-    uint64_t sequence=0;
+    uint64_t sequence=0,calibration_epoch=0;
   };
   // Geometry gets a bounded, rate-limited slot. It never waits on or blocks
   // inference or the live renderer. Snapshot retains its own matching RGB.
@@ -1608,11 +1609,12 @@ private:
         {
           std::lock_guard<std::mutex> lock(geometry_mutex_);
           if(geometry_stop_)return;
-          if(render_enabled_)geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence};
+          if(render_enabled_)geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence,r.job->rgbd.calibration_epoch};
         }
         ++geometry_completed_;
         if((steadyNs()>=next_task_ns_||flip_state!=last_published_flip_||
-            local_flip_state!=last_published_local_flip_||flip_plan_key!=last_flip_plan_key_)&&fresh(r.job->stamp_ns)){
+            local_flip_state!=last_published_local_flip_||flip_plan_key!=last_flip_plan_key_)&&fresh(r.job->stamp_ns)&&
+            r.job->rgbd.calibration_epoch==calibration_epoch_->load()){
           next_task_ns_=steadyNs()+100000000LL;
           last_published_flip_=flip_state;
           last_published_local_flip_=local_flip_state;
@@ -1814,7 +1816,7 @@ private:
           // Never overlay older geometry onto a newer RGB acquisition.
           // Explicitly label the independent snapshot with acquisition age.
           const int64_t age_ns=now().nanoseconds()-snap.stamp;
-          const bool usable=snap.stamp>0&&age_ns>=0&&age_ns<=500000000LL&&
+          const bool usable=snap.calibration_epoch==calibration_epoch_->load()&&snap.stamp>0&&age_ns>=0&&age_ns<=500000000LL&&
             !snap.image.empty()&&snap.image.size()==display.size();
           cv::Mat panel=usable?snap.image.clone():cv::Mat(display.size(),display.type(),ink);
           cv::rectangle(panel,cv::Point(0,std::max(0,h-40)),cv::Point(w-1,h-1),ink,-1);
