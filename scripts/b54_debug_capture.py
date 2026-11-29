@@ -1,88 +1,145 @@
 #!/usr/bin/env python3
-"""Bounded metadata-only B54 session trace. No images, depth arrays or console spam."""
+"""Record B54 diagnostic streams to one bounded, compressed JSONL file."""
 import argparse
 import gzip
 import json
 import os
-import signal
-import time
 from pathlib import Path
+import signal
+import subprocess
+import time
 
 TOPICS = (
+    "/br/diagnostics/b54_trace",
+    "/br/diagnostics/b54_gui_trace",
     "/br/diagnostics/b54_jitter",
     "/br/diagnostics/b53_task_preview",
     "/br/diagnostics/box_pipeline_stats",
     "/br/diagnostics/cuboid_frame_status",
     "/br/diagnostics/seg_frame",
 )
+LIMIT = 64 * 1024 * 1024  # compressed bytes per rolling file
+
+def command(*args):
+    try:
+        return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=3).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+class Log:
+    def __init__(self, path, meta, limit=LIMIT):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.meta = meta
+        self.limit = limit
+        self.count = self.segment = 0
+        self.open()
+
+    def open(self):
+        self.file = self.path.open("wb")
+        self.gz = gzip.GzipFile(fileobj=self.file, mode="wb", compresslevel=1)
+        self.emit({"kind": "session", **self.meta, "segment": self.segment,
+                   "limit_compressed_bytes": self.limit})
+
+    def emit(self, row):
+        self.gz.write((json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+
+    def record(self, topic, msg):
+        self.emit({"kind": "diag", "topic": topic, "rx_monotonic_ns": time.monotonic_ns(),
+                   "stamp_ns": msg.header.stamp.sec*10**9+msg.header.stamp.nanosec,
+                   "frame_id": msg.header.frame_id,
+                   "rows": [{"name": s.name, "level": int(s.level), "message": s.message,
+                             "values": [[v.key, v.value] for v in s.values]} for s in msg.status]})
+        self.count += 1
+
+    def flush(self):
+        self.gz.flush()
+        self.file.flush()
+        if self.file.tell() >= self.limit:
+            self.close("rotation")
+            previous = self.path.with_name("previous.jsonl.gz")
+            os.replace(self.path, previous)
+            self.segment += 1
+            self.open()
+
+    def close(self, reason):
+        self.emit({"kind": "end", "reason": reason, "received_total": self.count,
+                   "monotonic_ns": time.monotonic_ns()})
+        self.gz.close()
+        self.file.close()
+
+def self_test():
+    import tempfile
+    from types import SimpleNamespace as S
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder)/"latest.jsonl.gz"
+        log = Log(path, {"schema": 1}, 1)
+        msg = S(header=S(stamp=S(sec=1,nanosec=23),frame_id="camera"),
+                status=[S(name="test",level=0,message="ok",values=[S(key="id",value="1"),S(key="id",value="2")])])
+        log.record(TOPICS[0],msg)
+        log.flush()
+        log.record(TOPICS[1],msg)
+        log.close("test")
+        with gzip.open(path,"rt") as f:
+            rows = [json.loads(x) for x in f]
+        assert rows[0]["segment"] == 1 and rows[1]["stamp_ns"] == 1000000023
+        assert rows[1]["rows"][0]["values"] == [["id","1"],["id","2"]]
+        assert rows[-1]["received_total"] == 2
+        with gzip.open(Path(folder)/"previous.jsonl.gz","rt") as f:
+            assert json.loads(list(f)[-1])["reason"] == "rotation"
+    print("PASS: gzip JSONL, duplicate keys, timestamps, rotation and clean close")
 
 def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("output", nargs="?")
+    p.add_argument("--config", default=os.environ.get("B54_CAMERA_CONFIG", ""))
+    p.add_argument("--self-test", action="store_true")
+    args = p.parse_args()
+    if args.self_test:
+        self_test()
+        return
     import rclpy
+    from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
     from diagnostic_msgs.msg import DiagnosticArray
-    from rclpy.qos import QoSProfile, ReliabilityPolicy
-    parser = argparse.ArgumentParser()
-    parser.add_argument("output", type=Path)
-    args = parser.parse_args()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    # Each record is an independent gzip member. Flush every second so a
-    # sudden process exit loses at most the last buffered batch.
-    limit = 64 * 1024 * 1024
-    batch = []
-    counts = {}
-    total = 0
-    stopping = False
+
+    if not args.output:
+        p.error("output path is required")
+    path = Path(args.output)
+    if path.exists():
+        raise FileExistsError(path)
+    config = Path(args.config).read_text(encoding="utf-8") if args.config else ""
+    meta = {"schema": 1, "start_unix_ns": time.time_ns(),
+            "start_monotonic_ns": time.monotonic_ns(),
+            "git_commit": command("git", "rev-parse", "HEAD"),
+            "git_dirty": command("git", "status", "--porcelain", "--untracked-files=no"),
+            "ros_domain": os.environ.get("ROS_DOMAIN_ID", ""),
+            "config_yaml": config, "topics": TOPICS}
+    log = Log(path, meta)
     rclpy.init()
     node = rclpy.create_node("b54_debug_capture")
-    qos = QoSProfile(depth=50, reliability=ReliabilityPolicy.BEST_EFFORT)
-    def stop(*_):
-        nonlocal stopping
-        stopping = True
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-    def append(record):
-        batch.append(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-    def callback(topic, msg):
-        counts[topic] = counts.get(topic, 0) + 1
-        append({"topic": topic, "recv_mono_ns": time.monotonic_ns(),
-                "stamp_ns": msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec,
-                "frame_id": msg.header.frame_id,
-                "rows": [{"name": s.name, "level": s.level, "message": s.message,
-                          "values": [[v.key, v.value] for v in s.values]} for s in msg.status]})
-    subscriptions = [node.create_subscription(DiagnosticArray, t, lambda msg, t=t: callback(t, msg), qos) for t in TOPICS]
-    with args.output.open("xb") as out:
-        def flush():
-            nonlocal total
-            if not batch:
-                return
-            payload = gzip.compress("".join(batch).encode("utf-8"), compresslevel=1)
-            batch.clear()
-            if total + len(payload) > limit:
-                # Preserve the latest interval rather than fill the disk.
-                out.seek(0)
-                out.truncate()
-                total = 0
-                out.write(gzip.compress(b'{"event":"rotation","prior_history_discarded":true}\n'))
-                total = out.tell()
-            out.write(payload)
-            total += len(payload)
-            out.flush()
-        append({"event": "start", "unix_ns": time.time_ns(), "revision": os.getenv("B54_DEBUG_REVISION", ""),
-                "domain": os.getenv("ROS_DOMAIN_ID", ""), "topics": TOPICS})
-        flush()
-        last = time.monotonic()
-        try:
-            while not stopping and rclpy.ok():
-                rclpy.spin_once(node, timeout_sec=.1)
-                if time.monotonic()-last >= 1. or len(batch)>=120:
-                    append({"event":"heartbeat","recv_mono_ns":time.monotonic_ns(),"received":counts.copy()})
-                    flush()
-                    last = time.monotonic()
-        finally:
-            append({"event":"stop","received":counts.copy()})
-            flush()
-            node.destroy_node()
-            if rclpy.ok():
-                rclpy.shutdown()
+    qos = QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT,
+                     durability=DurabilityPolicy.VOLATILE)
+    stop = False
+    def quit_handler(*_):
+        nonlocal stop
+        stop = True
+    signal.signal(signal.SIGINT, quit_handler)
+    signal.signal(signal.SIGTERM, quit_handler)
+    subscriptions = [node.create_subscription(DiagnosticArray, topic,
+                    lambda msg, t=topic: log.record(t, msg), qos) for topic in TOPICS]
+    print("[B54] Debug file:", path, flush=True)
+    next_flush = time.monotonic()+1.
+    try:
+        while not stop and rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=.1)
+            if time.monotonic() >= next_flush:
+                log.flush()
+                next_flush = time.monotonic()+1.
+    finally:
+        log.close("shutdown")
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == "__main__":
     main()
