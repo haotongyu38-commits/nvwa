@@ -89,11 +89,11 @@ class Worker {
  std::function<int64_t()> now_ns_;
  Pub::SharedPtr pub_;
  std::mutex mutex_;std::condition_variable cv_;Image::ConstSharedPtr pending_;
- struct Ingress {Clock::time_point received{};double age_ms=0,dispatch_ms=0;};
+ struct Ingress {Clock::time_point received{};double age_ms=0,dispatch_ms=0;AuxInput acquisition;};
  Ingress pending_ingress_;
  bool stop_=false;std::thread thread_;
  std::atomic<bool> protect_{false};int stable_box_samples_=0;
- struct Job {Image::ConstSharedPtr im;std::vector<Candidate> candidates;std::string error,error_code;double pre_ms=0,trt_ms=0,gpu_ms=0,decode_ms=0,geometry_ms=0;Clock::time_point begin;bool pre_shared=false;uint64_t gpu_count=0;double wait_ms=0,enqueue_ms=0,acquisition_age_ms=0,queue_ms=0;bool graph=false;double input_age_ms=0,aux_elapsed_ms=0,dispatch_wait_ms=0;};
+ struct Job {Image::ConstSharedPtr im;AuxInput acquisition;std::vector<Candidate> candidates;std::string error,error_code;double pre_ms=0,trt_ms=0,gpu_ms=0,decode_ms=0,geometry_ms=0;Clock::time_point begin;bool pre_shared=false;uint64_t gpu_count=0;double wait_ms=0,enqueue_ms=0,acquisition_age_ms=0,queue_ms=0;bool graph=false;double input_age_ms=0,aux_elapsed_ms=0,dispatch_wait_ms=0;};
  struct GeometrySlot {std::mutex mutex;std::condition_variable cv;std::unique_ptr<Job> pending;bool stop=false;std::thread worker;};
  GeometrySlot stone_geo_,logo_geo_;
  struct DetectInput {Image::ConstSharedPtr im;std::shared_ptr<const nvwa_trt::Letterboxed> shared;double pre_ms=0;Clock::time_point queued;Ingress ingress;};
@@ -173,8 +173,15 @@ class Worker {
   try{
    if(!fresh(*im))return;
    if(!job.error.empty())throw std::runtime_error(job.error);
-   // CameraInfo/depth callbacks can complete while the GPU runs. Snapshot now, never wait.
-   if(!candidates.empty())input=capture_(im);
+   // Use pinned acquisition data; allow delayed depth to complete only by
+   // replacing the entire match, never splicing incompatible snapshots.
+   if(!candidates.empty()){
+    input=job.acquisition;
+    if(!input.info||(!logo&&!cfg_.standalone&&!input.depth)){
+      auto late=capture_(im);
+      if((late.info&&!input.info)||(late.info&&late.depth&&!input.depth))input=std::move(late);
+    }
+   }
    bool calibrated=input.info&&calibration(*input.info,*im);
    if(candidates.empty())g.reason="未识别到目标";
    else if(candidates.size()!=1)g.reason="多个候选，暂不绑定唯一测量";
@@ -223,7 +230,7 @@ class Worker {
  }
  void detect(const Image::ConstSharedPtr& im,bool logo,const nvwa_trt::Letterboxed* shared,double shared_ms,Clock::time_point queued,const Ingress& ingress){
   auto& engine=logo?logo_:stone_;
-  Job job;job.im=im;job.begin=Clock::now();job.input_age_ms=ingress.age_ms;job.dispatch_wait_ms=ingress.dispatch_ms;job.queue_ms=std::chrono::duration<double,std::milli>(job.begin-queued).count();
+  Job job;job.im=im;job.acquisition=ingress.acquisition;job.begin=Clock::now();job.input_age_ms=ingress.age_ms;job.dispatch_wait_ms=ingress.dispatch_ms;job.queue_ms=std::chrono::duration<double,std::milli>(job.begin-queued).count();
   try{
    if(!fresh(*im))return;
    nvwa_trt::Letterboxed owned;
@@ -288,6 +295,9 @@ class Worker {
     if(st)advance(stone_due,cfg_.stone_hz);
     if(lg)advance(logo_due,cfg_.logo_hz);
    }
+   // One early capture per dispatched RGB, shared by both auxiliary models.
+   // Do not move this lookup into the camera callback.
+   try{ingress.acquisition=capture_(im);}catch(const std::exception&){}
    std::shared_ptr<const nvwa_trt::Letterboxed> data;double pre=0;
    if(st&&lg&&stone_->width==logo_->width&&stone_->height==logo_->height){
     try{auto t=Clock::now();data=std::make_shared<const nvwa_trt::Letterboxed>(nvwa_trt::preprocess(*im,stone_->width,stone_->height));
