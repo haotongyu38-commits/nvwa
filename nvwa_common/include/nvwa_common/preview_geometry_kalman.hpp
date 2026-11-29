@@ -104,10 +104,27 @@ public:
     auto compatible=[&](const Entry& x){return std::abs(x.edge-raw.edge)<.001&&
       ((x.raw_center-raw.center).norm()<.055||(id&&id==x.source&&(x.shown.center-raw.center).norm()<.12))&&stamp_>x.stamp&&stamp_-x.stamp<=450000000LL;};
     auto consumed=[&](const Entry& x){return std::any_of(next_.begin(),next_.end(),[&](const auto& v){return v.id==x.id;});};
-    auto it=last_.end();int matches=0;
-    for(auto p=last_.begin();p!=last_.end();++p)if(compatible(*p)&&!consumed(*p)){it=p;++matches;}
-    out.trace_matches=matches;out.trace_reason=matches==0?"NO_MATCH":matches>1?"AMBIGUOUS_MATCH":"CONTINUED";
-    bool cont=matches==1;
+    // Prefer the unique current upstream identity, then nearest metric
+    // observation. Do not mint a duplicate on every dormant competing ID:
+    // those duplicate tracks were causing an ambiguity feedback loop.
+    auto it=last_.end(),same=last_.end();int matches=0,same_count=0;
+    double best=1e9,second=1e9;
+    for(auto p=last_.begin();p!=last_.end();++p)if(compatible(*p)&&!consumed(*p)){
+      ++matches;
+      if(id&&p->source==id){same=p;++same_count;}
+      const double distance=(p->raw_center-raw.center).norm();
+      if(distance<best){second=best;best=distance;it=p;}else second=std::min(second,distance);
+    }
+    bool cont=matches==1||same_count==1||(matches>1&&second-best>.012);
+    if(same_count==1)it=same;
+    out.trace_matches=matches;
+    out.trace_reason=matches==0?"NO_MATCH":cont?"CONTINUED":"AMBIGUOUS_MATCH";
+    if(matches>1&&!cont){
+      // No identity or history is assigned to an unresolved observation.
+      // Keep the measured CAD visible, but do not create another dormant
+      // track in the same cluster or steal another material's posterior.
+      return out;
+    }
     Eigen::Matrix3d aligned=raw.axes;
     if(cont){
       aligned=align(raw.axes,it->raw_axes);
