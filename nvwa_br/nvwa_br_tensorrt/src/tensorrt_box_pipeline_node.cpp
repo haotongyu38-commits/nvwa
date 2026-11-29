@@ -1394,7 +1394,8 @@ private:
           add(row,"track_measurement_valid",observations[i].has_center?"true":"false");
           if(observations[i].has_center){const auto& p=observations[i].center;
             add(row,"track_measured_center_m",cv::format("%.4f,%.4f,%.4f",p[0],p[1],p[2]));}
-          add(row,"track_measurement_state",observations[i].has_center?"OBSERVED":"NO_3D");
+          add(row,"track_measurement_state",!observations[i].has_center?"NO_3D":
+            (w.inferred||(w.cube&&w.cube->inferred))?"INFERRED_CAD":"OBSERVED");
           const auto& m=motion[i];
           add(row,"track_filtered_valid",m.valid?"true":"false");
           if(m.valid){
