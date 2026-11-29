@@ -95,6 +95,30 @@ ROS_DOMAIN_ID=21 ros2 topic echo /br/diagnostics/b53_task_preview --once
 
 字段：flip_red_axis、flip_axis_frames、flip_plan_frame、flip_base_valid、flip_target_color、flip_action、flip_angle_deg、flip_axis、flip_target_side、flip_option_count、flip_option_N_axis/deg/residual_deg、flip_execution_authorized=false。多塔未选定仍不自动执行，正式 TopFlipPlan 消息、C 线任务门控和控制接口不改。新增 CTest nvwa_local_top_flip_tests；独立 C++17/Eigen 核心算法复现测试通过（红蓝双目标、四向/斜向、180°候选、光学转换、拒绝缺失/冲突/倾斜）。ROS TF 接线、完整编译和 D455 实拍尚待本机验收。
 
+### B54 塔顶最短翻转方向（只读实机诊断）
+
+车体 REP103：+X 前、+Y 左、+Z 上。目标纯色轴 n 指向目标颜色外法向，u 为车体 +Z（只有采集时间的 TF 可用且与水平观测一致时才使用）。当前纯色正确且偏角≤5°：KEEP；双色朝上且接近水平：绕 n×u 的归一化轴旋转实际夹角（约90°）；错误纯色朝上：枚举实测立方体两条水平边轴的正负方向，180° 候选按首选抓取轴对齐、预测残差排序，近似等价时保持上一帧合法方向。无实测侧轴、明显倾斜、颜色矛盾或 TF 不可用时不伪造车体方向。
+
+| 目标颜色纯面当前位置 | 右手旋转轴 | 原上表面初始运动 |
+|---|---|---|
+| 前 +X | -Y | 后 |
+| 后 -X | +Y | 前 |
+| 左 +Y | +X | 右 |
+| 右 -Y | -X | 左 |
+
+斜向目标保留真实连续轴，并显示八方位文字，不将实际轴量化为车体轴。180° 正负方向几何终态相同，运动路径不同；默认优先 X 轴，已有环境变量 B54_FLIP_PREFERRED_AXIS=y 可改为 Y（只影响几何排序，不代表机械最短时间）。缺机械臂关节状态、夹具约束、碰撞和执行耗时模型，不能保证实际最快动作；不假设腕部能旋转。所有结果 execution_authorized=false，不接管 STM32。真实操作仍需抓取、抬升、可达性及碰撞校验、放置后重新观测。
+
+Box 侧栏显示原上表面向哪边翻、正角度对应右手轴。诊断话题 /br/diagnostics/b53_task_preview 输出 flip_action、flip_angle_deg、flip_axis、flip_upper_motion、flip_target_face_direction、flip_residual_deg、每个候选的轴/残差/对齐度，及 flip_base_valid。无 TF 时仅允许相机局部轴诊断，不标成车体方向。默认沿用现有多帧确认与新鲜度门控。
+
+```bash
+bash scripts/b54_all_vision.sh build
+bash scripts/b54_all_vision.sh
+# 另一个终端
+ROS_DOMAIN_ID=21 ros2 topic echo /br/diagnostics/b53_task_preview
+```
+
+新增 C++ 方向回归测试；本补丁未在真实机械机构上执行，也未验证实际动作耗时。
+
 ### 已有验证及边界
 
 | 证据 | 结果 | 范围 |
