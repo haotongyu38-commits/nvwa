@@ -161,6 +161,26 @@ Odom 模式使用最近非推断 CAD 八角点的逆变换和当前 K/D 投影�
 
 局部深红、深蓝识别结合 HSV 与实际通道差值，只在物理支持区域内放宽暗色阈值。纯色后备需独立 BASE 物理证据。透视矫正双色面及 CAD 深度后备均增加横向条带连续性要求，原350mm否决、200mm几何和双色门禁保留。新增颜色来源、样本数、红蓝比例诊断。不修改全局颜色阈值、YOLO、TensorRT 或窗口。独立 C++17 颜色/ROI、原运动补偿与滤波测试通过；完整 OpenCV/Eigen、ROS/CUDA 和现场遮挡召回、识别精度、性能仍需验收。
 
+### B54 多塔顶局部翻转目标锁定
+
+主提示只接受同一锁定 Track 的当前有效几何动作，不再直接使用单帧颜色。唯一物理塔顶且计划有效时自动锁定；多个塔顶从开始同时出现时不自动挑选。物料行优先显示选中及其他物理塔顶的 Track ID 和各自的局部动作。旧全局任务门禁不变，正式比赛塔号仍未绑定。
+
+```bash
+# 视觉运行期间另一个终端（ROS_DOMAIN_ID 与 b54_camera.yaml 一致）
+source /opt/ros/humble/setup.bash
+source /data/workspace/nvwa_b54/install/setup.bash
+export ROS_DOMAIN_ID=21
+ros2 node list
+# 示例 ID 22，请替换为窗口实际 Track ID
+ros2 param set /br_tensorrt_box_pipeline preview_flip_track_id 22
+# 解除手动选择并重新允许唯一目标自动选择
+ros2 param set /br_tensorrt_box_pipeline preview_flip_track_id 0
+ros2 param set /br_tensorrt_box_pipeline preview_flip_rearm "$(date +%s)"
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 1 --expect-flip-track 22
+```
+
+最后一行应使用当前实际锁定的 ID，并在重新选择之前采样。已锁目标消失、身份冲突、色轴或计划失效时立即变 UNKNOWN，不自动跳到其他塔；如果 Track 因 TF/标定/断轨重建，需要重新选择。连续3帧且跨度≥60ms的动作确认叠加原方向与轴稳定门禁；这是工程初始值。完整编译与真实静止/移动、多目标和遮挡测试待验收。局部判断不等于正式塔位、机械最快方案或执行授权。
+
 ### 已有验证及边界
 
 | 证据 | 结果 | 范围 |
