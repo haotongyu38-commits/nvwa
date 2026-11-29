@@ -1846,7 +1846,7 @@ private:
             if(st.id==2)++stable_tops;
             const int shown=w.metric_top?2:st.id>=0?st.id:st.display_id>=0?st.display_id:w.observation.cls.id;
             const char* name=shown==0?"RED350":shown==1?"BLUE350":shown==2?"TOP200":"UNKNOWN";
-            const auto& b=w.display_box;
+            const auto& b=w.cad_display_valid?w.cad_display_box:w.display_box;
             const cv::Point at(std::clamp(int(b[0]*r.sx),0,std::max(0,r.base.cols-110)),
               std::clamp(int(b[1]*r.sy)+13,47,r.base.rows-8));
             const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
@@ -2251,6 +2251,8 @@ private:
           add(task.status[0],"tower_display_action",t.value.action);
           add(task.status[0],"tower_display_current_veto",t.current_veto?"true":"false");
           add(task.status[0],"tower_display_rigid_box",t.value.rigid_box?"true":"false");
+          add(task.status[0],"tower_structure_p",cv::format("%.4f,%.4f",t.structure_p[0],t.structure_p[1]));
+          add(task.status[0],"tower_direction_p",cv::format("%.4f,%.4f,%.4f",t.direction_p[0],t.direction_p[1],t.direction_p[2]));
           add(task.status[0],"tower_display_state",t.held?"HISTORY":t.action_held?"ACTION_HISTORY":t.confirming?"CONFIRMING":"CURRENT");
         }
         add(task.status[0],"tower_no_cad",std::to_string(no_cad));
