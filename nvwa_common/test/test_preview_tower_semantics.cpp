@@ -37,7 +37,21 @@ int main(){
  assert(towerDisplayCategory(a.value.type,a.value.action,false,a.confirming)=="WRONG");
  auto hist=f.update({},t+=33333333LL);
  assert(hist.size()==1&&hist[0].held&&!hist[0].value.current&&hist[0].value.action=="UNKNOWN");
- assert(f.update({},t+=400000000LL).empty());
+ assert(f.update({},t+=1100000000LL).empty());
+ // Unknown observations do not erase the last confirmed category.
+ f.reset();auto green=full;green.action="KEEP";
+ for(int i=0;i<3;++i)a=step(green);
+ assert(a.visual_category=="COMPLETE");
+ auto weak=green;weak.action="UNKNOWN";
+ for(int i=0;i<90;++i){
+   a=step(i%4==3?partial:weak);
+   assert(a.visual_category=="COMPLETE"&&a.value.action=="KEEP"&&a.action_held&&a.current_veto);
+ }
+ auto held=f.update({},t+=33333333LL);
+ assert(held.size()==1&&held[0].held&&held[0].visual_category=="COMPLETE"&&held[0].current_veto);
+ auto turned=green;turned.action="QUARTER_TURN";
+ for(int i=0;i<8;++i)a=step(turned);
+ assert(a.visual_category=="THREE_LAYER"&&a.value.action=="QUARTER_TURN");
  // Separate tower must not inherit direction from a previous identity.
  f.reset();for(int i=0;i<3;++i)step(full);
  auto other=full;other.id=8;other.anchor[0]=.3;other.box={300,0,400,200};
