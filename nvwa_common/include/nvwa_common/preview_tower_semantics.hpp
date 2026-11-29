@@ -1,4 +1,5 @@
 #pragma once
+#include <nvwa_common/preview_display_kalman.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,11 +13,26 @@ struct TowerDisplaySample {
 };
 struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false;};
 class TowerSemanticDisplay {
- struct Entry {TowerDisplaySample stable,pending;int type_votes=0,action_votes=0;int64_t seen=0;bool confirmed=false;};
+ struct Entry {TowerDisplaySample stable,pending;int type_votes=0,action_votes=0;int64_t seen=0;bool confirmed=false;std::array<DisplayKalmanAxis,4> filter;std::array<double,4> raw_box{};};
  std::vector<Entry> tracks_;int64_t last_=0;
  static bool same(const TowerDisplaySample& a,const TowerDisplaySample& b){return a.type==b.type&&a.action==b.action;}
  static bool valid(const TowerDisplaySample& s){
  return s.id&&std::all_of(s.box.begin(),s.box.end(),[](double x){return std::isfinite(x);})&&s.box[2]>s.box[0]&&s.box[3]>s.box[1];}
+ // Independent whole-tower center/size KF, not a union of filtered layer boxes.
+ static void updateBox(Entry& e,const TowerDisplaySample& s,int64_t now,bool reset){
+   const auto& b=s.box;
+   const std::array<double,4> z{{(b[0]+b[2])*.5,(b[1]+b[3])*.5,b[2]-b[0],b[3]-b[1]}};
+   const double dt=e.seen>0?(now-e.seen)*1e-9:0.;
+   if(reset||dt>.12||dt<=0.)e.filter={};
+   const double scale=std::max(z[2],z[3]);
+   // Separate motion and size noise; extent needs stronger smoothing than center.
+   const double jump=std::clamp(.12*scale,20.,100.);
+   std::array<double,4> q{};
+   for(int k=0;k<4;++k)q[k]=e.filter[k].update(z[k],dt,k<2?5.:9.,k<2?100.:45.,k<2?100.:65.,jump);
+   q[2]=std::max(4.,q[2]);q[3]=std::max(4.,q[3]);
+   e.stable.box={q[0]-q[2]*.5,q[1]-q[3]*.5,q[0]+q[2]*.5,q[1]+q[3]*.5};
+   e.raw_box=b;
+ }
 public:
  void reset(){tracks_.clear();last_=0;}
  std::vector<TowerDisplayResult> update(const std::vector<TowerDisplaySample>& input,int64_t now){
@@ -31,10 +47,14 @@ public:
  if(e.type_votes&&e.pending.type==s.type)++e.type_votes;else e.type_votes=1;
  if(e.action_votes&&e.pending.action==s.action&&e.pending.type==s.type)++e.action_votes;
  else e.action_votes=1;
- e.pending=s;e.seen=now;
+ e.pending=s;
+ const bool shape_change=e.stable.type!=s.type&&e.type_votes>=3;
+ const bool shape_pending=e.confirmed&&e.stable.type!=s.type&&!shape_change;
+ if(!shape_pending)updateBox(e,s,now,shape_change);
+ else for(auto& axis:e.filter)axis.reset();
+ e.seen=now;
  if(e.type_votes>=3){e.stable.type=s.type;e.confirmed=true;e.type_votes=3;}
  if(e.action_votes>=3&&e.stable.type==s.type){e.stable.action=s.action;e.action_votes=3;}
- e.stable.box=s.box;
  const bool confirming=!e.confirmed||!same(e.stable,s);
  auto shown=e.stable;
  if(confirming)shown.action="UNKNOWN";
@@ -64,14 +84,17 @@ inline std::string towerDisplayCategory(const std::string& type,const std::strin
  }
  return "PENDING";
 }
-inline std::string towerDisplayAction(bool full,int direction,bool pure_red_front,bool red_team){
+inline std::string towerDisplayActionFromFront(bool full,int direction,int front_color,bool red_team){
  if(!full)return "NO_ACT";
- if(pure_red_front&&red_team){
+ if(front_color==0||front_color==1){
   if(direction<0||direction==1)return "QUARTER_TURN";
   return "UNKNOWN"; // two current cues disagree
  }
  if(direction<0||direction>2)return "UNKNOWN";
  if(direction==1)return "QUARTER_TURN";
  return direction==(red_team?0:2)?"KEEP":"HALF_TURN";
+}
+inline std::string towerDisplayAction(bool full,int direction,bool pure_red_front,bool red_team){
+ return towerDisplayActionFromFront(full,direction,pure_red_front?0:-1,red_team);
 }
 }
