@@ -22,7 +22,12 @@ namespace b54aux {
 using Clock=std::chrono::steady_clock;
 using Diag=diagnostic_msgs::msg::DiagnosticArray;
 using Status=diagnostic_msgs::msg::DiagnosticStatus;
-struct AuxInput {Image::ConstSharedPtr rgb,depth;Info::ConstSharedPtr info;};
+struct AuxInput {
+ Image::ConstSharedPtr rgb,depth;Info::ConstSharedPtr info;
+ uint64_t calibration_epoch=0;
+ std::shared_ptr<const std::atomic<uint64_t>> epoch_source;
+ bool current()const{return !epoch_source||epoch_source->load()==calibration_epoch;}
+};
 struct Config {
  std::string stone_engine,logo_engine,logo_size="small",session;
  bool standalone=false,silhouette=true,fast_gpu=true,parallel=true;
@@ -105,6 +110,7 @@ class Worker {
  Kalman3 stone_kf_,logo_kf_,stone_mono_kf_,logo_partial_kf_;
  std::string mono_method_;
  int64_t last_stone_=0,last_logo_=0;
+ uint64_t last_stone_epoch_=0,last_logo_epoch_=0;
  std::string last_stone_frame_,last_logo_frame_;
  static void field(Status& s,const std::string& k,const std::string& v){diagnostic_msgs::msg::KeyValue a;a.key=k;a.value=v;s.values.push_back(std::move(a));}
  static void number(Status& s,const std::string& k,double v){if(std::isfinite(v))field(s,k,std::to_string(v));}
@@ -182,6 +188,12 @@ class Worker {
       if((late.info&&!input.info)||(late.info&&late.depth&&!input.depth))input=std::move(late);
     }
    }
+   auto& epoch=logo?last_logo_epoch_:last_stone_epoch_;
+   if(epoch!=input.calibration_epoch||!input.current()){
+     kf.reset();if(logo)logo_partial_kf_.reset();else{stone_mono_kf_.reset();mono_method_.clear();}
+     epoch=input.calibration_epoch;
+   }
+   if(!input.current()){input.info.reset();input.depth.reset();}
    bool calibrated=input.info&&calibration(*input.info,*im);
    if(candidates.empty())g.reason="未识别到目标";
    else if(candidates.size()!=1)g.reason="多个候选，暂不绑定唯一测量";
@@ -198,6 +210,7 @@ class Worker {
      if(!g.valid&&estimate.valid)g.reason=estimate.reason;
     }
    }
+   if(!input.current()){g={};estimate={};input.info.reset();input.depth.reset();g.reason="标定已变更";}
    if(!fresh(*im)){g.valid=false;estimate.valid=false;g.reason="检测结果已过期";candidates.clear();}
    if(g.valid&&(!std::isfinite(g.xyz[0])||!std::isfinite(g.xyz[1])||!std::isfinite(g.xyz[2])||g.xyz[2]<=0)){g.valid=false;g.reason="测量不合法";}
    if(g.valid&&!g.ambiguous){filtered=kf.update(g.xyz,ts,frame,logo?.012:.02);did_filter=true;}
@@ -210,6 +223,10 @@ class Worker {
    }
   }catch(const nvwa::GpuAdmissionTimeout&){g={};estimate={};g.reason="GPU 忙，跳过本帧";kf.reset();if(logo)logo_partial_kf_.reset();else{stone_mono_kf_.reset();mono_method_.clear();}}
    catch(const std::exception& e){g={};estimate={};g.reason=std::string("推理或几何异常: ")+e.what();kf.reset();if(logo)logo_partial_kf_.reset();else{stone_mono_kf_.reset();mono_method_.clear();}}
+  if(!input.current()){
+    g={};estimate={};input.info.reset();input.depth.reset();did_filter=false;mono_filter_valid=false;g.reason="标定已变更";
+    kf.reset();if(logo)logo_partial_kf_.reset();else{stone_mono_kf_.reset();mono_method_.clear();}
+  }
   job.geometry_ms=std::chrono::duration<double,std::milli>(Clock::now()-geometry_begin).count();
   auto ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count()+job.pre_ms*(job.pre_shared?1:0);
   publish(*im,logo,candidates,g,filtered,did_filter,ms,input.info&&calibration(*input.info,*im)?input.info.get():nullptr,g.reason,estimate,mono_filtered,mono_filter_valid,&job,false);
