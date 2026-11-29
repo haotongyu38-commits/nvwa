@@ -104,7 +104,7 @@ public:
       auto& o=out[i];o.id=t.id;o.continued=cont&&dt>0.;
       const std::array<double,4> z{{(s.box[0]+s.box[2])*.5,(s.box[1]+s.box[3])*.5,w,h}};
       std::array<double,4> q{};
-      for(size_t k=0;k<4;++k)q[k]=t.box[k].update(z[k],dt,sigma,280.,90.,jump);
+      for(size_t k=0;k<4;++k)q[k]=t.box[k].update(z[k],dt,sigma,190.,90.,jump);
       q[2]=std::max(4.,q[2]);q[3]=std::max(4.,q[3]);
       o.sample.box={q[0]-q[2]*.5,q[1]-q[3]*.5,q[0]+q[2]*.5,q[1]+q[3]*.5};
       for(size_t k=0;k<8;++k){
@@ -113,8 +113,8 @@ public:
         // Filter the local keypoint offset around the raw box center.
         // This shares fast box motion without averaging different IDs.
         const double noise=3.+8.*(1.-std::clamp(p.confidence,0.,1.));
-        const double ox=a[0].update(p.x-z[0],dt,noise,250.,70.,jump);
-        const double oy=a[1].update(p.y-z[1],dt,noise,250.,70.,jump);
+        const double ox=a[0].update(p.x-z[0],dt,noise,160.,70.,jump);
+        const double oy=a[1].update(p.y-z[1],dt,noise,160.,70.,jump);
         auto& v=o.sample.points[k];v.x=q[0]+ox;v.y=q[1]+oy;
         if(std::hypot(v.x-p.x,v.y-p.y)>jump*.45){a={};v=p;}
       }
