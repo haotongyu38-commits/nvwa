@@ -12,6 +12,7 @@ struct TowerDisplaySample {
  uint64_t id=0; std::array<double,4> box{};
  std::string type,action; bool current=false;
  std::array<double,3> anchor{}; bool anchor_valid=false;
+ bool rigid_box=false; // exact extent of the current filtered CAD vertices
 };
 struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;};
 class TowerSemanticDisplay {
@@ -49,9 +50,17 @@ class TowerSemanticDisplay {
  static int count(const std::deque<std::string>& q,const std::string& s){return int(std::count(q.begin(),q.end(),s));}
  static void updateBox(Entry& e,const TowerDisplaySample& s,int64_t now,bool reset){
    const auto& b=s.box;
+   if(s.rigid_box){
+     // Already filtered in 3D. A second independent 2D filter would
+     // produce an envelope that no longer encloses the rendered CAD.
+     e.stable.box=b;e.stable.rigid_box=true;e.box_seen=now;e.filter={};return;
+   }
+   // A temporary fallback rectangle must not replace a known rigid box.
+   if(e.stable.rigid_box&&!reset)return;
+   e.stable.rigid_box=false;
    const std::array<double,4> z{{(b[0]+b[2])*.5,(b[1]+b[3])*.5,b[2]-b[0],b[3]-b[1]}};
-   const double dt=e.box_seen>0?(now-e.box_seen)*1e-9:0.;
-   if(reset||dt>.12||dt<=0.)e.filter={};
+   const double dt=e.box_seen>0?std::min(.10,(now-e.box_seen)*1e-9):0.;
+   if(reset||dt<=0.)e.filter={};
    const double jump=std::clamp(.12*std::max(z[2],z[3]),20.,100.);
    std::array<double,4> q{};
    for(int k=0;k<4;++k)q[k]=e.filter[k].update(z[k],dt,k<2?6.:11.,k<2?75.:30.,k<2?90.:50.,jump);
