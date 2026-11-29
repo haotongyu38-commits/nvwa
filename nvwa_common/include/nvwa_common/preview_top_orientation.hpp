@@ -228,6 +228,20 @@ inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
         const auto& x=halves[r];const auto& y=halves[1-r];
         if(x.total<12||y.total<12||bins[r]<4||bins[1-r]<4||strips[r]!=3||strips[1-r]!=3)continue;
         if(x.red<.65*x.total||x.blue>.20*x.total||y.blue<.65*y.total||y.red>.20*y.total)continue;
+        // Depth fallback must also see a coherent split along the transverse
+        // direction, rather than merely two disconnected colored patches.
+        int transverse=0;
+        for(int strip=0;strip<4;++strip){
+          Bin sides[2]{};
+          for(int along=0;along<4;++along){
+            const auto& q=dim?faces[face][strip][along]:faces[face][along][strip];
+            auto& s=sides[along/2];s.total+=q.total;s.red+=q.red;s.blue+=q.blue;
+          }
+          const auto& a=sides[r];const auto& b=sides[1-r];
+          if(a.total>=3&&b.total>=3&&a.red>=.65*a.total&&a.blue<=.20*a.total&&
+             b.blue>=.65*b.total&&b.red<=.20*b.total)++transverse;
+        }
+        if(transverse<3)continue;
         axis=(r?1.:-1.)*cube.axes.col((face/2+1+dim)%3);++valid;
       }
     }
