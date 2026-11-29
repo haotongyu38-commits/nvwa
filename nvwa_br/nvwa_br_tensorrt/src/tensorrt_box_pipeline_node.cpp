@@ -589,7 +589,7 @@ private:
     cv::Mat hsv;cv::cvtColor(color_clean,hsv,cv::COLOR_BGR2HSV);
     size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
-    size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0;
+    size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
     const auto work_start=steadyNs();
     double max_length=0.;
     auto project=[&](const Eigen::Vector3d& p,bool inside=true)->std::optional<cv::Point>{
@@ -929,7 +929,7 @@ private:
       const bool partial=level_assumed_&&b.y2>=im.height-10&&b.y1>5;
       auto base_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::base_edge,partial,up);
       auto top_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::top_edge,false,up);
-      bool front_recovery=false,front_mask_recovery=false;
+      bool front_recovery=false,front_mask_recovery=false,front_rgb_recovery=false;
       if(!base_cube&&!top_cube&&measured.single_face&&pi>=0&&job.pose_ok&&
          pose_class>=0&&pose_class<=2&&size.outline_m<=.40&&size.supported_span_m<=.40&&
          !(pose_class==2&&size.rejects_top)&&front_attempts<2&&steadyNs()-work_start<21000000LL&&
@@ -960,7 +960,30 @@ private:
             auto a=nvwa::previewFrontQuadCube(measured,points,.35,quad,K,D,true);
             auto t=size.rejects_top?std::optional<nvwa::LocalCube>{}:
               nvwa::previewFrontQuadCube(measured,points,.20,quad,K,D,true);
-            if(bool(a)!=bool(t)){
+            // Refine only the raw frontal silhouette in the original RGB grid.
+             // Keep the original certified result if refinement fails.
+             if(front_rgb_attempts<2&&steadyNs()-work_start<20000000LL){
+               ++front_rgb_attempts;
+               try{
+                 const auto refined=nvwa::previewRefineFrontRgbQuad(color_raw,quad);
+                 if(!refined.empty()){
+                   auto ra=nvwa::previewFrontQuadCube(measured,points,.35,refined,K,D,true);
+                   auto rt=size.rejects_top?std::optional<nvwa::LocalCube>{}:
+                     nvwa::previewFrontQuadCube(measured,points,.20,refined,K,D,true);
+                   if(bool(ra)!=bool(rt)&&!(a&&t)){
+                     const auto& proposed=ra?*ra:*rt;
+                     const bool raw_valid=bool(a)!=bool(t);
+                     const auto& old=a?a:t;
+                     if(!raw_valid||(bool(a)==bool(ra)&&
+                         (proposed.center-old->center).norm()<=.015&&
+                         proposed.coverage+.02>=old->coverage)){
+                       a=ra;t=rt;front_rgb_recovery=true;++front_rgb_recovered;
+                     }
+                   }
+                 }
+               }catch(const cv::Exception&){/* retain unrefined result */}
+             }
+             if(bool(a)!=bool(t)){
               base_cube=a;top_cube=t;front_mask_recovery=true;
               ++front_mask_recovered;
             }
@@ -1090,6 +1113,7 @@ private:
       add(evidence,"physical_source",front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
       add(evidence,"front_face_recovery",front_recovery||front_mask_recovery?"true":"false");
       add(evidence,"front_mask_recovery",front_mask_recovery?"true":"false");
+       add(evidence,"front_rgb_recovery",front_rgb_recovery?"true":"false");
       add(evidence,"inferred",inferred?"true":"false");
       add(evidence,"cad_edge_mm",cube?cv::format("%.0f",cube->edge*1000.):"--");
       add(evidence,"cad_coverage",cube?cv::format("%.2f",cube->coverage):"--");
@@ -1239,6 +1263,8 @@ private:
     add(task.status[0],"front_face_recovered",std::to_string(front_recovered));
     add(task.status[0],"front_mask_attempts",std::to_string(front_mask_attempts));
     add(task.status[0],"front_mask_recovered",std::to_string(front_mask_recovered));
+     add(task.status[0],"front_rgb_attempts",std::to_string(front_rgb_attempts));
+     add(task.status[0],"front_rgb_recovered",std::to_string(front_rgb_recovered));
     add(task.status[0],"orthogonal_triples",std::to_string(triples));
     add(task.status[0],"edge_corners",std::to_string(edge_corners));
     return "D "+std::to_string(processed)+"/"+std::to_string(job.seg_frame.instances.size())+
