@@ -21,7 +21,7 @@ public:
       // Only suppress small jitter. Real motion, association jumps and
       // prolonged dropouts bypass the filter rather than dragging old data.
       if(distance<=.035&&angle<=6.){
-        const double alpha=std::clamp(std::max(distance/.035,angle/6.),.35,1.);
+        const double alpha=std::clamp(std::max(distance/.035,angle/6.),.18,1.);
         out.bottom=(1.-alpha)*previous_.bottom+alpha*raw.bottom;
         out.rotation=Eigen::Quaterniond(previous_.rotation).slerp(alpha,Eigen::Quaterniond(aligned)).normalized().toRotationMatrix();
         towerPoseAngles(out);
