@@ -7,12 +7,26 @@ namespace nvwa {
 // Display-only rigid cube filtering. Match square/cube symmetries before
 // applying a local angular constant-velocity Kalman update. No rotation
 // component is averaged across a different physical cube size or target.
+struct DisplayObservedCorner {Eigen::Vector3d point;int kind=0;};
 struct DisplayCubeEstimate {
   LocalCube raw,shown;
   bool filtered=false;
+  std::array<Eigen::Vector3d,8> anchors{},corrections{};
+  std::array<bool,8> supported{};
   Eigen::Vector3d map(const Eigen::Vector3d& p)const{
     if(!filtered)return p;
     return shown.center+shown.axes*(raw.axes.transpose()*(p-raw.center));
+  }
+  Eigen::Vector3d mapMeasured(const Eigen::Vector3d& p)const{
+    Eigen::Vector3d q=map(p);
+    if(!filtered)return q;
+    double best=.012;int index=-1;
+    for(int i=0;i<8;++i)if(supported[i]){
+      const double d=(p-anchors[i]).norm();
+      if(d<best){best=d;index=i;}
+    }
+    if(index>=0)q+=corrections[size_t(index)];
+    return q;
   }
 };
 class PreviewGeometryKalman {
@@ -21,6 +35,8 @@ class PreviewGeometryKalman {
     Eigen::Vector3d raw_center=Eigen::Vector3d::Zero();
     Eigen::Matrix3d raw_axes=Eigen::Matrix3d::Identity(),rotation=Eigen::Matrix3d::Identity();
     std::array<DisplayKalmanAxis,3> center,angle;
+    std::array<std::array<DisplayKalmanAxis,3>,8> corner;
+    std::array<int,8> corner_kind{};
   };
   std::vector<Entry> last_,next_;
   int64_t stamp_=0;
@@ -48,7 +64,8 @@ public:
     stamp_=stamp;next_.clear();
   }
   void finish(){last_=std::move(next_);next_.clear();}
-  DisplayCubeEstimate update(uint64_t id,const LocalCube& raw){
+  DisplayCubeEstimate update(uint64_t id,const LocalCube& raw,
+      const std::vector<DisplayObservedCorner>& observed={}){
     DisplayCubeEstimate out{raw,raw,false};
     if(!id||stamp_<=0||raw.inferred||raw.coverage<.78||!raw.center.allFinite()||!raw.axes.allFinite()||
        (raw.axes.transpose()*raw.axes-Eigen::Matrix3d::Identity()).norm()>.001||
@@ -85,6 +102,33 @@ public:
     // otherwise a 90-degree CAD relabeling would rotate observed corners.
     out.raw.axes=aligned;out.shown.center=corrected;out.shown.axes=e.rotation;
     out.filtered=cont;
+    // Stabilize residual jitter of actually observed corners in local CAD
+    // coordinates, using the same symmetry-aligned basis. Missing corners
+    // reset immediately; a lower-quality boundary cannot inherit a triple
+    // plane intersection's filter. The nominal CAD itself is never warped.
+    std::array<int,8> selected{};selected.fill(-1);
+    for(size_t j=0;j<observed.size();++j){
+      const auto& p=observed[j];if(!p.point.allFinite()||p.kind<1||p.kind>3)continue;
+      const Eigen::Vector3d local=aligned.transpose()*(p.point-raw.center);
+      const Eigen::Vector3d nominal((local.x()>0?1.:-1.)*raw.edge*.5,
+        (local.y()>0?1.:-1.)*raw.edge*.5,(local.z()>0?1.:-1.)*raw.edge*.5);
+      if((local-nominal).norm()>.025)continue;
+      const int i=(local.x()>0?1:0)+(local.y()>0?2:0)+(local.z()>0?4:0);
+      if(selected[i]<0||p.kind>observed[size_t(selected[i])].kind)selected[i]=int(j);
+    }
+    for(int i=0;i<8;++i){
+      if(selected[i]<0){e.corner[i]={};e.corner_kind[i]=0;continue;}
+      const auto& p=observed[size_t(selected[i])];
+      if(e.corner_kind[i]!=p.kind)e.corner[i]={};
+      const Eigen::Vector3d local=aligned.transpose()*(p.point-raw.center);
+      Eigen::Vector3d smoothed;
+      const double sigma=p.kind==3?.003:p.kind==2?.004:.006;
+      for(int k=0;k<3;++k)smoothed[k]=e.corner[i][k].update(local[k],dt,sigma,.5,.05,.020);
+      Eigen::Vector3d delta=e.rotation*(smoothed-local);
+      if(delta.norm()>.006){e.corner[i]={};delta.setZero();}
+      out.anchors[i]=p.point;out.corrections[i]=delta;out.supported[i]=true;
+      e.corner_kind[i]=p.kind;
+    }
     e.raw_center=raw.center;e.raw_axes=aligned;e.stamp=stamp_;next_.push_back(std::move(e));
     return out;
   }
