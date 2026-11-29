@@ -14,6 +14,7 @@ struct TowerDisplaySample {
  std::string type,action; bool current=false;
  std::array<double,3> anchor{}; bool anchor_valid=false;
  bool rigid_box=false; // exact extent of the current filtered CAD vertices
+ bool partial_supported=false; // current visible lower-layer evidence, not full certification
 };
 struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;std::array<double,3> direction_p{};std::array<double,2> structure_p{};};
 class TowerSemanticDisplay {
@@ -83,7 +84,8 @@ public:
    // Exact current observation ID first. Reassociate a changed upstream ID
    // only by mutually unique current 3D top anchor + image overlap.
    for(size_t i=0;i<input.size();++i)if(unique(i))for(size_t j=0;j<tracks_.size();++j)
-     if(!used[j]&&now-tracks_[j].seen<=1000000000LL&&input[i].id==tracks_[j].raw.id){assoc[i]=int(j);used[j]=true;break;}
+     if(!used[j]&&now-tracks_[j].seen<=1000000000LL&&input[i].id==tracks_[j].raw.id&&
+        (overlap(input[i].box,tracks_[j].raw.box)>=.15||spatial(input[i],tracks_[j].raw))){assoc[i]=int(j);used[j]=true;break;}
    std::vector<std::vector<size_t>> links(input.size());std::vector<int> reverse(tracks_.size(),0);
    for(size_t i=0;i<input.size();++i)if(unique(i)&&assoc[i]<0)for(size_t j=0;j<tracks_.size();++j)
      if(!used[j]&&now-tracks_[j].seen<=1000000000LL&&spatial(input[i],tracks_[j].raw)){links[i].push_back(j);++reverse[j];}
@@ -108,7 +110,11 @@ public:
      if(structure_change){e.direction.reset();e.stable.action="UNKNOWN";e.action_seen=0;}
      // Hold the whole extent during a short missing-layer observation.
      // Color-only changes do not reset the geometric state.
-     if(fresh||kind(e.stable.type)==new_kind)updateBox(e,s,now,structure_change);
+     // Every rendered rectangle must follow the current acquisition, even
+     // when the semantic state is historical. Never hold old image pixels.
+     if(s.rigid_box||fresh||kind(e.stable.type)==new_kind)updateBox(e,s,now,structure_change);
+     else {e.stable.box=s.box;e.stable.rigid_box=false;e.filter={};}
+     e.stable.partial_supported=s.partial_supported;
      const bool current_structure=kind(e.stable.type)==new_kind&&new_kind!=1;
      if(new_kind==2&&kind(e.stable.type)==2){e.direction.reset();e.stable.action="NO_ACT";e.action_seen=0;}
      else if(current_structure&&new_kind==3&&knownAction(s.action)){
@@ -136,14 +142,15 @@ public:
      }
      // While identity is still observed, absence of direction is not a new
      // color vote. The historical action is explicitly marked stale.
-     out.push_back({shown,false,confirming,action_held,new_kind!=3||action_held,e.visual_category,e.direction.p,e.structure.p});
+     out.push_back({shown,false,confirming,action_held,new_kind!=3||action_held||s.partial_supported,e.visual_category,e.direction.p,e.structure.p});
      e.raw=s;e.seen=now;next.push_back(std::move(e));
    }
    for(size_t j=0;j<tracks_.size();++j){
      auto e=tracks_[j];if(used[j]||now-e.seen>1000000000LL||next.size()>=32)continue;
      if(std::any_of(input.begin(),input.end(),[&](const auto& s){return valid(s)&&overlap(s.box,e.stable.box)>.25;}))continue;
-     auto shown=e.stable;shown.current=false;shown.action="UNKNOWN";
-     out.push_back({shown,true,false,false,true,e.visual_category,e.direction.p,e.structure.p});next.push_back(std::move(e));
+     // Dormant identity is retained only for reacquisition. Without a
+     // current observation or motion-compensated projection, never draw.
+     next.push_back(std::move(e));
    }
    tracks_=std::move(next);return out;
  }
