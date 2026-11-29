@@ -6,6 +6,8 @@
 #include "b54_geometry.hpp"
 #include "preview_shm.hpp"
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp/serialization.hpp>
+#include <rclcpp/serialized_message.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
@@ -47,25 +49,47 @@ static cv::Mat depthMat(const Image& m){
   v.convertTo(out,CV_32F,bytes==2?.001:1.);return out;
 }
 class Mailbox {
-  std::string path_;int fd_=-1;void* map_=MAP_FAILED;uint64_t seq_=0;
+  std::string path_;int fd_=-1;void* map_=MAP_FAILED;uint64_t seq_=0;size_t mapped_size_=0;
 public:
   explicit Mailbox(std::string path):path_(std::move(path)){}
-  ~Mailbox(){if(map_!=MAP_FAILED)::munmap(map_,nvwa_trt::PreviewShm::mapping_size);if(fd_>=0)::close(fd_);}
-  bool read(cv::Mat& dst,uint64_t& time){
+  ~Mailbox(){if(map_!=MAP_FAILED)::munmap(map_,mapped_size_);if(fd_>=0)::close(fd_);}
+  bool read(cv::Mat& dst,uint64_t& time,Diag::ConstSharedPtr& task){
     if(path_.empty())return false;
     if(map_==MAP_FAILED){
       int fd=::open(path_.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);if(fd<0)return false;
-      off_t bytes=::lseek(fd,0,SEEK_END);if(bytes!=off_t(nvwa_trt::PreviewShm::mapping_size)){::close(fd);return false;}
-      map_=::mmap(nullptr,bytes,PROT_READ,MAP_SHARED,fd,0);if(map_==MAP_FAILED){::close(fd);return false;}fd_=fd;
+      off_t bytes=::lseek(fd,0,SEEK_END);if(bytes!=off_t(nvwa_trt::PreviewShm::mapping_size)&&bytes!=off_t(nvwa_trt::PreviewShm::task_mapping_size)){::close(fd);return false;}
+      map_=::mmap(nullptr,bytes,PROT_READ,MAP_SHARED,fd,0);if(map_==MAP_FAILED){::close(fd);return false;}fd_=fd;mapped_size_=size_t(bytes);
     }
     if(::flock(fd_,LOCK_SH|LOCK_NB)!=0)return false;
     nvwa_trt::PreviewHeader h{};std::memcpy(&h,map_,sizeof(h));bool good=false;
+    std::vector<uint8_t> task_data;int64_t task_stamp=0;
     try{
       if(h.sequence&&h.sequence!=seq_&&h.width==640&&(h.height==360||h.height==720)&&h.stride==1920&&h.bytes==h.stride*h.height){
         dst=cv::Mat(int(h.height),640,CV_8UC3,static_cast<uint8_t*>(map_)+sizeof(h)).clone();seq_=h.sequence;time=h.published_ns;good=true;
+        if(mapped_size_==nvwa_trt::PreviewShm::task_mapping_size){
+          const auto* trailer=static_cast<const uint8_t*>(map_)+nvwa_trt::PreviewShm::mapping_size;
+          nvwa_trt::PreviewTaskHeader th{};std::memcpy(&th,trailer,sizeof(th));
+          if(th.sequence==h.sequence&&th.stamp_ns>0&&th.bytes>0&&th.bytes<=nvwa_trt::PreviewShm::task_capacity){
+            task_data.assign(trailer+sizeof(th),trailer+sizeof(th)+th.bytes);task_stamp=th.stamp_ns;
+          }
+        }
       }
     }catch(...){::flock(fd_,LOCK_UN);throw;}
-    ::flock(fd_,LOCK_UN);return good;
+    ::flock(fd_,LOCK_UN);
+    if(good){
+      task.reset();
+      if(!task_data.empty()){
+        try{
+          rclcpp::SerializedMessage msg(task_data.size());
+          auto& buffer=msg.get_rcl_serialized_message();
+          std::memcpy(buffer.buffer,task_data.data(),task_data.size());buffer.buffer_length=task_data.size();
+          rclcpp::Serialization<Diag> serializer;auto decoded=std::make_shared<Diag>();
+          serializer.deserialize_message(&msg,decoded.get());
+          if(stamp(*decoded)==task_stamp)task=std::move(decoded);
+        }catch(const std::exception&){/* Never substitute unrelated task data. */}
+      }
+    }
+    return good;
   }
 };
 struct Frame {Image::ConstSharedPtr rgb,depth;Info::ConstSharedPtr info;Clock::time_point arrival;};
@@ -421,6 +445,7 @@ int main(int argc,char** argv){
   try{
     const std::string win="MEIC_nvwa_vision_debug";cv::namedWindow(win,cv::WINDOW_NORMAL);cv::resizeWindow(win,1120,720);
     cv::Mat old,blank(360,640,CV_8UC3,cv::Scalar(12,18,24)),upper=blank.clone(),lower=blank.clone(),panel;
+    Diag::ConstSharedPtr snapshot_task;
     uint64_t oldstamp=0,oldn=0,oldg=0;double fps=0,gfps=0;auto tick=Clock::now(),next=Clock::now();
     std::shared_ptr<Snapshot> last;Image::ConstSharedPtr rawlast;cv::Mat rawimg=blank.clone();
     bool depth=false,all=false,compare=!path.empty(),seen=false,was_fresh=false,was_task_fresh=false;
@@ -446,7 +471,7 @@ int main(int argc,char** argv){
       numeric_text[key]={values,out.str(),now};return out.str();
     };
     while(rclcpp::ok()){
-      const auto begin=Clock::now();mailbox.read(old,oldstamp);
+      const auto begin=Clock::now();mailbox.read(old,oldstamp,snapshot_task);
       auto raw=node->raw();if(raw&&raw!=rawlast){try{cv::resize(rgbMat(*raw),rawimg,{640,360});}catch(...){rawimg=blank.clone();}rawlast=raw;}
       struct timespec ts{};::clock_gettime(CLOCK_MONOTONIC,&ts);const auto now=uint64_t(ts.tv_sec)*1000000000ULL+uint64_t(ts.tv_nsec);
       bool oldfresh=!old.empty()&&now>=oldstamp&&now-oldstamp<=250000000ULL;
@@ -465,8 +490,16 @@ int main(int argc,char** argv){
         old_compare?"B53 DEPTH FUSION / EDGES / CORNERS":experimental_view&&fresh?"EXPERIMENTAL GEOMETRY":raw?"LIVE RGB / NO GEOMETRY":"WAIT DEPTH PREVIEW",
         {8,20},17,{230,240,245});
       if(begin-tick>=1s){double dt=std::chrono::duration<double>(begin-tick).count();auto n=node->received.load(),g=node->done.load();fps=(n-oldn)/dt;gfps=(g-oldg)/dt;oldn=n;oldg=g;tick=begin;}
-      auto evidence=node->task();
-      const bool panel_rebuilt=panel.empty()||begin>=next||fresh!=was_fresh||bool(evidence)!=was_task_fresh;
+      // In normal mode the rendered geometry and its diagnostic evidence
+      // are a single mailbox acquisition. Never borrow a separate ROS task.
+      auto evidence=old_compare?snapshot_task:Diag::ConstSharedPtr{};
+      if(evidence){
+        const auto age=node->now().nanoseconds()-stamp(*evidence);
+        if(age<0||age>250000000LL)evidence.reset();
+      }
+      const int64_t evidence_stamp=evidence?stamp(*evidence):0;
+      const bool panel_rebuilt=panel.empty()||begin>=next||fresh!=was_fresh||
+        bool(evidence)!=was_task_fresh||evidence_stamp!=panel_task_stamp;
       if(panel_rebuilt){
         was_task_fresh=bool(evidence);
         if(!evidence)numeric_text.clear();
