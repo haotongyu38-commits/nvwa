@@ -1100,6 +1100,16 @@ private:
       if(material<0&&local_pure>=0&&!oversized&&
          (base_cube||nvwa::baseSpanQuality(size.supported_span_m,size.outline_m,
            measured.plane_count,size.rejects_top,local_pure)>0.))material=local_pure;
+      // Glare/shadow pixels remain UNKNOWN rather than votes against blue/red.
+      // Require matching network evidence plus independent BASE dimensions.
+      bool chromatic_base=false;
+      const int chromatic=nvwa::previewChromaticBase(local_color);
+      if(material<0&&chromatic>=0&&!oversized&&!inferred&&hints[si].source=="RAW_MASK"&&
+         pose_class==chromatic&&b.class_id==chromatic&&
+         (base_cube||nvwa::baseSpanQuality(size.supported_span_m,size.outline_m,
+           measured.plane_count,size.rejects_top,chromatic)>0.)){
+        material=chromatic;chromatic_base=true;
+      }
       Status evidence;evidence.name="b53/instance/"+std::to_string(si);
       evidence.hardware_id=im.header.frame_id;evidence.level=Status::OK;
       evidence.message="GEOMETRY_CANDIDATE";
@@ -1129,7 +1139,7 @@ private:
       add(evidence,"color_depth_samples",std::to_string(local_color.total));
       add(evidence,"color_depth_red_fraction",local_color.total?cv::format("%.3f",double(local_color.red)/local_color.total):"--");
       add(evidence,"color_depth_blue_fraction",local_color.total?cv::format("%.3f",double(local_color.blue)/local_color.total):"--");
-      add(evidence,"color_source",material<0?"UNKNOWN":original_material>=0?"MASK_HSV":"DEPTH_INTERIOR");
+      add(evidence,"color_source",material<0?"UNKNOWN":original_material>=0?"MASK_HSV":chromatic_base?"DEPTH_CHROMATIC_BASE":"DEPTH_INTERIOR");
       bool oriented_top=false,mixed_material=false;
       int direction=-1;double red_angle=-1.;Eigen::Vector3d red_axis=Eigen::Vector3d::Zero();
       if((top||top_quality>0.)&&!veto_top){
@@ -1140,7 +1150,8 @@ private:
         if(top_cube&&!state.mixed_material&&
            (state.reason=="MIXED_FACE_REQUIRED"||state.reason=="NO_SUPPORTED_COLOR_FACE"||
             state.reason=="NO_COMPLETE_COLOR_FACE")){
-          const auto fallback=nvwa::previewCadSplitOrientation(*top_cube,colored,level_assumed_,split_assumed_);
+          const auto fallback=nvwa::previewCadSplitOrientation(*top_cube,colored,level_assumed_,split_assumed_,
+            !inferred&&hints[si].source=="RAW_MASK");
           if(fallback.mixed_material)state=fallback;
           if(!state.mixed_material&&!inferred&&hints[si].source=="RAW_MASK"&&
              steadyNs()-work_start<22000000LL){
@@ -1178,6 +1189,8 @@ private:
       // Classification from a supported span does not manufacture CAD corners,
       // a 3D center or a grasp pose. Those remain conditional on a real fit.
       add(evidence,"base_evidence",base_cube?"CAD":span_quality>0.?"SIZE_COLOR_SPAN":"NONE");
+      add(evidence,"base_quality",cv::format("%.3f",base_quality));
+      add(evidence,"top_quality",cv::format("%.3f",top_quality));
       const bool reconstructed_top=hints[si].source=="MERGED_COLOR_HALVES"||recovery;
       const auto cls=nvwa::weightedMaterial(pose_class,pi>=0&&job.pose_ok?job.pose_boxes[size_t(pi)].score:0.,
         reconstructed_top?-1:b.class_id,reconstructed_top?0.:b.score,base_quality,top_quality,material,mixed_material,veto_top);
@@ -1597,7 +1610,8 @@ private:
         std::vector<bool> used(layers.size(),false);
         size_t towers=0,best_layers=0;bool best_inferred=false;
         std::string best_sequence;
-        nvwa::TowerPosePreview best_pose;
+        nvwa::TowerPosePreview best_pose,best_visible_anchor;
+        uint64_t best_visible_anchor_track=0;
         size_t best_pose_number=0,best_pose_planes=0,pose_attempts=0;
         uint64_t best_pose_track=0;
         const auto tower_pose_start=steadyNs();
@@ -1686,6 +1700,23 @@ private:
               }
             }
           }
+          // If the bottom is inferred, report a separately named observed
+          // layer anchor, NOT the full tower's bottom or an execution pose.
+          nvwa::TowerPosePreview visible_anchor;uint64_t visible_anchor_track=0;
+          if(!pose.valid&&r.job->rgbd.info){
+            const auto& info=*r.job->rgbd.info;
+            const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
+            const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
+            const std::array<nvwa::TowerPoseKeypoint,8> no_kp{};
+            for(auto it=chain.rbegin();it!=chain.rend();++it){
+              const auto j=*it;const auto i=candidates[j];const auto& w=weighted[i];
+              if(layers[j].cls>=2||stable[i].id<0||!w.cube||w.inferred||w.cube->inferred)continue;
+              const auto& q=*w.cube;
+              visible_anchor=nvwa::previewTowerPose(q.center,q.axes,q.edge,no_kp,K,D,
+                int(im.width),int(im.height),false,q.coverage,w.plane_count);
+              if(visible_anchor.valid){visible_anchor_track=stable[i].track;break;}
+            }
+          }
           Status pose_row;pose_row.name="b54/tower_pose/"+std::to_string(towers);
           pose_row.level=pose.valid?Status::OK:Status::WARN;
           pose_row.message=pose.source;
@@ -1712,12 +1743,20 @@ private:
             add(pose_row,"rpy_assumed_level_deg",cv::format("%.1f,%.1f,%.1f",pose.roll,pose.pitch,pose.yaw));
             add(pose_row,"yaw_symmetry_deg","90");
           }
+          add(pose_row,"visible_anchor_valid",visible_anchor.valid?"true":"false");
+          if(visible_anchor.valid){
+            add(pose_row,"visible_anchor_origin","OBSERVED_BASE_LAYER_BOTTOM");
+            add(pose_row,"visible_anchor_track_id",std::to_string(visible_anchor_track));
+            add(pose_row,"visible_anchor_xyz_m",cv::format("%.4f,%.4f,%.4f",visible_anchor.bottom.x(),visible_anchor.bottom.y(),visible_anchor.bottom.z()));
+            add(pose_row,"visible_anchor_rpy_deg",cv::format("%.1f,%.1f,%.1f",visible_anchor.roll,visible_anchor.pitch,visible_anchor.yaw));
+          }
           add(pose_row,"execution_authorized","false");
           task.status.push_back(std::move(pose_row));
           if(chain.size()>best_layers||(chain.size()==best_layers&&pose.valid&&!best_pose.valid)){
             best_layers=chain.size();best_inferred=inferred;best_sequence=sequence;
             best_pose=pose;best_pose_number=towers;best_pose_planes=bottom.plane_count;
             best_pose_track=stable[candidates[chain.back()]].track;
+            best_visible_anchor=visible_anchor;best_visible_anchor_track=visible_anchor_track;
           }
           const cv::Scalar col(255,205,65);
           const cv::Point a0(std::clamp(int(x0*r.sx)-5,0,r.base.cols-1),std::clamp(int(y0*r.sy)-5,36,r.base.rows-1));
@@ -1763,6 +1802,12 @@ private:
           add(task.status[0],"tower_pose_xyz_mm",cv::format("%.0f,%.0f,%.0f",best_pose.bottom.x()*1000.,best_pose.bottom.y()*1000.,best_pose.bottom.z()*1000.));
           add(task.status[0],"tower_pose_rpy_deg",cv::format("%.1f,%.1f,%.1f",best_pose.roll,best_pose.pitch,best_pose.yaw));
           add(task.status[0],"tower_pose_pnp_rms_px",cv::format("%.1f",best_pose.pnp_rms));
+        }
+        add(task.status[0],"tower_visible_anchor_valid",best_visible_anchor.valid?"true":"false");
+        if(best_visible_anchor.valid){
+          add(task.status[0],"tower_visible_anchor_track_id",std::to_string(best_visible_anchor_track));
+          add(task.status[0],"tower_visible_anchor_xyz_mm",cv::format("%.0f,%.0f,%.0f",best_visible_anchor.bottom.x()*1000.,best_visible_anchor.bottom.y()*1000.,best_visible_anchor.bottom.z()*1000.));
+          add(task.status[0],"tower_visible_anchor_rpy_deg",cv::format("%.1f,%.1f,%.1f",best_visible_anchor.roll,best_visible_anchor.pitch,best_visible_anchor.yaw));
         }
         add(task.status[0],"tower_pose_ms",cv::format("%.3f",(steadyNs()-tower_pose_start)*1e-6));
         for(size_t i=1;i<task.status.size();++i)
