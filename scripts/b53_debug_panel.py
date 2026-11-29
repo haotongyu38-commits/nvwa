@@ -44,13 +44,37 @@ def decision(row, target):
     return "UNKNOWN", angle
 
 
+def flip_guidance(row, target, zh=True):
+    if row.get("flip_target_color") != target or not target:
+        return ""
+    action = row.get("flip_action")
+    if action == "KEEP":
+        return "保持原方向 · 0°" if zh else "KEEP 0 deg"
+    if action not in ("QUARTER_TURN", "HALF_TURN"):
+        return "几何未确认，暂停建议" if zh else "Geometry unconfirmed"
+    if row.get("flip_base_valid") != "true":
+        return "缺车体TF，仅相机轴" if zh else "No base TF; optical axis only"
+    names={"FORWARD":"前","BACK":"后","LEFT":"左","RIGHT":"右",
+           "FRONT_LEFT":"左前","FRONT_RIGHT":"右前","REAR_LEFT":"左后","REAR_RIGHT":"右后"}
+    motion=row.get("flip_upper_motion","")
+    axis=row.get("flip_axis_direction","")
+    angle=number(row.get("flip_angle_deg"))
+    if motion not in names or axis not in names or angle<0:
+        return ""
+    if zh:
+        return "上表面向%s翻 %.0f° · 轴朝%s（右手）"%(names[motion],angle,names[axis])
+    return "Upper face toward %s %.0f deg; RH axis %s"%(motion,angle,axis)
+
 def scene_decision(rows, summary, target):
     tops = [r for r in rows if r.get("top_candidate") == "true"]
     if len(tops) != 1 or summary.get("unresolved_top") != "0":
         return "UNKNOWN / AMBIGUOUS"
     if summary.get("flip_ready") != "true":
         return "WAIT / CONSENSUS " + summary.get("flip_frames","0") + "/5"
-    return decision(tops[0], target)[0]
+    row=tops[0]
+    if row.get("flip_target_color")==target and row.get("flip_action"):
+        return {"KEEP":"MATCH / NO FLIP","QUARTER_TURN":"FLIP 90 DEG","HALF_TURN":"FLIP 180 DEG"}.get(row["flip_action"],"UNKNOWN")
+    return decision(row, target)[0]
 
 
 def compose(frame, panel):
@@ -351,8 +375,13 @@ def _render_chinese(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
         count=number(summary.get("flip_frames"),0)
         txt(24,313,"方向确认 %s/5  |  稳定实例 %s" %
             (summary.get("flip_frames","0"),summary.get("weighted_stable","?")),13)
-        bar(24,335,150,count/5,green if summary.get("flip_ready")=="true" else amber)
-        txt(190,332,"证据 %.0f ms · 未决 %s" % (age,summary.get("unresolved_top","?")),12,muted)
+        bar(24,350,150,count/5,green if summary.get("flip_ready")=="true" else amber)
+        guidance=[flip_guidance(r,target) for r in rows if r.get("top_candidate")=="true"]
+        guidance=[g for g in guidance if g]
+        if len(guidance)==1 and summary.get("unresolved_top")=="0":
+            txt(24,332,guidance[0],13,amber)
+        else:
+            txt(190,332,"证据 %.0f ms · 未决 %s" % (age,summary.get("unresolved_top","?")),12,muted)
     else:
         txt(24,318,"不沿用旧方向，不输出翻转建议",13,muted)
     txt(16,371,"03  物料与整塔候选",15,teal)
@@ -410,6 +439,9 @@ def _render_chinese(stats, rx_fps, draw_fps, preview_age, valid, summary, rows,
                 short(r.get("pose_class")),short(r.get("seg_class")),
                 r.get("fusion_scores","--"),r.get("class_frames","0"),r.get("corner_pairs","0"))
             detail_color=muted
+        if r.get("top_candidate")=="true" and r.get("top_rejected")!="true":
+            guide=flip_guidance(r,target)
+            if guide: detail=guide
         txt(23,y+20,detail,12,detail_color)
     if not ordered:
         txt(23,423,"暂无有效实例证据",14,muted)
