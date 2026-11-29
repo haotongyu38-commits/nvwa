@@ -15,6 +15,8 @@ struct TowerPosePreview {
   Eigen::Matrix3d rotation=Eigen::Matrix3d::Identity();
   double yaw=0,pitch=0,roll=0,pnp_rms=-1,center_delta=-1,axis_delta=-1;
   int points=0;
+  double pnp_weight=0.;
+  int aligned_base_layers=1;
 };
 // Optical coordinates x right, y down, z forward; assumed-level frame
 // x right, y forward, z up. Choose a square symmetry representative,
@@ -29,15 +31,37 @@ inline Eigen::Matrix3d towerUprightAxes(const Eigen::Matrix3d& a,const Eigen::Ve
   Eigen::Matrix3d out;out.col(0)=x;out.col(1)=z.cross(x).normalized();out.col(2)=z;
   return out;
 }
+// The depth fitter allows small nonorthogonality in measured boundaries.
+// Repair that bounded noise before quaternion conversion, but reject a
+// malformed basis or reflection instead of manufacturing a valid rotation.
+inline std::optional<Eigen::Matrix3d> towerMetricRotation(const Eigen::Matrix3d& a){
+  if(!a.allFinite()||(a.transpose()*a-Eigen::Matrix3d::Identity()).norm()>.15||
+     std::abs(a.determinant()-1.)>.08)return std::nullopt;
+  Eigen::JacobiSVD<Eigen::Matrix3d> svd(a,Eigen::ComputeFullU|Eigen::ComputeFullV);
+  Eigen::Matrix3d R=svd.matrixU()*svd.matrixV().transpose();
+  if(R.determinant()<0.||!R.allFinite())return std::nullopt;
+  return R;
+}
+inline void towerPoseAngles(TowerPosePreview& out){
+  Eigen::Matrix3d level;level<<1,0,0,0,0,1,0,-1,0;
+  const Eigen::Matrix3d A=level*out.rotation;
+  constexpr double deg=180./3.141592653589793;
+  out.yaw=std::remainder(std::atan2(A(1,0),A(0,0))*deg,90.);
+  out.pitch=std::asin(std::clamp(-A(2,0),-1.,1.))*deg;
+  out.roll=std::atan2(A(2,1),A(2,2))*deg;
+}
+inline double towerRotationDifference(const Eigen::Matrix3d& a,const Eigen::Matrix3d& b){
+  return std::acos(std::clamp(((a.transpose()*b).trace()-1.)*.5,-1.,1.))*180./3.141592653589793;
+}
 inline TowerPosePreview previewTowerPose(const Eigen::Vector3d& depth_center,
     const Eigen::Matrix3d& depth_axes,double edge,const std::array<TowerPoseKeypoint,8>& keypoints,
-    const cv::Mat& K,const cv::Mat& D,int width,int height,bool allow_pnp){
+    const cv::Mat& K,const cv::Mat& D,int width,int height,bool allow_pnp,double coverage=1.,size_t planes=2,bool shared_corners=false){
   TowerPosePreview out;
   if(!depth_center.allFinite()||depth_center.z()<=.15||!depth_axes.allFinite()||
-     !std::isfinite(edge)||edge<.30||edge>.40||
-     (depth_axes.transpose()*depth_axes-Eigen::Matrix3d::Identity()).norm()>.02||
-     std::abs(depth_axes.determinant()-1.)>.02)return out;
-  Eigen::Matrix3d R=towerUprightAxes(depth_axes,Eigen::Vector3d::UnitX());
+     !std::isfinite(edge)||edge<.30||edge>.40)return out;
+  const auto metric=towerMetricRotation(depth_axes);
+  if(!metric)return out;
+  Eigen::Matrix3d R=towerUprightAxes(*metric,Eigen::Vector3d::UnitX());
   if(R.col(2).dot(Eigen::Vector3d(0,-1,0))<.9659)return out;
   Eigen::Vector3d center=depth_center;
   out.valid=true;out.source="DEPTH";out.pnp_reason="NO_ASSOCIATED_POSE";
@@ -137,8 +161,15 @@ inline TowerPosePreview previewTowerPose(const Eigen::Vector3d& depth_center,
         }
         if(ambiguous)out.pnp_reason="AMBIGUOUS_PNP";
         else{
-          center=.75*depth_center+.25*a.center;
-          R=Eigen::Quaterniond(R).slerp(.25,Eigen::Quaterniond(a.axes)).normalized().toRotationMatrix();
+          // Bounded heuristic: prefer independently supported high-quality
+          // vision when the depth surface is weak, but limit shared-corner
+          // recovery because it is correlated with the RGB PnP estimate.
+          const double dq=std::isfinite(coverage)?std::clamp(coverage,0.,1.):1.;
+          const double agreement=std::clamp(1.-.5*a.rms/6.-.25*a.delta/.045-.25*a.angle/12.,0.,1.);
+          const double prior=shared_corners?.12:planes==1?.35:.25;
+          out.pnp_weight=std::clamp(prior*(1.+.5*(1.-dq))*agreement,.05,shared_corners?.15:.40);
+          center=(1.-out.pnp_weight)*depth_center+out.pnp_weight*a.center;
+          R=Eigen::Quaterniond(R).slerp(out.pnp_weight,Eigen::Quaterniond(a.axes)).normalized().toRotationMatrix();
           out.source="DEPTH_PNP";out.pnp_reason="AGREES";out.pnp_method=a.method;
           out.points=a.count;out.pnp_rms=a.rms;out.center_delta=a.delta;out.axis_delta=a.angle;
         }
@@ -146,12 +177,27 @@ inline TowerPosePreview previewTowerPose(const Eigen::Vector3d& depth_center,
     }catch(const cv::Exception&){out.pnp_reason="PNP_EXCEPTION";}
   }
   out.rotation=R;out.bottom=center-R.col(2)*edge*.5;
-  Eigen::Matrix3d level;level<<1,0,0,0,0,1,0,-1,0;
-  const Eigen::Matrix3d A=level*R;
-  constexpr double deg=180./3.141592653589793;
-  out.yaw=std::remainder(std::atan2(A(1,0),A(0,0))*deg,90.);
-  out.pitch=std::asin(std::clamp(-A(2,0),-1.,1.))*deg;
-  out.roll=std::atan2(A(2,1),A(2,2))*deg;
+  towerPoseAngles(out);
   return out;
+}
+// Upper 350 mm layers are not rigidly attached. Use at most a small
+// orientation correction when contact and near-collinearity agree, never
+// move the measured lowest base origin or use a free-rotating tower top.
+inline bool refineTowerBaseOrientation(TowerPosePreview& pose,const Eigen::Vector3d& upper_center,
+    const Eigen::Matrix3d& upper_axes,double coverage,double height){
+  if(!pose.valid||!upper_center.allFinite()||!std::isfinite(coverage)||coverage<.85||
+     !std::isfinite(height)||height<=0.)return false;
+  const auto metric=towerMetricRotation(upper_axes);
+  if(!metric)return false;
+  const Eigen::Matrix3d R=towerUprightAxes(*metric,pose.rotation.col(0));
+  const Eigen::Vector3d delta=upper_center-pose.bottom;
+  const double vertical=delta.dot(pose.rotation.col(2));
+  if(std::abs(vertical-height)>.025||
+     (delta-vertical*pose.rotation.col(2)).norm()>.025||
+     towerRotationDifference(pose.rotation,R)>5.)return false;
+  pose.rotation=Eigen::Quaterniond(pose.rotation).slerp(.15,Eigen::Quaterniond(R)).normalized().toRotationMatrix();
+  ++pose.aligned_base_layers;
+  towerPoseAngles(pose);
+  return true;
 }
 }
