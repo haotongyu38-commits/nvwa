@@ -20,6 +20,7 @@
 #include <nvwa_common/acquisition_cache.hpp>
 #include <nvwa_common/geometry_fair_order.hpp>
 #include <nvwa_common/track_reference.hpp>
+#include <nvwa_common/track_motion_filter.hpp>
 #include <nvwa_common/rgbd_recovery_regions.hpp>
 #include <cstdlib>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -1176,8 +1177,9 @@ private:
   void geometryLoop(){
     uint64_t geometry_epoch=0;
     nvwa::TrackReference track_reference;
+    nvwa::TrackMotionFilter motion_filter;
     const auto reset_consensus=[&](){
-      geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
+      motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
       std::shared_ptr<Job> request;
@@ -1360,6 +1362,19 @@ private:
         }
         if(r.job->rgbd.calibration_epoch!=calibration_epoch_->load()){reset_consensus();++geometry_calibration_changed_;continue;}
         const auto stable=weighted_tracker_.update(observations,r.job->stamp_ns,reference.world);
+        std::vector<nvwa::TrackMotionSample> motion_samples;
+        motion_samples.reserve(weighted.size());
+        for(size_t i=0;i<weighted.size();++i){
+          const auto& w=weighted[i];const auto& o=observations[i];
+          const bool valid=reference.world&&o.has_center&&w.cube&&!w.inferred&&!w.cube->inferred&&
+            o.cls.id>=0&&!(o.cls.id==2&&o.veto_top);
+          motion_samples.push_back({stable[i].track,valid,o.center,w.cube?w.cube->coverage:0.});
+        }
+        // Estimates are diagnostics only, never feed classification, CAD,
+        // association, tower evidence or flip planning.
+        const auto motion=motion_filter.update(motion_samples,r.job->stamp_ns);
+        add(task.status[0],"track_filtered_count",std::to_string(std::count_if(motion.begin(),motion.end(),
+          [](const auto& v){return v.valid;})));
         auto get=[](const Status& s,const std::string& key){
           for(const auto& v:s.values)if(v.key==key)return v.value;return std::string{};
         };
@@ -1380,6 +1395,16 @@ private:
           if(observations[i].has_center){const auto& p=observations[i].center;
             add(row,"track_measured_center_m",cv::format("%.4f,%.4f,%.4f",p[0],p[1],p[2]));}
           add(row,"track_measurement_state",observations[i].has_center?"OBSERVED":"NO_3D");
+          const auto& m=motion[i];
+          add(row,"track_filtered_valid",m.valid?"true":"false");
+          if(m.valid){
+            auto fmt=[](const std::array<double,3>& p){return cv::format("%.6f,%.6f,%.6f",p[0],p[1],p[2]);};
+            add(row,"track_filtered_center_m",fmt(m.center));
+            add(row,"track_velocity_mps",fmt(m.velocity));
+            add(row,"track_position_variance_m2",fmt(m.position_variance));
+            add(row,"track_measurement_sigma_m",cv::format("%.4f",m.measurement_sigma));
+            add(row,"track_filter_reinitialized",m.initialized?"true":"false");
+          }
           add(row,"class_frames",std::to_string(st.count));
           add(row,"raw_up",get(row,"up"));
           set(row,"up","UNKNOWN");
