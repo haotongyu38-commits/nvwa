@@ -122,7 +122,7 @@ public:
       optical_raw_shm_=std::make_unique<b54::RawPreviewProducer>(p);
       optical_raw_shm_->start();
     }
-    render_enabled_=render;
+    render_enabled_=render&&preview_output_enabled_;
     image_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     rclcpp::SubscriptionOptions opts;opts.callback_group=image_group_;
     image_sub_=create_subscription<Image>(image_topic,rclcpp::SensorDataQoS().keep_last(1),
@@ -131,6 +131,8 @@ public:
         onImage(std::move(msg));
       },opts);
     depth_preview_=declare_parameter<bool>("depth_preview",false);
+    // Keep the diagnostic decode policy identical with or without a window.
+    collect_geometry_inputs_=render||depth_preview_;
     const auto envFlag=[](const char* key){const char* v=std::getenv(key);return v&&std::string(v)=="1";};
     level_assumed_=declare_parameter<bool>("preview_assume_level",envFlag("B53_ASSUME_LEVEL"));
     split_assumed_=declare_parameter<bool>("preview_assume_split_model",envFlag("B53_ASSUME_SPLIT_MODEL"));
@@ -138,13 +140,13 @@ public:
     flip_base_frame_=declare_parameter<std::string>("preview_flip_base_frame",base_env?base_env:"base_link");
     if(const char* preferred=std::getenv("B54_FLIP_PREFERRED_AXIS"))flip_preferred_y_=std::string(preferred)=="y";
     if(const char* target=std::getenv("B53_TARGET_UP"))flip_target_=target;
-    if(depth_preview_&&render){flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);}
+    if(depth_preview_){flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);}
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
     const double sync_ms=declare_parameter<double>("rgbd_sync_tolerance_ms",12.);
     if(!std::isfinite(sync_ms)||sync_ms<0.||sync_ms>16.)
       throw std::invalid_argument("rgbd_sync_tolerance_ms must be 0..16 (30 FPS)");
     rgbd_sync_ns_=int64_t(sync_ms*1000000.);
-    if(depth_preview_&&render) {
+    if(depth_preview_) {
       depth_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
       rclcpp::SubscriptionOptions dopt;dopt.callback_group=depth_group_;
       auto depth_topic=declare_parameter<std::string>("aligned_depth_topic","/br/wrist/aligned_depth_to_color/image_raw");
@@ -165,7 +167,7 @@ public:
     }
     const auto aux_config=b54aux::Config::env();
     if(!aux_config.stone_engine.empty()||!aux_config.logo_engine.empty()){
-      if(!depth_preview_||!render)throw std::runtime_error("B54 auxiliary vision requires existing RGB-D caches in dual/compare mode");
+      if(!depth_preview_)throw std::runtime_error("B54 auxiliary vision requires existing RGB-D caches in dual/compare mode");
       auto pub=create_publisher<Array>("/br/diagnostics/b54_aux_preview",rclcpp::SensorDataQoS().keep_last(2));
       aux_=std::make_unique<b54aux::Worker>(aux_config,pub,[this](Image::ConstSharedPtr rgb){
         b54aux::AuxInput out;out.rgb=rgb;const auto stamp=stampNs(*rgb);
@@ -184,8 +186,8 @@ public:
     dispatcher_=std::thread([this]{dispatchLoop();});
     pose_worker_=std::thread([this]{poseLoop();});
     seg_worker_=std::thread([this]{segLoop();});
-    if(depth_preview_&&render)geometry_worker_=std::thread([this]{geometryLoop();});
-    if(render)render_worker_=std::thread([this]{renderLoop();});
+    if(depth_preview_)geometry_worker_=std::thread([this]{geometryLoop();});
+    if(render_enabled_)render_worker_=std::thread([this]{renderLoop();});
     RCLCPP_INFO(get_logger(),
       "Box pipeline ready: one image subscription, shared preprocessing, paired Pose+Seg workers, separate TensorRT contexts/streams");
   }
@@ -429,6 +431,18 @@ private:
   // Called under mutex_ only when both inference workers finished this job.
   void finishPair(const std::shared_ptr<Job>& job) {
     pipeline_ms_=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-job->dispatched).count();
+    if(depth_preview_&&!stopping_) {
+      // Only pointer transfer under the inference mutex. The geometry worker
+      // independently prepares the same masks and RGB diagnostic canvas.
+      const auto tick=steadyNs();
+      if(tick>=next_geometry_ns_&&fresh(job->stamp_ns)){
+        next_geometry_ns_=tick+30000000LL;
+        bool queued=false;
+        {std::lock_guard<std::mutex> lock(geometry_mutex_);
+          if(!geometry_stop_){if(geometry_pending_)++geometry_skipped_;geometry_pending_=job;queued=true;}}
+        if(queued){++geometry_enqueued_;geometry_cv_.notify_one();}
+      }else ++geometry_gate_skipped_;
+    }
     if(render_enabled_&&!stopping_) {
       if(render_pending_)++render_dropped_;
       render_pending_=job;
@@ -1052,6 +1066,16 @@ private:
       " F"+std::to_string(outline_edges)+"/"+std::to_string(outline_corners)+
       " L"+std::to_string(int(std::lround(max_length*1000.)))+"mm X"+std::to_string(top_conflicts);
   }
+  static void mergeFlags(const Job& job,std::vector<bool>& merged_seg,std::vector<bool>& merged_pose){
+    const auto& im=*job.image;const auto& instances=job.seg_frame.instances;
+    merged_seg.assign(instances.size(),false);merged_pose.assign(job.pose_boxes.size(),false);
+    if(job.seg_ok){
+      for(size_t i=0;i<instances.size();++i)
+        merged_seg[i]=nvwa::mergedTopCandidate(instances[i].box,instances,int(im.width),int(im.height));
+      for(size_t i=0;i<job.pose_boxes.size();++i)
+        merged_pose[i]=nvwa::mergedTopCandidate(job.pose_boxes[i],instances,int(im.width),int(im.height));
+    }
+  }
   struct GeometryRequest {
     std::shared_ptr<Job> job;
     cv::Mat base;
@@ -1070,20 +1094,30 @@ private:
       weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
-      std::optional<GeometryRequest> request;
+      std::shared_ptr<Job> request;
       {
         std::unique_lock<std::mutex> lock(geometry_mutex_);
-        geometry_cv_.wait(lock,[this]{return geometry_stop_||geometry_pending_.has_value();});
+        geometry_cv_.wait(lock,[this]{return geometry_stop_||geometry_pending_;});
         if(geometry_stop_)return;
         request=std::move(geometry_pending_);geometry_pending_.reset();
       }
       try {
-        auto& r=*request;
-        // Copy only on the geometry worker; shared inference and upper RGB
-        // retain the original immutable job and raw masks.
-        r.job=std::make_shared<Job>(*r.job);
-        if(!fresh(r.job->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
+        if(!fresh(request->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
         const auto begin=steadyNs();
+        const auto& input_image=*request->image;
+        if(!input_image.width||!input_image.height||input_image.width>4096||input_image.height>4096||
+           input_image.step<size_t(input_image.width)*3||input_image.data.size()<size_t(input_image.step)*input_image.height||
+           (input_image.encoding!="rgb8"&&input_image.encoding!="bgr8")){
+          reset_consensus();++geometry_errors_;continue;
+        }
+        GeometryRequest r;
+        // Preserve the original geometry working resolution and algorithm inputs.
+        const double scale=std::min(640.0/input_image.width,360.0/input_image.height);
+        const int w=std::max(1,int(std::lround(input_image.width*scale)));
+        const int h=std::max(1,int(std::lround(input_image.height*scale)));
+        r.base.create(h,w,CV_8UC3);r.sx=double(w)/input_image.width;r.sy=double(h)/input_image.height;
+        r.job=std::make_shared<Job>(*request);
+        mergeFlags(*r.job,r.merged_seg,r.merged_pose);
         Array task;task.header=r.job->image->header;
         Status summary;summary.name="b53/frame";summary.hardware_id=task.header.frame_id;
         summary.level=Status::OK;summary.message="DIAGNOSTIC_ONLY";
@@ -1496,7 +1530,7 @@ private:
         {
           std::lock_guard<std::mutex> lock(geometry_mutex_);
           if(geometry_stop_)return;
-          geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence};
+          if(render_enabled_)geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence};
         }
         ++geometry_completed_;
         if((steadyNs()>=next_task_ns_||flip_state!=last_published_flip_||
@@ -1552,12 +1586,7 @@ private:
         const cv::Scalar ink(15,15,15);
         const auto& instances=job->seg_frame.instances;
         std::vector<bool> merged_seg(instances.size(),false),merged_pose(job->pose_boxes.size(),false);
-        if(valid&&job->seg_ok){
-          for(size_t i=0;i<instances.size();++i)
-            merged_seg[i]=nvwa::mergedTopCandidate(instances[i].box,instances,int(im.width),int(im.height));
-          for(size_t i=0;i<job->pose_boxes.size();++i)
-            merged_pose[i]=nvwa::mergedTopCandidate(job->pose_boxes[i],instances,int(im.width),int(im.height));
-        }
+        if(valid)mergeFlags(*job,merged_seg,merged_pose);
         cv::Mat preview_hsv;
         if(valid&&job->pose_ok)cv::cvtColor(display,preview_hsv,cv::COLOR_BGR2HSV);
         nvwa::PreviewFusion preview_fusion;
@@ -1699,23 +1728,6 @@ private:
           "STALE FRAME";
         cv::putText(display,label,cv::Point(5,13),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
         if(depth_preview_) {
-          const auto tick=steadyNs();
-          if(valid&&tick>=next_geometry_ns_){
-            next_geometry_ns_=tick+30000000LL; // up to camera rate; latest-only slot
-            GeometryRequest req{job,display.clone(),sx,sy,merged_seg,merged_pose};
-            bool queued=false;
-            {
-              std::lock_guard<std::mutex> lock(geometry_mutex_);
-              if(!geometry_stop_){
-                if(geometry_pending_)++geometry_skipped_;
-                geometry_pending_=std::move(req);queued=true;
-              }
-            }
-            if(queued)geometry_cv_.notify_one();
-          }
-          // Keep the geometry task publisher alive in headless operation;
-          // skip snapshot composition and full-frame transport.
-          if(!preview_output_enabled_){++render_completed_;continue;}
           GeometrySnapshot snap;
           {
             std::lock_guard<std::mutex> lock(geometry_mutex_);
@@ -1803,7 +1815,7 @@ private:
       publishPoseStatus(image,boxes.empty()?Status::WARN:Status::OK,
         boxes.empty()?"NO_DETECTIONS":"DETECTIONS_READY",
         static_cast<uint32_t>(boxes.size()),job.sequence);
-      if(render_enabled_){job.pose_boxes=std::move(boxes);job.pose_ok=true;}
+      if(collect_geometry_inputs_){job.pose_boxes=std::move(boxes);job.pose_ok=true;}
     } catch(const nvwa::GpuAdmissionTimeout&) {
       ++pose_errors_;
       publishPoseStatus(image,Status::WARN,"GPU_ADMISSION_TIMEOUT",0,job.sequence);
@@ -1831,7 +1843,7 @@ private:
       const auto decode_begin=std::chrono::steady_clock::now();
       auto result=seg_engine_->decode(raw,job.input->info,
         int(image.width),int(image.height),float(seg_conf_),float(iou_),
-        render_enabled_?nvwa::SegDecodePolicy::Preview:nvwa::SegDecodePolicy::Strict);
+        collect_geometry_inputs_?nvwa::SegDecodePolicy::Preview:nvwa::SegDecodePolicy::Strict);
       seg_decode_ms_=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-decode_begin).count();
       if(!fresh(job.stamp_ns)) {
@@ -1850,7 +1862,7 @@ private:
       } else {
         ++seg_no_subscriber_total_;
       }
-      if(render_enabled_){job.seg_frame=std::move(result);job.seg_ok=true;}
+      if(collect_geometry_inputs_){job.seg_frame=std::move(result);job.seg_ok=true;}
       ++seg_completed_;
     } catch(const nvwa::GpuAdmissionTimeout&) {
       ++seg_errors_;
@@ -1908,6 +1920,8 @@ private:
     last_geometry_completed_=geo_done;
     put("geometry_fps",geometry_fps_.load());
     put("geometry_completed_total",geo_done);
+    put("geometry_enabled",depth_preview_?1:0);put("render_enabled",render_enabled_?1:0);
+    put("geometry_enqueued_total",geometry_enqueued_.load());put("geometry_gate_skipped_total",geometry_gate_skipped_.load());
     put("geometry_skipped_total",geometry_skipped_.load());
     put("geometry_expired_total",geometry_expired_.load());
     put("geometry_errors_total",geometry_errors_.load());
@@ -1981,7 +1995,7 @@ private:
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_;
   bool render_enabled_=false,depth_preview_=false,level_assumed_=false,split_assumed_=false;
-  bool preview_output_enabled_=true;
+  bool preview_output_enabled_=true,collect_geometry_inputs_=false;
   struct FlipAxisHistory {Eigen::Vector3d axis;std::string frame;int hits;int64_t stamp;Eigen::Vector3d selected=Eigen::Vector3d::Zero();};
   std::string last_flip_plan_key_;
   std::map<uint64_t,FlipAxisHistory> flip_axes_;
@@ -2003,12 +2017,13 @@ private:
   std::mutex geometry_mutex_;
   std::condition_variable geometry_cv_;
   bool geometry_stop_=false;
-  std::optional<GeometryRequest> geometry_pending_;
+  std::shared_ptr<Job> geometry_pending_;
   std::optional<GeometrySnapshot> geometry_snapshot_;
   std::thread geometry_worker_;
   int64_t next_geometry_ns_=0;
   uint64_t last_geometry_completed_=0;
   std::atomic<double> geometry_fps_{0};
+  std::atomic<uint64_t> geometry_enqueued_{0},geometry_gate_skipped_{0};
   std::atomic<uint64_t> geometry_completed_{0},geometry_skipped_{0},geometry_expired_{0},geometry_errors_{0};
   std::unique_ptr<nvwa_trt::PreviewShm> preview_shm_;
   std::unique_ptr<b54::RawPreviewProducer> optical_raw_shm_;
