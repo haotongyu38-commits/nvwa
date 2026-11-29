@@ -2,7 +2,26 @@
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <cmath>
+#include <string>
 namespace b54 {
+inline cv::Scalar towerCategoryColor(const std::string& category){
+  if(category=="COMPLETE")return {80,220,90}; // BGR green
+  if(category=="THREE_LAYER")return {0,155,255}; // BGR orange
+  if(category=="WRONG")return {185,105,255}; // BGR pink
+  return {155,155,155}; // uncertain / historical
+}
+inline std::string towerCategoryLabel(const std::string& type,const std::string& category){
+  if(category=="HISTORY")return "历史塔 "+type;
+  if(type.rfind("STANDARD ",0)==0){
+    const std::string name=category=="COMPLETE"?"完全塔 ":category=="THREE_LAYER"?"三层塔 ":"结构待确认 ";
+    return name+type.substr(9);
+  }
+  if(type.rfind("PENDING ",0)==0)return "结构待确认 "+type.substr(8);
+  if(type.find(" WRONG")!=std::string::npos)return (category=="WRONG"?"错误塔 ":"错误待复核 ")+type;
+  if(type.find(" PARTIAL")!=std::string::npos)return type.substr(0,type.find(" PARTIAL"))+" 底层待查";
+  return type;
+}
+
 // Lightweight, clipped hatch. Blend only the line color, never fill the ROI.
 inline void hatchBox(cv::Mat& im,cv::Point a,cv::Point b,const cv::Scalar& color,int spacing=6){
   if(im.empty()||im.type()!=CV_8UC3)return;
