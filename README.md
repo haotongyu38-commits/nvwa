@@ -138,6 +138,23 @@ bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 0
 
 无窗口模式仍保留相机、Box/Stone/Logo、AprilTag 检测和通信接收，关闭预览窗口与 SHM。需重新构建验证；LIFECYCLE_PASS 只确认采样期间独立运行、无新增几何异常及存在有效同步，不等于几何精度通过。
 
+### B54 单相机运动补偿与滤波（诊断）
+
+Box 几何按 RGB 采集时间查询 camera→odom（零等待），仅将关联中心变换至 odom，保留光学 CAD 与车体翻转语义。默认开启；缺失 TF 自动降级光学局部跟踪，切换/跳变/时间异常重置身份共识。Odom 关联采用60–85mm质量门限、颜色/尺寸冲突检查及双向唯一匹配，暂禁用旧像素 ROI 恢复提示。常速度 Kalman 单独输出非推断 CAD 的当前估计、速度和位置方差，未参与类别、关联或执行。两个独立 C++17 回归已通过；ROS/CUDA 完整编译及真实运动测试待验收。
+
+```bash
+bash scripts/b54_all_vision.sh build
+bash scripts/b54_all_vision.sh
+# 有 odom TF 的实车，另一个终端采样
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 1 --expect-track-reference ODOM
+# 只有相机时，不要求 ODOM 或滤波输出
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 1
+# 停止程序后做同场景对照：强制局部模式
+B54_TRACK_USE_ODOM=0 bash scripts/b54_all_vision.sh
+```
+
+有可靠非推断 CAD 时可追加 `--require-filter`，该开关只检查采样期间存在估计，不认证实际精度。跟踪参考系、epoch、重置原因和滤波计数均在诊断中报告。物理遮挡不输出假测量。详见单相机任务书。
+
 ### 已有验证及边界
 
 | 证据 | 结果 | 范围 |
