@@ -61,14 +61,14 @@ def main():
         for k in ("camera_input_fps","pose_completed_fps","seg_completed_fps","geometry_fps","render_fps","depth_preview_ms"):
             print("  %s p50/p95=%s"%(k,describe(stats,k)))
         for k in ("geometry_enqueued_total","geometry_completed_total","geometry_skipped_total",
-                  "geometry_gate_skipped_total","geometry_expired_total","geometry_errors_total"):
+                  "geometry_gate_skipped_total","geometry_expired_total","geometry_errors_total","geometry_calibration_changed_total"):
             vals=numeric(stats,k)
             print("  %s delta=%s"%(k,int(vals[-1]-vals[0]) if len(vals)>=2 else "--"))
-        for k in ("rgbd_sync","rgbd_bind_phase"):
+        for k in ("rgbd_sync","rgbd_bind_phase","calibration_epoch"):
             print("  %s=%s"%(k,dict(Counter(r.get(k,"MISSING") for r in frames))))
         for k in ("rgbd_depth_delta_ms","rgbd_info_delta_ms","_age_ms","geometry_candidates","geometry_attempted",
                   "geometry_measured","geometry_budget_skipped","geometry_expired_skipped","geometry_invalid_candidate",
-                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped"):
+                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped","geometry_fair_max_debt"):
             print("  %s p50/p95=%s"%(k,describe(frames,k)))
         done=numeric(stats,"geometry_completed_total")
         errors=numeric(stats,"geometry_errors_total")
