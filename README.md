@@ -119,6 +119,25 @@ ROS_DOMAIN_ID=21 ros2 topic echo /br/diagnostics/b53_task_preview
 
 新增 C++ 方向回归测试；本补丁未在真实机械机构上执行，也未验证实际动作耗时。
 
+### B54 单相机专项优化
+
+完整任务书：[B54 单相机视觉精进任务书](docs/B54_SINGLE_CAMERA_TASKBOOK.md)。不引入第二台相机，不改模型、CUDA Graph 或窗口布局。
+
+本阶段完成源码级生命周期解耦、Box RGB-D 帧包早绑定、候选预算/失败原因统计。几何内部仍使用原有诊断画布和绘制，尚未完全抽出纯计算核心；Stone 共享公共帧包、静态标定版本、跟踪运动补偿、候选公平调度、整塔与原塔绑定等按任务书后续验收执行。
+
+```bash
+bash scripts/b54_all_vision.sh build
+bash scripts/b54_all_vision.sh
+# 另开终端
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 1
+# 停止 GUI 联合程序后
+B54_HEADLESS=1 bash scripts/b54_all_vision.sh
+# 另开终端
+bash scripts/b54_all_vision.sh geometry-audit --seconds 30 --expect-render 0
+```
+
+无窗口模式仍保留相机、Box/Stone/Logo、AprilTag 检测和通信接收，关闭预览窗口与 SHM。需重新构建验证；LIFECYCLE_PASS 只确认采样期间独立运行、无新增几何异常及存在有效同步，不等于几何精度通过。
+
 ### 已有验证及边界
 
 | 证据 | 结果 | 范围 |
