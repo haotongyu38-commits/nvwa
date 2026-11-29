@@ -1,4 +1,5 @@
 #include <nvwa_common/preview_front_face.hpp>
+#include <nvwa_common/tower_pose_display_filter.hpp>
 #include <cassert>
 #include <iostream>
 using namespace nvwa;
@@ -47,5 +48,39 @@ int main(){
   // Inconsistent depth and vision must not silently average.
   auto conflict=previewTowerPose(center+Eigen::Vector3d(0,0,.20),R,edge,kp,K,D,1280,720,true);
   assert(conflict.valid&&conflict.source=="DEPTH");
+  // Noisy measured rectangle: bounded orthogonalization, no reflection.
+  Eigen::Matrix3d noisy=R;noisy.col(1)=(R.col(1)+.045*R.col(0)).normalized();
+  const auto metric=towerMetricRotation(noisy);
+  assert(metric&&((*metric).transpose()*(*metric)-Eigen::Matrix3d::Identity()).norm()<1e-9);
+  Eigen::Matrix3d reflection=R;reflection.col(0)=-reflection.col(0);
+  assert(!towerMetricRotation(reflection));
+  auto single=previewTowerPose(center,R,edge,kp,K,D,1280,720,true,.9,1,false);
+  auto shared=previewTowerPose(center,R,edge,kp,K,D,1280,720,true,.9,1,true);
+  assert(single.valid&&shared.valid&&single.pnp_weight>shared.pnp_weight&&shared.pnp_weight<=.15);
+  auto base=previewTowerPose(center,R,edge,kp,K,D,1280,720,false);
+  const Eigen::Vector3d origin=base.bottom;
+  const Eigen::Matrix3d turned=R*Eigen::AngleAxisd(.04,Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  const Eigen::Vector3d upper=origin+R.col(2)*.525;
+  assert(refineTowerBaseOrientation(base,upper,turned,.95,.525));
+  assert(base.aligned_base_layers==2&&(base.bottom-origin).norm()<1e-12);
+  assert(!refineTowerBaseOrientation(base,upper+Eigen::Vector3d(.06,0,0),turned,.95,.525));
+  TowerPoseDisplayFilter filter;
+  auto first=previewTowerPose(center,R,edge,kp,K,D,1280,720,false);
+  auto jitter=first;jitter.bottom.x()+=.010;
+  assert(filter.update(first,11,3,1000000000LL).valid);
+  auto smoothed=filter.update(jitter,11,3,1033000000LL);
+  assert(smoothed.bottom.x()>first.bottom.x()&&smoothed.bottom.x()<jitter.bottom.x());
+  auto motion=jitter;motion.bottom.x()+=.10;
+  assert((filter.update(motion,11,3,1066000000LL).bottom-motion.bottom).norm()<1e-12);
+  assert((filter.update(jitter,12,3,1099000000LL).bottom-jitter.bottom).norm()<1e-12);
+  assert(!filter.update(TowerPosePreview{},12,3,1132000000LL).valid);
+  assert((filter.update(first,12,3,1165000000LL).bottom-first.bottom).norm()<1e-12);
+  auto near=first;near.rotation=R*Eigen::AngleAxisd(44.*3.141592653589793/180.,Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  auto across=first;across.rotation=R*Eigen::AngleAxisd(46.*3.141592653589793/180.,Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  towerPoseAngles(near);towerPoseAngles(across);filter.reset();
+  const auto f1=filter.update(near,13,3,2000000000LL);
+  const auto f2=filter.update(across,13,3,2033000000LL);
+  assert(std::abs(f2.yaw-f1.yaw)<3.);
+  std::cout<<"PASS tower basis, quality weighting, aligned-base correction and display jitter gates\\n";
   std::cout<<"PASS front-face depth support, IPPE, EPNP, insufficient corners and conflict gates\n";
 }
