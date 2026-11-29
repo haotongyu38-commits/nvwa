@@ -169,7 +169,13 @@ public:
     declare_parameter<int64_t>("preview_flip_rearm",0);
     if(depth_preview_){flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);}
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
-    if(envFlag("B54_JITTER_AUDIT"))jitter_pub_=create_publisher<Array>("/br/diagnostics/b54_jitter",rclcpp::QoS(20).best_effort());
+    rigid_depth_track_=declare_parameter<bool>("preview_rigid_depth_track",envFlag("B54_RIGID_DEPTH_TRACK"));
+    joint_top_enabled_=declare_parameter<bool>("preview_experimental_joint_top",envFlag("B54_EXPERIMENTAL_JOINT_TOP"));
+    display_kalman_enabled_=declare_parameter<bool>("preview_display_kalman",displayKalmanDefault());
+    jitter_audit_enabled_=declare_parameter<bool>("preview_jitter_audit",envFlag("B54_JITTER_AUDIT"));
+    RCLCPP_INFO(get_logger(),"B54 preview: target=%s KF=%d rigid_depth=%d joint_top=%d jitter_audit=%d",
+      flip_target_.c_str(),int(display_kalman_enabled_),int(rigid_depth_track_),int(joint_top_enabled_),int(jitter_audit_enabled_));
+    if(jitter_audit_enabled_)jitter_pub_=create_publisher<Array>("/br/diagnostics/b54_jitter",rclcpp::QoS(20).best_effort());
     const double sync_ms=declare_parameter<double>("rgbd_sync_tolerance_ms",12.);
     if(!std::isfinite(sync_ms)||sync_ms<0.||sync_ms>16.)
       throw std::invalid_argument("rgbd_sync_tolerance_ms must be 0..16 (30 FPS)");
@@ -528,7 +534,7 @@ private:
   }
   // Debug-only, same-acquisition aligned depth. Never reuse a previous
   // acquisition's fitted points or publish this as motion/pose authority.
-  static bool displayKalmanEnabled(){
+  static bool displayKalmanDefault(){
     const char* p=std::getenv("B54_DISPLAY_KALMAN");return !p||std::string(p)!="0";
   }
   static nvwa::DisplayBoxSample displaySample(const nvwa::PoseBox& b,int w,int h,bool valid=true){
@@ -628,8 +634,7 @@ private:
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
-    const char* joint_env=std::getenv("B54_EXPERIMENTAL_JOINT_TOP");
-    const bool joint_enabled=joint_env&&std::string(joint_env)=="1";
+    const bool joint_enabled=joint_top_enabled_;
     add(summary,"joint_top_enabled",joint_enabled?"true":"false");
     const auto work_start=steadyNs();
     double max_length=0.;
@@ -683,7 +688,7 @@ private:
       color_clean,hsv,level_assumed_,split_assumed_,sample,project,budget);
     auto& segs=job.seg_frame.instances;
     const size_t primary_count=segs.size();
-    const bool display_kf=displayKalmanEnabled();
+    const bool display_kf=display_kalman_enabled_;
     std::vector<nvwa::DisplayBoxSample> display_samples;
     for(size_t i=0;i<primary_count;++i){
       auto v=displaySample(segs[i].box,int(im.width),int(im.height),
@@ -1112,7 +1117,7 @@ private:
         for(const auto& f:measured.outlines)for(size_t k=0;k<4;++k)
           if(f.corner_supported[k])observed.push_back({f.corners[k],1});
         const uint64_t display_id=si<display_tracks.size()?display_tracks[si].id:0;
-        const bool track_budget=envFlag("B54_RIGID_DEPTH_TRACK")&&steadyNs()-work_start<22000000LL;
+        const bool track_budget=rigid_depth_track_&&steadyNs()-work_start<22000000LL;
         if(track_budget)display_cube=geometry_display_kalman_.update(display_id,*cube,observed,points);
         else display_cube=geometry_display_kalman_.update(display_id,*cube,observed);
         if(display_cube->depth_tracked)++rigid_depth_tracks;
@@ -1680,7 +1685,7 @@ private:
         std::vector<int> association(r.job->pose_boxes.size(),-1);
         std::vector<bool> rejected(r.job->seg_frame.instances.size(),false),measured_ok(rejected.size(),false);
         std::vector<WeightedRow> weighted;
-        const bool display_kf=displayKalmanEnabled();
+        const bool display_kf=display_kalman_enabled_;
         add(task.status[0],"display_kalman_enabled",display_kf?"true":"false");
         geometry_display_kalman_.begin(r.job->stamp_ns);
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
@@ -2215,13 +2220,13 @@ private:
         }
         // Fixed bottom-right pose inset. Keep the selected material identity
         // while observed, otherwise choose the closest current measured cube.
-        const WeightedRow* selected=nullptr;
+        const WeightedRow* inset_selected=nullptr;
         for(const auto& w:weighted)if(w.shown_cube&&!w.inferred&&!w.shown_cube->inferred){
-          if(w.rigid_display_id&&w.rigid_display_id==inset_id){selected=&w;break;}
-          if(!selected||w.shown_cube->center.z()<selected->shown_cube->center.z())selected=&w;
+          if(w.rigid_display_id&&w.rigid_display_id==inset_id){inset_selected=&w;break;}
+          if(!inset_selected||w.shown_cube->center.z()<inset_selected->shown_cube->center.z())inset_selected=&w;
         }
-        if(selected&&r.base.cols>=220&&r.base.rows>=160){
-          const auto& pose=*selected->shown_cube;inset_id=selected->rigid_display_id;
+        if(inset_selected&&r.base.cols>=220&&r.base.rows>=160){
+          const auto& pose=*inset_selected->shown_cube;inset_id=inset_selected->rigid_display_id;
           const int x=r.base.cols-184,y=r.base.rows-108;
           cv::rectangle(r.base,{x,y},{r.base.cols-1,r.base.rows-1},cv::Scalar(18,18,18),-1);
           const cv::Point origin(x+137,y+59);
@@ -2642,7 +2647,7 @@ private:
           upper_pose_kalman_.reset();display_frame=im.header.frame_id;display_epoch=epoch;
           display_width=im.width;display_height=im.height;
         }
-        const bool display_kf=displayKalmanEnabled();
+        const bool display_kf=display_kalman_enabled_;
         const auto upper_pose=displayPose(upper_pose_kalman_,*job,merged_pose,valid&&display_kf);
         cv::Mat preview_hsv;
         if(valid&&job->pose_ok)cv::cvtColor(display,preview_hsv,cv::COLOR_BGR2HSV);
@@ -3060,6 +3065,7 @@ private:
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_;
   bool render_enabled_=false,depth_preview_=false,level_assumed_=false,split_assumed_=false;
+  bool rigid_depth_track_=false,joint_top_enabled_=false,display_kalman_enabled_=true,jitter_audit_enabled_=false;
   bool preview_output_enabled_=true,collect_geometry_inputs_=false;
   struct FlipAxisHistory {Eigen::Vector3d axis;std::string frame;int hits;int64_t stamp;Eigen::Vector3d selected=Eigen::Vector3d::Zero();};
   std::string last_flip_plan_key_;
