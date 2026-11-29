@@ -1,6 +1,5 @@
 """Startup configuration adapter ONLY; no image processing or runtime node."""
 import math
-import os
 import sys
 import yaml
 from pathlib import Path
@@ -31,7 +30,21 @@ def read(path):
         if not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*x30",string(x)):
             raise ValueError("camera profile must use 30 FPS (current sync contract)")
         return x
-    obj(cfg, ["team_color","target_tower","mode","ros_domain_id","transport","camera","models","geometry","debug"])
+    required_top={"team_color","target_tower","mode","ros_domain_id","transport","camera","models","geometry","debug"}
+    if not isinstance(cfg,dict) or not required_top<=set(cfg) or not set(cfg)<=required_top|{"stability"}:
+        raise ValueError("unexpected or missing top-level YAML keys")
+    # Backward compatible with an existing locally modified camera YAML.
+    # Defaults apply when the new section is absent.
+    stability=cfg.get("stability",{})
+    defaults={"display_kalman":True,"rigid_depth_track":False,"experimental_joint_top":False,"jitter_audit":True}
+    if not isinstance(stability,dict) or not set(stability)<=set(defaults):
+        raise ValueError("unexpected stability keys")
+    stability={**defaults,**stability}
+    switches={env:flag(stability[key]) for key,env in (
+        ("display_kalman","B54_DISPLAY_KALMAN"),
+        ("rigid_depth_track","B54_RIGID_DEPTH_TRACK"),
+        ("experimental_joint_top","B54_EXPERIMENTAL_JOINT_TOP"),
+        ("jitter_audit","B54_JITTER_AUDIT"))}
     c=obj(cfg["camera"],["color_profile","depth_profile","fixed_fps"])
     m=obj(cfg["models"],["pose_engine","seg_engine","pose_confidence","seg_confidence","preprocess_threads","max_frame_age_s"])
     g=cfg["geometry"]
@@ -46,8 +59,8 @@ def read(path):
     if not isinstance(up,list) or len(up) not in (0,3): raise ValueError("optical_up must be [] or a 3-vector")
     u=",".join(number(x,-1.,1.) for x in up)
     if up and sum(x*x for x in up)<1e-8: raise ValueError("optical_up is zero")
-    team=choice(os.environ.get("B54_TEAM_COLOR",cfg["team_color"]),["red","blue"])
-    return dict(B53_TARGET_UP=team.upper()+"_UP",B53_TARGET_TOWER=number(cfg["target_tower"],0,8,True),
+    team=choice(cfg["team_color"],["red","blue"])
+    return dict(**switches,B53_TARGET_UP=team.upper()+"_UP",B53_TARGET_TOWER=number(cfg["target_tower"],0,8,True),
       B54_MODE=choice(cfg["mode"],["dual","compare","geometry"]),ROS_DOMAIN_ID=number(cfg["ros_domain_id"],0,232,True),
       B53_TRANSPORT=choice(cfg["transport"],["ipc","dds"]),B53_COLOR_PROFILE=profile(c["color_profile"]),
       B53_DEPTH_PROFILE=profile(c["depth_profile"]),B53_FIXED_CAMERA_FPS=flag(c["fixed_fps"]),
