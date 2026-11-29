@@ -10,6 +10,8 @@ calibration=""
 identity=""
 seconds=20
 fixed_track=""
+level=1
+model_source="/data/workspace/nvwa_b54/models/b54"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) profile="${2:?missing profile}"; shift 2;;
@@ -17,13 +19,17 @@ while [[ $# -gt 0 ]]; do
     --identity) identity="${2:?missing current identity file}"; shift 2;;
     --seconds) seconds="${2:?missing seconds}"; shift 2;;
     --fixed-track) fixed_track="${2:?missing track id}"; shift 2;;
+    --level) level="${2:?missing level}"; shift 2;;
+    --source) model_source="${2:?missing source}"; shift 2;;
     *) echo "Unknown argument: $1" >&2; exit 2;;
   esac
 done
 if [[ "$mode" == help || -z "$mode" ]]; then
-  echo "Usage: bash scripts/c_joint.sh build | dry-run --profile NAME | lidar --profile NAME | vision | run --profile NAME [--calibration FILE] | verify [--seconds 20]"
+  echo "Usage: bash scripts/c_joint.sh models [--source DIR] | build | dry-run --profile NAME | lidar --profile NAME | vision | run --profile NAME [--calibration FILE --identity FILE] | verify [--seconds 20 --level 1|2|3 --fixed-track ID]"
   exit 0
 fi
+if [[ "$mode" == models ]]; then exec /usr/bin/python3 scripts/c_joint_models.py sync --source "$model_source"; fi
+[[ "$level" =~ ^[123]$ ]] || { echo "level must be 1, 2, or 3" >&2; exit 2; }
 if [[ ! -r /opt/ros/humble/setup.bash ]]; then echo "ROS 2 Humble missing" >&2; exit 1; fi
 set +u
 source /opt/ros/humble/setup.bash
@@ -62,7 +68,8 @@ if [[ "$mode" == verify ]]; then
   wait "$vp" || vision_rc=$?
   trap - EXIT
   cat "$report_dir/vision.log"
-  /usr/bin/python3 - "$report_dir" "$vision_rc" <<'PY'
+  accept_rc=0
+  /usr/bin/python3 - "$report_dir" "$vision_rc" "$level" <<'PY' || accept_rc=$?
 import json,sys
 from pathlib import Path
 from scripts.c_joint_acceptance import assess
@@ -71,12 +78,16 @@ d=json.loads(f.read_text()) if f.is_file() else {}
 result=assess(d.get("sensor_counts",{}),int(sys.argv[2]),d.get("live"))
 (p/"acceptance.json").write_text(json.dumps(result,indent=2))
 print(json.dumps(result,indent=2))
+key=["L1_concurrent","L2_live_fusion","L3_spatial_accuracy"][int(sys.argv[3])-1]
+raise SystemExit(0 if result[key]["status"]=="PASS" else 2 if result[key]["status"] in ("NOT_RUN","REVIEW_REQUIRED") else 1)
 PY
   echo "[C] report=$report_dir; vision rc=$vision_rc; probe rc=$probe_rc"
   if [[ "$vision_rc" != 0 ]]; then exit "$vision_rc"; fi
-  exit "$probe_rc"
+  if [[ "$probe_rc" != 0 ]]; then exit "$probe_rc"; fi
+  exit "$accept_rc"
 fi
 if [[ "$mode" == vision ]]; then
+  /usr/bin/python3 scripts/c_joint_models.py check
   unset B54_C_JOINT B54_C_CALIBRATION
   exec bash scripts/b54_all_vision.sh
 fi
@@ -130,6 +141,7 @@ start ros2 run point_lio pointlio_mapping --ros-args --params-file "$pointlio_cf
 start ros2 run point_lio_adapter point_lio_adapter_node --ros-args -p mode:=odom_only -p odom_topic:=/aft_mapped_to_init
 start ros2 run nvwa_localization_health nvwa_localization_health_node --ros-args -p require_global_localization:=false
 if [[ "$mode" == run ]]; then
+  /usr/bin/python3 scripts/c_joint_models.py check
   start /usr/bin/python3 scripts/c_joint_spatial.py
   start bash scripts/b54_all_vision.sh
 fi

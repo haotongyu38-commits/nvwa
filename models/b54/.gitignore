@@ -8,3 +8,5 @@
 *.onnx_data
 *.cache
 .export-*
+
+/c_joint_manifest.json

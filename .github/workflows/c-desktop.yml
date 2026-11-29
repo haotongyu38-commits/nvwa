@@ -1,0 +1,15 @@
+name: C desktop independent regressions
+on:
+  push:
+    branches: [C-AB-joint-integration]
+  workflow_dispatch:
+jobs:
+  host:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host test dependencies
+        run: sudo apt-get update && sudo apt-get install -y python3-pytest python3-yaml python3-numpy libeigen3-dev libopencv-dev libgtest-dev
+      - name: Run guard and algorithm regressions
+        run: bash scripts/c_joint_test.sh
