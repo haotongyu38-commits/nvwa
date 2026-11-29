@@ -1368,6 +1368,7 @@ private:
         const Eigen::Vector3d plan_up=basis*optical_up;
         const std::string plan_frame=base_valid?flip_base_frame_:r.job->image->header.frame_id;
         std::map<uint64_t,FlipAxisHistory> next_axes;
+        std::string flip_plan_key;
         nvwa::StableFlip local;
         size_t local_ready_count=0;int local_max_frames=0;
         for(size_t i=0;i<weighted.size();++i){
@@ -1396,7 +1397,19 @@ private:
               Eigen::Matrix3d axes;const Eigen::Matrix3d* axes_ptr=nullptr;
               if(w.cube&&!w.inferred&&!w.cube->inferred&&w.cube->edge<.24){axes=basis*w.cube->axes;axes_ptr=&axes;}
               const Eigen::Vector3d preferred=base_valid?(flip_preferred_y_?Eigen::Vector3d(0,1,0):Eigen::Vector3d(1,0,0)):Eigen::Vector3d(0,0,0);
-              const auto plan=nvwa::localTopFlip(axis,plan_up,flip_target_=="RED_UP",w.direction,axes_ptr,preferred);
+              auto plan=nvwa::localTopFlip(axis,plan_up,flip_target_=="RED_UP",w.direction,axes_ptr,preferred);
+              // Near a tie, retain the previous *signed* half-turn axis if
+              // it remains a current valid candidate. Never reuse old geometry.
+              if(plan.action=="HALF_TURN"&&!plan.options.empty()&&h.hits>1&&it!=flip_axes_.end()&&it->second.selected.norm()>.9){
+                auto best=plan.options.begin();
+                for(auto j=plan.options.begin();j!=plan.options.end();++j)
+                  if(j->alignment>=plan.options.front().alignment-.05&&
+                     j->axis.dot(it->second.selected)>=std::cos(10.*3.141592653589793/180.)&&
+                     (best==plan.options.begin()||j->axis.dot(it->second.selected)>best->axis.dot(it->second.selected)))best=j;
+                if(best!=plan.options.begin())std::rotate(plan.options.begin(),best,best+1);
+              }
+              if(plan.action=="HALF_TURN"&&!plan.options.empty())next_axes.at(track).selected=plan.options.front().axis;
+              flip_plan_key+=std::to_string(track)+":"+plan_frame+":"+plan.action+";";
               add(row,"flip_execution_authorized","false");add(row,"flip_up_axis",cv::format("%.3f,%.3f,%.3f",plan_up.x(),plan_up.y(),plan_up.z()));
               add(row,"flip_action",plan.action);add(row,"flip_plan_reason",plan.reason);add(row,"flip_target_color",flip_target_);
               add(row,"flip_option_count",std::to_string(plan.options.size()));
@@ -1476,10 +1489,11 @@ private:
         }
         ++geometry_completed_;
         if((steadyNs()>=next_task_ns_||flip_state!=last_published_flip_||
-            local_flip_state!=last_published_local_flip_)&&fresh(r.job->stamp_ns)){
+            local_flip_state!=last_published_local_flip_||flip_plan_key!=last_flip_plan_key_)&&fresh(r.job->stamp_ns)){
           next_task_ns_=steadyNs()+100000000LL;
           last_published_flip_=flip_state;
           last_published_local_flip_=local_flip_state;
+          last_flip_plan_key_=std::move(flip_plan_key);
           task_pub_->publish(task);
         }
       }catch(const std::exception& e){
@@ -1957,7 +1971,8 @@ private:
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_;
   bool render_enabled_=false,depth_preview_=false,level_assumed_=false,split_assumed_=false;
   bool preview_output_enabled_=true;
-  struct FlipAxisHistory {Eigen::Vector3d axis;std::string frame;int hits;int64_t stamp;};
+  struct FlipAxisHistory {Eigen::Vector3d axis;std::string frame;int hits;int64_t stamp;Eigen::Vector3d selected=Eigen::Vector3d::Zero();};
+  std::string last_flip_plan_key_;
   std::map<uint64_t,FlipAxisHistory> flip_axes_;
   std::string flip_base_frame_,flip_target_="RED_UP";bool flip_preferred_y_=false;
   std::shared_ptr<tf2_ros::Buffer> flip_tf_;
