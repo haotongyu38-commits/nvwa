@@ -26,6 +26,8 @@ public:
         out.rotation=Eigen::Quaterniond(previous_.rotation).slerp(alpha,Eigen::Quaterniond(aligned)).normalized().toRotationMatrix();
         towerPoseAngles(out);
       }
+      // Choose the nearest equivalent square heading for display only.
+      out.yaw=previous_.yaw+std::remainder(out.yaw-previous_.yaw,90.);
     }
     previous_=out;track_=track;layers_=layers;stamp_=stamp;
     return out;
