@@ -1,5 +1,6 @@
 #pragma once
 #include <nvwa_common/preview_display_kalman.hpp>
+#include <nvwa_common/preview_categorical_filter.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -14,12 +15,14 @@ struct TowerDisplaySample {
  std::array<double,3> anchor{}; bool anchor_valid=false;
  bool rigid_box=false; // exact extent of the current filtered CAD vertices
 };
-struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;};
+struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;std::array<double,3> direction_p{};std::array<double,2> structure_p{};};
 class TowerSemanticDisplay {
  struct Entry {
    TowerDisplaySample stable,raw;
    int64_t seen=0,box_seen=0,type_seen=0,action_seen=0;
-   std::deque<std::string> types,actions;
+   std::deque<std::string> types;
+   PreviewCategoricalFilter<2> structure;
+   PreviewCategoricalFilter<3> direction;
    std::string visual_category;int64_t visual_seen=0;
    std::array<DisplayKalmanAxis,4> filter;
  };
@@ -27,7 +30,8 @@ class TowerSemanticDisplay {
  static bool valid(const TowerDisplaySample& s){
    return s.id&&s.current&&std::all_of(s.box.begin(),s.box.end(),[](double x){return std::isfinite(x);})&&s.box[2]>s.box[0]&&s.box[3]>s.box[1];
  }
- static bool knownAction(const std::string& s){return s=="KEEP"||s=="QUARTER_TURN"||s=="HALF_TURN";}
+ static int actionIndex(const std::string& s){return s=="KEEP"?0:s=="QUARTER_TURN"?1:s=="HALF_TURN"?2:-1;}
+ static bool knownAction(const std::string& s){return actionIndex(s)>=0;}
  static int kind(const std::string& s){
    if(s.rfind("STANDARD ",0)==0)return 3;
    if(s.find(" WRONG")!=std::string::npos)return 2;
@@ -92,29 +96,29 @@ public:
      else {e.stable=s;e.stable.id=++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}
      push(e.types,s.type,7);
      const int old_kind=kind(e.stable.type),new_kind=kind(s.type);
+     if(new_kind!=1)e.structure.observe(new_kind==3?0:1,.78);
      bool changed=false;
      if(s.type==e.stable.type)e.type_seen=now;
-     else if(new_kind!=1&&((count(e.types,s.type)>=4&&count(e.types,s.type)*2>int(e.types.size()))||
-             (old_kind==1&&count(e.types,s.type)>=2))){
+     else if(new_kind!=1&&(
+       (old_kind!=new_kind&&e.structure.supports(new_kind==3?0:1,.93,2))||
+       (old_kind==new_kind&&count(e.types,s.type)>=4&&count(e.types,s.type)*2>int(e.types.size())))){
        e.stable.type=s.type;e.type_seen=now;changed=true;
      }
      const bool structure_change=changed&&old_kind!=kind(e.stable.type);
-     if(structure_change){e.actions.clear();e.stable.action="UNKNOWN";e.action_seen=0;}
+     if(structure_change){e.direction.reset();e.stable.action="UNKNOWN";e.action_seen=0;}
      // Hold the whole extent during a short missing-layer observation.
      // Color-only changes do not reset the geometric state.
      if(fresh||kind(e.stable.type)==new_kind)updateBox(e,s,now,structure_change);
      const bool current_structure=kind(e.stable.type)==new_kind&&new_kind!=1;
-     if(new_kind==2&&kind(e.stable.type)==2){e.actions.clear();e.stable.action="NO_ACT";e.action_seen=0;}
-     else if(current_structure&&new_kind==3){
-       push(e.actions,s.action,7);
-       if(knownAction(s.action)){
-         if(s.action==e.stable.action)e.action_seen=now;
-         const int votes=count(e.actions,s.action);
-         if(votes>=(knownAction(e.stable.action)?5:3)&&votes*2>int(e.actions.size())){
-           e.stable.action=s.action;e.action_seen=now;
-         }
+     if(new_kind==2&&kind(e.stable.type)==2){e.direction.reset();e.stable.action="NO_ACT";e.action_seen=0;}
+     else if(current_structure&&new_kind==3&&knownAction(s.action)){
+       const int candidate=actionIndex(s.action);
+       e.direction.observe(candidate);
+       if(s.action==e.stable.action)e.action_seen=now;
+       if(e.direction.supports(candidate,knownAction(e.stable.action)?.95:.92,3)){
+         e.stable.action=s.action;e.action_seen=now;
        }
-     }else push(e.actions,"UNKNOWN",7);
+     }
      const bool stale_action=knownAction(e.stable.action)&&now-e.action_seen>1000000000LL;
      auto shown=e.stable;shown.current=true;
      // A current confirmed missing layer always vetoes the suggestion,
@@ -132,14 +136,14 @@ public:
      }
      // While identity is still observed, absence of direction is not a new
      // color vote. The historical action is explicitly marked stale.
-     out.push_back({shown,false,confirming,action_held,new_kind!=3||action_held,e.visual_category});
+     out.push_back({shown,false,confirming,action_held,new_kind!=3||action_held,e.visual_category,e.direction.p,e.structure.p});
      e.raw=s;e.seen=now;next.push_back(std::move(e));
    }
    for(size_t j=0;j<tracks_.size();++j){
      auto e=tracks_[j];if(used[j]||now-e.seen>1000000000LL||next.size()>=32)continue;
      if(std::any_of(input.begin(),input.end(),[&](const auto& s){return valid(s)&&overlap(s.box,e.stable.box)>.25;}))continue;
      auto shown=e.stable;shown.current=false;shown.action="UNKNOWN";
-     out.push_back({shown,true,false,false,true,e.visual_category});next.push_back(std::move(e));
+     out.push_back({shown,true,false,false,true,e.visual_category,e.direction.p,e.structure.p});next.push_back(std::move(e));
    }
    tracks_=std::move(next);return out;
  }
