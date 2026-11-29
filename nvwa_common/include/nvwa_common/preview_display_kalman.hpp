@@ -13,16 +13,26 @@ namespace nvwa {
 struct DisplayKalmanAxis {
   double x=0.,v=0.,pp=0.,pv=0.,vv=0.;
   bool valid=false;
+  double pending=0.;int outliers=0;
   void reset(){*this={};}
   double update(double z,double dt,double sigma,double accel,double velocity_sigma,double jump){
     if(!std::isfinite(z)){reset();return z;}
     const double R=sigma*sigma;
-    const auto init=[&](){x=z;v=0.;pp=R;pv=0.;vv=velocity_sigma*velocity_sigma;valid=true;return x;};
+    const auto init=[&](){x=z;v=0.;pp=R;pv=0.;vv=velocity_sigma*velocity_sigma;valid=true;outliers=0;return x;};
     if(!valid||dt<=0.||dt>.12)return init();
     const double p=x+v*dt,d2=dt*dt,d3=d2*dt,d4=d2*d2,q=accel*accel;
     const double a=pp+2.*dt*pv+d2*vv+q*d4*.25,b=pv+dt*vv+q*d3*.5,c=vv+q*d2;
     const double S=a+R,e=z-p;
-    if(!std::isfinite(S)||S<=0.||std::abs(e)>jump)return init();
+    if(!std::isfinite(S)||S<=0.)return init();
+    // A single large innovation is not evidence of relocation. Freeze the
+    // last estimate; accept only three coherent observations of a new level.
+    if(std::abs(e)>jump){
+      if(outliers&&std::abs(z-pending)<=jump*.45)++outliers;else outliers=1;
+      pending=z;
+      if(outliers>=3)return init();
+      return x;
+    }
+    outliers=0;
     // Moderate innovations increase process uncertainty for real motion.
     const double extra=std::max(0.,e*e-9.*S)*.35;
     const double A=a+extra,den=A+R,k=A/den,l=b/den;
@@ -101,7 +111,7 @@ public:
         const double dx=(s.box[0]+s.box[2]-b[0]-b[2])*.5;
         const double dy=(s.box[1]+s.box[3]-b[1]-b[3])*.5;
         if(std::hypot(dx,dy)>jump||std::abs(w-(b[2]-b[0]))>jump||
-           std::abs(h-(b[3]-b[1]))>jump){t.box={};t.points={};dt=0.;}
+           std::abs(h-(b[3]-b[1]))>jump){/* Axis innovation gates handle abrupt observations. */}
       }
       auto& o=out[i];o.id=t.id;o.continued=cont&&dt>0.;
       const std::array<double,4> z{{(s.box[0]+s.box[2])*.5,(s.box[1]+s.box[3])*.5,w,h}};
