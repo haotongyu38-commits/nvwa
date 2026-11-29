@@ -101,7 +101,13 @@ inline MeasuredCuboid measureVisibleEdges(const std::vector<Eigen::Vector3d>& po
   if(points.size()<80||points.size()>1600)return out;
   const auto planes=extractPlanes(points,3,.006,40,120);
   out.plane_count=planes.size();
-  if(planes.size()==1&&planes.front().inliers.size()>=80&&
+  // A small residual RANSAC patch is not an additional object face.
+  // Keep all measured planes/edges intact; permit the existing bounded
+  // frontal fallback if one plane really dominates the original cloud.
+  if(!planes.empty()&&planes.front().inliers.size()>=80&&
+     planes.front().inliers.size()>=.88*points.size()&&planes.front().rmse<=.006)
+    out.single_face=planes.front();
+  else if(planes.size()==1&&planes.front().inliers.size()>=80&&
      planes.front().inliers.size()>=.80*points.size()&&planes.front().rmse<=.006)
     out.single_face=planes.front();
   for(size_t i=0;i<planes.size();++i)
