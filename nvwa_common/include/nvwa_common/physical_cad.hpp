@@ -36,7 +36,11 @@ inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
     Eigen::Vector3d a=f.corners[1]-f.corners[0],b=f.corners[3]-f.corners[0];
     const double an=a.norm(),bn=b.norm();
     if(an<.045||bn<.045||std::abs(a.normalized().dot(b.normalized()))>.10)continue;
-    Eigen::Vector3d x=a.normalized(),y=b.normalized(),n=x.cross(y).normalized();
+    Eigen::Vector3d x=a.normalized(),y=b.normalized();
+    // An SO(3) basis is required by all downstream rigid pose filters.
+    // Orthogonalize the second measured tangent before coverage validation.
+    y=(y-x*x.dot(y)).normalized();
+    Eigen::Vector3d n=x.cross(y).normalized();
     if(!n.allFinite())continue;
     Eigen::Vector3d fc=faceCenter(f);
     if(n.dot(fc)>0)n=-n;
