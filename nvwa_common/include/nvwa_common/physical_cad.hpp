@@ -1,4 +1,7 @@
 #pragma once
+#include <Eigen/Geometry>
+#include <Eigen/Eigenvalues>
+#include <utility>
 #include <nvwa_common/physical_preview_rules.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/geometry.hpp>
