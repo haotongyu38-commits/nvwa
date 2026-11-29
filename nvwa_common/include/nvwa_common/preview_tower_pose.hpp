@@ -57,6 +57,7 @@ inline TowerPosePreview previewTowerPose(const Eigen::Vector3d& depth_center,
     const Eigen::Matrix3d& depth_axes,double edge,const std::array<TowerPoseKeypoint,8>& keypoints,
     const cv::Mat& K,const cv::Mat& D,int width,int height,bool allow_pnp,double coverage=1.,size_t planes=2,bool shared_corners=false){
   TowerPosePreview out;
+  (void)planes; // retained for source compatibility and external diagnostics
   if(!depth_center.allFinite()||depth_center.z()<=.15||!depth_axes.allFinite()||
      !std::isfinite(edge)||edge<.30||edge>.40)return out;
   const auto metric=towerMetricRotation(depth_axes);
@@ -166,7 +167,10 @@ inline TowerPosePreview previewTowerPose(const Eigen::Vector3d& depth_center,
           // recovery because it is correlated with the RGB PnP estimate.
           const double dq=std::isfinite(coverage)?std::clamp(coverage,0.,1.):1.;
           const double agreement=std::clamp(1.-.5*a.rms/6.-.25*a.delta/.045-.25*a.angle/12.,0.,1.);
-          const double prior=shared_corners?.12:planes==1?.35:.25;
+          // Raw face count can oscillate as a grazing side enters/leaves view.
+          // Use coverage and measured agreement, not a discrete face-count
+          // switch, for the independent PnP prior.
+          const double prior=shared_corners?.12:.30;
           out.pnp_weight=std::clamp(prior*(1.+.5*(1.-dq))*agreement,.05,shared_corners?.15:.40);
           center=(1.-out.pnp_weight)*depth_center+out.pnp_weight*a.center;
           R=Eigen::Quaterniond(R).slerp(out.pnp_weight,Eigen::Quaterniond(a.axes)).normalized().toRotationMatrix();
