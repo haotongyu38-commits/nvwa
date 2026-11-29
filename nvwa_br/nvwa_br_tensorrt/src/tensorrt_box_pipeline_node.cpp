@@ -2928,6 +2928,7 @@ private:
         cv::Mat display;
         cv::resize(raw,display,cv::Size(w,h),0,0,cv::INTER_AREA);
         if(im.encoding=="rgb8")cv::cvtColor(display,display,cv::COLOR_RGB2BGR);
+        const cv::Mat clean=depth_preview_?display.clone():cv::Mat();
         const bool valid=fresh(job->stamp_ns);
         // Debug visualization only: never change class IDs, scores, or ROS outputs.
         const auto classColor=[](int id)->cv::Scalar {
@@ -3108,7 +3109,9 @@ private:
             !snap.image.empty()&&snap.image.size()==display.size();
           lower_stamp=snap.stamp;lower_sequence=snap.sequence;lower_usable=usable;
           if(usable)lower_task=snap.task_bytes;
-          cv::Mat panel=usable?snap.image.clone():cv::Mat(display.size(),display.type(),ink);
+          // On missing/expired geometry show CURRENT clean RGB, never a stale
+          // rectangle on a new frame and never a flashing empty black panel.
+          cv::Mat panel=usable?snap.image.clone():clean.clone();
           cv::rectangle(panel,cv::Point(0,std::max(0,h-40)),cv::Point(w-1,h-1),ink,-1);
           const auto banner=usable?cv::format("DEPTH %.1f FPS seq=%llu age=%.0fms",
             geometry_fps_.load(),static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):
