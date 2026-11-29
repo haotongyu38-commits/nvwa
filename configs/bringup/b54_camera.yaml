@@ -1,6 +1,6 @@
 # B54 摄像头 bringup 配置。修改后重启，无需重新编译。
 # 己方颜色，不是塔基颜色。红方改 red；蓝方改 blue。
-team_color: blue
+team_color: red
 target_tower: 0   # 0 = 单目标实验；1..8 需要正式槽位绑定
 mode: dual       # dual / compare / geometry
 ros_domain_id: 21
@@ -25,3 +25,10 @@ geometry:
 debug:
   show: true
   console_stats: false
+
+# 稳定性开关：修改 YAML 后重启即可，启动命令永远不变。
+stability:
+  display_kalman: true           # 同源 CAD 位姿及显示滤波
+  rigid_depth_track: false       # 实验性点云跟踪；需对照时改 true
+  experimental_joint_top: false # 实验性塔顶联合优化
+  jitter_audit: true             # 发布逐帧诊断，不刷终端
