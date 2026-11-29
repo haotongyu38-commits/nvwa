@@ -158,6 +158,7 @@ public:
     const auto envFlag=[](const char* key){const char* v=std::getenv(key);return v&&std::string(v)=="1";};
     level_assumed_=declare_parameter<bool>("preview_assume_level",envFlag("B53_ASSUME_LEVEL"));
     split_assumed_=declare_parameter<bool>("preview_assume_split_model",envFlag("B53_ASSUME_SPLIT_MODEL"));
+    if(!level_assumed_||!split_assumed_)RCLCPP_WARN(get_logger(),"B54 local color direction assumptions disabled: level=%d split=%d. Use b54_all_vision.sh or explicit ROS parameters.",int(level_assumed_),int(split_assumed_));
     const char* track_env=std::getenv("B54_TRACK_USE_ODOM");
     track_use_odom_=declare_parameter<bool>("preview_track_use_odom",!track_env||std::string(track_env)!="0");
     const char* base_env=std::getenv("B54_FLIP_BASE_FRAME");
@@ -1140,6 +1141,7 @@ private:
       };
       std::vector<cv::Point2d> geom_pixels;
       std::vector<double> geom_quality;
+      std::vector<Eigen::Vector3d> geom_points;
       auto collect=[&](const Eigen::Vector3d& pt,double quality){
         if(!physicalCorner(pt)||inferred)return;
         auto q=project(pt);
@@ -1149,7 +1151,7 @@ private:
         // estimates to prevent duplicate correspondences at shared corners.
         if(std::none_of(geom_pixels.begin(),geom_pixels.end(),
           [&](const auto& old){return cv::norm(old-v)<8.;})){
-          geom_pixels.push_back(v);geom_quality.push_back(quality);
+          geom_pixels.push_back(v);geom_quality.push_back(quality);geom_points.push_back(pt);
         }
       };
       for(const auto& pt:measured.corners)collect(pt,1.);
@@ -1463,17 +1465,11 @@ private:
         if(!fused_pixels.empty())fused_pixels+=";";
         fused_pixels+=cv::format("%.1f,%.1f",pixel.x,pixel.y);
         cv::Point at(int(std::lround(pixel.x*sx)),int(std::lround(pixel.y*sy)));
-        // Move the green overlay by the same local CAD correction, when
-        // the current point is near a known nominal corner.
-        if(display_cube&&display_cube->filtered&&cube){
-          double best=16.;cv::Point delta(0,0);
-          for(const auto& v:cube->vertices()){
-            const auto raw_uv=project(v),shown_uv=drawProject(v);
-            if(!raw_uv||!shown_uv)continue;
-            const double distance=cv::norm(*raw_uv-at);
-            if(distance<best){best=distance;delta=*shown_uv-*raw_uv;}
-          }
-          at+=delta;
+        // Use the same filtered current measured corner as the other
+        // geometry markers; do not add an independently jittering 2D blend.
+        // Raw fused pixels above remain available for diagnostics.
+        if(display_cube&&pair.geometry<geom_points.size()){
+          if(const auto p=drawMeasuredProject(geom_points[pair.geometry]))at=*p;
         }
         // Fused candidate pixel is an overlay, not a canonical 3D keypoint.
         cv::circle(display,at,5,black,2,cv::LINE_AA);
@@ -1872,6 +1868,7 @@ private:
             -q.center.y()+q.edge*.5,q.edge,layer_class,w.inferred||q.inferred||(!w.metric_top&&st.id<0)});
         }
         std::vector<bool> used(layers.size(),false);
+        std::vector<uint64_t> layer_owner(layers.size(),0);
         size_t towers=0,best_layers=0;bool best_inferred=false;
         std::string best_sequence;
         nvwa::TowerPosePreview best_pose,best_visible_anchor;
@@ -2003,6 +2000,7 @@ private:
           if(action_full)tower_type="STANDARD "+compact;
           const std::string advisory=full&&!action_full?"UNKNOWN":(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayActionFromFront(action_full,anchor.direction,anchor.pure_front_color,flip_target_=="RED_UP"):"UNKNOWN";
           const uint64_t tower_id=stable[top_i].track;
+          for(auto j:chain)layer_owner[j]=tower_id;
           nvwa::TowerDisplaySample ui{tower_id,{x0,y0,x1,y1},tower_type,advisory,true};
           if(anchor.cube&&!anchor.inferred&&!anchor.cube->inferred&&layers[chain.front()].cls==2){
             const auto& p=anchor.cube->center;ui.anchor={p.x(),p.y(),p.z()};ui.anchor_valid=p.allFinite();
@@ -2119,6 +2117,55 @@ private:
             best_visible_anchor=visible_anchor;best_visible_anchor_track=visible_anchor_track;
           }
         }
+        // Display-only recovery near the strict contact boundary. All
+        // three CADs must be current, distinct and mutually unique. Never
+        // feed this softer chain to tower pose or action certification.
+        size_t soft_full_towers=0;
+        std::vector<std::array<size_t,3>> soft_chains;
+        const auto nearContact=[&](size_t lower,size_t upper){
+          if(lower==upper||layers[lower].cls>=2)return false;
+          const auto& a=weighted[candidates[lower]];const auto& b=weighted[candidates[upper]];
+          if(!a.cube||!b.cube||a.inferred||b.inferred||a.cube->inferred||b.cube->inferred)return false;
+          const auto& x=*a.cube;const auto& y=*b.cube;
+          const double gap=(x.center.y()-x.edge*.5)-(y.center.y()+y.edge*.5);
+          return std::abs(gap)<=.060&&std::hypot(x.center.x()-y.center.x(),x.center.z()-y.center.z())<=.085;
+        };
+        if(level_assumed_)for(size_t top=0;top<layers.size();++top)if(layers[top].cls==2){
+          std::vector<size_t> middle;
+          for(size_t m=0;m<layers.size();++m)if(nearContact(m,top))middle.push_back(m);
+          if(middle.size()!=1)continue;
+          std::vector<size_t> bottom;
+          for(size_t b=0;b<layers.size();++b)if(nearContact(b,middle[0]))bottom.push_back(b);
+          if(bottom.size()==1)soft_chains.push_back({top,middle[0],bottom[0]});
+        }
+        for(const auto& c:soft_chains){
+          if(std::count_if(soft_chains.begin(),soft_chains.end(),[&](const auto& other){
+            for(auto a:c)for(auto b:other)if(a==b)return true;return false;
+          })!=1)continue;
+          const size_t ti=candidates[c[0]];
+          const auto& top=weighted[ti];const auto id=stable[ti].track;
+          if(!id||!top.metric_top)continue;
+          if(std::any_of(c.begin(),c.end(),[&](size_t j){return used[j]&&layer_owner[j]!=id;}))continue;
+          auto old=std::find_if(tower_display_input.begin(),tower_display_input.end(),[&](const auto& x){return x.id==id;});
+          if(old!=tower_display_input.end()&&old->type.rfind("STANDARD ",0)==0)continue;
+          // A confirmed missing base cannot be silently overridden.
+          if(old!=tower_display_input.end()&&old->type.find(" WRONG")!=std::string::npos)continue;
+          std::array<double,4> box{{double(im.width),double(im.height),0.,0.}};
+          bool ok=true;for(auto j:c){
+            const auto& w=weighted[candidates[j]];
+            if(!w.cad_display_valid){ok=false;break;}
+            const auto& b=w.cad_display_box;
+            box[0]=std::min(box[0],b[0]);box[1]=std::min(box[1],b[1]);
+            box[2]=std::max(box[2],b[2]);box[3]=std::max(box[3],b[3]);
+          }
+          if(!ok)continue;
+          std::string type="STANDARD ";for(int k=2;k>=0;--k)type+=layers[c[k]].cls==0?"R":layers[c[k]].cls==1?"B":"T";
+          const auto& p=top.cube->center;
+          nvwa::TowerDisplaySample sample{id,box,type,"UNKNOWN",true,{p.x(),p.y(),p.z()},p.allFinite()};
+          if(old==tower_display_input.end())tower_display_input.push_back(std::move(sample));else *old=std::move(sample);
+          ++soft_full_towers;
+        }
+        add(task.status[0],"tower_display_soft_contact",std::to_string(soft_full_towers));
         const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns);
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
         for(const auto& t:shown_towers){
