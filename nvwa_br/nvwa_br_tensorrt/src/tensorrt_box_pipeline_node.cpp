@@ -4,6 +4,9 @@
 #include "b54_raw_preview_producer.hpp"
 #include "b54_aux_worker.hpp"
 #include "b54_chinese_text.hpp"
+#include "c_joint_pose.hpp"
+#include <nav_msgs/msg/odometry.hpp>
+#include <nvwa_interfaces/msg/localization_health.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
 #include <nvwa_common/preview_top_orientation.hpp>
@@ -158,6 +161,28 @@ public:
     declare_parameter<int64_t>("preview_flip_track_id",0);
     declare_parameter<int64_t>("preview_flip_rearm",0);
     if(depth_preview_){flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);}
+    c_joint_=envFlag("B54_C_JOINT");
+    c_calib_=nvwa::c_joint::parseCalibration(std::getenv("B54_C_CALIBRATION"));
+    if(c_joint_ && depth_preview_ && c_calib_.valid){
+      c_odom_sub_=create_subscription<nav_msgs::msg::Odometry>("/aft_mapped_to_init",rclcpp::SensorDataQoS(),
+        [this](nav_msgs::msg::Odometry::ConstSharedPtr msg){
+          std::lock_guard<std::mutex> lock(c_pose_mutex_);
+          const auto& h=msg->header;const auto& p=msg->pose.pose.position;const auto& q=msg->pose.pose.orientation;
+          if(h.frame_id!="camera_init"||msg->child_frame_id!="body"){c_pose_buffer_.clear();c_odom_arrival_=0;return;}
+          const int64_t ns=int64_t(h.stamp.sec)*1000000000LL+h.stamp.nanosec;
+          const auto arrival=steadyNs();
+          if(c_odom_arrival_ && arrival-c_odom_arrival_>250000000LL)c_pose_buffer_.clear();
+          c_odom_arrival_=c_pose_buffer_.push(ns,{p.x,p.y,p.z},Eigen::Quaterniond(q.w,q.x,q.y,q.z))?arrival:0;
+        });
+      c_health_sub_=create_subscription<nvwa_interfaces::msg::LocalizationHealth>("/br/localization/health",10,
+        [this](nvwa_interfaces::msg::LocalizationHealth::ConstSharedPtr msg){
+          std::lock_guard<std::mutex> lock(c_pose_mutex_);
+          const int64_t ns=int64_t(msg->header.stamp.sec)*1000000000LL+msg->header.stamp.nanosec;
+          if(!msg->odom_valid || ns<=0 || (c_health_stamp_&&ns<c_health_stamp_))c_pose_buffer_.clear();
+          c_health_ok_=msg->odom_valid && ns>0;
+          c_health_stamp_=ns;c_health_arrival_=steadyNs();
+        });
+    }
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
     const double sync_ms=declare_parameter<double>("rgbd_sync_tolerance_ms",12.);
     if(!std::isfinite(sync_ms)||sync_ms<0.||sync_ms>16.)
@@ -1260,7 +1285,33 @@ private:
         // Query once at the original acquisition timestamp, with zero wait.
         // Do not transform CAD/flip/display data: only association gets odom centers.
         nvwa::TrackReferencePose track_pose;
-        if(track_use_odom_&&flip_tf_&&r.job->image->header.frame_id!="odom"){
+        std::string c_reason=c_joint_?"EXTRINSIC_UNKNOWN":"STANDALONE";
+        double c_gap=-1.;
+        Eigen::Vector3d c_up=Eigen::Vector3d::Zero();
+        if(c_joint_ && track_use_odom_ && c_calib_.valid){
+          std::lock_guard<std::mutex> lock(c_pose_mutex_);
+          const auto tick=steadyNs(), now=get_clock()->now().nanoseconds();
+          if(!c_health_ok_ || c_health_arrival_<=0 || tick-c_health_arrival_>300000000LL ||
+             c_health_stamp_>now+50000000LL || now-c_health_stamp_>300000000LL ||
+             c_odom_arrival_<=0 || tick-c_odom_arrival_>250000000LL){
+            c_pose_buffer_.clear();c_reason="LIO_OR_HEALTH_STALE";
+          }else{
+            auto sample=c_pose_buffer_.query(r.job->stamp_ns,now,c_calib_,r.job->image->header.frame_id);
+            c_reason=sample.reason;c_gap=sample.gap_ms;
+            if(sample.pose.valid){
+              // Candidate only: +Z is configured Point-LIO gravity, not a calibrated
+              // physical attitude claim; existing local flip/color logic is untouched.
+              for(int i=0;i<3;++i)c_up[i]=sample.pose.rotation[6+i];
+              if(++c_ready_count_>=3){c_ready_count_=3;track_pose=sample.pose;}
+              else c_reason="LIO_RECOVERY_WARMUP";
+            }else c_ready_count_=0;
+          }
+          if(c_seen_epoch_!=c_pose_buffer_.epoch()){
+            c_seen_epoch_=c_pose_buffer_.epoch();c_ready_count_=0;track_pose.valid=false;
+            track_reference.reset();c_reason="LIO_SESSION_RESET";
+          }
+          if(!track_pose.valid && c_reason=="LIO_OR_HEALTH_STALE")c_ready_count_=0;
+        }else if(!c_joint_&&track_use_odom_&&flip_tf_&&r.job->image->header.frame_id!="odom"){
           try{
             const auto tf=flip_tf_->lookupTransform("odom",r.job->image->header.frame_id,
               rclcpp::Time(r.job->image->header.stamp,get_clock()->get_clock_type()),rclcpp::Duration::from_seconds(0.));
@@ -1274,7 +1325,7 @@ private:
             }
           }catch(const tf2::TransformException&){}
         }
-        const auto reference=track_reference.update(r.job->stamp_ns,r.job->image->header.frame_id,"odom",track_pose);
+        const auto reference=track_reference.update(r.job->stamp_ns,r.job->image->header.frame_id,c_joint_?"camera_init":"odom",track_pose);
         if(reference.changed)reset_consensus();
         Array task;task.header=r.job->image->header;
         Status summary;summary.name="b53/frame";summary.hardware_id=task.header.frame_id;
@@ -1286,6 +1337,15 @@ private:
         add(summary,"track_reference_reason",reference.reason);
         add(summary,"track_odom_tf_valid",reference.world?"true":"false");
         add(summary,"track_odom_enabled",track_use_odom_?"true":"false");
+        if(c_joint_){
+          add(summary,"c_pose_source","/aft_mapped_to_init");
+          add(summary,"c_pose_reason",c_reason);
+          add(summary,"c_pose_reference_frame",reference.world?"camera_init":"OPTICAL_LOCAL");
+          add(summary,"c_pose_bracket_ms",cv::format("%.3f",c_gap));
+          add(summary,"c_calibration_version",c_calib_.valid?c_calib_.version:"UNKNOWN");
+          add(summary,"c_gravity_status","UNVERIFIED_CANDIDATE_ONLY");
+          add(summary,"c_optical_up_candidate",c_gap>=0?cv::format("%.5f,%.5f,%.5f",c_up.x(),c_up.y(),c_up.z()):"--");
+        }
         add(summary,"merged_pose",std::to_string(std::count(r.merged_pose.begin(),r.merged_pose.end(),true)));
         add(summary,"merged_seg",std::to_string(std::count(r.merged_seg.begin(),r.merged_seg.end(),true)));
         add(summary,"seg_total",std::to_string(r.job->seg_frame.instances.size()));
@@ -1595,7 +1655,7 @@ private:
         // Resolve acquisition-time TF once per geometry frame, without waiting.
         Eigen::Matrix3d basis=Eigen::Matrix3d::Identity();bool base_valid=false;
         const Eigen::Vector3d optical_up(0,-1,0);
-        if(flip_tf_&&!flip_base_frame_.empty()&&std::any_of(flip_observations.begin(),flip_observations.end(),[](const auto& x){return x.track!=0;})){
+        if(!c_joint_&&flip_tf_&&!flip_base_frame_.empty()&&std::any_of(flip_observations.begin(),flip_observations.end(),[](const auto& x){return x.track!=0;})){
           try{const auto tf=flip_tf_->lookupTransform(flip_base_frame_,r.job->image->header.frame_id,
              rclcpp::Time(r.job->image->header.stamp,get_clock()->get_clock_type()),rclcpp::Duration::from_seconds(0.));
             const auto& q=tf.transform.rotation;Eigen::Quaterniond rot(q.w,q.x,q.y,q.z);
@@ -2254,6 +2314,15 @@ private:
   std::string last_flip_plan_key_;
   std::map<uint64_t,FlipAxisHistory> flip_axes_;
   std::string flip_base_frame_,flip_target_="RED_UP";bool flip_preferred_y_=false,track_use_odom_=true;
+  bool c_joint_=false,c_health_ok_=false;
+  nvwa::c_joint::Calibration c_calib_;
+  nvwa::c_joint::PoseBuffer c_pose_buffer_;
+  std::mutex c_pose_mutex_;
+  int64_t c_odom_arrival_=0,c_health_arrival_=0,c_health_stamp_=0;
+  uint64_t c_seen_epoch_=0;
+  int c_ready_count_=0;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr c_odom_sub_;
+  rclcpp::Subscription<nvwa_interfaces::msg::LocalizationHealth>::SharedPtr c_health_sub_;
   std::shared_ptr<tf2_ros::Buffer> flip_tf_;
   std::shared_ptr<tf2_ros::TransformListener> flip_listener_;
   rclcpp::Publisher<Array>::SharedPtr task_pub_;

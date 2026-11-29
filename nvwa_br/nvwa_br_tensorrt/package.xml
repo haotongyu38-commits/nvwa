@@ -4,7 +4,7 @@
 <description>BR C++ TensorRT 10 YOLO11 Pose detector</description>
 <maintainer email="nvwa@example.invalid">MEIC</maintainer><license>Apache-2.0</license>
 <buildtool_depend>ament_cmake</buildtool_depend>
-<depend>rclcpp</depend><depend>rclcpp_components</depend><depend>sensor_msgs</depend><depend>diagnostic_msgs</depend><depend>rcl_interfaces</depend>
+<depend>rclcpp</depend><depend>rclcpp_components</depend><depend>sensor_msgs</depend><depend>nav_msgs</depend><depend>diagnostic_msgs</depend><depend>rcl_interfaces</depend>
 <depend>tf2</depend><depend>tf2_ros</depend>
 <depend>nvwa_interfaces</depend><depend>nvwa_common</depend>
 <depend>opencv</depend>
