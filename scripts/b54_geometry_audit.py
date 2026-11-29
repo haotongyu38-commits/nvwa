@@ -80,12 +80,13 @@ def main():
             print("  %s=%s"%(k,dict(Counter(r.get(k,"MISSING") for r in frames))))
         for k in ("rgbd_depth_delta_ms","rgbd_info_delta_ms","_age_ms","geometry_candidates","geometry_attempted",
                   "geometry_measured","geometry_budget_skipped","geometry_expired_skipped","geometry_invalid_candidate",
-                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped","geometry_fair_max_debt","track_filtered_count","track_projected_roi_hints","flip_visible_frames","flip_display_votes","flip_display_candidate_count","front_face_attempts","front_face_recovered","front_mask_attempts","front_mask_recovered","tower_pose_ms","tower_pose_pnp_weight","tower_pose_aligned_bases"):
+                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped","geometry_fair_max_debt","track_filtered_count","track_projected_roi_hints","flip_visible_frames","flip_display_votes","flip_display_candidate_count","front_face_attempts","front_face_recovered","front_mask_attempts","front_mask_recovered","front_rgb_attempts","front_rgb_recovered","tower_pose_ms","tower_pose_pnp_weight","tower_pose_aligned_bases"):
             print("  %s p50/p95=%s"%(k,describe(frames,k)))
         print("  tower_pose_pnp_rms_px p50/p95=%s"%describe([r for r in frames if r.get("tower_pose_source")=="DEPTH_PNP"],"tower_pose_pnp_rms_px"))
         if frames:
             print("  tower_pose_valid_fraction=%.3f"%(sum(r.get("tower_pose_valid")=="true" for r in frames)/len(frames)))
         print("  frontal_mask_recovery_samples=%d / %d"%(sum(v>0 for v in numeric(frames,"front_mask_recovered")),sum(v>0 for v in numeric(frames,"front_mask_attempts"))))
+        print("  frontal_rgb_refinement_samples=%d / %d"%(sum(v>0 for v in numeric(frames,"front_rgb_recovered")),sum(v>0 for v in numeric(frames,"front_rgb_attempts"))))
         done=numeric(stats,"geometry_completed_total")
         errors=numeric(stats,"geometry_errors_total")
         seq=numeric(frames,"sequence")
