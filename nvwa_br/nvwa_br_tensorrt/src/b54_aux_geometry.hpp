@@ -28,6 +28,14 @@ inline bool calibration(const Info& m,const Image& im){
   std::all_of(m.d.begin(),m.d.end(),[](double x){return std::isfinite(x);})&&
   m.k[0]>1&&m.k[4]>1&&m.k[1]==0&&m.k[3]==0&&m.k[6]==0&&m.k[7]==0&&m.k[8]==1;
 }
+// Ignore acquisition timestamp: compare all calibration-defining fields.
+inline bool sameCalibration(const Info& a,const Info& b){
+ return a.header.frame_id==b.header.frame_id&&a.width==b.width&&a.height==b.height&&
+  a.distortion_model==b.distortion_model&&a.d==b.d&&a.k==b.k&&a.r==b.r&&a.p==b.p&&
+  a.binning_x==b.binning_x&&a.binning_y==b.binning_y&&
+  a.roi.x_offset==b.roi.x_offset&&a.roi.y_offset==b.roi.y_offset&&
+  a.roi.width==b.roi.width&&a.roi.height==b.roi.height&&a.roi.do_rectify==b.roi.do_rectify;
+}
 inline cv::Mat K(const Info& i){return cv::Mat(3,3,CV_64F,const_cast<double*>(i.k.data())).clone();}
 inline cv::Mat D(const Info& i){return i.d.empty()?cv::Mat():cv::Mat(i.d,true).reshape(1,1);}
 struct Geometry {bool valid=false,ambiguous=false;cv::Vec3d xyz{};double rms=0,coverage=0;std::string reason="无有效测量";};
