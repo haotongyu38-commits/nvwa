@@ -33,7 +33,13 @@ def read(path):
     obj(cfg, ["team_color","target_tower","mode","ros_domain_id","transport","camera","models","geometry","debug"])
     c=obj(cfg["camera"],["color_profile","depth_profile","fixed_fps"])
     m=obj(cfg["models"],["pose_engine","seg_engine","pose_confidence","seg_confidence","preprocess_threads","max_frame_age_s"])
-    g=obj(cfg["geometry"],["assume_level","assume_split_model","sync_tolerance_ms","experimental_stride","optical_up"])
+    g=cfg["geometry"]
+    required={"assume_level","assume_split_model","sync_tolerance_ms","experimental_stride","optical_up"}
+    if not isinstance(g,dict) or not required<=set(g) or not set(g)<=required|{"flip_base_frame","flip_preferred_axis"}:
+        raise ValueError("unexpected or missing geometry keys")
+    frame=string(g.get("flip_base_frame","base_link"))
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_/]*",frame): raise ValueError("invalid flip_base_frame")
+    preferred=choice(g.get("flip_preferred_axis","x"),["x","y"])
     v=obj(cfg["debug"],["show","console_stats"])
     up=g["optical_up"]
     if not isinstance(up,list) or len(up) not in (0,3): raise ValueError("optical_up must be [] or a 3-vector")
@@ -49,7 +55,7 @@ def read(path):
       B53_PREPROCESS_THREADS=number(m["preprocess_threads"],1,16,True),B53_MAX_FRAME_AGE=number(m["max_frame_age_s"],.05,1.),
       B53_ASSUME_LEVEL=flag(g["assume_level"]),B53_ASSUME_SPLIT_MODEL=flag(g["assume_split_model"]),
       B53_SYNC_MS=number(g["sync_tolerance_ms"],0.,16.),B54_STRIDE=number(g["experimental_stride"],2,16,True),
-      B54_UP=u,B53_SHOW_DEBUG=flag(v["show"]),B53_CONSOLE_STATS=flag(v["console_stats"]))
+      B54_UP=u,B54_FLIP_BASE_FRAME=frame,B54_FLIP_PREFERRED_AXIS=preferred,B53_SHOW_DEBUG=flag(v["show"]),B53_CONSOLE_STATS=flag(v["console_stats"]))
 
 if __name__ == "__main__":
     try:
