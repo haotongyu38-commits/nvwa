@@ -202,13 +202,20 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
   // observation age includes transport/GUI time, not just geometry time.
   const auto ds=field(evidence,"flip_display_state");
   const auto da=field(evidence,"flip_display_action");
-  if(state!="READY"&&field(evidence,"flip_display_target_color")==target){
+  const bool automatic=field(evidence,"flip_display_auto")=="true";
+  const bool same_plan=state=="READY"&&ds=="CURRENT"&&action==da&&
+    track==field(evidence,"flip_display_track_id");
+  // Automatic main advice follows one spatially continuous region.
+  // A strict plan may add axis detail only if it refers to that same
+  // current region and agrees with the temporally filtered direction.
+  if((automatic?!same_plan:state!="READY")&&field(evidence,"flip_display_target_color")==target){
     const auto label=da=="KEEP"?"无需翻转":da=="QUARTER_TURN"?"翻转90°":da=="HALF_TURN"?"翻转180°":"";
     if(ds=="CURRENT"&&label[0]){
       h.context="当前可见 ID"+field(evidence,"flip_display_track_id")+" · "+goal;
       h.state=std::string(label)+"（局部）";
       h.color=da=="KEEP"?cv::Scalar(110,220,110):cv::Scalar(70,125,255);
-      h.next="方向共识有效；精确动作独立认证";
+      h.next=field(evidence,"flip_display_association")=="MATCHED_AMONG_MULTIPLE"?
+        "已关联当前塔顶；忽略无关候选":"方向共识有效；精确动作独立认证";
       return h;
     }
     if(ds=="CONFIRMING"){
@@ -232,6 +239,9 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
         return h;
       }
     }
+  }
+  if(automatic&&state=="READY"&&!same_plan){
+    h.state="当前区域待确认";h.next="严格计划与局部方向分别复核";return h;
   }
   if(state=="MULTIPLE"){
     h.state="多个塔顶 · 未选目标";h.next="查看各ID方向，选择指定Track";return h;
