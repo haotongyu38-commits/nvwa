@@ -134,4 +134,79 @@ inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double 
   return out;
 }
 
+// Refine a certified Seg boundary proposal in the ORIGINAL color grid.
+// Only the RGB ray changes: the depth plane and actual cloud are never
+// synthesized or expanded. A weak, ambiguous or clipped edge gives no result.
+// Work is bounded by four sides, 24 samples per side and 13 normal offsets.
+inline std::vector<cv::Point2d> previewRefineFrontRgbQuad(
+    const cv::Mat& color,const std::vector<cv::Point2d>& seed){
+  if(color.empty()||color.type()!=CV_8UC3||seed.size()!=4)return {};
+  for(const auto& p:seed)
+    if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<9||p.y<9||
+       p.x>=color.cols-9||p.y>=color.rows-9)return {};
+  const auto sample=[&](const cv::Point2d& p){
+    const int x=int(std::floor(p.x)),y=int(std::floor(p.y));
+    const double a=p.x-x,b=p.y-y;
+    const auto v=[&](int i,int j){
+      const auto q=color.at<cv::Vec3b>(j,i);
+      return cv::Vec3d(q[0],q[1],q[2]);
+    };
+    return (1-b)*((1-a)*v(x,y)+a*v(x+1,y))+
+           b*((1-a)*v(x,y+1)+a*v(x+1,y+1));
+  };
+  std::array<cv::Point2d,4> anchors{},directions{};
+  for(size_t i=0;i<4;++i){
+    const cv::Point2d a=seed[i],b=seed[(i+1)%4],d=b-a;
+    const double length=cv::norm(d);
+    if(length<24.)return {};
+    const cv::Point2d tangent=d*(1./length),normal(-tangent.y,tangent.x);
+    std::vector<cv::Point2f> hits;
+    for(int j=0;j<24;++j){
+      const auto p=a+d*(.12+.76*j/23.);
+      std::array<double,13> g{};
+      for(int k=-6;k<=6;++k){
+        const auto q=p+normal*double(k);
+        g[k+6]=cv::norm(sample(q+normal)-sample(q-normal));
+      }
+      const int best=int(std::max_element(g.begin(),g.end())-g.begin());
+      if(best==0||best==12||g[best]<24.)continue;
+      double competing=0.;
+      for(int k=0;k<13;++k)if(std::abs(k-best)>2)competing=std::max(competing,g[k]);
+      if(competing>.80*g[best])continue;
+      const double curvature=g[best-1]-2*g[best]+g[best+1];
+      const double sub=curvature< -1e-6?
+        std::clamp(.5*(g[best-1]-g[best+1])/curvature,-.5,.5):0.;
+      const double shift=best-6+sub;
+      const auto q=p+normal*shift;
+      hits.emplace_back(float(q.x),float(q.y));
+    }
+    if(hits.size()<18)return {};
+    cv::Vec4f line;cv::fitLine(hits,line,cv::DIST_HUBER,0,.01,.01);
+    cv::Point2d t(line[0],line[1]),origin(line[2],line[3]);
+    if(t.dot(tangent)<0.)t=-t;
+    if(t.dot(tangent)<.995)return {};
+    const cv::Point2d n(-t.y,t.x);
+    size_t inliers=0;double sum=0.;
+    for(const auto& h:hits){
+      const double residual=std::abs((cv::Point2d(h.x,h.y)-origin).dot(n));
+      if(residual<=1.25){++inliers;sum+=residual*residual;}
+    }
+    if(inliers<18||std::sqrt(sum/inliers)>.85)return {};
+    anchors[i]=origin;directions[i]=t;
+  }
+  std::vector<cv::Point2d> result;
+  const auto cross=[](const cv::Point2d& a,const cv::Point2d& b){return a.x*b.y-a.y*b.x;};
+  for(size_t i=0;i<4;++i){
+    const size_t prev=(i+3)%4;
+    const double den=cross(directions[prev],directions[i]);
+    if(std::abs(den)<.30)return {};
+    const auto q=anchors[prev]+directions[prev]*
+      (cross(anchors[i]-anchors[prev],directions[i])/den);
+    if(!std::isfinite(q.x)||!std::isfinite(q.y)||cv::norm(q-seed[i])>8.||
+       q.x<3||q.y<3||q.x>=color.cols-3||q.y>=color.rows-3)return {};
+    result.push_back(q);
+  }
+  return result;
+}
+
 }
