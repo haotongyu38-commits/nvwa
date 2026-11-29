@@ -85,9 +85,8 @@ public:
      const int old_kind=kind(e.stable.type),new_kind=kind(s.type);
      bool changed=false;
      if(s.type==e.stable.type)e.type_seen=now;
-     else if((count(e.types,s.type)>=4&&count(e.types,s.type)*2>int(e.types.size()))||
-             (old_kind==1&&new_kind!=1&&count(e.types,s.type)>=2)||
-             (new_kind!=1&&now-e.type_seen>1000000000LL)){
+     else if(new_kind!=1&&((count(e.types,s.type)>=4&&count(e.types,s.type)*2>int(e.types.size()))||
+             (old_kind==1&&count(e.types,s.type)>=2))){
        e.stable.type=s.type;e.type_seen=now;changed=true;
      }
      const bool structure_change=changed&&old_kind!=kind(e.stable.type);
@@ -107,12 +106,12 @@ public:
          }
        }
      }else push(e.actions,"UNKNOWN",7);
-     if(knownAction(e.stable.action)&&now-e.action_seen>1000000000LL)e.stable.action="UNKNOWN";
+     const bool stale_action=knownAction(e.stable.action)&&now-e.action_seen>1000000000LL;
      auto shown=e.stable;shown.current=true;
      // A current confirmed missing layer always vetoes the suggestion,
      // regardless of the smoothed category. A mere partial view is history.
      if(kind(shown.type)==2||kind(shown.type)==1)shown.action="NO_ACT";
-     const bool action_held=knownAction(shown.action)&&(!current_structure||s.action!=shown.action||s.type!=shown.type);
+     const bool action_held=knownAction(shown.action)&&(stale_action||!current_structure||s.action!=shown.action||s.type!=shown.type);
      const bool confirming=s.type!=shown.type||!current_structure;
      // Color represents the last supported structural/orientation class, not
      // instantaneous freshness. Freshness is carried separately in text.
@@ -122,10 +121,9 @@ public:
        (current_structure&&knownAction(s.action)&&s.action==shown.action)){
        e.visual_category=proposed;e.visual_seen=now;
      }
-     // No green forever if all direction evidence is lost.
-     if(e.visual_category=="COMPLETE"&&now-e.visual_seen>1500000000LL)
-       e.visual_category="THREE_LAYER";
-     out.push_back({shown,false,confirming,action_held,new_kind!=3,e.visual_category});
+     // While identity is still observed, absence of direction is not a new
+     // color vote. The historical action is explicitly marked stale.
+     out.push_back({shown,false,confirming,action_held,new_kind!=3||action_held,e.visual_category});
      e.raw=s;e.seen=now;next.push_back(std::move(e));
    }
    for(size_t j=0;j<tracks_.size();++j){
