@@ -47,8 +47,13 @@ source install/setup.bash
 set -u
 for pkg in nvwa_interfaces nvwa_common nvwa_br_tensorrt nvwa_lidar_bringup; do check_overlay "$pkg"; done
 if [[ "$mode" == verify ]]; then
-  bash scripts/b54_all_vision.sh verify --seconds "$seconds"
-  exec /usr/bin/python3 scripts/c_joint_probe.py --seconds "$seconds"
+  vision_rc=0
+  probe_rc=0
+  bash scripts/b54_all_vision.sh verify --seconds "$seconds" || vision_rc=$?
+  /usr/bin/python3 scripts/c_joint_probe.py --seconds "$seconds" || probe_rc=$?
+  echo "[C] vision verification rc=$vision_rc; joint probe rc=$probe_rc"
+  if [[ "$vision_rc" != 0 ]]; then exit "$vision_rc"; fi
+  exit "$probe_rc"
 fi
 if [[ "$mode" == vision ]]; then
   unset B54_C_JOINT B54_C_CALIBRATION
