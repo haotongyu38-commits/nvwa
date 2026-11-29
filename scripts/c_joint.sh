@@ -9,12 +9,14 @@ profile=""
 calibration=""
 identity=""
 seconds=20
+fixed_track=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) profile="${2:?missing profile}"; shift 2;;
     --calibration) calibration="${2:?missing calibration file}"; shift 2;;
     --identity) identity="${2:?missing current identity file}"; shift 2;;
     --seconds) seconds="${2:?missing seconds}"; shift 2;;
+    --fixed-track) fixed_track="${2:?missing track id}"; shift 2;;
     *) echo "Unknown argument: $1" >&2; exit 2;;
   esac
 done
@@ -49,11 +51,28 @@ source install/setup.bash
 set -u
 for pkg in nvwa_interfaces nvwa_common nvwa_br_tensorrt nvwa_lidar_bringup; do check_overlay "$pkg"; done
 if [[ "$mode" == verify ]]; then
-  vision_rc=0
-  probe_rc=0
-  bash scripts/b54_all_vision.sh verify --seconds "$seconds" || vision_rc=$?
-  /usr/bin/python3 scripts/c_joint_probe.py --seconds "$seconds" || probe_rc=$?
-  echo "[C] vision verification rc=$vision_rc; joint probe rc=$probe_rc"
+  report_dir="$(mktemp -d /tmp/nvwa-c-verify.XXXXXXXX)"
+  vision_rc=0; probe_rc=0
+  bash scripts/b54_all_vision.sh verify --seconds "$seconds" >"$report_dir/vision.log" 2>&1 &
+  vp=$!
+  trap 'kill "$vp" 2>/dev/null || true' EXIT
+  args=(--seconds "$seconds" --out "$report_dir/probe.json")
+  if [[ -n "$fixed_track" ]]; then args+=(--fixed-track "$fixed_track"); fi
+  /usr/bin/python3 scripts/c_joint_probe.py "${args[@]}" || probe_rc=$?
+  wait "$vp" || vision_rc=$?
+  trap - EXIT
+  cat "$report_dir/vision.log"
+  /usr/bin/python3 - "$report_dir" "$vision_rc" <<'PY'
+import json,sys
+from pathlib import Path
+from scripts.c_joint_acceptance import assess
+p=Path(sys.argv[1]);f=p/"probe.json"
+d=json.loads(f.read_text()) if f.is_file() else {}
+result=assess(d.get("sensor_counts",{}),int(sys.argv[2]),d.get("live"))
+(p/"acceptance.json").write_text(json.dumps(result,indent=2))
+print(json.dumps(result,indent=2))
+PY
+  echo "[C] report=$report_dir; vision rc=$vision_rc; probe rc=$probe_rc"
   if [[ "$vision_rc" != 0 ]]; then exit "$vision_rc"; fi
   exit "$probe_rc"
 fi
