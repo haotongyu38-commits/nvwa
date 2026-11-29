@@ -182,7 +182,7 @@ struct TaskHint {
   cv::Scalar color{80,210,255};
 };
 static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
-                         const std::string& target,const std::string& requested_tower){
+                         const std::string& target,const std::string& requested_tower,int64_t now_ns){
   TaskHint h;
   const bool target_ok=target=="RED_UP"||target=="BLUE_UP";
   const std::string goal=target=="RED_UP"?"红面朝上":target=="BLUE_UP"?"蓝面朝上":"未设置";
@@ -198,6 +198,41 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
   const auto state=field(evidence,"flip_preview_state"),track=field(evidence,"flip_preview_track_id","0");
   const auto action=field(evidence,"flip_preview_action");
   if(track!="0")h.context="目标："+goal+" · ID "+track;
+  // Display history is an explicitly non-current advisory. Its original
+  // observation age includes transport/GUI time, not just geometry time.
+  const auto ds=field(evidence,"flip_display_state");
+  const auto da=field(evidence,"flip_display_action");
+  if(state!="READY"&&field(evidence,"flip_display_target_color")==target){
+    const auto label=da=="KEEP"?"无需翻转":da=="QUARTER_TURN"?"翻转90°":da=="HALF_TURN"?"翻转180°":"";
+    if(ds=="CURRENT"&&label[0]){
+      h.context="当前可见 ID"+field(evidence,"flip_display_track_id")+" · "+goal;
+      h.state=std::string(label)+"（局部）";
+      h.color=da=="KEEP"?cv::Scalar(110,220,110):cv::Scalar(70,125,255);
+      h.next="方向共识有效；精确动作独立认证";
+      return h;
+    }
+    if(ds=="CONFIRMING"){
+      h.state="当前颜色方向确认中";
+      h.next="窗口支持 "+field(evidence,"flip_display_votes","0")+"/5";
+      return h;
+    }
+    if(ds=="HOLD_MISSING"||ds=="HOLD_AMBIGUOUS"||ds=="HOLD_CONFLICT"){
+      int64_t age=-1;
+      try{
+        const auto raw=std::stoll(field(evidence,"flip_display_age_ns","-1"));
+        const auto transport=now_ns-stamp(*evidence);
+        if(raw>=0&&raw<=250000000LL&&transport>=0&&transport<=250000000LL)age=raw+transport;
+      }catch(...){}
+      if(label[0]&&age>=0&&age<=250000000LL){
+        h.context="上一确认结果 · "+goal;
+        h.state=std::string(label)+" · 复核中";
+        h.color={180,180,180};
+        h.next=std::string(ds=="HOLD_CONFLICT"?"颜色冲突":ds=="HOLD_AMBIGUOUS"?"多候选":"短时缺证据")+
+          "；历史 "+std::to_string(age/1000000)+"ms，非当前";
+        return h;
+      }
+    }
+  }
   if(state=="MULTIPLE"){
     h.state="多个塔顶 · 未选目标";h.next="查看各ID方向，选择指定Track";return h;
   }
@@ -206,7 +241,7 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
   const auto visible=field(evidence,"flip_visible_track_id","0");
   const auto visible_up=field(evidence,"flip_visible_up");
   const auto visible_action=field(evidence,"flip_visible_action");
-  if(state!="READY"&&visible!="0"&&field(evidence,"flip_visible_target_color")==target){
+  if(ds.empty()&&state!="READY"&&visible!="0"&&field(evidence,"flip_visible_target_color")==target){
     const auto current=visible_up=="RED_UP"?"红上":visible_up=="BLUE_UP"?"蓝上":visible_up=="MIXED"?"双色上":"未知";
     h.context="当前可见 ID"+visible+" · "+goal+" / "+current;
     if(visible_action=="KEEP"){
@@ -398,7 +433,7 @@ int main(int argc,char** argv){
         }
         // Use existing unused bottom space in the material card. Preserve
         // all five material rows, window dimensions and image rendering.
-        const auto hint=taskHint(evidence,experimental_view,task_target,task_tower);
+        const auto hint=taskHint(evidence,experimental_view,task_target,task_tower,node->now().nanoseconds());
         cv::line(panel,{22,592},{456,592},{78,66,50},1,cv::LINE_AA);
         p(609,hint.context,hint.context,14,{185,190,195});
         p(633,hint.state,hint.state,23,hint.color);
