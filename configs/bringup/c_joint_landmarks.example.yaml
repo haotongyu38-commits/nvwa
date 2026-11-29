@@ -1,0 +1,7 @@
+# Capture matching physical landmarks in both sensor coordinate systems.
+# Units m; body is Point-LIO IMU state, not shell. Convert using verified sensor internal extrinsics.
+measurement_method: UNKNOWN
+device_identity: {mid360_serial: UNKNOWN, d455_serial: UNKNOWN}
+optical_frame: UNKNOWN
+fit: []     # >=8 point pairs, >=3 independent captures; each {capture_id, optical_m, body_m}
+holdout: [] # >=6 pairs, >=2 captures not used in fit; include different depths and angles

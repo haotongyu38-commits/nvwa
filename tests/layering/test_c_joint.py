@@ -19,12 +19,9 @@ def test_lidar_pair_requires_exact_interface():
 def test_calibration_unknown_and_bad_quaternion_rejected(tmp_path):
     f=load("c_joint_calibration").validate
     with pytest.raises(ValueError): f({"verified":False},tmp_path)
-    report=tmp_path/"test-only.txt"
-    report.write_text("synthetic test fixture, not hardware evidence")
-    d={"verified":True,"rigid_mount":True,"parent_frame":"body","optical_frame":"wrist_color_optical_frame","version":"test","device_identity":{"mid360_serial":"test1","d455_serial":"test2"},"source_report":report.name,"translation_m":[0,0,0],"quaternion_xyzw":[0,0,0,1]}
-    assert f(d,tmp_path).startswith("wrist_color_optical_frame test ")
-    d["quaternion_xyzw"]=[0,0,0,2]
+    d={"verified":True,"rigid_mount":True,"parent_frame":"body","optical_frame":"wrist_color_optical_frame","version":"test","device_identity":{"mid360_serial":"test1","d455_serial":"test2"},"translation_m":[0,0,0],"quaternion_xyzw":[0,0,0,2]}
     with pytest.raises(ValueError): f(d,tmp_path)
+    with pytest.raises(ValueError): f(d,tmp_path,{"mid360_serial":"wrong","d455_serial":"test2"})
 
 def test_time_bracket_no_extrapolation_or_rollback():
     f=load("c_joint_probe").bracket

@@ -7,11 +7,13 @@ mode="${1:-}"
 if [[ $# -gt 0 ]]; then shift; fi
 profile=""
 calibration=""
+identity=""
 seconds=20
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) profile="${2:?missing profile}"; shift 2;;
     --calibration) calibration="${2:?missing calibration file}"; shift 2;;
+    --identity) identity="${2:?missing current identity file}"; shift 2;;
     --seconds) seconds="${2:?missing seconds}"; shift 2;;
     *) echo "Unknown argument: $1" >&2; exit 2;;
   esac
@@ -84,7 +86,9 @@ PY
 export B54_C_JOINT=1
 unset B54_C_CALIBRATION
 if [[ -n "$calibration" ]]; then
-  export B54_C_CALIBRATION="$(/usr/bin/python3 scripts/c_joint_calibration.py "$calibration")"
+  [[ -n "$identity" ]] || { echo "Calibration requires --identity current-rig.json" >&2; exit 2; }
+  B54_C_CALIBRATION="$(/usr/bin/python3 scripts/c_joint_calibration.py "$calibration" --identity "$identity")" || exit 2
+  export B54_C_CALIBRATION
   echo "[C] User-supplied fixed-mount calibration accepted for local tracking experiment; physical validation NOT_RUN."
 else
   echo "[C] EXTRINSIC_UNKNOWN: local optical tracking only; no fake TF, no global binding."
