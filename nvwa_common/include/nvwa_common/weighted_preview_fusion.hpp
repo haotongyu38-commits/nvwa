@@ -82,6 +82,25 @@ inline WeightedClass weightedMaterial(int pose,double ps,int seg,double ss,
   if(base>0.||top>0.)out.id=evidenceWinner(out.scores);
   return out;
 }
+// Presentation-only mode hysteresis. Raw geometry and certification always
+// use the current acquisition; no historical face is invented.
+class PreviewFaceModeFilter {
+  uint64_t track_=0;int64_t stamp_=0;size_t stable_=0,pending_=0;int count_=0;
+public:
+  void reset(){track_=0;stamp_=0;stable_=pending_=0;count_=0;}
+  size_t update(uint64_t track,size_t raw,int64_t stamp){
+    if(!track||raw<1||raw>3||stamp<=0){reset();return 0;}
+    if(track!=track_||stamp<=stamp_||stamp-stamp_>150000000LL){
+      reset();track_=track;stamp_=stamp;stable_=raw;return stable_;
+    }
+    stamp_=stamp;
+    if(raw==stable_){pending_=0;count_=0;return stable_;}
+    if(raw!=pending_){pending_=raw;count_=1;}
+    else ++count_;
+    if(count_>=3){stable_=pending_;pending_=0;count_=0;}
+    return stable_;
+  }
+};
 struct FusionObservation {
   std::array<double,4> box{};
   double depth=0.;
