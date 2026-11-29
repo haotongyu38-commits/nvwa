@@ -1331,6 +1331,14 @@ private:
       add(evidence,"inferred",inferred?"true":"false");
       add(evidence,"cad_edge_mm",cube?cv::format("%.0f",cube->edge*1000.):"--");
       add(evidence,"cad_coverage",cube?cv::format("%.2f",cube->coverage):"--");
+      if(jitter_audit_enabled_){
+        add(evidence,"rigid_filter_reason",display_cube?display_cube->trace_reason:"NO_CURRENT_FILTER_INPUT");
+        add(evidence,"rigid_filter_matches",std::to_string(display_cube?display_cube->trace_matches:0));
+        add(evidence,"rigid_filter_continued",display_cube&&display_cube->filtered?"true":"false");
+        add(evidence,"rigid_filter_depth_tracked",display_cube&&display_cube->depth_tracked?"true":"false");
+        add(evidence,"depth_sample_count",std::to_string(points.size()));
+        if(cube)add(evidence,"cad_orthogonality_error",std::to_string((cube->axes.transpose()*cube->axes-Eigen::Matrix3d::Identity()).norm()));
+      }
       add(evidence,"ordered_pnp_refined",ordered_fit?"true":"false");
       if(ordered_fit){
         add(evidence,"ordered_pnp_before_px",cv::format("%.3f",ordered_fit->before_px));
