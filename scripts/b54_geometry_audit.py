@@ -15,6 +15,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--seconds", type=float, default=30.)
     p.add_argument("--expect-render", type=int, choices=(0,1), required=True)
+    p.add_argument("--expect-track-reference", choices=("ODOM","OPTICAL_LOCAL"),
+                   help="require the selected tracking reference for all sampled task frames")
+    p.add_argument("--require-filter", action="store_true",
+                   help="require at least one observed-only metric motion estimate")
     a = p.parse_args()
     if not math.isfinite(a.seconds) or not 5 <= a.seconds <= 120:
         p.error("seconds must be 5..120")
@@ -64,11 +68,12 @@ def main():
                   "geometry_gate_skipped_total","geometry_expired_total","geometry_errors_total","geometry_calibration_changed_total"):
             vals=numeric(stats,k)
             print("  %s delta=%s"%(k,int(vals[-1]-vals[0]) if len(vals)>=2 else "--"))
-        for k in ("rgbd_sync","rgbd_bind_phase","calibration_epoch"):
+        for k in ("rgbd_sync","rgbd_bind_phase","calibration_epoch","track_reference",
+                  "track_reference_epoch","track_reference_reason","track_odom_tf_valid"):
             print("  %s=%s"%(k,dict(Counter(r.get(k,"MISSING") for r in frames))))
         for k in ("rgbd_depth_delta_ms","rgbd_info_delta_ms","_age_ms","geometry_candidates","geometry_attempted",
                   "geometry_measured","geometry_budget_skipped","geometry_expired_skipped","geometry_invalid_candidate",
-                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped","geometry_fair_max_debt"):
+                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped","geometry_fair_max_debt","track_filtered_count"):
             print("  %s p50/p95=%s"%(k,describe(frames,k)))
         done=numeric(stats,"geometry_completed_total")
         errors=numeric(stats,"geometry_errors_total")
@@ -82,9 +87,16 @@ def main():
         if a.expect_render==0:
             render=numeric(stats,"render_fps")
             ok=ok and len(render)==len(stats) and all(v==0 for v in render)
+        track_ok = True
+        if a.expect_track_reference:
+            track_ok = bool(frames) and all(r.get("track_reference")==a.expect_track_reference for r in frames)
+        if a.require_filter:
+            track_ok = track_ok and any(v>0 for v in numeric(frames,"track_filtered_count"))
+        if a.expect_track_reference or a.require_filter:
+            print("[track] "+("REFERENCE_CHECK_PASS" if track_ok else "REFERENCE_CHECK_FAIL"))
         print("[geometry] "+("LIFECYCLE_PASS" if ok else "LIFECYCLE_FAIL"))
         print("This is a sampled diagnostic lifecycle check, not an accuracy or full-frame delivery certification.")
-        return 0 if ok else 1
+        return 0 if ok and track_ok else 1
     finally:
         node.destroy_node()
         rclpy.shutdown()
