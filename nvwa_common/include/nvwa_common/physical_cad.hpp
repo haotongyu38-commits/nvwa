@@ -70,6 +70,109 @@ inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
   }
   return best;
 }
+// Local point-to-plane refinement of an already accepted near TOP200 CAD.
+// No new object, nominal back-face observation, or size certification is
+// generated. Use only spatially spread current points on camera-facing
+// face interiors; preserve unconstrained directions via rank truncation.
+struct NearTopRefinement {
+  LocalCube cube;
+  double before_mm=0.,after_mm=0.,shift_mm=0.,angle_deg=0.;
+  size_t faces=0,samples=0;
+};
+inline std::optional<NearTopRefinement> refineNearTopCube(
+    const LocalCube& seed,const std::vector<Eigen::Vector3d>& cloud){
+  if(seed.inferred||std::abs(seed.edge-.20)>.001||seed.coverage<.78||
+     !seed.center.allFinite()||!seed.axes.allFinite()||
+     seed.center.z()<.25||seed.center.z()>1.15||
+     cloud.size()<80||cloud.size()>1600)return std::nullopt;
+  if((seed.axes.transpose()*seed.axes-Eigen::Matrix3d::Identity()).norm()>.001||
+     seed.axes.determinant()<.999)return std::nullopt;
+  constexpr double h=.10;
+  struct Hit{size_t point;int axis,sign;};
+  std::array<std::vector<Hit>,6> groups;
+  std::array<Eigen::Vector2d,6> lo,hi;
+  for(int f=0;f<6;++f){lo[f].setConstant(1.);hi[f].setConstant(-1.);}
+  for(size_t i=0;i<cloud.size();++i){
+    const auto& p=cloud[i];if(!p.allFinite())return std::nullopt;
+    const Eigen::Vector3d v=seed.axes.transpose()*(p-seed.center);
+    if(v.cwiseAbs().maxCoeff()>h+.015)continue;
+    int best=-1;double dist=.015;Eigen::Vector2d uv;
+    for(int k=0;k<3;++k)for(int sign:{-1,1}){
+      const int a=(k+1)%3,b=(k+2)%3;
+      const Eigen::Vector3d n=sign*seed.axes.col(k),fc=seed.center+h*n;
+      if(fc.norm()<.1||n.dot(fc.normalized())>-.25||
+         std::abs(v[a])>h-.008||std::abs(v[b])>h-.008)continue;
+      const double d=std::abs(sign*v[k]-h);
+      if(d<dist){dist=d;best=2*k+(sign>0);uv=Eigen::Vector2d(v[a],v[b]);}
+    }
+    if(best<0)continue;
+    groups[best].push_back({i,best/2,best%2?1:-1});
+    lo[best]=lo[best].cwiseMin(uv);hi[best]=hi[best].cwiseMax(uv);
+  }
+  std::vector<Hit> hits;size_t faces=0;
+  for(int f=0;f<6;++f){
+    if(groups[f].size()<35||(hi[f]-lo[f]).minCoeff()<.08)continue;
+    ++faces;hits.insert(hits.end(),groups[f].begin(),groups[f].end());
+  }
+  if(!faces||hits.size()<60)return std::nullopt;
+  // Fixed correspondences prevent residual reduction by changing face IDs.
+  const auto residual=[&](const LocalCube& q,const Hit& hit){
+    return hit.sign*q.axes.col(hit.axis).dot(cloud[hit.point]-q.center)-h;
+  };
+  const auto rms=[&](const LocalCube& q){
+    double sum=0.;for(const auto& hit:hits){const double e=residual(q,hit);sum+=e*e;}
+    return std::sqrt(sum/hits.size());
+  };
+  using V6=Eigen::Matrix<double,6,1>;
+  using M6=Eigen::Matrix<double,6,6>;
+  LocalCube q=seed;
+  const double before=rms(seed);
+  if(before<.0006)return std::nullopt;
+  for(int iter=0;iter<2;++iter){
+    M6 H=M6::Zero();V6 g=V6::Zero();
+    for(const auto& hit:hits){
+      const Eigen::Vector3d n=hit.sign*q.axes.col(hit.axis);
+      const Eigen::Vector3d p=cloud[hit.point]-q.center;
+      const double e=n.dot(p)-h,w=std::min(1.,.004/std::max(1e-9,std::abs(e)));
+      V6 j;j.head<3>()=-n;j.tail<3>()=n.cross(p)/h;
+      H.noalias()+=w*j*j.transpose();g.noalias()+=w*j*e;
+    }
+    Eigen::SelfAdjointEigenSolver<M6> eig(H);
+    if(eig.info()!=Eigen::Success||eig.eigenvalues().maxCoeff()<=0.)return std::nullopt;
+    V6 step=V6::Zero();size_t rank=0;
+    for(int k=0;k<6;++k){
+      const double ev=eig.eigenvalues()[k];
+      if(ev<.015*eig.eigenvalues().maxCoeff())continue;
+      const V6 v=eig.eigenvectors().col(k);
+      step-=v*(v.dot(g)/ev);++rank;
+    }
+    if(rank<3||!step.allFinite())return std::nullopt;
+    const Eigen::Vector3d dt=step.head<3>(),rot=step.tail<3>()/h;
+    if(dt.norm()>.010||rot.norm()>.05236)return std::nullopt;
+    q.center+=dt;
+    if(rot.norm()>1e-10)q.axes=Eigen::AngleAxisd(rot.norm(),rot.normalized()).toRotationMatrix()*q.axes;
+  }
+  const double shift=(q.center-seed.center).norm();
+  const double angle=Eigen::AngleAxisd(q.axes*seed.axes.transpose()).angle();
+  const double after=rms(q);
+  if(!std::isfinite(after)||shift>.012||angle>.05236||
+     after>.90*before||before-after<.0002)return std::nullopt;
+  // Keep each observed face at least as consistent within measurement noise.
+  for(int f=0;f<6;++f){
+    if(groups[f].size()<35||(hi[f]-lo[f]).minCoeff()<.08)continue;
+    double a=0.,b=0.;
+    for(const auto& hit:groups[f]){const double x=residual(seed,hit),y=residual(q,hit);a+=x*x;b+=y*y;}
+    if(std::sqrt(b/groups[f].size())>std::sqrt(a/groups[f].size())+.0005)return std::nullopt;
+  }
+  size_t good=0;
+  for(const auto& p:cloud){
+    const Eigen::Vector3d d=(q.axes.transpose()*(p-q.center)).cwiseAbs();
+    if(d.maxCoeff()<=h+.025&&std::abs(d.maxCoeff()-h)<=.018)++good;
+  }
+  q.coverage=double(good)/cloud.size();
+  if(q.coverage<.78||q.coverage+.01<seed.coverage)return std::nullopt;
+  return NearTopRefinement{q,before*1000.,after*1000.,shift*1000.,angle*180./3.141592653589793,faces,hits.size()};
+}
 // Repository contact metric, in a level-assumed optical coordinate frame.
 inline Eigen::Isometry3d localCubeBottomPose(const LocalCube& q){
   Eigen::Matrix3d level;level<<1,0,0,0,0,1,0,-1,0;
