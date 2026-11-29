@@ -4,6 +4,7 @@
 #include <nvwa_common/top_orientation.hpp>
 #include <nvwa_common/physical_preview_rules.hpp>
 #include <nvwa_common/physical_cad.hpp>
+#include <nvwa_common/preview_color_evidence.hpp>
 namespace nvwa {
 struct PreviewTop {
   std::string up="UNKNOWN",reason="NO_COMPLETE_COLOR_FACE";
@@ -38,29 +39,20 @@ inline TopFaceState previewMixedFace(const cv::Mat& bgr,const cv::Mat& mask,
   else cv::warpPerspective(mask,valid,H,{n,n},cv::INTER_NEAREST);
   cv::cvtColor(warped,hsv,cv::COLOR_BGR2HSV);
   // Ignore rim, shadow and glare. Mask may encode true as 1 or 255.
-  cv::Mat r1,r2,r,b;
-  cv::inRange(hsv,cv::Scalar(0,65,50),cv::Scalar(18,255,255),r1);
-  cv::inRange(hsv,cv::Scalar(165,65,50),cv::Scalar(179,255,255),r2);
-  cv::bitwise_or(r1,r2,r);
-  cv::inRange(hsv,cv::Scalar(90,60,45),cv::Scalar(140,255,255),b);
-  // Local relaxed blue only on a rectified material face. Require actual
-  // blue channel dominance, and still enforce the opposing-half split.
-  // Do not lower global material/background thresholds.
-  if(!mask.empty())for(int y=6;y<58;++y)for(int x=6;x<58;++x){
-    if(!valid.at<uint8_t>(y,x)||b.at<uint8_t>(y,x))continue;
-    const auto h=hsv.at<cv::Vec3b>(y,x),v=warped.at<cv::Vec3b>(y,x);
-    if(h[0]>=100&&h[0]<=140&&h[1]>=35&&h[2]>=45&&
-       int(v[0])-int(v[2])>=12&&int(v[0])-int(v[1])>=8)b.at<uint8_t>(y,x)=255;
-  }
   int count=0,nr=0,nb=0;
   int half[4][3]{}; // left,right,top,bottom: valid,red,blue
+  PreviewSplitBands horizontal{},vertical{};
   for(int y=6;y<58;++y)for(int x=6;x<58;++x){
     if(!valid.at<uint8_t>(y,x))continue;
-    const bool red=r.at<uint8_t>(y,x)!=0,blue=b.at<uint8_t>(y,x)!=0;
+    const auto h=hsv.at<cv::Vec3b>(y,x),v=warped.at<cv::Vec3b>(y,x);
+    const int color=previewPhysicalColor(h[0],h[1],h[2],v[0],v[1],v[2],!mask.empty());
+    const bool red=color==0,blue=color==1;
     ++count;nr+=red;nb+=blue;
     for(int side:{x<32?0:1,y<32?2:3}){
       ++half[side][0];half[side][1]+=red;half[side][2]+=blue;
     }
+    horizontal[(y-6)/13][x<32?0:1].add(color);
+    vertical[(x-6)/13][y<32?0:1].add(color);
   }
   if(count<.75*52*52)return out;
   out.red_fraction=double(nr)/count;out.blue_fraction=double(nb)/count;
@@ -70,7 +62,10 @@ inline TopFaceState previewMixedFace(const cv::Mat& bgr,const cv::Mat& mask,
       half[red][1]>=.55*half[red][0]&&half[red][2]<=.20*half[red][0]&&
       half[blue][2]>=.55*half[blue][0]&&half[blue][1]<=.20*half[blue][0];
   };
-  const bool left=supports(0,1),right=supports(1,0),top=supports(2,3),bottom=supports(3,2);
+  const bool left=supports(0,1)&&previewSplitCoherent(horizontal,0),
+    right=supports(1,0)&&previewSplitCoherent(horizontal,1),
+    top=supports(2,3)&&previewSplitCoherent(vertical,0),
+    bottom=supports(3,2)&&previewSplitCoherent(vertical,1);
   if(int(left)+int(right)+int(top)+int(bottom)!=1)return out;
   out.orientation=left?"RED_LEFT":right?"RED_RIGHT":top?"RED_TOP":"RED_BOTTOM";
   out.valid=true;out.confidence=out.red_fraction+out.blue_fraction;return out;
