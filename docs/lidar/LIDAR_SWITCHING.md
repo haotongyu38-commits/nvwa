@@ -191,3 +191,12 @@ profile 描述里已经标明"借用"。
 
 其中 frame 那条曾经因为把扩展名写成 `.xacro`（实际是 `.xmacro`）而静默 skip，
 等于没测。已修正，并且当解析不出任何雷达 link 时会直接 fail 而不是跳过。
+
+## C 联调：mid360_19（真实设备及 IP UNKNOWN）
+
+新增独立 profile 和 JSON，0.0.0.0 仅为不可启动的占位符，不是雷达地址。
+先在实车检查 `ip -4 addr show`、`ip neigh show` 和设备标签/Livox Viewer，
+再运行 `python3 scripts/c_joint_lidar_config.py --host-ip 实际本机IP --lidar-ip 实际雷达IP`。
+工具要求本机确实拥有该地址并能通过该网段访问目标，不修改系统网络设置。
+确认后才允许 profile 解析。默认 mid360、mid360_b 与 vendored 驱动保持原状。
+frame_id 为 front_mid360（更换位置必须重新标定）；网络与实机数据验收 NOT_RUN。

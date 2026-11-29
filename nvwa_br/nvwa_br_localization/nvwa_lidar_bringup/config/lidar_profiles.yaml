@@ -83,3 +83,17 @@ profiles:
     publish_freq: 10.0
     lid_topic: "livox/lidar"
     imu_topic: "livox/imu"
+
+  # C joint test: intentionally not a real address; configure explicitly on robot.
+  mid360_19:
+    description: "MID360 19 尾号（占位，真实 IP/设备身份 UNKNOWN）"
+    config_json: "lidar/MID360_19_config.json"
+    frame_id: "front_mid360"
+    host_ip: "0.0.0.0"
+    lidar_ip: "0.0.0.0"
+    requires_confirmation: true
+    confirmed: false
+    xfer_format: 4
+    publish_freq: 10.0
+    lid_topic: "livox/lidar"
+    imu_topic: "livox/imu"

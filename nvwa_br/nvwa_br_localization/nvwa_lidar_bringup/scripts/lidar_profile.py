@@ -86,6 +86,8 @@ def resolve_profile(name: str | None = None,
             f"没有名为 {key!r} 的雷达 profile，可选: {sorted(profiles)}")
     profile = dict(profiles[key])
     profile["name"] = key
+    if profile.get("requires_confirmation") and profile.get("confirmed") is not True:
+        raise ValueError(f"profile {key!r} 尚未确认真实 IP；先运行 scripts/c_joint_lidar_config.py")
     profile["user_config_path"] = resolve_config_json(
         str(profile.get("config_json", "")))
     for field in ("frame_id", "lid_topic", "imu_topic"):

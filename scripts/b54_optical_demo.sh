@@ -2,7 +2,7 @@
 set -eo pipefail
 cd "$(dirname "$0")/.."
 source /opt/ros/humble/setup.bash
-source install/setup.bash
+if [[ -r install/setup.bash ]]; then source install/setup.bash; fi
 cfg="$PWD/nvwa_optical_tag/config/csv_demo.yaml"
 csv="$PWD/nvwa_optical_tag/config/messages.csv"
 case "${1:-}" in
