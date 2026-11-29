@@ -12,6 +12,7 @@
 #include <nvwa_common/flip_color_display.hpp>
 #include <nvwa_common/top_display_association.hpp>
 #include <nvwa_common/preview_tower_pose.hpp>
+#include <nvwa_common/tower_pose_display_filter.hpp>
 #include <nvwa_common/preview_front_face.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
@@ -1254,9 +1255,10 @@ private:
     nvwa::UniqueTopColorPreview unique_top_color;
     nvwa::FlipColorDisplayFilter flip_color_display;
     nvwa::TopDisplayAssociation top_display_association;
+    nvwa::TowerPoseDisplayFilter tower_pose_display;
     int64_t display_rearm=0;
     const auto reset_consensus=[&](){
-      top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
+      tower_pose_display.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
       std::shared_ptr<Job> request;
@@ -1536,6 +1538,7 @@ private:
         std::string best_sequence;
         nvwa::TowerPosePreview best_pose;
         size_t best_pose_number=0,best_pose_planes=0,pose_attempts=0;
+        uint64_t best_pose_track=0;
         const auto tower_pose_start=steadyNs();
         const auto supports=[&](size_t lower,size_t upper){
           return lower!=upper&&nvwa::localLayerContact(layers[lower],layers[upper])&&
@@ -1606,7 +1609,20 @@ private:
               const auto& info=*r.job->rgbd.info;
               const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
               const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
-              pose=nvwa::previewTowerPose(q.center,q.axes,q.edge,kp,K,D,int(im.width),int(im.height),pnp);
+              const bool shared=get(task.status[bottom.row],"front_face_recovery")=="true";
+              pose=nvwa::previewTowerPose(q.center,q.axes,q.edge,kp,K,D,int(im.width),int(im.height),
+                pnp,q.coverage,bottom.plane_count,shared);
+              // The upper base may be offset or independently rotated.
+              // Only close, currently measured and aligned bases corroborate
+              // orientation; the lowest base position remains unchanged.
+              if(pose.valid&&chain.size()>=2){
+                const auto j=chain[chain.size()-2];
+                const auto& upper=weighted[candidates[j]];
+                if(layers[j].cls<2&&stable[candidates[j]].id>=0&&upper.cube&&
+                   !upper.inferred&&!upper.cube->inferred)
+                  nvwa::refineTowerBaseOrientation(pose,upper.cube->center,upper.cube->axes,
+                    upper.cube->coverage,q.edge+upper.cube->edge*.5);
+              }
             }
           }
           Status pose_row;pose_row.name="b54/tower_pose/"+std::to_string(towers);
@@ -1622,6 +1638,9 @@ private:
           add(pose_row,"pnp_method",pose.pnp_method);
           add(pose_row,"depth_planes",std::to_string(bottom.plane_count));
           add(pose_row,"pnp_points",std::to_string(pose.points));
+          add(pose_row,"pnp_weight",cv::format("%.3f",pose.pnp_weight));
+          add(pose_row,"aligned_base_layers",std::to_string(pose.valid?pose.aligned_base_layers:0));
+          add(pose_row,"bottom_track_id",std::to_string(stable[candidates[chain.back()]].track));
           add(pose_row,"pnp_rms_px",cv::format("%.2f",pose.pnp_rms));
           add(pose_row,"depth_pnp_delta_m",cv::format("%.4f",pose.center_delta));
           add(pose_row,"depth_pnp_axis_delta_deg",cv::format("%.2f",pose.axis_delta));
@@ -1637,6 +1656,7 @@ private:
           if(chain.size()>best_layers||(chain.size()==best_layers&&pose.valid&&!best_pose.valid)){
             best_layers=chain.size();best_inferred=inferred;best_sequence=sequence;
             best_pose=pose;best_pose_number=towers;best_pose_planes=bottom.plane_count;
+            best_pose_track=stable[candidates[chain.back()]].track;
           }
           const cv::Scalar col(255,205,65);
           const cv::Point a0(std::clamp(int(x0*r.sx)-5,0,r.base.cols-1),std::clamp(int(y0*r.sy)-5,36,r.base.rows-1));
@@ -1670,7 +1690,13 @@ private:
         add(task.status[0],"tower_pose_pnp_reason",best_pose.pnp_reason);
         add(task.status[0],"tower_pose_pnp_method",best_pose.pnp_method);
         add(task.status[0],"tower_pose_depth_planes",std::to_string(best_pose_planes));
+        const auto displayed_pose=tower_pose_display.update(best_pose,best_pose_track,best_layers,r.job->stamp_ns);
+        add(task.status[0],"tower_pose_bottom_track_id",std::to_string(best_pose_track));
+        add(task.status[0],"tower_pose_pnp_weight",cv::format("%.3f",best_pose.pnp_weight));
+        add(task.status[0],"tower_pose_aligned_bases",std::to_string(best_pose.valid?best_pose.aligned_base_layers:0));
         if(best_pose.valid){
+          add(task.status[0],"tower_pose_display_xyz_mm",cv::format("%.0f,%.0f,%.0f",displayed_pose.bottom.x()*1000.,displayed_pose.bottom.y()*1000.,displayed_pose.bottom.z()*1000.));
+          add(task.status[0],"tower_pose_display_rpy_deg",cv::format("%.1f,%.1f,%.1f",displayed_pose.roll,displayed_pose.pitch,displayed_pose.yaw));
           add(task.status[0],"tower_pose_xyz_mm",cv::format("%.0f,%.0f,%.0f",best_pose.bottom.x()*1000.,best_pose.bottom.y()*1000.,best_pose.bottom.z()*1000.));
           add(task.status[0],"tower_pose_rpy_deg",cv::format("%.1f,%.1f,%.1f",best_pose.roll,best_pose.pitch,best_pose.yaw));
           add(task.status[0],"tower_pose_pnp_rms_px",cv::format("%.1f",best_pose.pnp_rms));
