@@ -8,6 +8,7 @@
 #include <nvwa_common/merged_top_filter.hpp>
 #include <nvwa_common/preview_top_orientation.hpp>
 #include <nvwa_common/local_top_flip.hpp>
+#include <nvwa_common/flip_preview_target.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <map>
@@ -154,6 +155,8 @@ public:
     flip_base_frame_=declare_parameter<std::string>("preview_flip_base_frame",base_env?base_env:"base_link");
     if(const char* preferred=std::getenv("B54_FLIP_PREFERRED_AXIS"))flip_preferred_y_=std::string(preferred)=="y";
     if(const char* target=std::getenv("B53_TARGET_UP"))flip_target_=target;
+    declare_parameter<int64_t>("preview_flip_track_id",0);
+    declare_parameter<int64_t>("preview_flip_rearm",0);
     if(depth_preview_){flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);}
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
     const double sync_ms=declare_parameter<double>("rgbd_sync_tolerance_ms",12.);
@@ -1220,8 +1223,9 @@ private:
     uint64_t geometry_epoch=0;
     nvwa::TrackReference track_reference;
     nvwa::TrackMotionFilter motion_filter;
+    nvwa::FlipPreviewTarget flip_preview_target;
     const auto reset_consensus=[&](){
-      motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
+      flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
       std::shared_ptr<Job> request;
@@ -1685,6 +1689,33 @@ private:
           if(stable_tops==1&&stable[i].track==top_track)local=state;
         }
         flip_axes_.swap(next_axes);
+        // A local sticky target is independent of global single-top readiness.
+        // Select only a unique physical candidate with a fully valid plan,
+        // or an explicitly requested track. Raw network direction is never
+        // promoted to a task verdict. Keep the original global gate intact.
+        std::vector<nvwa::FlipPreviewCandidate> flip_candidates;
+        for(size_t i=0;i<weighted.size();++i){
+          auto& row=task.status[weighted[i].row];
+          if(get(row,"physical_top")!="true")continue;
+          const auto action=get(row,"flip_action");
+          const bool valid=stable[i].id==2&&local_states[i].ready&&nvwa::FlipPreviewTarget::valid(action);
+          flip_candidates.push_back({stable[i].track,valid?action:"UNKNOWN",get(row,"flip_plan_frame")});
+          add(row,"flip_preview_action",valid?action:"UNKNOWN");
+        }
+        const auto requested=get_parameter("preview_flip_track_id").as_int();
+        const auto rearm=get_parameter("preview_flip_rearm").as_int();
+        const auto selected=flip_preview_target.update(flip_candidates,now,requested,rearm);
+        add(task.status[0],"flip_preview_track_id",std::to_string(selected.track));
+        add(task.status[0],"flip_preview_state",selected.state);
+        add(task.status[0],"flip_preview_action",selected.action);
+        add(task.status[0],"flip_preview_frames",std::to_string(selected.count));
+        add(task.status[0],"flip_preview_physical_count",std::to_string(flip_candidates.size()));
+        flip_plan_key+="SELECT:"+std::to_string(selected.track)+":"+selected.state+":"+selected.action+";";
+        for(size_t i=0;i<weighted.size();++i){
+          auto& row=task.status[weighted[i].row];
+          if(selected.track&&stable[i].track==selected.track&&get(row,"physical_top")=="true")
+            add(row,"flip_preview_selected","true");
+        }
         add(task.status[0],"local_flip_ready_count",std::to_string(local_ready_count));
         add(task.status[0],"local_flip_max_frames",std::to_string(local_max_frames));
         add(task.status[0],"physical_top_count",std::to_string(std::count_if(weighted.begin(),weighted.end(),
