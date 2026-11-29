@@ -37,6 +37,21 @@ int main(){
   assert(weightedMaterial(2,.99,2,.99,baseSpanQuality(.35,.35,1,true,1),0.,1,false,true).id==1);
   assert(weightedMaterial(0,.99,0,.99,.75,0.,1,false,true).id==1);
   assert(weightedMaterial(1,.99,2,.99,.75,0.,0,false,true).id==0);
+  // The network may call the physically verified top a blue or red BASE.
+  assert(weightedMaterial(1,.99,1,.99,0.,.78,-1,true,false).id==2);
+  assert(weightedMaterial(1,.99,1,.99,0.,.78,1,false,false).id==-1);
+  assert(weightedMaterial(1,.99,1,.99,0.,.78,-1,true,true).id==-1);
+  PreviewFaceModeFilter mode;
+  assert(mode.update(1,1,1000000000LL)==1);
+  assert(mode.update(1,2,1030000000LL)==1);
+  assert(mode.update(1,1,1060000000LL)==1);
+  assert(mode.update(1,2,1090000000LL)==1);
+  assert(mode.update(1,2,1120000000LL)==1);
+  assert(mode.update(1,2,1150000000LL)==2);
+  assert(mode.update(1,3,1180000000LL)==2);
+  assert(mode.update(2,3,1210000000LL)==3);
+  assert(mode.update(2,0,1240000000LL)==0);
+  assert(mode.update(2,1,1270000000LL)==1);
   WeightedMaterialTracker tr;
   FusionObservation ob{{0,0,100,100},1.,top,false};
   assert(tr.update({ob},1000000000)[0].id==-1);
