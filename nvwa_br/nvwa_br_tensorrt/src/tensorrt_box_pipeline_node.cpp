@@ -4,6 +4,9 @@
 #include "b54_raw_preview_producer.hpp"
 #include "b54_aux_worker.hpp"
 #include "b54_chinese_text.hpp"
+#include "b54_hatch.hpp"
+#include <nvwa_common/preview_tower_semantics.hpp>
+#include <nvwa_common/preview_ordered_corners.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
 #include <nvwa_common/preview_top_orientation.hpp>
@@ -558,6 +561,7 @@ private:
     int pose_index=-1;
     size_t plane_count=0;
     std::array<double,4> display_box{};
+    bool pure_red_front=false;
   };
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
@@ -1184,6 +1188,8 @@ private:
         const int color=nvwa::previewPhysicalColor(h[0],h[1],h[2],v[0],v[1],v[2],true);
         local_color.add(color);colored.push_back({q.point,color});
       }
+      const bool pure_red_front=top_cube&&!veto_top&&!inferred&&top_quality>=.80&&
+        hints[si].source=="RAW_MASK"&&nvwa::previewPureRedFront(*top_cube,colored);
       const int local_pure=local_color.pure();
       // Dark pure color can resolve an already physically supported BASE;
       // it can never prove a TOP or promote a network-only detection.
@@ -1242,6 +1248,7 @@ private:
       }
       add(evidence,"top_rejected",top&&veto_top?"true":"false");
       add(evidence,"up","UNKNOWN");
+      add(evidence,"pure_red_front",pure_red_front?"true":"false");
       add(evidence,"color_original",std::to_string(original_material));
       add(evidence,"color_depth_pure",std::to_string(local_pure));
       add(evidence,"color_depth_samples",std::to_string(local_color.total));
@@ -1268,6 +1275,10 @@ private:
             if(rgb_split.mixed_material)state=rgb_split;
           }
         }
+        add(evidence,"rectified_split_score",cv::format("%.3f",state.split_score));
+        add(evidence,"rectified_split_margin",cv::format("%.3f",state.split_margin));
+        add(evidence,"rectified_pending_faces",std::to_string(state.soft_pending_faces));
+        add(evidence,"grazing_faces",std::to_string(state.grazing_faces));
         for(auto& v:evidence.values)if(v.key=="up"){v.value=state.up;break;}
         add(evidence,"orientation_reason",state.reason);
         add(evidence,"red_angle_deg",cv::format("%.1f",state.red_angle));
@@ -1318,7 +1329,7 @@ private:
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
       observation.observed_color=material;observation.mixed=mixed_material;
       if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;observation.edge=cube->edge;}
-      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box});
+      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_red_front});
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -1329,8 +1340,51 @@ private:
             pose_quality.push_back(nvwa::evidenceQuality(k.confidence)*(cls.id>=0&&cls.id!=pose_class?.5:1.));
           }
       }
-      const auto pairs=nvwa::fusePreviewCorners(pose_pixels,geom_pixels,
-        std::clamp(.08*std::min(double(b.x2-b.x1),double(b.y2-b.y1)),6.,24.));
+      // Ordered CAD correspondence, using the original Pose index. For a
+      // symmetric cube choose one proper rotation for all eight points.
+      // Never promote hidden nominal vertices to measured corners.
+      const double corner_gate=std::clamp(.08*std::min(double(b.x2-b.x1),double(b.y2-b.y1)),6.,24.);
+      std::vector<nvwa::PreviewCornerPair> pairs;
+      std::optional<nvwa::OrderedCornerAlignment> ordered;
+      if(cube&&!inferred&&pi>=0&&job.pose_ok&&!(pose_class==2&&veto_top)){
+        std::array<cv::Point2d,8> projected{};bool ok=true;
+        const auto vs=cube->vertices();
+        for(int j=0;j<8;++j){
+          const auto q=project(vs[j],false);
+          if(!q){ok=false;break;}projected[j]={q->x/sx,q->y/sy};
+        }
+        if(ok)ordered=nvwa::alignOrderedCorners(projected,job.pose_boxes[size_t(pi)],corner_gate);
+        if(ordered){
+          std::vector<int> original;
+          const auto& raw=job.pose_boxes[size_t(pi)].keypoints;
+          for(int k=0;k<8;++k)if(raw[k].confidence>=.5f&&std::isfinite(raw[k].x)&&std::isfinite(raw[k].y)&&
+             raw[k].x>=0&&raw[k].y>=0&&raw[k].x<im.width&&raw[k].y<im.height)original.push_back(k);
+          std::vector<bool> used_geo(geom_pixels.size(),false);
+          for(size_t p=0;p<original.size()&&p<pose_pixels.size();++p){
+            const auto target=projected[ordered->index[original[p]]];
+            size_t jbest=geom_pixels.size();double best=corner_gate*.65,second=best;
+            for(size_t j=0;j<geom_pixels.size();++j){
+              const double e=cv::norm(target-geom_pixels[j]);
+              if(e<best){second=best;best=e;jbest=j;}else second=std::min(second,e);
+            }
+            if(jbest==geom_pixels.size()||used_geo[jbest]||second-best<2.)continue;
+            const double e=cv::norm(pose_pixels[p]-geom_pixels[jbest]);
+            if(e>corner_gate)continue;
+            used_geo[jbest]=true;pairs.push_back({p,jbest,pose_pixels[p]*.25+geom_pixels[jbest]*.75,e});
+          }
+        }
+      }
+      // Ambiguous indexed assignments are intentionally not fused by
+      // independent nearest-neighbor swaps on a fitted cube.
+      if(!cube) pairs=nvwa::fusePreviewCorners(pose_pixels,geom_pixels,corner_gate);
+      add(evidence,"ordered_pose_alignment",ordered?"true":"false");
+      if(ordered){
+        add(evidence,"ordered_pose_rms_px",cv::format("%.2f",ordered->rms));
+        add(evidence,"ordered_pose_margin_px",cv::format("%.2f",ordered->margin));
+        std::string mapping;
+        for(int k:ordered->index){if(!mapping.empty())mapping+=",";mapping+=std::to_string(k);}
+        add(evidence,"ordered_pose_to_cad",mapping);
+      }
       double error=0.,pose_weight_sum=0.;size_t supported_pairs=0;
       std::string fused_pixels;
       for(const auto& pair:pairs){
@@ -1460,10 +1514,11 @@ private:
     nvwa::TopDisplayAssociation top_display_association;
     nvwa::TowerPoseDisplayFilter tower_pose_display;
     nvwa::PreviewFaceModeFilter tower_face_mode;
+    nvwa::TowerSemanticDisplay tower_semantic;
     int64_t display_rearm=0;
     const auto reset_consensus=[&](){
       geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();
-      tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
+      tower_semantic.reset();tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
       std::shared_ptr<Job> request;
@@ -1715,6 +1770,8 @@ private:
               std::clamp(int(b[1]*r.sy)+13,47,r.base.rows-8));
             const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
             const std::string zh=std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
+            const cv::Scalar hatch=shown==0?cv::Scalar(65,65,255):shown==1?cv::Scalar(255,255,0):shown==2||w.pure_red_front?cv::Scalar(0,240,255):cv::Scalar(150,150,150);
+            b54::hatchBox(r.base,{int(b[0]*r.sx),int(b[1]*r.sy)},{int(b[2]*r.sx),int(b[3]*r.sy)},hatch,6);
             const auto ts=overlayExtent(zh,label,.36);
             cv::rectangle(r.base,at+cv::Point(0,-ts.height-1),at+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
             overlayText(r.base,zh,label,at,.36,
@@ -1732,7 +1789,10 @@ private:
         size_t no_cad=0,no_class=0,not_upright=0,provisional_layers=0;
         for(size_t i=0;i<weighted.size();++i){
           const auto& w=weighted[i];const auto& st=stable[i];
-          const int layer_class=nvwa::towerPreviewClass(w.observation,st);
+          int layer_class=nvwa::towerPreviewClass(w.observation,st);
+          // Pure frontal red plus complete metric TOP is a separate local
+          // structure hint. It is never promoted into stable material/flip.
+          if(layer_class<0&&w.pure_red_front&&w.cube&&!w.observation.veto_top)layer_class=2;
           if(!w.cube){++no_cad;continue;}
           if(layer_class<0){++no_class;continue;}
           const auto& q=*w.cube;
@@ -1768,6 +1828,7 @@ private:
         for(size_t i=0;i<layers.size();++i)if(layers[i].cls==2)starts.push_back(i);
         for(size_t i=0;i<layers.size();++i)if(layers[i].cls<2)starts.push_back(i);
         size_t assembly_attempts=0,assembly_ambiguous=0,assembly_short=0;
+        std::vector<nvwa::TowerDisplaySample> tower_display_input;
         for(size_t a:starts){
           if(used[a])continue;
           if(layers[a].cls<2){
@@ -1803,6 +1864,51 @@ private:
             if(!sequence.empty())sequence+="-";
             sequence+=layers[*it].cls==0?"R":layers[*it].cls==1?"B":"T";
           }
+          std::string compact;for(char c:sequence)if(c!='-')compact+=c;
+          const auto top_i=candidates[chain.front()];
+          const bool full=chain.size()==3&&layers[chain.front()].cls==2;
+          const bool two_with_top=chain.size()==2&&layers[chain.front()].cls==2;
+          const auto& anchor=weighted[top_i];
+          // A visible one-base/top pair is not enough to prove a missing
+          // bottom. Project the hypothetical lower volume and require real
+          // depth BEHIND its far side at distributed points.
+          bool missing_bottom=false;
+          if(two_with_top&&!weighted[candidates[chain.back()]].inferred&&r.job->rgbd.info&&r.job->rgbd.depth){
+            const auto& q=*weighted[candidates[chain.back()]].cube;
+            const auto& d=*r.job->rgbd.depth;const auto& info=*r.job->rgbd.info;
+            const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
+            if(bytes&&!d.is_bigendian&&d.width==im.width&&d.height==im.height&&
+              d.step>=size_t(d.width)*bytes&&d.data.size()>=size_t(d.step)*d.height){
+              const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
+              const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
+              std::vector<cv::Point3d> points;
+              for(int u:{-1,0,1})for(int v:{-1,0,1})
+                points.emplace_back(q.center.x()+.10*u,q.center.y()+.35+.10*v,q.center.z());
+              std::vector<cv::Point2d> uv;
+              try{cv::projectPoints(points,cv::Vec3d(),cv::Vec3d(),K,D,uv);}catch(const cv::Exception&){uv.clear();}
+              int free=0,inside=0;
+              for(const auto& p:uv){
+                if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<2||p.y<2||p.x>=d.width-2||p.y>=d.height-2)continue;
+                ++inside;const auto* ptr=d.data.data()+size_t(cvRound(p.y))*d.step+size_t(cvRound(p.x))*bytes;
+                double z=0.;if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}else{float n;std::memcpy(&n,ptr,4);z=n;}
+                if(std::isfinite(z)&&z>q.center.z()+.27)++free;
+              }
+              missing_bottom=inside==9&&free>=8;
+            }
+          }
+          const bool metric_full=full&&std::all_of(chain.begin(),chain.end(),[&](size_t j){
+            const auto& w=weighted[candidates[j]];return w.cube&&!w.inferred&&!w.cube->inferred;
+          });
+          std::string tower_type=full?(inferred?"PENDING "+compact:"STANDARD "+compact):
+            two_with_top?(missing_bottom?compact+" WRONG":compact+" PARTIAL"):compact+" PARTIAL";
+          // A pure front red TOP can advise a quarter turn even if strict
+          // mixed material identity is still pending. Bases need current
+          // confirmed colors; no incomplete tower receives an action.
+          const bool bases_confirmed=full&&std::all_of(chain.begin()+1,chain.end(),[&](size_t j){return stable[candidates[j]].id==layers[j].cls;});
+          const bool action_full=metric_full&&bases_confirmed&&(stable[top_i].id==2||anchor.pure_red_front);
+          const std::string advisory=nvwa::towerDisplayAction(action_full,anchor.direction,anchor.pure_red_front,flip_target_=="RED_UP");
+          const uint64_t tower_id=stable[top_i].track;
+          tower_display_input.push_back({tower_id,{x0,y0,x1,y1},tower_type,advisory,true});
           // Pose origin is the bottom of the lowest visible base, not a
           // fabricated ground contact for an incomplete tower.
           nvwa::TowerPosePreview pose;
@@ -1864,6 +1970,10 @@ private:
           add(pose_row,"frame_id",im.header.frame_id);
           add(pose_row,"origin","LOWEST_VISIBLE_BASE_BOTTOM");
           add(pose_row,"layers",std::to_string(chain.size()));
+          add(pose_row,"tower_display_type",tower_type);
+          add(pose_row,"tower_display_action",advisory);
+          add(pose_row,"tower_display_track",std::to_string(tower_id));
+          add(pose_row,"missing_bottom_depth_clear",missing_bottom?"true":"false");
           add(pose_row,"structure_inferred",inferred?"true":"false");
           add(pose_row,"valid",pose.valid?"true":"false");
           add(pose_row,"source",pose.source);
@@ -1908,21 +2018,35 @@ private:
             best_pose_track=stable[candidates[chain.back()]].track;
             best_visible_anchor=visible_anchor;best_visible_anchor_track=visible_anchor_track;
           }
-          const cv::Scalar col(255,205,65);
-          const cv::Point a0(std::clamp(int(x0*r.sx)-5,0,r.base.cols-1),std::clamp(int(y0*r.sy)-5,36,r.base.rows-1));
-          const cv::Point b0(std::clamp(int(x1*r.sx)+5,0,r.base.cols-1),std::clamp(int(y1*r.sy)+5,36,r.base.rows-1));
-          // Cyan corner brackets identify the whole tower, separate from
-          // individual magenta measured edges. Inferred groups are dotted.
-          const int len=std::min({18,std::max(1,(b0.x-a0.x)/3),std::max(1,(b0.y-a0.y)/3)});
-          for(int dx:{-1,1})for(int dy:{-1,1}){
-            cv::Point q(dx==1?a0.x:b0.x,dy==1?a0.y:b0.y);
-            for(auto end:{q+cv::Point(dx*len,0),q+cv::Point(0,dy*len)}){
-              if(inferred){for(int k=0;k<len;k+=4)cv::circle(r.base,q+(end-q)*(double(k)/len),1,col,-1);}
-              else cv::line(r.base,q,end,col,2,cv::LINE_AA);
-            }
-          }
-          cv::putText(r.base,"T"+std::to_string(towers)+" "+std::to_string(chain.size())+"/"+std::to_string(nvwa::v3_material::full_layers)+" "+sequence+(inferred?" INF":""),
-            cv::Point(a0.x,std::max(48,a0.y-3)),cv::FONT_HERSHEY_SIMPLEX,.43,col,1,cv::LINE_AA);
+        }
+        const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns);
+        size_t held_towers=0;
+        for(const auto& t:shown_towers){
+          const auto& v=t.value;held_towers+=t.held;
+          const cv::Scalar col=t.held||t.confirming?cv::Scalar(155,155,155):v.type.find("WRONG")!=std::string::npos?cv::Scalar(65,65,255):cv::Scalar(255,205,65);
+          const cv::Point a(std::clamp(int(v.box[0]*r.sx)-5,0,r.base.cols-1),std::clamp(int(v.box[1]*r.sy)-5,36,r.base.rows-1));
+          const cv::Point b(std::clamp(int(v.box[2]*r.sx)+5,0,r.base.cols-1),std::clamp(int(v.box[3]*r.sy)+5,36,r.base.rows-1));
+          b54::hatchBox(r.base,a,b,col,8);
+          std::string zh=v.type;
+          if(zh.rfind("STANDARD ",0)==0)zh="标准塔 "+zh.substr(9);
+          else if(zh.rfind("PENDING ",0)==0)zh="结构待确认 "+zh.substr(8);
+          else if(zh.find("PARTIAL")!=std::string::npos)zh=zh.substr(0,zh.find(" PARTIAL"))+" 底层待查";
+          else if(zh.find("WRONG")!=std::string::npos)zh="错误塔 "+zh;
+          const std::string action=t.held?"历史复核":v.action=="NO_ACT"?"不翻动":t.confirming?"复核中":
+            v.action=="QUARTER_TURN"?"翻转90°":v.action=="HALF_TURN"?"翻转180°":v.action=="KEEP"?"无需翻转":"方向待查";
+          const std::string label="ID"+std::to_string(v.id)+" "+zh+" "+action;
+          const auto ts=overlayExtent(label,label,.40);
+          const cv::Point pos(std::clamp(a.x,0,std::max(0,r.base.cols-ts.width-2)),std::clamp(a.y-4,48,r.base.rows-8));
+          cv::rectangle(r.base,pos+cv::Point(0,-ts.height-2),pos+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
+          overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+v.type+" "+(t.held?"HISTORY":v.action),pos,.40,col);
+        }
+        add(task.status[0],"tower_display_count",std::to_string(shown_towers.size()));
+        add(task.status[0],"tower_display_held",std::to_string(held_towers));
+        if(shown_towers.size()==1){
+          const auto& t=shown_towers.front();
+          add(task.status[0],"tower_display_type",t.value.type);
+          add(task.status[0],"tower_display_action",t.value.action);
+          add(task.status[0],"tower_display_state",t.held?"HISTORY":t.confirming?"CONFIRMING":"CURRENT");
         }
         add(task.status[0],"tower_no_cad",std::to_string(no_cad));
         add(task.status[0],"tower_no_class",std::to_string(no_class));
@@ -2388,11 +2512,12 @@ private:
                   cv::line(display,p,q,gray,1);
                 }
               };
+              b54::hatchBox(display,a,b,gray,8);
               dashed(a,{b.x,a.y});dashed({b.x,a.y},b);dashed(b,{a.x,b.y});dashed({a.x,b.y},a);
               overlayText(display,"合并塔顶","MERGED TOP",{a.x,std::max(32,a.y-3)},.42,gray);
               continue;
             }
-            cv::rectangle(display,a,b,color,1,cv::LINE_AA);
+            b54::hatchBox(display,a,b,color,6);
             std::string name=display_class>=0&&display_class<3?names[display_class]:"unknown";
             if(pending_class)name=rgb_hint==0?"RED REGION?":rgb_hint==1?"BLUE REGION?":rgb_hint==2?"TWO COLOR?":"MODEL CANDIDATE?";
             const bool seg_support=paired_seg>=0&&size_t(paired_seg)<instances.size()&&
