@@ -73,6 +73,7 @@ class BoxPipeline final:public rclcpp::Node {
     Image::ConstSharedPtr depth;
     sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
     int64_t depth_delta=0,info_delta=0;
+    uint64_t calibration_epoch=0;
     std::string phase="NONE";
   };
   struct Job {
@@ -171,6 +172,13 @@ public:
           std::lock_guard<std::mutex> l(depth_mutex_);
           const auto frame=m->header.frame_id;
           const auto stamp=int64_t(m->header.stamp.sec)*1000000000LL+m->header.stamp.nanosec;
+          if(frame.empty()||stamp<=0||stamp<=latest_info_stamp_)return;
+          if(!latest_calibration_||!b54aux::sameCalibration(*latest_calibration_,*m)){
+            // Initial calibration does not discard a preceding depth callback.
+            if(latest_calibration_){depths_.clear();infos_.clear();calibration_since_ns_=stamp;}
+            latest_calibration_=m;calibration_epoch_->fetch_add(1);
+          }
+          latest_info_stamp_=stamp;
           infos_.insert(frame,stamp,std::move(m));
         },dopt);
     }
@@ -181,7 +189,7 @@ public:
       aux_=std::make_unique<b54aux::Worker>(aux_config,pub,[this](Image::ConstSharedPtr rgb){
         b54aux::AuxInput out;out.rgb=rgb;
         const auto m=captureRgbd(*rgb,stampNs(*rgb),"AUX");
-        out.info=m.info;
+        out.info=m.info;out.calibration_epoch=m.calibration_epoch;out.epoch_source=calibration_epoch_;
         if(coherent(m))out.depth=m.depth;
         return out;
       },[this]{return now().nanoseconds();});
@@ -320,6 +328,8 @@ private:
   RgbdMatch captureRgbd(const Image& image,int64_t stamp,const char* phase){
     RgbdMatch out;out.phase=phase;
     std::lock_guard<std::mutex> l(depth_mutex_);
+    out.calibration_epoch=calibration_epoch_->load();
+    if(stamp<calibration_since_ns_)return out;
     const auto pair=nvwa::matchAcquisition(depths_,infos_,image.header.frame_id,stamp,rgbd_sync_ns_);
     const auto* d=pair.depth;
     const auto* k=pair.info;
@@ -333,6 +343,9 @@ private:
   void improveRgbd(RgbdMatch& current,RgbdMatch candidate) const {
     // Prefer a complete coherent acquisition, then number of available inputs.
     // Never combine independent snapshots across the three-way timing gate.
+    if(current.calibration_epoch!=candidate.calibration_epoch){
+      current=std::move(candidate);return;
+    }
     const bool a=coherent(current),b=coherent(candidate);
     const int ac=int(bool(current.depth))+int(bool(current.info));
     const int bc=int(bool(candidate.depth))+int(bool(candidate.info));
@@ -511,6 +524,10 @@ private:
     const auto depth_delta=job.rgbd.depth_delta,info_delta=job.rgbd.info_delta;
     auto& summary=task.status[0];
     add(summary,"rgbd_bind_phase",job.rgbd.phase);
+    add(summary,"calibration_epoch",std::to_string(job.rgbd.calibration_epoch));
+    if(job.rgbd.calibration_epoch!=calibration_epoch_->load()){
+      add(summary,"rgbd_sync","CALIBRATION_CHANGED");return "D CALIB_INVALID";
+    }
     add(summary,"rgbd_sync_limit_ms",cv::format("%.1f",rgbd_sync_ns_*1e-6));
     add(summary,"rgbd_depth_delta_ms",depth?cv::format("%.2f",depth_delta*1e-6):"--");
     add(summary,"rgbd_info_delta_ms",info?cv::format("%.2f",info_delta*1e-6):"--");
@@ -1144,6 +1161,7 @@ private:
   // Geometry gets a bounded, rate-limited slot. It never waits on or blocks
   // inference or the live renderer. Snapshot retains its own matching RGB.
   void geometryLoop(){
+    uint64_t geometry_epoch=0;
     const auto reset_consensus=[&](){
       geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
@@ -1172,6 +1190,10 @@ private:
         r.base.create(h,w,CV_8UC3);r.sx=double(w)/input_image.width;r.sy=double(h)/input_image.height;
         r.job=std::make_shared<Job>(*request);
         mergeFlags(*r.job,r.merged_seg,r.merged_pose);
+        const auto active_epoch=calibration_epoch_->load();
+        if(geometry_epoch!=active_epoch){reset_consensus();geometry_epoch=active_epoch;}
+        if(r.job->rgbd.calibration_epoch!=active_epoch)
+          r.job->rgbd=captureRgbd(*r.job->image,r.job->stamp_ns,"EPOCH_RECHECK");
         Array task;task.header=r.job->image->header;
         Status summary;summary.name="b53/frame";summary.hardware_id=task.header.frame_id;
         summary.level=Status::OK;summary.message="DIAGNOSTIC_ONLY";
@@ -1291,6 +1313,7 @@ private:
         if(!fresh(r.job->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
         std::vector<nvwa::FusionObservation> observations;
         for(const auto& w:weighted)observations.push_back(w.observation);
+        if(r.job->rgbd.calibration_epoch!=calibration_epoch_->load()){reset_consensus();++geometry_calibration_changed_;continue;}
         const auto stable=weighted_tracker_.update(observations,steadyNs());
         auto get=[](const Status& s,const std::string& key){
           for(const auto& v:s.values)if(v.key==key)return v.value;return std::string{};
@@ -1574,6 +1597,7 @@ private:
           "GEOMETRY | top reject "+std::to_string(size_rejected_pose)+" | unresolved "+std::to_string(unresolved),{5,13},.36,{255,255,255});
         const double ms=double(steadyNs()-begin)*1e-6;
         depth_preview_ms_=ms;
+        if(r.job->rgbd.calibration_epoch!=calibration_epoch_->load()){reset_consensus();++geometry_calibration_changed_;continue;}
         if(!fresh(r.job->stamp_ns)){reset_consensus();++geometry_expired_;continue;}
         cv::rectangle(r.base,cv::Point(0,19),cv::Point(r.base.cols-1,35),cv::Scalar(15,15,15),-1);
         std::string zh_detail=detail;
@@ -1979,6 +2003,7 @@ private:
     put("geometry_skipped_total",geometry_skipped_.load());
     put("geometry_expired_total",geometry_expired_.load());
     put("geometry_errors_total",geometry_errors_.load());
+    put("calibration_epoch",calibration_epoch_->load());put("geometry_calibration_changed_total",geometry_calibration_changed_.load());
     put("seg_no_subscriber_total",seg_no_subscriber_total_.load());
     put("input_frames_total",received);put("paired_frames_total",paired);
     put("overwritten_pending_frames_total",overwritten_.load());
@@ -2060,6 +2085,10 @@ private:
   rclcpp::Publisher<Array>::SharedPtr task_pub_;
   int64_t next_task_ns_=0;
   std::mutex depth_mutex_;
+  std::shared_ptr<std::atomic<uint64_t>> calibration_epoch_=std::make_shared<std::atomic<uint64_t>>(0);
+  sensor_msgs::msg::CameraInfo::ConstSharedPtr latest_calibration_;
+  int64_t latest_info_stamp_=0,calibration_since_ns_=0;
+  std::atomic<uint64_t> geometry_calibration_changed_{0};
   nvwa::AcquisitionCache<Image::ConstSharedPtr> depths_{8};
   nvwa::AcquisitionCache<sensor_msgs::msg::CameraInfo::ConstSharedPtr> infos_{8};
   int64_t rgbd_sync_ns_=12000000LL;
