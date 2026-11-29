@@ -12,6 +12,7 @@
 #include <nvwa_common/flip_color_display.hpp>
 #include <nvwa_common/top_display_association.hpp>
 #include <nvwa_common/preview_tower_pose.hpp>
+#include <nvwa_common/preview_front_face.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <map>
@@ -587,7 +588,7 @@ private:
     cv::Mat hsv;cv::cvtColor(color_clean,hsv,cv::COLOR_BGR2HSV);
     size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
-    size_t edge_corners=0,triples=0,background=0;
+    size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0;
     const auto work_start=steadyNs();
     double max_length=0.;
     auto project=[&](const Eigen::Vector3d& p,bool inside=true)->std::optional<cv::Point>{
@@ -927,6 +928,22 @@ private:
       const bool partial=level_assumed_&&b.y2>=im.height-10&&b.y1>5;
       auto base_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::base_edge,partial,up);
       auto top_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::top_edge,false,up);
+      bool front_recovery=false;
+      if(!base_cube&&!top_cube&&measured.single_face&&pi>=0&&job.pose_ok&&
+         pose_class>=0&&pose_class<=2&&size.outline_m<=.40&&size.supported_span_m<=.40&&
+         !(pose_class==2&&size.rejects_top)&&front_attempts<2&&steadyNs()-work_start<21000000LL&&
+         (size_t(pi)>=merged_pose.size()||!merged_pose[size_t(pi)])&&
+         job.pose_boxes[size_t(pi)].keypoints.size()==8){
+        ++front_attempts;
+        std::array<nvwa::TowerPoseKeypoint,8> kp{};
+        const auto& points2d=job.pose_boxes[size_t(pi)].keypoints;
+        for(size_t j=0;j<8;++j)kp[j]={points2d[j].x,points2d[j].y,points2d[j].confidence};
+        auto q=nvwa::previewFrontFaceCube(measured,points,pose_class==2?.20:.35,kp,K,D,int(im.width),int(im.height));
+        if(q){
+          front_recovery=true;++front_recovered;
+          if(pose_class==2)top_cube=q;else base_cube=q;
+        }
+      }
       if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
       auto cube=base_cube?base_cube:top_cube;
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
@@ -1047,7 +1064,8 @@ private:
       add(evidence,"outline_mm",cv::format("%.0f",size.outline_m*1000.));
       add(evidence,"supported_span_mm",cv::format("%.0f",size.supported_span_m*1000.));
       add(evidence,"size_reject_reason",oversized?"OVERSIZE_REGION":size.reason);
-      add(evidence,"physical_source",hints[si].source);
+      add(evidence,"physical_source",front_recovery?"FRONT_RGBD_FACE":hints[si].source);
+      add(evidence,"front_face_recovery",front_recovery?"true":"false");
       add(evidence,"inferred",inferred?"true":"false");
       add(evidence,"cad_edge_mm",cube?cv::format("%.0f",cube->edge*1000.):"--");
       add(evidence,"cad_coverage",cube?cv::format("%.2f",cube->coverage):"--");
@@ -1193,6 +1211,8 @@ private:
     add(task.status[0],"geometry_no_plane",std::to_string(no_plane));
     add(task.status[0],"geometry_merged_skipped",std::to_string(merged_skipped));
     add(task.status[0],"background_skipped",std::to_string(background));
+    add(summary,"front_face_attempts",std::to_string(front_attempts));
+    add(summary,"front_face_recovered",std::to_string(front_recovered));
     add(task.status[0],"orthogonal_triples",std::to_string(triples));
     add(task.status[0],"edge_corners",std::to_string(edge_corners));
     return "D "+std::to_string(processed)+"/"+std::to_string(job.seg_frame.instances.size())+
@@ -1612,7 +1632,7 @@ private:
           }
           add(pose_row,"execution_authorized","false");
           task.status.push_back(std::move(pose_row));
-          if(chain.size()>best_layers){
+          if(chain.size()>best_layers||(chain.size()==best_layers&&pose.valid&&!best_pose.valid)){
             best_layers=chain.size();best_inferred=inferred;best_sequence=sequence;
             best_pose=pose;best_pose_number=towers;best_pose_planes=bottom.plane_count;
           }
