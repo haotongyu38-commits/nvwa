@@ -39,14 +39,21 @@ class Fusion:
         self.last_rgb=0
         self.last_mode=False
         self.last_odom_arrival=None
+        self.last_now=None
+        self.spatial=SpatialConsensus()
 
     def reset(self,reason,arrival=None):
         self.epoch+=1
         self.counters["reset_"+reason]+=1
         self.samples.clear()
+        self.health=None
+        self.spatial.clear()
         self.last_odom_arrival=None
         out=[self.finish(x,False,reason,x["arrival"] if arrival is None else arrival) for x in self.pending]
         self.pending.clear()
+        if self.last_mode:
+            self.counters["mode_switches"]+=1;self.last_mode=False
+        out.append(dict(kind="invalidate",stamp=None,source_frame=None,reference_frame=None,epoch=self.epoch,valid=False,reason=reason,wait_ms=0.))
         return out
 
     def health_update(self,stamp,arrival,valid,now):
@@ -96,6 +103,7 @@ class Fusion:
         return out+self.drain(now,arrival)
 
     def lookup(self,stamp):
+        if len(self.samples)<2:return None
         a=list(self.samples)
         i=bisect_left([x[0] for x in a],stamp)
         if i>=len(a): return None
@@ -118,11 +126,18 @@ class Fusion:
         result=dict(kind=kind,stamp=x["stamp"],source_frame=x["frame"],reference_frame="camera_init" if ok else None,epoch=x["epoch"],valid=ok,reason=reason,wait_ms=max(0.,(arrival-x["arrival"])/MS))
         if ok:
             p,q,gap=pose
-            result.update(position_m=p,quaternion_xyzw=q,bracket_ms=gap,
-                targets=[dict(track_id=k,center_m=plus(p,rotate(q,center))) for k,center in x["targets"]])
+            targets=[dict(track_id=k,center_m=plus(p,rotate(q,center))) for k,center in x["targets"]]
+            if kind=="spatial":
+                for target in targets:
+                    target["spatial_consensus"]=self.spatial.observe(target["track_id"],x["stamp"],target["center_m"])
+            result.update(position_m=p,quaternion_xyzw=q,bracket_ms=gap,targets=targets)
         return result
 
     def drain(self,now,arrival):
+        if self.last_now is not None and now<self.last_now:
+            self.last_now=now
+            return self.reset("ROS_CLOCK_ROLLBACK",arrival)
+        self.last_now=now
         if self.last_odom_arrival is not None and arrival-self.last_odom_arrival>250*MS:
             return self.reset("LIO_TIMEOUT",arrival)
         if self.health and not self.healthy(now,arrival):
@@ -142,3 +157,19 @@ class Fusion:
             else: waiting.append(x)
         self.pending=waiting
         return out
+
+class SpatialConsensus:
+    """Bounded stationary-candidate diagnostics; never feeds local vision or predicts missing targets."""
+    def __init__(self):self.tracks={}
+    def clear(self):self.tracks.clear()
+    def observe(self,key,stamp,p):
+        self.tracks={k:v for k,v in self.tracks.items() if 0<=stamp-v[-1][0]<=300*MS}
+        if len(self.tracks)>=64 and key not in self.tracks:
+            del self.tracks[min(self.tracks,key=lambda k:self.tracks[k][-1][0])]
+        history=self.tracks.setdefault(key,deque(maxlen=8))
+        if history and (stamp<=history[-1][0] or norm(tuple(a-b for a,b in zip(p,history[-1][1])))>.10):
+            history.clear()
+        history.append((stamp,p))
+        mean=tuple(sum(v[1][i] for v in history)/len(history) for i in range(3))
+        rms=math.sqrt(sum(sum((v[1][i]-mean[i])**2 for i in range(3)) for v in history)/len(history))
+        return dict(samples=len(history),mean_m=mean,rms_m=rms,stationary_candidate=len(history)>=3 and rms<=.03,physical_fixed_target_verified=False)

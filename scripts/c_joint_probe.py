@@ -56,7 +56,7 @@ def main():
         if time.monotonic()>end:return
         h=m if header else m.header
         ts=h.stamp.sec*10**9+h.stamp.nanosec
-        streams.setdefault(key,[]).append((ts,n.get_clock().now().nanoseconds,time.monotonic_ns()))
+        streams.setdefault(key,[]).append((ts,n.get_clock().now().nanoseconds,time.monotonic_ns(),h.frame_id))
         frames[(key,h.frame_id,getattr(m,"child_frame_id",""))]+=1
     def on_result(m):
         try:d=json.loads(m.data)
@@ -86,21 +86,22 @@ def main():
                 "header_age_ms":stats([(x[1]-x[0])/1e6 for x in rows if x[0]>0]),
                 "nonincreasing":sum(y[0]<=x[0] for x,y in zip(rows,rows[1:]))}
         rgb=streams.get("rgb",[])
-        stamps={x[0] for x in rgb}
-        matching=[d for (ts,frame),d in results.items() if ts in stamps]
+        keys={(x[0],x[3]) for x in rgb}
+        last=snapshots[-1] if snapshots else {};first=snapshots[0] if snapshots else {}
+        same_session=bool(last and first and last.get("session_id")==first.get("session_id") and last.get("evidence_mode")=="LIVE")
+        matching=[d for key,d in results.items() if key in keys and d.get("session_id")==last.get("session_id") and d.get("evidence_mode")=="LIVE"]
         valid=[d for d in matching if d.get("valid") is True]
         reasons=Counter(d.get("reason","UNKNOWN") for d in matching)
         wait=stats([d["wait_ms"] for d in valid])
-        sv=[d for d in spatial if d.get("valid") is True and d.get("stamp") in stamps and d.get("targets")]
-        last=snapshots[-1] if snapshots else {};first=snapshots[0] if snapshots else {}
+        sv=[d for d in spatial if d.get("valid") is True and (d.get("stamp"),d.get("source_frame")) in keys and d.get("session_id")==last.get("session_id") and d.get("evidence_mode")=="LIVE" and d.get("targets")]
         delta={k:v-first.get(k,0) for k,v in last.items() if type(v) is int and k!="pending" and type(first.get(k,0)) is int and v>=first.get(k,0)}
         groups={}
         if a.fixed_track:
             for d in sv:
                 for x in d["targets"]:
-                    if x["track_id"]==a.fixed_track:groups.setdefault((d["epoch"],d["calibration_version"]),[]).append(x["center_m"])
+                    if x["track_id"]==a.fixed_track:groups.setdefault((d["session_id"],d["epoch"],d["calibration_version"]),[]).append(x["center_m"])
         live=dict(rgb_total=len(rgb),rgb_valid=len(valid),spatial_valid=len(sv),calibration_valid=last.get("calibration_valid") is True,
-            healthy_at_end=last.get("healthy_at_end") is True,wait_p95_ms=wait["p95"] if wait else 1e9)
+            healthy_at_end=same_session and last.get("healthy_at_end") is True,wait_p95_ms=wait["p95"] if wait else 1e9)
         output=dict(streams=report,frames={str(k):v for k,v in frames.items()},sensor_counts={k:len(v) for k,v in streams.items()},
             posthoc_rgb_lio_bracket=bracket([x[0] for x in rgb],[x[0] for x in streams.get("raw_lio",[])]),
             live=live,live_coverage=len(valid)/len(rgb) if rgb else None,live_result_missing=max(0,len(rgb)-len(matching)),
