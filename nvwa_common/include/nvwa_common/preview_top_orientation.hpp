@@ -13,7 +13,8 @@ struct PreviewTop {
   size_t color_faces=0;
   double red_fraction=0.,blue_fraction=0.;
   size_t tested_faces=0,grazing_faces=0,soft_pending_faces=0;
-  double split_score=0.,split_margin=0.;
+  double split_score=0.,split_margin=0.,axis_vote_margin=0.;
+  std::string split_candidates,face_diagnostics;
   bool mixed_material=false; // identity evidence independent of gravity/direction
   bool local_horizontal_candidate=false;
   std::string local_direct_color="UNKNOWN"; // not map-verified DIRECT_TOP_FACE
@@ -22,7 +23,7 @@ struct PreviewTop {
 // geometry as main, but tolerate realistic orange-red/cyan and missing pixels.
 // Require both colors in opposing halves, not just two arbitrary blobs.
 inline TopFaceState previewMixedFace(const cv::Mat& bgr,const cv::Mat& mask,
-    const std::array<cv::Point2f,4>& uv,double* score=nullptr,double* margin=nullptr){
+    const std::array<cv::Point2f,4>& uv,double* score=nullptr,double* margin=nullptr,std::string* candidates=nullptr){
   TopFaceState out;
   if(bgr.empty()||bgr.type()!=CV_8UC3||(!mask.empty()&&
       (mask.type()!=CV_8UC1||mask.size()!=bgr.size())))return out;
@@ -55,9 +56,10 @@ inline TopFaceState previewMixedFace(const cv::Mat& bgr,const cv::Mat& mask,
     horizontal[(y-6)/13][x<32?0:1].add(color);
     vertical[(x-6)/13][y<32?0:1].add(color);
   }
-  if(count<.75*52*52)return out;
+  if(count<.60*52*52)return out;
   out.red_fraction=double(nr)/count;out.blue_fraction=double(nb)/count;
-  if(out.red_fraction<.15||out.blue_fraction<.15||out.red_fraction+out.blue_fraction<.70)return out;
+  if(out.red_fraction<.15||out.blue_fraction<.15||out.red_fraction+out.blue_fraction<.55)return out;
+  const bool strict_coverage=count>=.75*52*52&&out.red_fraction+out.blue_fraction>=.70;
   auto supports=[&](int red,int blue){
     return half[red][0]>=.65*26*52&&half[blue][0]>=.65*26*52&&
       half[red][1]>=.55*half[red][0]&&half[red][2]<=.20*half[red][0]&&
@@ -84,12 +86,13 @@ inline TopFaceState previewMixedFace(const cv::Mat& bgr,const cv::Mat& mask,
   }
   std::sort(order,order+4,[&](int a,int b){return scores[a]>scores[b];});
   if(score)*score=scores[order[0]];if(margin)*margin=scores[order[0]]-scores[order[1]];
-  const int strict=int(left)+int(right)+int(top)+int(bottom);
+  const char* names[]={"RED_LEFT","RED_RIGHT","RED_TOP","RED_BOTTOM"};
+  if(candidates&&scores[order[0]]>0.)*candidates=std::string(names[order[0]])+":"+std::to_string(scores[order[0]])+","+names[order[1]]+":"+std::to_string(scores[order[1]]);
+  const int strict=strict_coverage?int(left)+int(right)+int(top)+int(bottom):0;
   if(strict==1)out.orientation=left?"RED_LEFT":right?"RED_RIGHT":top?"RED_TOP":"RED_BOTTOM";
   else {
     if(strict>1||scores[order[0]]<.70||scores[order[0]]-scores[order[1]]<.20||
        out.red_fraction<.20||out.blue_fraction<.20)return out;
-    const char* names[]={"RED_LEFT","RED_RIGHT","RED_TOP","RED_BOTTOM"};
     out.orientation=names[order[0]];
   }
   out.valid=true;out.confidence=out.red_fraction+out.blue_fraction;return out;
@@ -105,6 +108,7 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
   if(measured.exceeds_top||measured.longest_m>.24){out.reason="SIZE_CONFLICT";return out;}
   Eigen::Vector3d red=Eigen::Vector3d::Zero();
   bool mixed=false;
+  struct AxisVote{Eigen::Vector3d axis;double weight;};std::vector<AxisVote> votes;
   int direct=-1; // 0 red, 1 mixed, 2 blue; -2 conflicting visible top faces
   for(const auto& f:measured.outlines){
     const bool complete=std::all_of(f.side_supported.begin(),f.side_supported.end(),[](bool x){return x;})&&
@@ -126,9 +130,13 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
     if(!good)continue;
     ++out.tested_faces;
     const auto main_state=estimateTopFaceBgr(bgr,uv,64);
-    double score=0.,margin=0.;
-    const auto fallback=previewMixedFace(bgr,mask,uv,&score,&margin);
-    if(score>out.split_score){out.split_score=score;out.split_margin=margin;}
+    double score=0.,margin=0.;std::string ranked;
+    const auto fallback=previewMixedFace(bgr,mask,uv,&score,&margin,&ranked);
+    if(score>out.split_score){out.split_score=score;out.split_margin=margin;out.split_candidates=ranked;}
+    const Eigen::Vector3d fn=a.cross(b).normalized(),fc=(f.corners[0]+f.corners[1]+f.corners[2]+f.corners[3])*.25;
+    const double visibility=fn.allFinite()&&fc.norm()>.1?std::abs(fn.dot(fc.normalized())):0.;
+    if(!out.face_diagnostics.empty())out.face_diagnostics+=";";
+    out.face_diagnostics+=std::to_string(out.tested_faces)+":vis="+std::to_string(visibility)+",r="+std::to_string(fallback.red_fraction)+",b="+std::to_string(fallback.blue_fraction)+",score="+std::to_string(score)+",margin="+std::to_string(margin)+",dir="+(fallback.valid?fallback.orientation:"PENDING")+",main="+main_state.orientation+(visibility<.25?",GRAZING":"");
     if(!fallback.valid&&score>0.)++out.soft_pending_faces;
     auto state=main_state;
     // Always require opposing-half evidence for a mixed direction, including
@@ -185,13 +193,23 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
     // horizontal face alone could be a cropped base or an unrelated surface.
     if(axis.norm()<.9||!is_mixed)continue;
     out.mixed_material=true;
-    if(out.color_faces&&red.dot(axis)<.95){out.reason="COLOR_AXIS_CONFLICT";return out;}
-    if(!out.color_faces)red=axis;
+    // Current rectified mixed axes contribute by observed face quality.
+    // Equal conflicting hypotheses remain pending; no forced winner.
+    const double weight=std::clamp(std::abs(incidence),.20,1.)*
+      std::clamp(state.red_fraction+state.blue_fraction,.55,1.)*
+      std::clamp(score>0.?score:state.confidence,.55,1.);
+    votes.push_back({axis.normalized(),weight});
     ++out.color_faces;mixed=mixed||is_mixed;
   }
   // Pure single faces could be a cropped 350 mm base. Require mixed evidence.
   if(!mixed){out.reason=out.tested_faces?"MIXED_FACE_REQUIRED":"NO_SUPPORTED_COLOR_FACE";return out;}
   out.mixed_material=true;
+  double total=0.,best=-1.;for(const auto& v:votes)total+=v.weight;
+  for(const auto& v:votes){double support=0.;for(const auto& u:votes)if(v.axis.dot(u.axis)>=.95)support+=u.weight;
+    if(support>best){best=support;red=v.axis;}}
+  double runner=0.;for(const auto& v:votes)if(red.dot(v.axis)<.95){double support=0.;for(const auto& u:votes)if(v.axis.dot(u.axis)>=.95)support+=u.weight;runner=std::max(runner,support);}
+  out.axis_vote_margin=total>0.?(best-runner)/total:0.;
+  if(best<=0.||runner>0.&&(best/total<.72||out.axis_vote_margin<.35)){out.reason="COLOR_AXIS_CONFLICT";return out;}
   if(!level_assumed){out.reason="ASSUMPTIONS_NOT_ENABLED";return out;}
   // Direct measured red-axis angle; no arbitrary face-index ordering.
   // Optical -Y remains an explicit uncalibrated level assumption.
