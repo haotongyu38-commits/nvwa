@@ -1,51 +1,47 @@
-# C line: A + B54 desktop joint bringup
+# C desktop joint integration — C-F01..C-F10
 
-Baselines: A `4a38c2c934fd346e90ed6351ad3b070f2a4d9b95`, B54 `deed51c69a4c2c86022638d982d82482f793ec12`; both are parents of merge `1cb1cf553d1c723a3c0be637fe6482d91cf2b3a8`. C only; original branches unchanged.
+This supersedes the cba31514 whole-robot-oriented prototype. Two independent sensors only: MID360 and D455. No robot_state_publisher/robot URDF, Nav2, motor control, arm, or TR. A/B54/main untouched; use a fresh shell, never source old NVWA overlays.
 
-## Quick start
-
-Use a fresh shell (ROS Humble, external Isaac ROS overlay if needed, no old NVWA overlay). Model files are ignored by git; copy the actual four engines from the tested B54 checkout without overwriting any existing files.
+## Start
 
 ```bash
-cd /data/workspace && git clone --single-branch --branch C-AB-joint-integration git@github.com:haotongyu38-commits/nvwa.git nvwa_c_joint
 cd /data/workspace/nvwa_c_joint
-rsync -av --ignore-existing --include='*/' --include='*.engine' --exclude='*' /data/workspace/nvwa_b54/models/b54/ models/b54/
-ip -4 addr show
-ip neigh show
-# If using the 19 device, confirm actual device IP and host IP first:
-# python3 scripts/c_joint_lidar_config.py --host-ip ACTUAL_HOST --lidar-ip ACTUAL_LIDAR
+git pull --ff-only
+bash scripts/c_joint.sh models --source /data/workspace/nvwa_b54/models/b54
 bash scripts/c_joint.sh build
 bash scripts/c_joint.sh dry-run --profile mid360
 bash scripts/c_joint.sh run --profile mid360
-# or explicitly configured mid360_19 (do not launch both)
-# bash scripts/c_joint.sh run --profile mid360_19
 ```
 
-In another clean terminal in the same checkout:
+If not cloned: git clone --single-branch --branch C-AB-joint-integration git@github.com:haotongyu38-commits/nvwa.git nvwa_c_joint. Stop all old camera/driver processes first. B54 still needs its external Isaac ROS/OpenCV/TensorRT dependencies; source the external overlay only, not A/B54. Model sync copies four best.engine files from B54, replaces mismatched content atomically, verifies SHA256, refuses stale/missing source or unsafe symlink; stop runtime before syncing. No model binary in Git. For 19-tail device, confirm actual IP then python3 scripts/c_joint_lidar_config.py --host-ip ACTUAL_HOST --lidar-ip ACTUAL_LIDAR; use mid360_19 explicitly. No guessed address. The default uncalibrated run is L1 only.
+
 ```bash
-bash scripts/c_joint.sh verify --seconds 20
+bash scripts/c_joint.sh verify --seconds 20 --level 1
+# after real calibration and independent clock evidence:
+# bash scripts/c_joint.sh run --profile mid360 --calibration /absolute/cal.yaml --identity /absolute/current-rig.json
+# bash scripts/c_joint.sh verify --seconds 20 --level 2
+# bash scripts/c_joint.sh verify --seconds 60 --level 2 --fixed-track EPOCH:TRACK_ID
 ```
 
-For separate tests use `bash scripts/c_joint.sh lidar --profile mid360` or `bash scripts/c_joint.sh vision`. No Nav2, TR node, motor control, or remote DDS traffic is launched. All use BR domain 21, localhost only. Stop old camera/driver first. Do not run simultaneously with original workspaces. Existing B54 Isaac ROS/OpenCV paths must match the host.
+L1 sustained transport gates (provisional): RGB/depth >=10 Hz, raw LIO/lidar >=5 Hz, IMU >=50 Hz; each stream covers >=80% of same probe window, end gap <=0.5 s; B54 runtime verifier passes. L2 additionally >=90% bounded live pose coverage, >=30 RGB samples, real transformed geometry, healthy end, P95 waiting <=150 ms, valid calibration. Coverage denominator is received actual RGB header messages, not every physical sensor exposure; independent probe reports unmatched results and sidecar counters. L3 requires real independent physical measurements; NOT_RUN until then. Verification prints report directory with vision.log, probe.json, acceptance.json. --level selects exit status (0 PASS, 1 FAIL, 2 NOT_RUN/review required; a failing probe or vision also returns nonzero). L1 PASS is never L2/L3 PASS.
 
-## Fusion contract
+## Architecture
 
-Point-LIO source `/aft_mapped_to_init` carries camera_init -> body (filter's IMU state), original lidar measurement stamp, full quaternion. Do NOT confuse body with lidar shell. A's loam_interface left-multiplies a first-frame URDF transform; sensor_scan_generation republishes navigation TF with lookahead and a new stamp. Neither is evidence of exposure-time pose. C avoids that TF for tracking. Raw pose + rigid T_body_optical (measured, no default) yields T_camera_init_optical. The B54 C-only consumer uses linear interpolation and quaternion SLERP within 180 ms bracket, no extrapolation, original camera image stamp, fresh A LocalizationHealth. Frame mismatch, stale pose/health, clock rollback, jump, or gap invalidate reference. Three consecutive available frames before recovery; existing track reference resets consensus on loss/recovery. No blocking wait in the vision path. Actual coverage may be poor at 10 Hz raw LIO; measure before changing scheduling or rates. Covariance is UNKNOWN; not a precision claim. No new TF broadcaster.
+B54 in C mode stays optical-local. Publishes lightweight actual RGB/depth headers and independently observed optical target centers; no LIO subscription in B54, no color/flip algorithm change. C standalone Python process receives raw LIO camera_init/body and health and buffers <=24 pending records, <=64 pose samples, max 150 ms waiting, interpolation bracket <=180 ms, no extrapolation. Queue and health are independent of YOLO/RGB-D/GUI. It emits per-frame pose/target results, independent spatial consensus (not feedback to B54), explicit invalidation, session ID, epoch and counters. Runtime rates/latency still need measurement. No fabricated gravity or global TF. Rigid external calibration is not assumed.
 
-Calibration config: copy `configs/bringup/c_joint_calibration.example.yaml` to a local file, measure T_body_optical using rigid target/plane alignment and known IMU-to-lidar transform, cross-check rotations/translations from multiple distances and tilted poses, record serials, calibration version and independent residual report. The source report and identity fields are required, but the validator checks format, not truth. If camera moves relative to MID360 during work, do not enable fixed calibration; use real joint state + verified dynamic transforms in a future implementation. Keep verified=false until measured. Invoke `bash scripts/c_joint.sh run --profile mid360 --calibration /absolute/local/calibration.yaml` only after verification. Match actual image header frame and physical device identities. No guessed static transform or default extrinsic.
+Details: [acceptance](C_DESKTOP_ACCEPTANCE.md), [frames](C_DESKTOP_FRAMES.md), [calibration](C_DESKTOP_CALIBRATION.md), [bag](C_DESKTOP_BAG.md), [gravity](C_DESKTOP_GRAVITY_GATE.md), [future global](C_DESKTOP_GLOBAL.md).
 
-The B54 diagnostic `c_optical_up_candidate` is R^T*[0,0,1] using Point-LIO configured gravity axis, not yet a verified gravity reference. Check stationary initialization, actual gravity alignment, clock and physical slope/tilt before using it to judge color or stack orientation. Existing optical/level-based flip decision remains available independently and is not certified as true gravity. Existing B54 flip planning does not use unverified base TF in C mode. No actuator authorization.
+For live calibration use actual current D455 serial; validator queries rs-enumerate-devices -s. MID360 serial is independently checked by operator in Livox Viewer/device label, because vendored driver does not publish a serial identity topic. Record hashes for identity, rigidity, independent timing and landmark report. Current tool solves matched independently measured 3D points; automatic point detection and hardware metrology are not implemented. Never calibrate with an identity placeholder. No runtime gravity use. LIO output reference is camera_init, not odom.
 
-## Global localization and field
+## Regression and evidence
 
-Initial mode is odom-only; aggregator has require_global_localization=false (global_pose_valid stays false). No fake map->odom; no small_gicp startup in first joint test. For a separate GICP phase use the A evidence contract and real map, real producer, registration sequence/epoch/map ID checks. No TR/vision moving target anchor. Eight field tower coordinates, platform heights, actual calibration, lidar IP/device identity and gravity accuracy are UNKNOWN. Do not assign track IDs to official tower IDs. No execution authorization.
+```bash
+bash scripts/c_joint_test.sh
+bash scripts/c_joint_test.sh --ros
+```
 
-## Evidence and acceptance
+Locally executed pure Python subset (not ROS): 13 passed in 0.08 s. Files for c_joint_fusion_core, acceptance, calibrate and models and corresponding four test files were copied from GitHub source and verified by exact Git blob hashes. Tests cover bounded waiting, no extrapolation, queue overflow, invalidation, local/spatial separation, sustained stream gate, L1/L2/L3 separation, synthetic SVD/quaternion recovery, holdout/degenerate rejection and stale model replacement/identity. Full repository test suite, ROS C++ build, TensorRT execution, real bag, actual extrinsic, clock, gravity, physical accuracy, map registration and tower sites: NOT_RUN or UNKNOWN.
 
-Run `python3 -m pytest tests/layering tests/localization -q` and `colcon test --packages-select nvwa_common nvwa_br_tensorrt point_lio_adapter nvwa_localization_health --event-handlers console_direct+`, then `colcon test-result --verbose`. New test_c_joint_pose covers interpolation, full rotation, stale/future/no bracket, frame mismatch and clock rollback. C probe samples camera-info, IMU, raw/converted odometry, health, registration and actual B54 diagnostic reference; reports posthoc bracket coverage separately from live usage. Header age is not physical latency, camera info is only a proxy. Verify actual fixed-target coordinates and RMS/P95 with independently measured target; stationary, translation, rotation, ramp, disconnection/recovery, clock rollback, multi-target, long-duration. Collect real data before declaring PASS.
+CI at 835f3392: fast host run 46232372923, Humble run 46232372896, C desktop run 46232372909 all failure. Four jobs show empty step arrays and log endpoint 404 BlobNotFound; root cause UNKNOWN, no false PASS. Container has no ROS Humble or direct GitHub network resolution. Existing CI not weakened; additional C-only workflow added. Local full compile/test remains mandatory.
 
-Status: source merge and Git checks only; ROS build, tests in target environment, TensorRT runtime, hardware, calibration, global registration, eight tower bindings and performance NOT_RUN/UNKNOWN. A/B existing tests must remain strict; no upstream vendored code changes in C. C is a joint desktop test, not production-ready or competition-safe certified. 
-
-### GitHub CI observation
-
-At commit `ac4d47c0dd6676548a646776c7c0d3a2535ef474`, both [Humble build](https://github.com/haotongyu38-commits/nvwa/actions/runs/46230532168) and [fast regressions](https://github.com/haotongyu38-commits/nvwa/actions/runs/46230532179) reported failure. Job step lists were empty and log downloads returned BlobNotFound. Cause UNKNOWN: cannot infer compilation failure or success. The local clean build and full regression suite are required before hardware acceptance. The joint verify command now runs both checks even if the first fails and returns a nonzero status if either fails.
+A/B original baselines: A 4a38c2c, B54 deed51c6. No vendored upstream changes. Initial merge 1cb1cf55, prior prototype cba31514. C-F01..C-F10 commits preserve original branch history. All physical values, thresholds and model compatibility must be verified on actual rig.
