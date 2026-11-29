@@ -1857,6 +1857,9 @@ private:
           // structure hint. It is never promoted into stable material/flip.
           if(w.metric_top&&w.cube&&!w.observation.veto_top)layer_class=2;
           if(!w.cube){++no_cad;continue;}
+          if(layer_class<0&&w.cube&&!w.inferred&&!w.cube->inferred&&w.cube->edge>.30&&w.cube->coverage>=.78&&
+             w.observation.observed_color>=0&&w.observation.observed_color<=1&&!w.observation.mixed)
+            layer_class=w.observation.observed_color;
           if(layer_class<0){++no_class;continue;}
           const auto& q=*w.cube;
           if((layer_class==2)!=(q.edge<.25))continue;
@@ -2000,7 +2003,11 @@ private:
           if(action_full)tower_type="STANDARD "+compact;
           const std::string advisory=full&&!action_full?"UNKNOWN":(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayActionFromFront(action_full,anchor.direction,anchor.pure_front_color,flip_target_=="RED_UP"):"UNKNOWN";
           const uint64_t tower_id=stable[top_i].track;
-          tower_display_input.push_back({tower_id,{x0,y0,x1,y1},tower_type,advisory,true});
+          nvwa::TowerDisplaySample ui{tower_id,{x0,y0,x1,y1},tower_type,advisory,true};
+          if(anchor.cube&&!anchor.inferred&&!anchor.cube->inferred&&layers[chain.front()].cls==2){
+            const auto& p=anchor.cube->center;ui.anchor={p.x(),p.y(),p.z()};ui.anchor_valid=p.allFinite();
+          }
+          tower_display_input.push_back(std::move(ui));
           // Pose origin is the bottom of the lowest visible base, not a
           // fabricated ground contact for an incomplete tower.
           nvwa::TowerPosePreview pose;
@@ -2125,7 +2132,7 @@ private:
           const std::string zh=b54::towerCategoryLabel(v.type,category);
           const std::string action=t.held?"历史复核":v.action=="NO_ACT"?"不翻动":
             (v.action=="QUARTER_TURN"?"翻转90°":v.action=="HALF_TURN"?"翻转180°":v.action=="KEEP"?"无需翻转":"方向待查")+
-            std::string(t.action_held?"(历史)":t.confirming?"(复核)":"");
+            std::string(t.action_held?(t.current_veto?"(历史·不执行)":"(历史)"):t.confirming?"(复核)":"");
           const std::string label="ID"+std::to_string(v.id)+" "+zh+" "+action;
           const auto ts=overlayExtent(label,label,.40);
           const cv::Point pos(std::clamp(a.x,0,std::max(0,r.base.cols-ts.width-2)),std::clamp(a.y-4,48,r.base.rows-8));
@@ -2142,6 +2149,7 @@ private:
           add(task.status[0],"tower_display_type",t.value.type);
           add(task.status[0],"tower_display_category",nvwa::towerDisplayCategory(t.value.type,t.value.action,t.held,t.confirming));
           add(task.status[0],"tower_display_action",t.value.action);
+          add(task.status[0],"tower_display_current_veto",t.current_veto?"true":"false");
           add(task.status[0],"tower_display_state",t.held?"HISTORY":t.action_held?"ACTION_HISTORY":t.confirming?"CONFIRMING":"CURRENT");
         }
         add(task.status[0],"tower_no_cad",std::to_string(no_cad));
