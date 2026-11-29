@@ -460,7 +460,7 @@ int main(int argc,char** argv){
                 extra="ID"+field(q,"track_id")+(a=="KEEP"?" 保持":a=="QUARTER_TURN"?" 90°":a=="HALF_TURN"?" 180°":" 待定");
                 if(field(q,"flip_preview_selected")=="true")extra+=" *";
               }
-              if(field(q,"pure_red_front")=="true"&&target=="RED_UP")extra="红面朝前 · 90°候选";
+              if(field(q,"pure_red_front")=="true"&&task_target=="RED_UP")extra="红面朝前 · 90°候选";
               if(field(q,"top_rejected")=="true")extra="尺寸否决塔顶";
               p(486+row*24,name+" "+mm+" mm "+chineseSource(src)+" "+extra,
                 (id=="0"?"RED":id=="1"?"BLUE":id=="2"?"TOP":"UNKNOWN")+std::string(" ")+mm+" mm "+src+" "+(up!="UNKNOWN"?up:local),14);
