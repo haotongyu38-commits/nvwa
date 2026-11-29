@@ -2722,6 +2722,12 @@ private:
           add(frame,"display_kalman_enabled",display_kf?"true":"false");
           add(frame,"tower_display_held",std::to_string(held_towers));
           add(frame,"tower_display_count",std::to_string(shown_towers.size()));
+          add(frame,"pose_ok",r.job->pose_ok?"true":"false");
+          add(frame,"seg_ok",r.job->seg_ok?"true":"false");
+          add(frame,"seg_count_after_recovery",std::to_string(r.job->seg_frame.instances.size()));
+          add(frame,"geometry_ms",std::to_string(ms));
+          add(frame,"display_resets",std::to_string(display_reset_count));
+          add(frame,"cert_resets",std::to_string(cert_reset_count));
           audit.status.push_back(std::move(frame));
           // Full per-acquisition decisions, including rejected candidates,
           // not just the successful pose/color subset below.
