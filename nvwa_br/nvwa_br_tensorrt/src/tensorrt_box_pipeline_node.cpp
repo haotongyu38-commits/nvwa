@@ -938,7 +938,9 @@ private:
         std::array<nvwa::TowerPoseKeypoint,8> kp{};
         const auto& points2d=job.pose_boxes[size_t(pi)].keypoints;
         for(size_t j=0;j<8;++j)kp[j]={points2d[j].x,points2d[j].y,points2d[j].confidence};
-        auto q=nvwa::previewFrontFaceCube(measured,points,pose_class==2?.20:.35,kp,K,D,int(im.width),int(im.height));
+        std::optional<nvwa::LocalCube> q;
+        try{q=nvwa::previewFrontFaceCube(measured,points,pose_class==2?.20:.35,kp,K,D,int(im.width),int(im.height));}
+        catch(const cv::Exception&){/* Preserve the original geometry result. */}
         if(q){
           front_recovery=true;++front_recovered;
           if(pose_class==2)top_cube=q;else base_cube=q;
