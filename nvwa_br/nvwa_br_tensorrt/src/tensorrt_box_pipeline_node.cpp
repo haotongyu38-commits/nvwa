@@ -178,12 +178,10 @@ public:
       if(!depth_preview_)throw std::runtime_error("B54 auxiliary vision requires existing RGB-D caches in dual/compare mode");
       auto pub=create_publisher<Array>("/br/diagnostics/b54_aux_preview",rclcpp::SensorDataQoS().keep_last(2));
       aux_=std::make_unique<b54aux::Worker>(aux_config,pub,[this](Image::ConstSharedPtr rgb){
-        b54aux::AuxInput out;out.rgb=rgb;const auto stamp=stampNs(*rgb);
-        std::lock_guard<std::mutex> l(depth_mutex_);
-        const auto* d=depths_.nearest(rgb->header.frame_id,stamp,rgbd_sync_ns_);
-        const auto* k=infos_.nearest(rgb->header.frame_id,stamp,rgbd_sync_ns_);
-        if(k)out.info=k->value;
-        if(d&&k&&std::abs(d->stamp_ns-k->stamp_ns)<=rgbd_sync_ns_)out.depth=d->value;
+        b54aux::AuxInput out;out.rgb=rgb;
+        const auto m=captureRgbd(*rgb,stampNs(*rgb),"AUX");
+        out.info=m.info;
+        if(coherent(m))out.depth=m.depth;
         return out;
       },[this]{return now().nanoseconds();});
       aux_->start();
@@ -321,8 +319,9 @@ private:
   RgbdMatch captureRgbd(const Image& image,int64_t stamp,const char* phase){
     RgbdMatch out;out.phase=phase;
     std::lock_guard<std::mutex> l(depth_mutex_);
-    const auto* d=depths_.nearest(image.header.frame_id,stamp,rgbd_sync_ns_);
-    const auto* k=infos_.nearest(image.header.frame_id,stamp,rgbd_sync_ns_);
+    const auto pair=nvwa::matchAcquisition(depths_,infos_,image.header.frame_id,stamp,rgbd_sync_ns_);
+    const auto* d=pair.depth;
+    const auto* k=pair.info;
     if(d){out.depth=d->value;out.depth_delta=d->stamp_ns-stamp;}
     if(k){out.info=k->value;out.info_delta=k->stamp_ns-stamp;}
     return out;
@@ -527,7 +526,9 @@ private:
        info->width!=im.width||info->height!=im.height||
        !std::all_of(k.begin(),k.end(),[](double x){return std::isfinite(x);})||
        k[0]<=0||k[4]<=0||k[1]!=0||k[3]!=0||k[6]!=0||k[7]!=0||k[8]!=1||
-       info->binning_x>1||info->binning_y>1||info->roi.x_offset||info->roi.y_offset)
+       info->binning_x>1||info->binning_y>1||info->roi.x_offset||info->roi.y_offset||
+       (info->roi.width&&info->roi.width!=info->width)||
+       (info->roi.height&&info->roi.height!=info->height))
       {add(summary,"rgbd_sync","GRID_INVALID");return "D GRID_INVALID";}
     if((info->distortion_model!="plumb_bob"&&info->distortion_model!="rational_polynomial")||
        !std::all_of(info->d.begin(),info->d.end(),[](double x){return std::isfinite(x);})||
