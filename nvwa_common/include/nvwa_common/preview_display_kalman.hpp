@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <nvwa_common/preview_assignment.hpp>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -72,11 +73,6 @@ class PreviewDisplayKalman {
     return s.valid&&std::all_of(s.box.begin(),s.box.end(),[](double x){return std::isfinite(x);})&&
       s.box[2]-s.box[0]>=4.&&s.box[3]-s.box[1]>=4.;
   }
-  struct Best {
-    int i=-1;double a=0.,b=0.;
-    void offer(int j,double v){if(v>a){b=a;a=v;i=j;}else b=std::max(b,v);}
-    bool unique()const{return i>=0&&a>=.30&&a-b>=.08;}
-  };
 public:
   void reset(){last_.clear();stamp_=0;}
   std::vector<DisplayBoxResult> update(const std::vector<DisplayBoxSample>& samples,int64_t stamp,bool match_class=true){
@@ -85,19 +81,38 @@ public:
     if(stamp<=0||samples.size()>100){reset();return out;}
     if(stamp<=stamp_||stamp-stamp_>350000000LL)reset();
     stamp_=stamp;
-    std::vector<Best> f(samples.size()),r(last_.size());
+    std::vector<std::vector<double>> cost(samples.size(),std::vector<double>(last_.size(),1e6));
     for(size_t i=0;i<samples.size();++i)if(valid(samples[i]))
       for(size_t j=0;j<last_.size();++j){
-        if(stamp-last_[j].stamp>350000000LL)continue;
-        if(match_class&&samples[i].cls!=last_[j].raw.cls)continue;
-        const double v=iou(samples[i].box,last_[j].raw.box);
-        if(v>=.30){f[i].offer(int(j),v);r[j].offer(int(i),v);}
+        const auto& t=last_[j];const auto& s=samples[i];
+        if(stamp-t.stamp>350000000LL)continue;
+        if(match_class&&s.cls!=t.raw.cls)continue;
+        const double dt=std::min(.35,(stamp-t.stamp)*1e-9);
+        const double w=s.box[2]-s.box[0],h=s.box[3]-s.box[1];
+        const double tw=t.raw.box[2]-t.raw.box[0],th=t.raw.box[3]-t.raw.box[1];
+        const std::array<double,4> z{{(s.box[0]+s.box[2])*.5,(s.box[1]+s.box[3])*.5,w,h}};
+        double d2=0.;std::array<double,4> pred{};
+        for(int k=0;k<4;++k){
+          const auto& f=t.box[k];
+          pred[k]=f.x+f.v*dt;
+          // Association covariance includes scale-dependent model error
+          // and camera motion, unlike the narrow display covariance.
+          const double floor=std::max(8.,(k%2?th:tw)*(k<2?.13:.22));
+          const double variance=std::max(0.,f.pp+2.*dt*f.pv+dt*dt*f.vv)+floor*floor+2500.*dt*dt;
+          const double e=z[k]-pred[k];d2+=e*e/variance;
+        }
+        pred[2]=std::max(4.,pred[2]);pred[3]=std::max(4.,pred[3]);
+        const std::array<double,4> pb{{pred[0]-pred[2]/2,pred[1]-pred[3]/2,pred[0]+pred[2]/2,pred[1]+pred[3]/2}};
+        const double overlap=std::max(iou(s.box,t.raw.box),iou(s.box,pb));
+        if(overlap<.15||(d2>13.28&&overlap<.55))continue;
+        cost[i][j]=.75*(1.-overlap)+.25*std::min(d2/13.28,1.)+.12*dt/.35;
       }
+    const auto assigned=previewAssignment(cost);
     std::vector<Track> next;next.reserve(samples.size());
     for(size_t i=0;i<samples.size();++i){
       const auto& s=samples[i];if(!valid(s))continue;
-      Track t;const int j=f[i].i;
-      bool cont=f[i].unique()&&r[size_t(j)].unique()&&r[size_t(j)].i==int(i);
+      Track t;const int j=assigned[i];
+      const bool cont=j>=0;
       if(cont)t=last_[size_t(j)];else t.id=++next_;
       double dt=cont?std::min(.10,(stamp-t.stamp)*1e-9):0.;
       const double w=s.box[2]-s.box[0],h=s.box[3]-s.box[1];
@@ -131,7 +146,7 @@ public:
     }
     // Retain missed state for short reacquisition only. No ghost drawing.
     for(auto& t:last_)if(stamp-t.stamp<=300000000LL&&next.size()<100&&
-      std::none_of(next.begin(),next.end(),[&](const auto& q){return q.id==t.id||iou(q.raw.box,t.raw.box)>.25;}))
+      std::none_of(next.begin(),next.end(),[&](const auto& q){return q.id==t.id;}))
       next.push_back(std::move(t));
     last_=std::move(next);
     return out;
