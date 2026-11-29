@@ -122,7 +122,7 @@ echo "[B53] Debug window: $B53_SHOW_DEBUG | Console telemetry: $B53_CONSOLE_STAT
 if [[ "${B54_LIVE:-0}" == 1 && "${B54_JITTER_AUDIT:-0}" == 1 ]]; then
   debug_dir="$PWD/debug/b54"
   mkdir -p "$debug_dir"
-  debug_file="$debug_dir/session_$(date +%Y%m%d_%H%M%S)_$.jsonl.gz"
+  debug_file="$debug_dir/session_$(date +%Y%m%d_%H%M%S)_${BASHPID}.jsonl.gz"
   export B54_DEBUG_SUPERVISOR="$debug_file.supervisor"
   export B54_DEBUG_REVISION="$(git rev-parse HEAD 2>/dev/null || true)"
   if [[ -f "$debug_dir/latest.jsonl.gz" && ! -L "$debug_dir/latest.jsonl.gz" ]]; then
