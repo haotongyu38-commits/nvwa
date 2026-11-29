@@ -23,6 +23,11 @@ struct TrackReferencePose {
     const double det=r[0]*(r[4]*r[8]-r[5]*r[7])-r[1]*(r[3]*r[8]-r[5]*r[6])+r[2]*(r[3]*r[7]-r[4]*r[6]);
     return std::abs(det-1.)<1e-5;
   }
+  std::array<double,3> inverse(const std::array<double,3>& p)const{
+    std::array<double,3> out{};
+    for(int i=0;i<3;++i)for(int j=0;j<3;++j)out[i]+=rotation[3*j+i]*(p[j]-translation[j]);
+    return out;
+  }
   std::array<double,3> apply(const std::array<double,3>& p)const{
     auto out=translation;
     for(int i=0;i<3;++i)for(int j=0;j<3;++j)out[i]+=rotation[3*i+j]*p[j];
