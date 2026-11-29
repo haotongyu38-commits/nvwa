@@ -54,6 +54,16 @@ public:
  tracks_=std::move(next);return out;
  }
 };
+// UI category only. No change to current geometry or action authorization.
+inline std::string towerDisplayCategory(const std::string& type,const std::string& action,bool held,bool confirming){
+ if(held)return "HISTORY";
+ if(type.find(" WRONG")!=std::string::npos)return confirming?"PENDING":"WRONG";
+ if(type.rfind("STANDARD ",0)==0){
+   if(!confirming&&action=="KEEP")return "COMPLETE";
+   return "THREE_LAYER";
+ }
+ return "PENDING";
+}
 inline std::string towerDisplayAction(bool full,int direction,bool pure_red_front,bool red_team){
  if(!full)return "NO_ACT";
  if(pure_red_front&&red_team){
