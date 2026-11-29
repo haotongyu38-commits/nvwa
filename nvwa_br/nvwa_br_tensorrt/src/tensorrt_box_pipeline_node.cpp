@@ -527,7 +527,7 @@ private:
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
       std::vector<int>& association,std::vector<bool>& rejected,std::vector<bool>& measured_ok,
-      std::vector<WeightedRow>& weighted) {
+      std::vector<WeightedRow>& weighted,const nvwa::TrackReferencePose& track_pose,bool world) {
     const auto& im=*job.image;
     // Consume the pinned job acquisition; only incomplete jobs receive a
     // final bounded lookup at geometry start. All existing validation remains.
@@ -663,7 +663,34 @@ private:
       if(merged_pose[i]||initial.pose_to_seg[i]>=0)continue;
       const auto& b=job.pose_boxes[i];offer({b.x1,b.y1,b.x2,b.y2});
     }
-    for(const auto& b:weighted_tracker_.recoveryBoxes(job.stamp_ns))offer(b);
+    size_t projected_hints=0;
+    if(world){
+      for(const auto& corners:weighted_tracker_.recoveryWorldVertices(job.stamp_ns)){
+        if(!recoveryBudget())break;
+        std::vector<cv::Point3d> xyz;xyz.reserve(8);
+        for(const auto& v:corners){
+          const auto p=track_pose.inverse(v);
+          if(!std::all_of(p.begin(),p.end(),[](double x){return std::isfinite(x);})||p[2]<=.15||p[2]>4.)break;
+          xyz.emplace_back(p[0],p[1],p[2]);
+        }
+        if(xyz.size()!=8)continue;
+        std::vector<cv::Point2d> uv;
+        cv::projectPoints(xyz,cv::Vec3d(0,0,0),cv::Vec3d(0,0,0),K,D,uv);
+        if(uv.size()!=8)continue;
+        std::array<double,4> b{double(im.width),double(im.height),0.,0.};
+        bool valid=true;
+        for(const auto& p:uv){
+          if(!std::isfinite(p.x)||!std::isfinite(p.y)||std::abs(p.x)>4.*im.width||std::abs(p.y)>4.*im.height){valid=false;break;}
+          b[0]=std::min(b[0],p.x);b[1]=std::min(b[1],p.y);
+          b[2]=std::max(b[2],p.x);b[3]=std::max(b[3],p.y);
+        }
+        if(!valid||b[2]<=0||b[3]<=0||b[0]>=im.width||b[1]>=im.height)continue;
+        b[0]=std::clamp(b[0],0.,double(im.width));b[1]=std::clamp(b[1],0.,double(im.height));
+        b[2]=std::clamp(b[2],0.,double(im.width));b[3]=std::clamp(b[3],0.,double(im.height));
+        const auto before=rois.size();offer(b);projected_hints+=rois.size()>before;
+      }
+    }else for(const auto& b:weighted_tracker_.recoveryBoxes(job.stamp_ns))offer(b);
+    add(task.status[0],"track_projected_roi_hints",std::to_string(projected_hints));
     // Round robin across local hints so a failing first ROI cannot own
     // every frame. Global search has its own 5 Hz deadline, independent
     // of unmatched Pose detections.
@@ -1261,7 +1288,7 @@ private:
         std::vector<bool> rejected(r.job->seg_frame.instances.size(),false),measured_ok(rejected.size(),false);
         std::vector<WeightedRow> weighted;
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
-          association,rejected,measured_ok,weighted);
+          association,rejected,measured_ok,weighted,track_pose,reference.world);
         add(task.status[0],"geometry",detail);
         // Never select one oriented candidate while other surviving top
         // candidates lack geometry. Count unaccounted Pose/Seg tops.
@@ -1357,6 +1384,11 @@ private:
           if(reference.world&&o.has_center){
             o.center=track_pose.apply(o.center);
             o.has_center=std::all_of(o.center.begin(),o.center.end(),[](double v){return std::isfinite(v);});
+            if(o.has_center&&w.cube&&!w.inferred&&!w.cube->inferred&&o.cls.id>=0){
+              const auto vs=w.cube->vertices();
+              for(size_t j=0;j<8;++j)o.recovery_vertices[j]=track_pose.apply({vs[j].x(),vs[j].y(),vs[j].z()});
+              o.recovery_vertices_valid=true;
+            }
           }
           observations.push_back(std::move(o));
         }
