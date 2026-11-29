@@ -64,7 +64,13 @@ public:
     if(stamp<=stamp_||stamp-stamp_>120000000LL)reset();
     stamp_=stamp;next_.clear();
   }
-  void finish(){last_=std::move(next_);next_.clear();}
+  void finish(){
+    // Retain a briefly missed identity for reacquisition, never draw it.
+    for(auto& e:last_)if(stamp_-e.stamp<=120000000LL&&next_.size()<100&&
+      std::none_of(next_.begin(),next_.end(),[&](const auto& v){return v.id==e.id;}))
+      next_.push_back(std::move(e));
+    last_=std::move(next_);next_.clear();
+  }
   DisplayCubeEstimate update(uint64_t id,const LocalCube& raw,
       const std::vector<DisplayObservedCorner>& observed={}){
     DisplayCubeEstimate out{raw,raw,false};
@@ -98,9 +104,12 @@ public:
       ang[k]=a.update(innovation[k],dt,.030,1.6,.25,.14);
     }
     e.rotation=basis*exp(ang);
-    if((corrected-raw.center).norm()>.012||log(e.rotation.transpose()*aligned).norm()>.055){
-      corrected=raw.center;e.rotation=aligned;e.center={};e.angle={};
-    }
+    // Bound a correction smoothly instead of snapping all axes back to raw
+    // and discarding covariance on a single noisy frame.
+    const Eigen::Vector3d shift=corrected-raw.center;
+    if(shift.norm()>.018)corrected=raw.center+shift*(.018/shift.norm());
+    const Eigen::Vector3d dr=log(aligned.transpose()*e.rotation);
+    if(dr.norm()>.085)e.rotation=aligned*exp(dr*(.085/dr.norm()));
     // Map with the SAME symmetry representative for both input and output,
     // otherwise a 90-degree CAD relabeling would rotate observed corners.
     out.raw.axes=aligned;out.shown.center=corrected;out.shown.axes=e.rotation;
@@ -121,21 +130,21 @@ public:
     }
     for(int i=0;i<8;++i){
       if(selected[i]<0){
-        if(stamp_-e.corner_stamp[i]>100000000LL){e.corner[i]={};e.corner_kind[i]=0;e.corner_stamp[i]=0;}
+        if(stamp_-e.corner_stamp[i]>120000000LL){e.corner[i]={};e.corner_kind[i]=0;e.corner_stamp[i]=0;}
         continue;
       }
       const auto& p=observed[size_t(selected[i])];
       const Eigen::Vector3d local=aligned.transpose()*(p.point-raw.center);
       if(e.corner_kind[i]!=p.kind&&e.corner[i][0].valid){
         const Eigen::Vector3d prev(e.corner[i][0].x,e.corner[i][1].x,e.corner[i][2].x);
-        if((prev-local).norm()>.012)e.corner[i]={};
+        if((prev-local).norm()>.025)e.corner[i]={};
       }
       const double corner_dt=e.corner_stamp[i]>0?(stamp_-e.corner_stamp[i])*1e-9:0.;
       Eigen::Vector3d smoothed;
-      const double sigma=p.kind==3?.004:p.kind==2?.006:.008;
-      for(int k=0;k<3;++k)smoothed[k]=e.corner[i][k].update(local[k],corner_dt,sigma,.25,.04,.025);
+      const double sigma=p.kind==3?.005:p.kind==2?.008:.011;
+      for(int k=0;k<3;++k)smoothed[k]=e.corner[i][k].update(local[k],corner_dt,sigma,.10,.025,.040);
       Eigen::Vector3d delta=e.rotation*(smoothed-local);
-      if(delta.norm()>.006){e.corner[i]={};delta.setZero();}
+      if(delta.norm()>.012)delta*=.012/delta.norm();
       out.anchors[i]=p.point;out.corrections[i]=delta;out.supported[i]=true;
       e.corner_kind[i]=p.kind;e.corner_stamp[i]=stamp_;
     }
