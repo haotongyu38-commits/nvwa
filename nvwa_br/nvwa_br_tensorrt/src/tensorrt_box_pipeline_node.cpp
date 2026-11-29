@@ -53,6 +53,8 @@
 #include <thread>
 #include <vector>
 #include <rclcpp/executors/multi_threaded_executor.hpp>
+#include <rclcpp/serialization.hpp>
+#include <rclcpp/serialized_message.hpp>
 
 using Image=sensor_msgs::msg::Image;
 using Keypoints=nvwa_interfaces::msg::CuboidKeypoints;
@@ -136,7 +138,8 @@ public:
     const char* show_debug=std::getenv("B53_SHOW_DEBUG");
     preview_output_enabled_=!show_debug||std::string(show_debug)!="0";
     if(render&&preview_output_enabled_) {
-      if(!preview_path.empty())preview_shm_=std::make_unique<nvwa_trt::PreviewShm>(preview_path);
+      const char* native=std::getenv("B54_LIVE");
+      if(!preview_path.empty())preview_shm_=std::make_unique<nvwa_trt::PreviewShm>(preview_path,native&&std::string(native)=="1");
       else preview_pub_=create_publisher<Image>("/br/vision/debug/rendered",rclcpp::SensorDataQoS().keep_last(1));
     }
     // Independent raw preview producer: no inference/render dependency.
@@ -1646,6 +1649,7 @@ private:
     cv::Mat image;
     int64_t stamp=0;
     uint64_t sequence=0,calibration_epoch=0;
+    std::shared_ptr<const std::vector<uint8_t>> task_bytes;
   };
   // Geometry gets a bounded, rate-limited slot. It never waits on or blocks
   // inference or the live renderer. Snapshot retains its own matching RGB.
@@ -2709,10 +2713,22 @@ private:
         else if(detail=="D PAIR_SKEW")zh_detail="时间冲突";else if(detail=="D GRID_INVALID")zh_detail="深度网格异常";
         else if(detail=="D CALIB_INVALID")zh_detail="相机标定异常";
         overlayText(r.base,zh_detail+cv::format(" %.1fms",ms),detail+cv::format(" %.1fms",ms),{5,31},.36,{255,255,255});
+        std::shared_ptr<const std::vector<uint8_t>> task_bytes;
+        if(render_enabled_&&preview_shm_){
+          try{
+            rclcpp::Serialization<Array> serializer;
+            rclcpp::SerializedMessage msg;serializer.serialize_message(&task,&msg);
+            const auto& data=msg.get_rcl_serialized_message();
+            if(data.buffer_length<=nvwa_trt::PreviewShm::task_capacity)
+              task_bytes=std::make_shared<const std::vector<uint8_t>>(data.buffer,data.buffer+data.buffer_length);
+          }catch(const std::exception& e){
+            RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"B54 preview task serialization: %s",e.what());
+          }
+        }
         {
           std::lock_guard<std::mutex> lock(geometry_mutex_);
           if(geometry_stop_)return;
-          if(render_enabled_)geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence,r.job->rgbd.calibration_epoch};
+          if(render_enabled_)geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence,r.job->rgbd.calibration_epoch,std::move(task_bytes)};
         }
         ++geometry_completed_;
         // Opt-in per-completed-acquisition audit, separate from the ordinary
@@ -3078,6 +3094,7 @@ private:
           "STALE FRAME";
         cv::putText(display,label,cv::Point(5,13),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
         int64_t lower_stamp=0;uint64_t lower_sequence=0;bool lower_usable=false;
+        std::shared_ptr<const std::vector<uint8_t>> lower_task;
         if(depth_preview_) {
           GeometrySnapshot snap;
           {
@@ -3087,9 +3104,10 @@ private:
           // Never overlay older geometry onto a newer RGB acquisition.
           // Explicitly label the independent snapshot with acquisition age.
           const int64_t age_ns=now().nanoseconds()-snap.stamp;
-          const bool usable=snap.calibration_epoch==calibration_epoch_->load()&&snap.stamp>0&&age_ns>=0&&age_ns<=500000000LL&&
+          const bool usable=snap.calibration_epoch==calibration_epoch_->load()&&snap.stamp>0&&age_ns>=0&&age_ns<=max_age_ns_&&
             !snap.image.empty()&&snap.image.size()==display.size();
           lower_stamp=snap.stamp;lower_sequence=snap.sequence;lower_usable=usable;
+          if(usable)lower_task=snap.task_bytes;
           cv::Mat panel=usable?snap.image.clone():cv::Mat(display.size(),display.type(),ink);
           cv::rectangle(panel,cv::Point(0,std::max(0,h-40)),cv::Point(w-1,h-1),ink,-1);
           const auto banner=usable?cv::format("DEPTH %.1f FPS seq=%llu age=%.0fms",
@@ -3104,7 +3122,8 @@ private:
         if(!preview_output_enabled_){++render_completed_;continue;}
         if(preview_shm_) {
           if(!display.isContinuous())display=display.clone();
-          if(!preview_shm_->write(display.data,display.cols,display.rows,display.cols*3)) {
+          if(!preview_shm_->write(display.data,display.cols,display.rows,display.cols*3,
+              lower_usable?lower_stamp:0,lower_task?lower_task->data():nullptr,lower_task?lower_task->size():0)) {
             ++preview_busy_;continue;
           }
         } else {
