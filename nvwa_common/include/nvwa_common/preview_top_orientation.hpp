@@ -186,7 +186,7 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
 // color from an unobserved face or fill in missing depth. No flatness claim.
 struct ColoredDepthPoint {Eigen::Vector3d point;int color=-1;};
 inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
-    const std::vector<ColoredDepthPoint>& samples,bool level_assumed,bool split_assumed){
+    const std::vector<ColoredDepthPoint>& samples,bool level_assumed,bool split_assumed,bool allow_partial=false){
   PreviewTop out;out.reason="CAD_SPLIT_NOT_SUPPORTED";
   if(!split_assumed||cube.inferred||!nearSize(cube.edge,v3_material::top_edge,.001)||
      cube.coverage<.78||!cube.center.allFinite()||!cube.axes.allFinite())return out;
@@ -209,15 +209,16 @@ inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
     ++q.total;q.red+=s.color==0;q.blue+=s.color==1;
   }
   Eigen::Vector3d red=Eigen::Vector3d::Zero();
-  bool conflict=false;
+  bool conflict=false,partial_used=false;
   for(int face=0;face<6;++face){
     int nr=0,nb=0,total=0;
     for(int i=0;i<4;++i)for(int j=0;j<4;++j){
       const auto& q=faces[face][i][j];total+=q.total;nr+=q.red;nb+=q.blue;
     }
-    if(total<32||nr<12||nb<12||nr+nb<.70*total)continue;
+    const bool strict_color=total>=32&&nr>=12&&nb>=12&&nr+nb>=.70*total;
+    if(!strict_color&&!allow_partial)continue;
     Eigen::Vector3d axis=Eigen::Vector3d::Zero();int valid=0;
-    for(int dim=0;dim<2;++dim){
+    for(int dim=0;strict_color&&dim<2;++dim){
       Bin halves[2]{};int bins[2]{},strips[2]{};
       for(int i=0;i<4;++i)for(int j=0;j<4;++j){
         const auto& q=faces[face][i][j];const int coord=dim?j:i,h=coord/2;
@@ -245,6 +246,19 @@ inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
         axis=(r?1.:-1.)*cube.axes.col((face/2+1+dim)%3);++valid;
       }
     }
+    if(valid==0&&allow_partial){
+      PreviewDepthSplitGrid grid{};
+      for(int i=0;i<4;++i)for(int j=0;j<4;++j){
+        const auto& q=faces[face][i][j];
+        grid[i][j]={q.total,q.red,q.blue};
+      }
+      const int partial=previewPartialDepthSplit(grid);
+      if(partial>=0){
+        const int dim=partial/2,r=partial%2;
+        axis=(r?1.:-1.)*cube.axes.col((face/2+1+dim)%3);
+        valid=1;partial_used=true;
+      }
+    }
     if(valid!=1)continue;
     out.mixed_material=true;
     if(out.color_faces&&red.dot(axis)<.95)conflict=true;
@@ -262,7 +276,7 @@ inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
   const int dir=colorAxisDirection(out.red_angle);
   if(dir<0){out.reason="UP_AXIS_UNCERTAIN";return out;}
   out.up=dir==0?"RED_UP":dir==2?"BLUE_UP":"MIXED";
-  out.red_axis_optical=red.normalized();out.reason="CAD_DEPTH_COLOR_AXIS";return out;
+  out.red_axis_optical=red.normalized();out.reason=partial_used?"CAD_PARTIAL_DEPTH_COLOR_AXIS":"CAD_DEPTH_COLOR_AXIS";return out;
 }
 // Color-only fallback: project a validated TOP CAD face only when current
 // depth actually covers that face. Dense masked RGB supplies the split when
