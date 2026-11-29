@@ -488,7 +488,7 @@ int main(int argc,char** argv){
             std::vector<size_t> order;
             for(size_t i=1;i<evidence->status.size();++i)order.push_back(i);
             const auto rank=[&](size_t i){const auto& q=evidence->status[i];
-              return field(q,"flip_preview_selected")=="true"?0:field(q,"physical_top")=="true"||field(q,"pure_red_front")=="true"?1:2;};
+              return field(q,"flip_preview_selected")=="true"?0:field(q,"physical_top")=="true"||field(q,"metric_front_top")=="true"?1:2;};
             std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){if(rank(a)!=rank(b))return rank(a)<rank(b);return field(evidence->status[a],"track_id")<field(evidence->status[b],"track_id");});
             for(size_t i:order){if(row>=5)break;
               const auto& q=evidence->status[i];if(q.name.rfind("b53/instance/",0)!=0)continue;
@@ -503,7 +503,8 @@ int main(int argc,char** argv){
                 extra="ID"+field(q,"track_id")+(a=="KEEP"?" 保持":a=="QUARTER_TURN"?" 90°":a=="HALF_TURN"?" 180°":" 待定");
                 if(field(q,"flip_preview_selected")=="true")extra+=" *";
               }
-              if(field(q,"pure_red_front")=="true"&&task_target=="RED_UP")extra="红面朝前 · 90°候选";
+              if(field(q,"pure_red_front")=="true")extra="红面朝前 · 90°候选";
+              else if(field(q,"pure_blue_front")=="true")extra="蓝面朝前 · 90°候选";
               if(field(q,"top_rejected")=="true")extra="尺寸否决塔顶";
               p(486+row*24,name+" "+mm+" mm "+chineseSource(src)+" "+extra,
                 (id=="0"?"RED":id=="1"?"BLUE":id=="2"?"TOP":"UNKNOWN")+std::string(" ")+mm+" mm "+src+" "+(up!="UNKNOWN"?up:local),14);
