@@ -36,5 +36,36 @@ int main(){
   top->center.x()+=.4;assert(!physicalLayerContact(*q,*top));
   m.outlines={face(.35,0,.70,1.)};
   assert(!fitLocalCube(m,cloud(m.outlines[0]),.35,false,up));
+  // Near TOP only: biased CAD seed, independent visible plane samples.
+  // Face count must reflect actual camera-facing support.
+  LocalCube truth;truth.edge=.2;truth.coverage=1.;
+  truth.center=Eigen::Vector3d(-.03,.40,.65);
+  truth.axes=Eigen::AngleAxisd(38.*3.141592653589793/180.,Eigen::Vector3d::UnitY()).toRotationMatrix();
+  const Eigen::Vector3d rotation(1.,-1.5,.6);
+  const auto rv=rotation*(3.141592653589793/180.);
+  auto seed=truth;seed.center+=Eigen::Vector3d(.003,-.002,.005);
+  seed.axes=Eigen::AngleAxisd(rv.norm(),rv.normalized()).toRotationMatrix()*truth.axes;
+  const std::array<std::pair<int,int>,3> faces{{{2,-1},{0,1},{1,-1}}};
+  for(int n=1;n<=3;++n){
+    std::vector<Eigen::Vector3d> pts;
+    for(int f=0;f<n;++f){
+      const int k=faces[f].first,sign=faces[f].second;
+      for(int i=0;i<15;++i)for(int j=0;j<15;++j){
+        Eigen::Vector3d p=Eigen::Vector3d::Zero();p[k]=sign*.10;
+        p[(k+1)%3]=-.085+.17*i/14.;p[(k+2)%3]=-.085+.17*j/14.;
+        pts.push_back(truth.center+truth.axes*p);
+      }
+    }
+    auto improved=refineNearTopCube(seed,pts);
+    assert(improved&&improved->faces==size_t(n));
+    assert(improved->after_mm<.90*improved->before_mm);
+    assert(improved->shift_mm<=12.&&improved->angle_deg<=3.001);
+    if(n==3)assert((improved->cube.center-truth.center).norm()<.001);
+    assert(!refineNearTopCube(truth,pts)); // already optimal
+    auto wrong=seed;wrong.edge=.35;assert(!refineNearTopCube(wrong,pts));
+    wrong=seed;wrong.inferred=true;assert(!refineNearTopCube(wrong,pts));
+    wrong=seed;wrong.center.z()=1.3;assert(!refineNearTopCube(wrong,pts));
+    assert(!refineNearTopCube(seed,std::vector<Eigen::Vector3d>(80,pts.front())));
+  }
   std::cout<<"PASS physical CAD and partial layer fixtures\n";
 }
