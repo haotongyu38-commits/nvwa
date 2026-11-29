@@ -171,6 +171,12 @@ def main():
         reason = type(exc).__name__ + ": " + str(exc)
         raise
     finally:
+        supervisor = os.environ.get("B54_DEBUG_SUPERVISOR", "")
+        if supervisor:
+            try:
+                log.emit({"kind":"supervisor","detail":Path(supervisor).read_text(encoding="utf-8")})
+            except OSError:
+                pass
         log.close(reason)
         print("[B54] Debug recorder stopped:", reason, "messages:", log.count,
               "topics:", dict(log.counts), flush=True)
