@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import subprocess
 import time
+from collections import Counter
 
 TOPICS = (
     "/br/diagnostics/b54_trace",
@@ -33,6 +34,7 @@ class Log:
         self.meta = meta
         self.limit = limit
         self.count = self.segment = 0
+        self.counts = Counter()
         self.open()
 
     def open(self):
@@ -51,6 +53,7 @@ class Log:
                    "rows": [{"name": s.name, "level": int(s.level), "message": s.message,
                              "values": [[v.key, v.value] for v in s.values]} for s in msg.status]})
         self.count += 1
+        self.counts[topic] += 1
 
     def flush(self):
         self.gz.flush()
@@ -64,7 +67,7 @@ class Log:
 
     def close(self, reason):
         self.emit({"kind": "end", "reason": reason, "received_total": self.count,
-                   "monotonic_ns": time.monotonic_ns()})
+                   "monotonic_ns": time.monotonic_ns(), "topic_counts": dict(self.counts)})
         self.gz.close()
         self.file.close()
 
@@ -101,6 +104,7 @@ def main():
     import rclpy
     from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
     from diagnostic_msgs.msg import DiagnosticArray
+    from rclpy.signals import SignalHandlerOptions
 
     if not args.output:
         p.error("output path is required")
@@ -115,28 +119,61 @@ def main():
             "ros_domain": os.environ.get("ROS_DOMAIN_ID", ""),
             "config_yaml": config, "topics": TOPICS}
     log = Log(path, meta)
-    rclpy.init()
+    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
     node = rclpy.create_node("b54_debug_capture")
     qos = QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT,
                      durability=DurabilityPolicy.VOLATILE)
     stop = False
-    def quit_handler(*_):
-        nonlocal stop
+    reason = 'context_shutdown'
+    def quit_handler(signum, _):
+        nonlocal stop, reason
         stop = True
+        reason = signal.Signals(signum).name
     signal.signal(signal.SIGINT, quit_handler)
     signal.signal(signal.SIGTERM, quit_handler)
     subscriptions = [node.create_subscription(DiagnosticArray, topic,
                     lambda msg, t=topic: log.record(t, msg), qos) for topic in TOPICS]
-    print("[B54] Debug file:", path, flush=True)
+    log.emit({"kind":"ready", "monotonic_ns":time.monotonic_ns(), "pid":os.getpid()})
+    log.flush()
+    print("[B54] Debug recorder READY:", path, flush=True)
     next_flush = time.monotonic()+1.
+    next_health = time.monotonic()+2.
+    linked = False
+    def health():
+        publishers = {t: node.count_publishers(t) for t in TOPICS}
+        log.emit({"kind":"health","monotonic_ns":time.monotonic_ns(),
+                  "publisher_counts":publishers,"topic_counts":dict(log.counts)})
+        print("[B54] Debug messages:", log.count, "publishers:", publishers, flush=True)
+    def publish_latest():
+        # A failed/empty startup must not overwrite the last useful log.
+        link = path.parent/"latest.jsonl.gz"
+        temp = path.parent/(".latest."+str(os.getpid()))
+        try:
+            temp.symlink_to(path.name)
+            os.replace(temp,link)
+        finally:
+            if temp.is_symlink():
+                temp.unlink()
     try:
         while not stop and rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.1)
+            if log.count and not linked:
+                log.flush()
+                publish_latest()
+                linked = True
+            if time.monotonic() >= next_health:
+                health()
+                next_health = time.monotonic()+2.
             if time.monotonic() >= next_flush:
                 log.flush()
                 next_flush = time.monotonic()+1.
+    except Exception as exc:
+        reason = type(exc).__name__ + ": " + str(exc)
+        raise
     finally:
-        log.close("shutdown")
+        log.close(reason)
+        print("[B54] Debug recorder stopped:", reason, "messages:", log.count,
+              "topics:", dict(log.counts), flush=True)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
