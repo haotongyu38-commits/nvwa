@@ -221,7 +221,11 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     h.color=b54::towerCategoryColor(category);
     if(ds_tower=="HISTORY"){h.state="历史塔 · 复核";h.next="非当前测量，不翻动";return h;}
     if(act_tower=="NO_ACT"){h.state="不翻动";h.next=type.find("WRONG")!=std::string::npos?"错误结构":"结构或当前证据不足";return h;}
-    if(ds_tower=="CONFIRMING"){h.state="塔体 / 方向复核中";h.next="保持观测";return h;}
+    if(ds_tower=="ACTION_HISTORY"){
+      h.state=act_tower=="QUARTER_TURN"?"需要翻转90°":act_tower=="HALF_TURN"?"需要翻转180°":"无需翻转";
+      h.next="上一稳定方向 · 当前复核，不授权";return h;
+    }
+    if(ds_tower=="CONFIRMING"){h.state=category=="THREE_LAYER"?"三层塔 · 方向复核":"结构复核";h.next="保持观测";return h;}
     if(act_tower=="QUARTER_TURN"||act_tower=="HALF_TURN"||act_tower=="KEEP"){
       h.state=act_tower=="QUARTER_TURN"?"需要翻转90°":act_tower=="HALF_TURN"?"需要翻转180°":"无需翻转";
       h.next="局部建议 · 不授权动作";
@@ -488,7 +492,7 @@ int main(int argc,char** argv){
             std::vector<size_t> order;
             for(size_t i=1;i<evidence->status.size();++i)order.push_back(i);
             const auto rank=[&](size_t i){const auto& q=evidence->status[i];
-              return field(q,"flip_preview_selected")=="true"?0:field(q,"physical_top")=="true"||field(q,"metric_front_top")=="true"?1:2;};
+              return field(q,"flip_preview_selected")=="true"?0:field(q,"physical_top")=="true"||field(q,"metric_top_preview")=="true"?1:2;};
             std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){if(rank(a)!=rank(b))return rank(a)<rank(b);return field(evidence->status[a],"track_id")<field(evidence->status[b],"track_id");});
             for(size_t i:order){if(row>=5)break;
               const auto& q=evidence->status[i];if(q.name.rfind("b53/instance/",0)!=0)continue;
