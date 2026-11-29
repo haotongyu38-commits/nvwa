@@ -14,6 +14,7 @@
 #include <nvwa_common/preview_tower_pose.hpp>
 #include <nvwa_common/tower_pose_display_filter.hpp>
 #include <nvwa_common/preview_front_face.hpp>
+#include <nvwa_common/preview_geometry_kalman.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <map>
@@ -522,6 +523,28 @@ private:
   }
   // Debug-only, same-acquisition aligned depth. Never reuse a previous
   // acquisition's fitted points or publish this as motion/pose authority.
+  static bool displayKalmanEnabled(){
+    const char* p=std::getenv("B54_DISPLAY_KALMAN");return !p||std::string(p)!="0";
+  }
+  static nvwa::DisplayBoxSample displaySample(const nvwa::PoseBox& b,int w,int h,bool valid=true){
+    nvwa::DisplayBoxSample s;s.box={b.x1,b.y1,b.x2,b.y2};s.cls=b.class_id;s.score=b.score;s.valid=valid;
+    for(size_t i=0;i<b.keypoints.size();++i){
+      const auto& p=b.keypoints[i];
+      s.points[i]={p.x,p.y,p.confidence,std::isfinite(p.x)&&std::isfinite(p.y)&&
+        std::isfinite(p.confidence)&&p.x>=0&&p.y>=0&&p.x<w&&p.y<h};
+    }
+    return s;
+  }
+  static std::vector<nvwa::DisplayBoxResult> displayPose(nvwa::PreviewDisplayKalman& filter,
+      const Job& job,const std::vector<bool>& merged,bool enabled){
+    std::vector<nvwa::DisplayBoxSample> input;
+    for(size_t i=0;i<job.pose_boxes.size();++i)
+      input.push_back(displaySample(job.pose_boxes[i],int(job.image->width),int(job.image->height),
+        job.pose_ok&&(i>=merged.size()||!merged[i])));
+    if(enabled)return filter.update(input,job.stamp_ns);
+    filter.reset();std::vector<nvwa::DisplayBoxResult> out(input.size());
+    for(size_t i=0;i<input.size();++i)out[i].sample=input[i];return out;
+  }
   struct WeightedRow {
     size_t row=0;
     nvwa::FusionObservation observation;
@@ -533,6 +556,7 @@ private:
     Eigen::Vector3d red_axis=Eigen::Vector3d::Zero();
     int pose_index=-1;
     size_t plane_count=0;
+    std::array<double,4> display_box{};
   };
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
@@ -636,6 +660,17 @@ private:
       color_clean,hsv,level_assumed_,split_assumed_,sample,project,budget);
     auto& segs=job.seg_frame.instances;
     const size_t primary_count=segs.size();
+    const bool display_kf=displayKalmanEnabled();
+    std::vector<nvwa::DisplayBoxSample> display_samples;
+    for(size_t i=0;i<primary_count;++i){
+      auto v=displaySample(segs[i].box,int(im.width),int(im.height),
+        i<merged_seg.size()&&!merged_seg[i]&&hints[i].source=="RAW_MASK"&&!hints[i].inferred);
+      v.points={};display_samples.push_back(v);
+    }
+    std::vector<nvwa::DisplayBoxResult> display_tracks;
+    if(display_kf)display_tracks=geometry_box_kalman_.update(display_samples,job.stamp_ns,false);
+    else geometry_box_kalman_.reset();
+    size_t display_filtered_cubes=0;
     rejected.resize(primary_count,false);measured_ok.resize(primary_count,false);
     const auto initial=nvwa::fusePreviewInstances(job.pose_boxes,segs,merged_pose,merged_seg,int(im.width),int(im.height));
     auto fused=initial;
@@ -1029,6 +1064,18 @@ private:
       }
       auto cube=base_cube?base_cube:top_cube;
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
+      std::optional<nvwa::DisplayCubeEstimate> display_cube;
+      if(display_kf&&cube&&!inferred&&si<display_tracks.size()&&display_tracks[si].id){
+        display_cube=geometry_display_kalman_.update(display_tracks[si].id,*cube);
+        if(display_cube->filtered)++display_filtered_cubes;
+      }
+      // Only the render projection is transformed; project() remains the
+      // current raw measurement for every PnP / color / size test.
+      const auto drawProject=[&](const Eigen::Vector3d& pt,bool inside=true){
+        return project(display_cube?display_cube->map(pt):pt,inside);
+      };
+      const auto display_box=si<display_tracks.size()&&display_tracks[si].id?
+        display_tracks[si].sample.box:std::array<double,4>{{b.x1,b.y1,b.x2,b.y2}};
       // Draw CAD-model edges only on camera-facing faces. Dotted = nominal
       // hypothesis, never an observed edge; clip segments at the image border.
       if(cube){
@@ -1039,7 +1086,7 @@ private:
           const Eigen::Vector3d fc=(vs[f[0]]+vs[f[1]]+vs[f[2]]+vs[f[3]])*.25;
           if((fc-cube->center).dot(fc)>=0.)continue;
           for(int k=0;k<4;++k){
-            auto a=project(vs[f[k]],false),b=project(vs[f[(k+1)%4]],false);
+            auto a=drawProject(vs[f[k]],false),b=drawProject(vs[f[(k+1)%4]],false);
             if(!a||!b||!cv::clipLine(display.size(),*a,*b))continue;
             const double len=cv::norm(*b-*a);
             if(len<1.)continue;
@@ -1077,13 +1124,13 @@ private:
       // two-/three-plane intersections. Suppress image-border corner claims.
       for(const auto& face:measured.outlines){
         for(size_t i=0;i<4;++i){
-          auto a=project(face.corners[i]),z=project(face.corners[(i+1)%4]);
+          auto a=drawProject(face.corners[i]),z=drawProject(face.corners[(i+1)%4]);
           if(!a||!z||!face.side_supported[i])continue;
           cv::line(display,*a,*z,outline_color,1,cv::LINE_AA);
           ++outline_edges;
         }
         for(size_t i=0;i<4;++i)if(face.corner_supported[i]&&physicalCorner(face.corners[i])&&!inferred){
-          auto q=project(face.corners[i]);
+          auto q=drawProject(face.corners[i]);
           if(!q||q->x<3||q->y<3||q->x>=display.cols-3||q->y>=display.rows-3)continue;
           // Restore prominent corner markers without thickening any text.
           cv::drawMarker(display,*q,black,cv::MARKER_CROSS,12,4,cv::LINE_AA);
@@ -1262,7 +1309,7 @@ private:
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
       observation.observed_color=material;observation.mixed=mixed_material;
       if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;observation.edge=cube->edge;}
-      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces});
+      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box});
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -1292,7 +1339,19 @@ private:
         error+=pair.error;pose_weight_sum+=alpha;++supported_pairs;
         if(!fused_pixels.empty())fused_pixels+=";";
         fused_pixels+=cv::format("%.1f,%.1f",pixel.x,pixel.y);
-        const cv::Point at(int(std::lround(pixel.x*sx)),int(std::lround(pixel.y*sy)));
+        cv::Point at(int(std::lround(pixel.x*sx)),int(std::lround(pixel.y*sy)));
+        // Move the green overlay by the same local CAD correction, when
+        // the current point is near a known nominal corner.
+        if(display_cube&&display_cube->filtered&&cube){
+          double best=16.;cv::Point delta(0,0);
+          for(const auto& v:cube->vertices()){
+            const auto raw_uv=project(v),shown_uv=drawProject(v);
+            if(!raw_uv||!shown_uv)continue;
+            const double distance=cv::norm(*raw_uv-at);
+            if(distance<best){best=distance;delta=*shown_uv-*raw_uv;}
+          }
+          at+=delta;
+        }
         // Fused candidate pixel is an overlay, not a canonical 3D keypoint.
         cv::circle(display,at,5,black,2,cv::LINE_AA);
         cv::circle(display,at,4,cv::Scalar(80,255,100),1,cv::LINE_AA);
@@ -1306,7 +1365,7 @@ private:
       const bool conflict=top&&veto_top;
       if(conflict)++top_conflicts;
       for(const auto& e:measured.edges){
-        auto a=project(e.a),z=project(e.b);if(!a||!z)continue;
+        auto a=drawProject(e.a),z=drawProject(e.b);if(!a||!z)continue;
         cv::line(display,*a,*z,black,3);cv::line(display,*a,*z,white,1,cv::LINE_AA);
         const auto at=(*a+*z)*.5;
         const auto label=cv::format("D %.0fmm",e.length()*1000.);
@@ -1315,11 +1374,11 @@ private:
         cv::putText(display,label,at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1,cv::LINE_AA);
         ++edges;
       }
-      for(const auto& p:measured.edge_corners)if(physicalCorner(p)&&!inferred)if(auto q=project(p)){
+      for(const auto& p:measured.edge_corners)if(physicalCorner(p)&&!inferred)if(auto q=drawProject(p)){
         cv::drawMarker(display,*q,black,cv::MARKER_SQUARE,12,4,cv::LINE_AA);
         cv::drawMarker(display,*q,white,cv::MARKER_SQUARE,10,2,cv::LINE_AA);++edge_corners;
       }
-      for(const auto& p:measured.corners)if(physicalCorner(p)&&!inferred)if(auto q=project(p)){
+      for(const auto& p:measured.corners)if(physicalCorner(p)&&!inferred)if(auto q=drawProject(p)){
         cv::drawMarker(display,*q,black,cv::MARKER_DIAMOND,12,4);
         cv::drawMarker(display,*q,white,cv::MARKER_DIAMOND,10,2);++corners;
       }
@@ -1330,6 +1389,7 @@ private:
     }
       if(phase==0){std::vector<bool> debt;for(auto i:original_order)debt.push_back(deferred[i]);geometry_fair_.finish(debt);}
     } // primary and optional recovery phases
+    add(task.status[0],"display_kalman_cubes",std::to_string(display_filtered_cubes));
     add(task.status[0],"geometry_candidates",std::to_string(job.seg_frame.instances.size()));
     add(task.status[0],"geometry_attempted",std::to_string(processed));
     add(task.status[0],"geometry_measured",std::to_string(std::count(measured_ok.begin(),measured_ok.end(),true)));
@@ -1393,6 +1453,7 @@ private:
     nvwa::PreviewFaceModeFilter tower_face_mode;
     int64_t display_rearm=0;
     const auto reset_consensus=[&](){
+      geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
@@ -1474,8 +1535,12 @@ private:
         std::vector<int> association(r.job->pose_boxes.size(),-1);
         std::vector<bool> rejected(r.job->seg_frame.instances.size(),false),measured_ok(rejected.size(),false);
         std::vector<WeightedRow> weighted;
+        const bool display_kf=displayKalmanEnabled();
+        add(task.status[0],"display_kalman_enabled",display_kf?"true":"false");
+        geometry_display_kalman_.begin(r.job->stamp_ns);
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
           association,rejected,measured_ok,weighted,track_pose,reference.world);
+        geometry_display_kalman_.finish();
         add(task.status[0],"geometry",detail);
         // Never select one oriented candidate while other surviving top
         // candidates lack geometry. Count unaccounted Pose/Seg tops.
@@ -1502,6 +1567,7 @@ private:
           if(!r.merged_pose[i]&&association[i]<0)
             explained_pose[i]=nvwa::topExplainedByBaseMasks(r.job->pose_boxes[i],segs,positive_bases,positive_tops,int(im.width),int(im.height));
         add(task.status[0],"pose_top_explained_by_base",std::to_string(std::count(explained_pose.begin(),explained_pose.end(),true)));
+        const auto lower_pose=displayPose(lower_pose_kalman_,*r.job,r.merged_pose,display_kf);
         size_t size_rejected_pose=0;
         for(size_t i=0;i<r.job->pose_boxes.size();++i){
           const auto& p=r.job->pose_boxes[i];
@@ -1520,10 +1586,12 @@ private:
           // No raw box outlines in the lower, geometry-only panel.
           const cv::Scalar col=p.class_id==0?cv::Scalar(65,65,255):
             p.class_id==1?cv::Scalar(255,255,0):cv::Scalar(0,240,255);
-          for(const auto& k:p.keypoints){
+          for(size_t ki=0;ki<p.keypoints.size();++ki){
+            const auto& k=p.keypoints[ki];
             if(!std::isfinite(k.x)||!std::isfinite(k.y)||!std::isfinite(k.confidence)||
                k.x<0||k.y<0||k.x>=im.width||k.y>=im.height)continue;
-            const cv::Point at(int(std::lround(k.x*r.sx)),int(std::lround(k.y*r.sy)));
+            const auto& kp=lower_pose[i].sample.points[ki];
+            const cv::Point at(int(std::lround(kp.x*r.sx)),int(std::lround(kp.y*r.sy)));
             const bool solid=k.confidence>=.5f&&has&&!uncertain_top;
             cv::circle(r.base,at,4,cv::Scalar(15,15,15),solid?-1:3,cv::LINE_AA);
             cv::circle(r.base,at,3,col,solid?-1:1,cv::LINE_AA);
@@ -1633,7 +1701,7 @@ private:
             if(st.id==2)++stable_tops;
             const int shown=st.id>=0?st.id:st.display_id>=0?st.display_id:w.observation.cls.id;
             const char* name=shown==0?"RED350":shown==1?"BLUE350":shown==2?"TOP200":"UNKNOWN";
-            const auto& b=w.observation.box;
+            const auto& b=w.display_box;
             const cv::Point at(std::clamp(int(b[0]*r.sx),0,std::max(0,r.base.cols-110)),
               std::clamp(int(b[1]*r.sy)+13,47,r.base.rows-8));
             const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
@@ -1715,7 +1783,7 @@ private:
           ++towers;bool inferred=false;double x0=im.width,y0=im.height,x1=0,y1=0;
           for(auto j:chain){
             used[j]=true;inferred=inferred||layers[j].inferred;
-            const auto& b=weighted[candidates[j]].observation.box;
+            const auto& b=weighted[candidates[j]].display_box;
             x0=std::min(x0,b[0]);y0=std::min(y0,b[1]);x1=std::max(x1,b[2]);y1=std::max(y1,b[3]);
           }
           std::string sequence;
@@ -2117,6 +2185,7 @@ private:
     }
   }
   void renderLoop() {
+    std::string display_frame;uint64_t display_epoch=0;uint32_t display_width=0,display_height=0;
     for(;;) {
       std::shared_ptr<Job> job;
       {
@@ -2156,6 +2225,14 @@ private:
         const auto& instances=job->seg_frame.instances;
         std::vector<bool> merged_seg(instances.size(),false),merged_pose(job->pose_boxes.size(),false);
         if(valid)mergeFlags(*job,merged_seg,merged_pose);
+        const auto epoch=calibration_epoch_->load();
+        if(!valid||display_frame!=im.header.frame_id||display_epoch!=epoch||
+           display_width!=im.width||display_height!=im.height){
+          upper_pose_kalman_.reset();display_frame=im.header.frame_id;display_epoch=epoch;
+          display_width=im.width;display_height=im.height;
+        }
+        const bool display_kf=displayKalmanEnabled();
+        const auto upper_pose=displayPose(upper_pose_kalman_,*job,merged_pose,valid&&display_kf);
         cv::Mat preview_hsv;
         if(valid&&job->pose_ok)cv::cvtColor(display,preview_hsv,cv::COLOR_BGR2HSV);
         nvwa::PreviewFusion preview_fusion;
@@ -2236,7 +2313,8 @@ private:
             // face as a confirmed BASE or an unpaired TOP as a real top.
             const cv::Scalar color=pending_class?(rgb_hint==0||rgb_hint==1?classColor(rgb_hint):
               cv::Scalar(175,175,175)):classColor(display_class);
-            const cv::Point a(px(box.x1),py(box.y1)),b(px(box.x2),py(box.y2));
+            const auto& shown_box=upper_pose[bi].sample.box;
+            const cv::Point a(px(shown_box[0]),py(shown_box[1])),b(px(shown_box[2]),py(shown_box[3]));
             if(merged_pose[bi]){
               const cv::Scalar gray(170,170,170);
               auto dashed=[&](cv::Point u,cv::Point v){
@@ -2278,7 +2356,8 @@ private:
                  k.x<0||k.y<0||k.x>=im.width||k.y>=im.height)continue;
               // Keep confidence visible: solid = high, hollow = low.
               const bool high=k.confidence>=.5f;
-              const cv::Point p(px(k.x),py(k.y));
+              const auto& shown_kp=upper_pose[bi].sample.points[i];
+              const cv::Point p(px(shown_kp.x),py(shown_kp.y));
               cv::circle(display,p,4,ink,high?-1:3,cv::LINE_AA);
               cv::circle(display,p,3,color,high?-1:1,cv::LINE_AA);
               if(high||verbose_kp){
@@ -2314,7 +2393,7 @@ private:
             std::string("DEPTH SNAPSHOT WAITING / EXPIRED");
           const auto zh_banner=usable?cv::format("深度 %.1f FPS 序号=%llu 帧龄=%.0fms",geometry_fps_.load(),static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):std::string("等待深度结果 / 已过期");
           overlayText(panel,zh_banner,banner,{5,std::max(12,h-27)},.38,{255,255,255});
-          overlayText(display,"实时 RGB","LIVE RGB",{5,std::max(12,h-7)},.38,{255,255,255});
+          overlayText(display,display_kf?"实时 RGB · KF":"实时 RGB",display_kf?"LIVE RGB / KF":"LIVE RGB",{5,std::max(12,h-7)},.38,{255,255,255});
           cv::Mat combined;cv::vconcat(display,panel,combined);display=std::move(combined);
         }
         if(!fresh(job->stamp_ns)){++render_dropped_;continue;}
@@ -2531,6 +2610,9 @@ private:
   }
 
   nvwa::PreviewClassStabilizer preview_class_stabilizer_;
+  // Each filter has exactly one worker owner; never share mutable state.
+  nvwa::PreviewDisplayKalman upper_pose_kalman_,lower_pose_kalman_,geometry_box_kalman_;
+  nvwa::PreviewGeometryKalman geometry_display_kalman_;
   nvwa::WeightedMaterialTracker weighted_tracker_;
   nvwa::GeometryFairOrder geometry_fair_;
   nvwa::FlipStabilizer flip_stabilizer_;
