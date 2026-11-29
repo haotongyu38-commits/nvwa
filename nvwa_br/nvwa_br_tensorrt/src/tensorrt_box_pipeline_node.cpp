@@ -1224,8 +1224,9 @@ private:
     nvwa::TrackReference track_reference;
     nvwa::TrackMotionFilter motion_filter;
     nvwa::FlipPreviewTarget flip_preview_target;
+    nvwa::UniqueTopColorPreview unique_top_color;
     const auto reset_consensus=[&](){
-      flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
+      unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
       std::shared_ptr<Job> request;
@@ -1694,17 +1695,34 @@ private:
         // or an explicitly requested track. Raw network direction is never
         // promoted to a task verdict. Keep the original global gate intact.
         std::vector<nvwa::FlipPreviewCandidate> flip_candidates;
+        std::vector<nvwa::UniqueTopColorSample> unique_color_samples;
         for(size_t i=0;i<weighted.size();++i){
           auto& row=task.status[weighted[i].row];
           if(get(row,"physical_top")!="true")continue;
           const auto action=get(row,"flip_action");
           const bool valid=stable[i].id==2&&local_states[i].ready&&nvwa::FlipPreviewTarget::valid(action);
           flip_candidates.push_back({stable[i].track,valid?action:"UNKNOWN",get(row,"flip_plan_frame")});
+          unique_color_samples.push_back({stable[i].track,weighted[i].direction,weighted[i].observation.box});
           add(row,"flip_preview_action",valid?action:"UNKNOWN");
         }
         const auto requested=get_parameter("preview_flip_track_id").as_int();
         const auto rearm=get_parameter("preview_flip_rearm").as_int();
         const auto selected=flip_preview_target.update(flip_candidates,now,requested,rearm);
+        // Color-only local advisory for the unique currently visible top.
+        // Track ID churn must not permanently hide the observed direction.
+        // Not a physical identity or a motion plan; explicit selections
+        // and multiple candidates retain the stricter selected-track path.
+        if(requested!=0)unique_color_samples.clear();
+        const auto color=unique_top_color.update(unique_color_samples,now);
+        const auto color_up=color.direction==0?"RED_UP":color.direction==1?"MIXED":color.direction==2?"BLUE_UP":"UNKNOWN";
+        const std::string color_action=!color.ready||(flip_target_!="RED_UP"&&flip_target_!="BLUE_UP")?"UNKNOWN":
+          color_up==flip_target_?"KEEP":color.direction==1?"QUARTER_TURN":"HALF_TURN";
+        add(task.status[0],"flip_visible_track_id",std::to_string(color.track));
+        add(task.status[0],"flip_visible_up",color_up);
+        add(task.status[0],"flip_visible_frames",std::to_string(color.count));
+        add(task.status[0],"flip_visible_action",color_action);
+        add(task.status[0],"flip_visible_target_color",flip_target_);
+        flip_plan_key+="VISIBLE:"+std::to_string(color.track)+":"+color_up+":"+color_action+";";
         add(task.status[0],"flip_preview_track_id",std::to_string(selected.track));
         add(task.status[0],"flip_preview_state",selected.state);
         add(task.status[0],"flip_preview_action",selected.action);
