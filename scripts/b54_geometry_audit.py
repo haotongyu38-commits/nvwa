@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Single-camera B54 geometry lifecycle audit. No image subscriptions."""
+import argparse
+from collections import Counter
+import math
+import os
+from pathlib import Path
+import statistics
+import time
+
+def fields(status):
+    return {v.key: v.value for v in status.values}
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--seconds", type=float, default=30.)
+    p.add_argument("--expect-render", type=int, choices=(0,1), required=True)
+    a = p.parse_args()
+    if not math.isfinite(a.seconds) or not 5 <= a.seconds <= 120:
+        p.error("seconds must be 5..120")
+    import yaml
+    cfg = yaml.safe_load((Path(__file__).resolve().parents[1] /
+                          "configs/bringup/b54_camera.yaml").read_text())
+    os.environ["ROS_DOMAIN_ID"] = str(cfg["ros_domain_id"])
+    import rclpy
+    from diagnostic_msgs.msg import DiagnosticArray
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
+    rclpy.init()
+    node = rclpy.create_node("b54_geometry_audit_" + str(os.getpid()))
+    stats, frames = [], []
+    qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
+    def on_stats(m):
+        for s in m.status:
+            if s.name == "br_tensorrt_box_pipeline":
+                stats.append(fields(s))
+    def on_task(m):
+        if m.status and m.status[0].name == "b53/frame":
+            d = fields(m.status[0])
+            stamp = m.header.stamp.sec*10**9 + m.header.stamp.nanosec
+            d["_age_ms"] = (node.get_clock().now().nanoseconds - stamp)/1e6
+            frames.append(d)
+    def numeric(rows,key):
+        out=[]
+        for row in rows:
+            try:
+                x=float(row[key])
+                if math.isfinite(x): out.append(x)
+            except (KeyError,ValueError,TypeError): pass
+        return out
+    def describe(rows,key):
+        vals=sorted(numeric(rows,key))
+        if not vals: return "--"
+        return "%.2f / %.2f"%(statistics.median(vals),vals[math.ceil(len(vals)*.95)-1])
+    try:
+        node.create_subscription(DiagnosticArray,"/br/diagnostics/box_pipeline_stats",on_stats,qos)
+        node.create_subscription(DiagnosticArray,"/br/diagnostics/b53_task_preview",on_task,qos)
+        deadline=time.monotonic()+a.seconds
+        while time.monotonic()<deadline:
+            rclpy.spin_once(node,timeout_sec=.1)
+        print("[geometry] domain=%s stats=%s task samples=%s"%(cfg["ros_domain_id"],len(stats),len(frames)))
+        for k in ("camera_input_fps","pose_completed_fps","seg_completed_fps","geometry_fps","render_fps","depth_preview_ms"):
+            print("  %s p50/p95=%s"%(k,describe(stats,k)))
+        for k in ("geometry_enqueued_total","geometry_completed_total","geometry_skipped_total",
+                  "geometry_gate_skipped_total","geometry_expired_total","geometry_errors_total"):
+            vals=numeric(stats,k)
+            print("  %s delta=%s"%(k,int(vals[-1]-vals[0]) if len(vals)>=2 else "--"))
+        for k in ("rgbd_sync","rgbd_bind_phase"):
+            print("  %s=%s"%(k,dict(Counter(r.get(k,"MISSING") for r in frames))))
+        for k in ("rgbd_depth_delta_ms","rgbd_info_delta_ms","_age_ms","geometry_candidates","geometry_attempted",
+                  "geometry_measured","geometry_budget_skipped","geometry_expired_skipped","geometry_invalid_candidate",
+                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped"):
+            print("  %s p50/p95=%s"%(k,describe(frames,k)))
+        done=numeric(stats,"geometry_completed_total")
+        errors=numeric(stats,"geometry_errors_total")
+        seq=numeric(frames,"sequence")
+        sync_ok=sum(r.get("rgbd_sync") in ("EXACT","APPROX") for r in frames)
+        ok=(len(stats)>=2 and len(set(seq))>=2 and len(done)>=2 and done[-1]>done[0]
+            and len(errors)>=2 and errors[-1]==errors[0]
+            and all(r.get("geometry_enabled")=="1" and r.get("render_enabled")==str(a.expect_render) for r in stats)
+            and all(r.get("execution_authorized")=="false" for r in frames)
+            and sync_ok>0)
+        if a.expect_render==0:
+            render=numeric(stats,"render_fps")
+            ok=ok and len(render)==len(stats) and all(v==0 for v in render)
+        print("[geometry] "+("LIFECYCLE_PASS" if ok else "LIFECYCLE_FAIL"))
+        print("This is a sampled diagnostic lifecycle check, not an accuracy or full-frame delivery certification.")
+        return 0 if ok else 1
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+if __name__=="__main__":
+    raise SystemExit(main())
