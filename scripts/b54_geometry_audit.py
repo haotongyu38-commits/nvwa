@@ -75,12 +75,16 @@ def main():
         for k in ("rgbd_sync","rgbd_bind_phase","calibration_epoch","track_reference",
                   "track_reference_epoch","track_reference_reason","track_odom_tf_valid",
                   "flip_preview_track_id","flip_preview_state","flip_preview_action",
-                  "flip_visible_up","flip_visible_action","flip_display_state","flip_display_action","flip_display_association"):
+                  "flip_visible_up","flip_visible_action","flip_display_state","flip_display_action","flip_display_association",
+                  "tower_pose_valid","tower_pose_source","tower_pose_pnp_method","tower_pose_pnp_reason","tower_pose_depth_planes"):
             print("  %s=%s"%(k,dict(Counter(r.get(k,"MISSING") for r in frames))))
         for k in ("rgbd_depth_delta_ms","rgbd_info_delta_ms","_age_ms","geometry_candidates","geometry_attempted",
                   "geometry_measured","geometry_budget_skipped","geometry_expired_skipped","geometry_invalid_candidate",
-                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped","geometry_fair_max_debt","track_filtered_count","track_projected_roi_hints","flip_visible_frames","flip_display_votes","flip_display_candidate_count"):
+                  "geometry_depth_insufficient","geometry_no_plane","geometry_merged_skipped","background_skipped","geometry_fair_max_debt","track_filtered_count","track_projected_roi_hints","flip_visible_frames","flip_display_votes","flip_display_candidate_count","front_face_attempts","front_face_recovered","tower_pose_ms"):
             print("  %s p50/p95=%s"%(k,describe(frames,k)))
+        print("  tower_pose_pnp_rms_px p50/p95=%s"%describe([r for r in frames if r.get("tower_pose_source")=="DEPTH_PNP"],"tower_pose_pnp_rms_px"))
+        if frames:
+            print("  tower_pose_valid_fraction=%.3f"%(sum(r.get("tower_pose_valid")=="true" for r in frames)/len(frames)))
         done=numeric(stats,"geometry_completed_total")
         errors=numeric(stats,"geometry_errors_total")
         seq=numeric(frames,"sequence")
