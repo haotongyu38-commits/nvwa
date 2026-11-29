@@ -67,11 +67,19 @@ static cv::Size overlayExtent(const std::string& zh,const std::string& ascii,dou
   return cv::getTextSize(ascii,cv::FONT_HERSHEY_SIMPLEX,scale,1,baseline);
 }
 class BoxPipeline final:public rclcpp::Node {
+  // Immutable shared pointers pin a same-acquisition match across cache eviction.
+  struct RgbdMatch {
+    Image::ConstSharedPtr depth;
+    sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
+    int64_t depth_delta=0,info_delta=0;
+    std::string phase="NONE";
+  };
   struct Job {
     uint64_t sequence=0;
     Image::ConstSharedPtr image;
     std::shared_ptr<Letterboxed> input;
     int64_t stamp_ns=0;
+    RgbdMatch rgbd;
     std::vector<nvwa::PoseBox> pose_boxes;
     nvwa::SegFrame seg_frame;
     bool pose_ok=false,seg_ok=false;
@@ -310,6 +318,28 @@ private:
     if(aux_)aux_->submit(std::move(image));
   }
 
+  RgbdMatch captureRgbd(const Image& image,int64_t stamp,const char* phase){
+    RgbdMatch out;out.phase=phase;
+    std::lock_guard<std::mutex> l(depth_mutex_);
+    const auto* d=depths_.nearest(image.header.frame_id,stamp,rgbd_sync_ns_);
+    const auto* k=infos_.nearest(image.header.frame_id,stamp,rgbd_sync_ns_);
+    if(d){out.depth=d->value;out.depth_delta=d->stamp_ns-stamp;}
+    if(k){out.info=k->value;out.info_delta=k->stamp_ns-stamp;}
+    return out;
+  }
+  bool coherent(const RgbdMatch& m) const {
+    return m.depth&&m.info&&std::abs(m.depth_delta-m.info_delta)<=rgbd_sync_ns_;
+  }
+  void improveRgbd(RgbdMatch& current,RgbdMatch candidate) const {
+    // Prefer a complete coherent acquisition, then number of available inputs.
+    // Never combine independent snapshots across the three-way timing gate.
+    const bool a=coherent(current),b=coherent(candidate);
+    const int ac=int(bool(current.depth))+int(bool(current.info));
+    const int bc=int(bool(candidate.depth))+int(bool(candidate.info));
+    const auto distance=[](const RgbdMatch& m){return std::abs(m.depth_delta)+std::abs(m.info_delta);};
+    if((b&&!a)||(b==a&&(bc>ac||(bc==ac&&distance(candidate)<distance(current)))))
+      current=std::move(candidate);
+  }
   void dispatchLoop() {
     for(;;) {
       Image::ConstSharedPtr image;
@@ -328,6 +358,8 @@ private:
       const auto begin=std::chrono::steady_clock::now();
       const auto begin_ns=steadyNs();
       try {
+        RgbdMatch early;
+        if(depth_preview_)early=captureRgbd(*image,stampNs(*image),"DISPATCH");
         auto input=std::make_shared<Letterboxed>(
           nvwa_trt::preprocess(*image,pose_engine_->width,pose_engine_->height));
         const auto end_ns=steadyNs();
@@ -347,7 +379,7 @@ private:
         }
         auto job=std::make_shared<Job>();
         job->sequence=sequence;job->image=std::move(image);
-        job->input=std::move(input);job->stamp_ns=stamp;
+        job->input=std::move(input);job->stamp_ns=stamp;job->rgbd=std::move(early);
         job->dispatched=std::chrono::steady_clock::now();
         // The viewer receives only frames admitted to the paired Pose+Seg pipeline.
         if(debug_pub_)debug_pub_->publish(*job->image);
@@ -436,6 +468,10 @@ private:
       // independently prepares the same masks and RGB diagnostic canvas.
       const auto tick=steadyNs();
       if(tick>=next_geometry_ns_&&fresh(job->stamp_ns)){
+        // Give delayed aligned depth a second nonblocking chance before pinning
+        // the job; never wait for it or block the RGB inference workers on DDS.
+        if(!coherent(job->rgbd)||job->rgbd.depth_delta||job->rgbd.info_delta)
+          improveRgbd(job->rgbd,captureRgbd(*job->image,job->stamp_ns,"PAIR_COMPLETE"));
         next_geometry_ns_=tick+30000000LL;
         bool queued=false;
         {std::lock_guard<std::mutex> lock(geometry_mutex_);
@@ -466,18 +502,15 @@ private:
       std::vector<int>& association,std::vector<bool>& rejected,std::vector<bool>& measured_ok,
       std::vector<WeightedRow>& weighted) {
     const auto& im=*job.image;
-    // Recompute association after local physical-mask reconstruction.
-    Image::ConstSharedPtr depth;
-    sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
-    int64_t depth_delta=0,info_delta=0;
-    {
-      std::lock_guard<std::mutex> l(depth_mutex_);
-      const auto* de=depths_.nearest(im.header.frame_id,job.stamp_ns,rgbd_sync_ns_);
-      const auto* ce=infos_.nearest(im.header.frame_id,job.stamp_ns,rgbd_sync_ns_);
-      if(de){depth=de->value;depth_delta=de->stamp_ns-job.stamp_ns;}
-      if(ce){info=ce->value;info_delta=ce->stamp_ns-job.stamp_ns;}
-    }
+    // Consume the pinned job acquisition; only incomplete jobs receive a
+    // final bounded lookup at geometry start. All existing validation remains.
+    if(!coherent(job.rgbd))
+      improveRgbd(job.rgbd,captureRgbd(im,job.stamp_ns,"GEOMETRY_FALLBACK"));
+    const auto& depth=job.rgbd.depth;
+    const auto& info=job.rgbd.info;
+    const auto depth_delta=job.rgbd.depth_delta,info_delta=job.rgbd.info_delta;
     auto& summary=task.status[0];
+    add(summary,"rgbd_bind_phase",job.rgbd.phase);
     add(summary,"rgbd_sync_limit_ms",cv::format("%.1f",rgbd_sync_ns_*1e-6));
     add(summary,"rgbd_depth_delta_ms",depth?cv::format("%.2f",depth_delta*1e-6):"--");
     add(summary,"rgbd_info_delta_ms",info?cv::format("%.2f",info_delta*1e-6):"--");
