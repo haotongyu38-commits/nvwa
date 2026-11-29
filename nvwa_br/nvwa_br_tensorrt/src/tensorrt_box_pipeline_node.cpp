@@ -1283,6 +1283,7 @@ private:
       int direction=-1;double red_angle=-1.;Eigen::Vector3d red_axis=Eigen::Vector3d::Zero();
       if((top||top_quality>0.)&&!veto_top){
         auto state=nvwa::previewTopOrientation(measured,color_clean,project,level_assumed_,split_assumed_,small_mask);
+        const auto rectified=state;
         // A fragmented/eroded outline can miss the split although the same
         // current depth samples already support a valid top CAD. Recover
         // color from the actual sampled pixels, not an extrapolated rectangle.
@@ -1299,10 +1300,15 @@ private:
             if(rgb_split.mixed_material)state=rgb_split;
           }
         }
-        add(evidence,"rectified_split_score",cv::format("%.3f",state.split_score));
-        add(evidence,"rectified_split_margin",cv::format("%.3f",state.split_margin));
-        add(evidence,"rectified_pending_faces",std::to_string(state.soft_pending_faces));
-        add(evidence,"grazing_faces",std::to_string(state.grazing_faces));
+        add(evidence,"rectified_split_score",cv::format("%.3f",rectified.split_score));
+        add(evidence,"rectified_split_margin",cv::format("%.3f",rectified.split_margin));
+        add(evidence,"rectified_pending_faces",std::to_string(rectified.soft_pending_faces));
+        add(evidence,"grazing_faces",std::to_string(rectified.grazing_faces));
+        add(evidence,"rectified_candidates",rectified.split_candidates);
+        add(evidence,"rectified_face_diagnostics",rectified.face_diagnostics);
+        add(evidence,"rectified_axis_margin",cv::format("%.3f",rectified.axis_vote_margin));
+        add(evidence,"orientation_state",state.up!="UNKNOWN"?"CURRENT":
+          rectified.soft_pending_faces||rectified.mixed_material||pure_red_front?"PENDING":"UNKNOWN");
         for(auto& v:evidence.values)if(v.key=="up"){v.value=state.up;break;}
         add(evidence,"orientation_reason",state.reason);
         add(evidence,"red_angle_deg",cv::format("%.1f",state.red_angle));
@@ -1765,6 +1771,7 @@ private:
           const auto& w=weighted[i];auto& row=task.status[w.row];
           const auto& st=stable[i];
           set(row,"class_id",std::to_string(st.id));
+          add(row,"display_class_id",std::to_string(w.pure_red_front?2:st.id>=0?st.id:st.display_id));
           add(row,"track_id",std::to_string(st.track));
           add(row,"track_reference",reference.world?"ODOM":"OPTICAL_LOCAL");
           add(row,"track_reference_epoch",std::to_string(reference.epoch));
