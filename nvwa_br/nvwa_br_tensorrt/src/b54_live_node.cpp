@@ -220,10 +220,10 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     h.context="目标："+goal+" · "+b54::towerCategoryLabel(type,category);
     h.color=b54::towerCategoryColor(category);
     if(ds_tower=="HISTORY"){h.state="历史塔 · 复核";h.next="非当前测量，不翻动";return h;}
-    if(act_tower=="NO_ACT"){h.state="不翻动";h.next=type.find("WRONG")!=std::string::npos?"错误结构":"结构或当前证据不足";return h;}
+    if(act_tower=="NO_ACT"){h.state="不翻动";h.next=type.find("WRONG")!=std::string::npos?"已观察到错误结构":type.find("PARTIAL")!=std::string::npos?"可见两层 · 缺层未证实":"当前结构证据不足";return h;}
     if(ds_tower=="ACTION_HISTORY"){
       h.state=act_tower=="QUARTER_TURN"?"需要翻转90°":act_tower=="HALF_TURN"?"需要翻转180°":"无需翻转";
-      h.next="上一稳定方向 · 当前复核，不授权";return h;
+      h.next=field(evidence,"tower_display_current_veto")=="true"?"上一方向 · 当前结构不足，不翻动":"上一稳定方向 · 当前复核，不授权";return h;
     }
     if(ds_tower=="CONFIRMING"){h.state=category=="THREE_LAYER"?"三层塔 · 方向复核":"结构复核";h.next="保持观测";return h;}
     if(act_tower=="QUARTER_TURN"||act_tower=="HALF_TURN"||act_tower=="KEEP"){
