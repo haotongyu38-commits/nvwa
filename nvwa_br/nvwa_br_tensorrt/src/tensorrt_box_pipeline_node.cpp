@@ -561,7 +561,9 @@ private:
     int pose_index=-1;
     size_t plane_count=0;
     std::array<double,4> display_box{};
-    bool pure_red_front=false;
+    int pure_front_color=-1;
+    std::array<double,4> cad_display_box{};
+    bool cad_display_valid=false;
   };
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
@@ -1210,8 +1212,8 @@ private:
         const int color=nvwa::previewPhysicalColor(h[0],h[1],h[2],v[0],v[1],v[2],true);
         local_color.add(color);colored.push_back({q.point,color});
       }
-      const bool pure_red_front=level_assumed_&&split_assumed_&&top_cube&&!veto_top&&!inferred&&top_quality>=.80&&
-        hints[si].source=="RAW_MASK"&&nvwa::previewPureRedFront(*top_cube,colored);
+      const int pure_front_color=level_assumed_&&split_assumed_&&top_cube&&!veto_top&&!inferred&&top_quality>=.78&&
+        hints[si].source=="RAW_MASK"?nvwa::previewPureFrontColor(*top_cube,colored):-1;
       const int local_pure=local_color.pure();
       // Dark pure color can resolve an already physically supported BASE;
       // it can never prove a TOP or promote a network-only detection.
@@ -1277,7 +1279,9 @@ private:
       }
       add(evidence,"top_rejected",top&&veto_top?"true":"false");
       add(evidence,"up","UNKNOWN");
-      add(evidence,"pure_red_front",pure_red_front?"true":"false");
+      add(evidence,"pure_red_front",pure_front_color==0?"true":"false");
+      add(evidence,"pure_blue_front",pure_front_color==1?"true":"false");
+      add(evidence,"metric_front_top",pure_front_color>=0?"true":"false");
       add(evidence,"color_original",std::to_string(original_material));
       add(evidence,"color_depth_pure",std::to_string(local_pure));
       add(evidence,"color_depth_samples",std::to_string(local_color.total));
@@ -1316,7 +1320,7 @@ private:
         add(evidence,"rectified_face_diagnostics",rectified.face_diagnostics);
         add(evidence,"rectified_axis_margin",cv::format("%.3f",rectified.axis_vote_margin));
         add(evidence,"orientation_state",state.up!="UNKNOWN"?"CURRENT":
-          rectified.soft_pending_faces||rectified.mixed_material||pure_red_front?"PENDING":"UNKNOWN");
+          rectified.soft_pending_faces||rectified.mixed_material||pure_front_color>=0?"PENDING":"UNKNOWN");
         for(auto& v:evidence.values)if(v.key=="up"){v.value=state.up;break;}
         add(evidence,"orientation_reason",state.reason);
         add(evidence,"red_angle_deg",cv::format("%.1f",state.red_angle));
@@ -1360,14 +1364,28 @@ private:
       // Expose the missing evidence rather than silently losing a 200 mm
       // candidate when the network's class or visible color is uncertain.
       add(evidence,"top_missing_evidence",veto_top?"SIZE_VETO":
-        top_quality<.78?"SIZE_SUPPORT":!mixed_material?"COLOR_SPLIT":
+        top_quality<.78?"SIZE_SUPPORT":!mixed_material?(pure_front_color>=0?"PURE_FRONT_LOCAL":"COLOR_SPLIT"):
         cls.id!=2?"CLASS_CONFLICT":"NONE");
       add(evidence,"physical_top",cls.id==2&&mixed_material&&!veto_top?"true":"false");
       std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
       observation.observed_color=material;observation.mixed=mixed_material;
       if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;observation.edge=cube->edge;}
-      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_red_front});
+      // Project rigid CAD vertices on the native RGB grid; do not use mask extents.
+      std::array<double,4> cad_box{{double(im.width),double(im.height),0.,0.}};
+      bool cad_box_valid=bool(cube)&&!inferred;
+      if(cad_box_valid){
+        for(const auto& v:cube->vertices()){
+          const auto uv=projectFull(v,false);
+          if(!uv||!std::isfinite(uv->x)||!std::isfinite(uv->y)){cad_box_valid=false;break;}
+          cad_box[0]=std::min(cad_box[0],std::clamp(uv->x,0.,double(im.width)));
+          cad_box[1]=std::min(cad_box[1],std::clamp(uv->y,0.,double(im.height)));
+          cad_box[2]=std::max(cad_box[2],std::clamp(uv->x,0.,double(im.width)));
+          cad_box[3]=std::max(cad_box[3],std::clamp(uv->y,0.,double(im.height)));
+        }
+        cad_box_valid=cad_box_valid&&cad_box[2]>cad_box[0]&&cad_box[3]>cad_box[1];
+      }
+      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid});
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -1779,7 +1797,7 @@ private:
           const auto& w=weighted[i];auto& row=task.status[w.row];
           const auto& st=stable[i];
           set(row,"class_id",std::to_string(st.id));
-          add(row,"display_class_id",std::to_string(w.pure_red_front?2:st.id>=0?st.id:st.display_id));
+          add(row,"display_class_id",std::to_string(w.pure_front_color>=0?2:st.id>=0?st.id:st.display_id));
           add(row,"track_id",std::to_string(st.track));
           add(row,"track_reference",reference.world?"ODOM":"OPTICAL_LOCAL");
           add(row,"track_reference_epoch",std::to_string(reference.epoch));
@@ -1804,14 +1822,14 @@ private:
           {
             if(st.id>=0)++verified;
             if(st.id==2)++stable_tops;
-            const int shown=w.pure_red_front?2:st.id>=0?st.id:st.display_id>=0?st.display_id:w.observation.cls.id;
+            const int shown=w.pure_front_color>=0?2:st.id>=0?st.id:st.display_id>=0?st.display_id:w.observation.cls.id;
             const char* name=shown==0?"RED350":shown==1?"BLUE350":shown==2?"TOP200":"UNKNOWN";
             const auto& b=w.display_box;
             const cv::Point at(std::clamp(int(b[0]*r.sx),0,std::max(0,r.base.cols-110)),
               std::clamp(int(b[1]*r.sy)+13,47,r.base.rows-8));
             const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
-            const std::string zh=w.pure_red_front&&flip_target_=="RED_UP"?"200塔顶 红面朝前":std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
-            const cv::Scalar hatch=shown==0?cv::Scalar(65,65,255):shown==1?cv::Scalar(255,255,0):shown==2||w.pure_red_front?cv::Scalar(0,240,255):cv::Scalar(150,150,150);
+            const std::string zh=w.pure_front_color>=0?(w.pure_front_color==0?"200塔顶 红面朝前":"200塔顶 蓝面朝前"):std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
+            const cv::Scalar hatch=shown==0?cv::Scalar(65,65,255):shown==1?cv::Scalar(255,255,0):shown==2||w.pure_front_color>=0?cv::Scalar(0,240,255):cv::Scalar(150,150,150);
             b54::hatchBox(r.base,{int(b[0]*r.sx),int(b[1]*r.sy)},{int(b[2]*r.sx),int(b[3]*r.sy)},hatch,6);
             const auto ts=overlayExtent(zh,label,.36);
             cv::rectangle(r.base,at+cv::Point(0,-ts.height-1),at+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
@@ -1833,7 +1851,7 @@ private:
           int layer_class=nvwa::towerPreviewClass(w.observation,st);
           // Pure frontal red plus complete metric TOP is a separate local
           // structure hint. It is never promoted into stable material/flip.
-          if(layer_class<0&&w.pure_red_front&&w.cube&&!w.observation.veto_top)layer_class=2;
+          if(w.pure_front_color>=0&&w.cube&&!w.observation.veto_top)layer_class=2;
           if(!w.cube){++no_cad;continue;}
           if(layer_class<0){++no_class;continue;}
           const auto& q=*w.cube;
@@ -1897,7 +1915,8 @@ private:
           ++towers;bool inferred=false;double x0=im.width,y0=im.height,x1=0,y1=0;
           for(auto j:chain){
             used[j]=true;inferred=inferred||layers[j].inferred;
-            const auto& b=weighted[candidates[j]].display_box;
+            const auto& w=weighted[candidates[j]];
+            const auto& b=w.cad_display_valid?w.cad_display_box:w.display_box;
             x0=std::min(x0,b[0]);y0=std::min(y0,b[1]);x1=std::max(x1,b[2]);y1=std::max(y1,b[3]);
           }
           std::string sequence;
@@ -1946,9 +1965,9 @@ private:
           // mixed material identity is still pending. Bases need current
           // confirmed colors; no incomplete tower receives an action.
           const bool bases_confirmed=full&&std::all_of(chain.begin()+1,chain.end(),[&](size_t j){return stable[candidates[j]].id==layers[j].cls;});
-          const bool action_full=metric_full&&bases_confirmed&&(stable[top_i].id==2||anchor.pure_red_front);
+          const bool action_full=metric_full&&bases_confirmed&&(stable[top_i].id==2||anchor.pure_front_color>=0);
           if(action_full)tower_type="STANDARD "+compact;
-          const std::string advisory=(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayAction(action_full,anchor.direction,anchor.pure_red_front,flip_target_=="RED_UP"):"UNKNOWN";
+          const std::string advisory=(flip_target_=="RED_UP"||flip_target_=="BLUE_UP")?nvwa::towerDisplayActionFromFront(action_full,anchor.direction,anchor.pure_front_color,flip_target_=="RED_UP"):"UNKNOWN";
           const uint64_t tower_id=stable[top_i].track;
           tower_display_input.push_back({tower_id,{x0,y0,x1,y1},tower_type,advisory,true});
           // Pose origin is the bottom of the lowest visible base, not a
@@ -2397,11 +2416,11 @@ private:
           }
           for(const auto& w:weighted){
             const auto& source=task.status[w.row];
-            if(get(source,"top_candidate")!="true"&&get(source,"pure_red_front")!="true")continue;
+            if(get(source,"top_candidate")!="true"&&get(source,"metric_front_top")!="true")continue;
             Status color;color.name="b54/jitter/color";
             for(const char* key:{"track_id","orientation_state","orientation_reason","rectified_face_diagnostics",
                 "rectified_candidates","rectified_axis_margin","rectified_split_score","rectified_split_margin",
-                "grazing_faces","top_missing_evidence","pure_red_front","ordered_pose_alignment",
+                "grazing_faces","top_missing_evidence","pure_red_front","pure_blue_front","metric_front_top","ordered_pose_alignment",
                 "ordered_pose_rms_px","ordered_pose_to_cad","ordered_pnp_refined"}){
               const auto v=get(source,key);if(!v.empty())add(color,key,v);
             }
