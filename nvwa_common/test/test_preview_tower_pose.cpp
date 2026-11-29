@@ -29,6 +29,27 @@ int main(){
   const auto recovered=previewFrontFaceCube(m,cloud,edge,kp,K,D,1280,720);
   assert(recovered&&(recovered->center-center).norm()<.005);
   assert(!previewFrontFaceCube(m,cloud,.20,kp,K,D,1280,720));
+  // Frontal silhouette recovery does not need any indexed Pose point.
+  cv::Mat mask=cv::Mat::zeros(360,640,CV_8UC1);
+  std::vector<cv::Point> polygon;
+  for(int i:{0,1,5,4})polygon.emplace_back(int(std::lround(uv[i].x*.5)),int(std::lround(uv[i].y*.5)));
+  cv::fillConvexPoly(mask,polygon,cv::Scalar(1));
+  const auto quad=previewFrontMaskQuad(mask,.5,.5);
+  assert(quad.size()==4);
+  const auto from_mask=previewFrontQuadCube(m,cloud,edge,quad,K,D,true);
+  assert(from_mask&&(from_mask->center-center).norm()<.008);
+  assert(!previewFrontQuadCube(m,cloud,.20,quad,K,D,true));
+  cv::Mat occluded=mask.clone();
+  const auto bounds=cv::boundingRect(polygon);
+  cv::rectangle(occluded,cv::Rect(bounds.x,bounds.y,bounds.width/2,bounds.height/2),cv::Scalar(0),-1);
+  assert(previewFrontMaskQuad(occluded,.5,.5).empty());
+  cv::Mat clipped=cv::Mat::zeros(mask.size(),mask.type());
+  cv::rectangle(clipped,cv::Rect(0,50,100,100),cv::Scalar(1),-1);
+  assert(previewFrontMaskQuad(clipped,.5,.5).empty());
+  cv::Mat holes=mask.clone();
+  cv::rectangle(holes,cv::Rect(bounds.x+bounds.width/4,bounds.y+bounds.height/4,bounds.width/2,bounds.height/2),cv::Scalar(0),-1);
+  assert(previewFrontMaskQuad(holes,.5,.5).empty());
+
   const auto pose=previewTowerPose(recovered->center,recovered->axes,edge,kp,K,D,1280,720,true);
   assert(pose.valid&&pose.source=="DEPTH_PNP"&&pose.pnp_method=="IPPE_FACE");
   assert(pose.points==4&&pose.pnp_rms<.1&&pose.center_delta<.005);
