@@ -15,12 +15,15 @@ int main(){
   image.rowRange(0,100).setTo(cv::Scalar(0,0,255));
   auto a=previewTopOrientation(measured,image,project,true,true);
   assert(a.up=="RED_UP"&&a.red_angle<.01&&a.blue_angle>179.9);
+  assert(a.red_axis_optical.isApprox(Eigen::Vector3d(0,-1,0)));
   image.setTo(cv::Scalar(255,0,0));image.colRange(100,200).setTo(cv::Scalar(0,0,255));
   a=previewTopOrientation(measured,image,project,true,true);
   assert(a.up=="MIXED"&&std::abs(a.red_angle-90)<.01);
+  assert(a.red_axis_optical.isApprox(Eigen::Vector3d(1,0,0)));
   image.setTo(cv::Scalar(255,0,0));image.rowRange(100,200).setTo(cv::Scalar(0,0,255));
   a=previewTopOrientation(measured,image,project,true,true);
   assert(a.up=="BLUE_UP"&&a.red_angle>179.9&&a.blue_angle<.01);
+  assert(a.red_axis_optical.isApprox(Eigen::Vector3d(0,1,0)));
   const auto no_gravity=previewTopOrientation(measured,image,project,false,true);
   assert(no_gravity.up=="UNKNOWN"&&no_gravity.mixed_material);
   assert(!previewTopOrientation(measured,image,project,true,false).mixed_material);
