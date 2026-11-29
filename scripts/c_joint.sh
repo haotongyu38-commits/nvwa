@@ -100,7 +100,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 start(){ setsid "$@" & pids+=("$!"); }
 start ros2 launch nvwa_lidar_bringup lidar_driver.launch.py profile:="$profile" preflight:=false
-start ros2 launch nvwa_lidar_bringup br_lidar_odometry.launch.py
+pointlio_cfg="$(ros2 pkg prefix --share point_lio)/config/mid360.yaml"
+[[ -r "$pointlio_cfg" ]] || { echo "Missing Point-LIO config" >&2; exit 1; }
+# Desk rig has no chassis or measured robot extrinsics. Use raw IMU-state LIO only.
+start ros2 run point_lio pointlio_mapping --ros-args --params-file "$pointlio_cfg" -p prior_pcd.enable:=false -p publish.tf_send_en:=false -p pcd_save.pcd_save_en:=false
 start ros2 run point_lio_adapter point_lio_adapter_node --ros-args -p mode:=odom_only -p odom_topic:=/aft_mapped_to_init
 start ros2 run nvwa_localization_health nvwa_localization_health_node --ros-args -p require_global_localization:=false
 if [[ "$mode" == run ]]; then
