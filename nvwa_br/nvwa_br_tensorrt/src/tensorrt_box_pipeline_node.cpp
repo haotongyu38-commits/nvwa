@@ -2100,91 +2100,145 @@ private:
         const auto& instances=job->seg_frame.instances;
         std::vector<bool> merged_seg(instances.size(),false),merged_pose(job->pose_boxes.size(),false);
         if(valid)mergeFlags(*job,merged_seg,merged_pose);
-        // Raw network panel is deliberately independent from physical
-        // certification and Pose/Seg association. An unmatched Seg TOP
-        // must still be drawn as TOP with its original score.
-        auto px=[&](float x){return int(std::lround(std::clamp(double(x)*sx,0.,double(w-1))));};
-        auto py=[&](float y){return int(std::lround(std::clamp(double(y)*sy,0.,double(h-1))));};
-        const auto boxValid=[&](const nvwa::PoseBox& b){
-          return std::isfinite(b.x1)&&std::isfinite(b.x2)&&std::isfinite(b.y1)&&std::isfinite(b.y2)&&
-            b.x2>b.x1&&b.y2>b.y1&&b.x2>0&&b.y2>0&&b.x1<im.width&&b.y1<im.height;
-        };
-        const auto name=[](int id)->std::string{return id==0?"红块":id==1?"蓝块":id==2?"塔顶":"未知";};
-        const auto en=[](int id)->std::string{return id==0?"RED350":id==1?"BLUE350":id==2?"TOP200":"UNKNOWN";};
-        const auto labelBox=[&](const std::string& zh,const std::string& english,
-            cv::Point pos,const cv::Scalar& color){
-          int baseline=0;const auto ext=overlayExtent(zh,english,.4,&baseline);
-          pos.x=std::clamp(pos.x,0,std::max(0,w-ext.width-2));
-          const int min_y=std::min(27+ext.height+2,h-1);
-          pos.y=std::clamp(pos.y,min_y,std::max(min_y,h-5));
-          cv::rectangle(display,{pos.x,std::max(0,pos.y-ext.height-2)},
-            {std::min(w-1,pos.x+ext.width+2),std::min(h-1,pos.y+baseline+1)},ink,-1);
-          overlayText(display,zh,english,pos,.4,color);
-        };
-        size_t seg_top=0,pose_top=0;
-        if(valid&&job->seg_ok&&!instances.empty()){
-          cv::Mat tint=display.clone(),mask;
-          for(auto it=instances.rbegin();it!=instances.rend();++it){
-            if(it->mask.size()!=size_t(im.width)*im.height)continue;
-            cv::Mat full(int(im.height),int(im.width),CV_8UC1,const_cast<uint8_t*>(it->mask.data()));
-            cv::resize(full,mask,display.size(),0,0,cv::INTER_NEAREST);
-            tint.setTo(classColor(it->box.class_id),mask);
+        cv::Mat preview_hsv;
+        if(valid&&job->pose_ok)cv::cvtColor(display,preview_hsv,cv::COLOR_BGR2HSV);
+        nvwa::PreviewFusion preview_fusion;
+        std::vector<int> stable_classes(job->pose_boxes.size(),-1);
+        if(valid&&job->pose_ok&&job->seg_ok){
+          preview_fusion=nvwa::fusePreviewInstances(job->pose_boxes,instances,
+            merged_pose,merged_seg,int(im.width),int(im.height));
+          std::vector<int> paired_classes(job->pose_boxes.size(),-1);
+          for(size_t i=0;i<paired_classes.size();++i){
+            const int si=preview_fusion.pose_to_seg[i];
+            if(si>=0&&size_t(si)<instances.size()&&
+               job->pose_boxes[i].class_id==instances[size_t(si)].box.class_id)
+              paired_classes[i]=job->pose_boxes[i].class_id;
           }
-          cv::addWeighted(display,.84,tint,.16,0.,display);
+          stable_classes=preview_class_stabilizer_.update(job->pose_boxes,paired_classes,steadyNs());
+        }else preview_class_stabilizer_.reset();
+        if(valid&&job->seg_ok&&!job->seg_frame.instances.empty()) {
+          // Decode returns score-ordered masks. Paint low scores first so
+          // the highest score owns overlapping preview pixels. Blend once.
+          cv::Mat tint=display.clone(),mask;
+          for(auto it=job->seg_frame.instances.rbegin();it!=job->seg_frame.instances.rend();++it) {
+            const size_t si=size_t(std::distance(it,job->seg_frame.instances.rend())-1);
+            if(merged_seg[si])continue;
+            if(it->mask.size()!=size_t(im.width)*im.height)continue;
+            int display_class=it->box.class_id;
+            const int pi=si<preview_fusion.seg_to_pose.size()?preview_fusion.seg_to_pose[si]:-1;
+            if(display_class==2||pi>=0){
+              const int stable=(pi>=0&&size_t(pi)<stable_classes.size())?stable_classes[size_t(pi)]:-1;
+              display_class=stable>=0?stable:-1; // unconfirmed pairs stay neutral, not flashing yellow
+            }
+            cv::Mat full(int(im.height),int(im.width),CV_8UC1,
+              const_cast<uint8_t*>(it->mask.data()));
+            cv::resize(full,mask,display.size(),0,0,cv::INTER_NEAREST);
+            tint.setTo(classColor(display_class),mask);
+          }
+          cv::addWeighted(display,.76,tint,.24,0.,display);
         }
-        if(valid&&job->pose_ok){
+        size_t conflict_pairs=0,edge_boxes=0;
+        if(valid&&job->pose_ok) {
+          static const char* names[]={"RED350","BLUE350","TOP200"};
           const bool verbose_kp=std::getenv("B53_KEYPOINT_SCORES")&&
             std::string(std::getenv("B53_KEYPOINT_SCORES"))=="1";
-          for(size_t bi=0;bi<job->pose_boxes.size();++bi){
-            const auto& box=job->pose_boxes[bi];if(!boxValid(box))continue;
-            pose_top+=box.class_id==2;
-            const auto color=classColor(box.class_id);
+          auto px=[&](float x){return int(std::lround(std::clamp(double(x)*sx,0.,double(w-1))));};
+          auto py=[&](float y){return int(std::lround(std::clamp(double(y)*sy,0.,double(h-1))));};
+          const auto& boxes=job->pose_boxes;
+          std::vector<bool> conflict(boxes.size(),false);
+          std::vector<unsigned> label_row(boxes.size(),0);
+          const auto boxValid=[](const nvwa::PoseBox& b) {
+            return std::isfinite(b.x1)&&std::isfinite(b.x2)&&std::isfinite(b.y1)&&
+              std::isfinite(b.y2)&&b.x2>b.x1&&b.y2>b.y1;
+          };
+          for(size_t i=0;i<boxes.size();++i) {
+            if(merged_pose[i]||!boxValid(boxes[i]))continue;
+            for(size_t j=0;j<i;++j) {
+              if(merged_pose[j]||!boxValid(boxes[j])||boxes[i].class_id==boxes[j].class_id)continue;
+              if(nvwa::bboxIoU(boxes[i],boxes[j])>=.5f) {
+                conflict[i]=conflict[j]=true;
+                label_row[i]=std::max(label_row[i],label_row[j]+1);
+                ++conflict_pairs;
+              }
+            }
+          }
+          for(size_t bi=0;bi<boxes.size();++bi) {
+            const auto& box=boxes[bi];
+            if(!boxValid(box)||box.x2<=0||box.y2<=0||box.x1>=im.width||box.y1>=im.height)continue;
+            const bool edge=box.x1<0||box.y1<0||box.x2>im.width||box.y2>im.height;
+            if(edge)++edge_boxes;
+            const int paired_seg=bi<preview_fusion.pose_to_seg.size()?preview_fusion.pose_to_seg[bi]:-1;
+            const int stable_class=bi<stable_classes.size()?stable_classes[bi]:-1;
+            const auto* support_mask=paired_seg>=0&&size_t(paired_seg)<instances.size()?&instances[size_t(paired_seg)].mask:nullptr;
+            const int rgb_hint=nvwa::previewRegionColor(preview_hsv,box,int(im.width),int(im.height),support_mask);
+            const int display_class=stable_class>=0?stable_class:box.class_id;
+            const bool pending_class=(paired_seg>=0&&stable_class<0)||
+              (box.class_id==2&&paired_seg<0)||
+              (display_class==2&&(rgb_hint==0||rgb_hint==1))||
+              (display_class>=0&&display_class<2&&rgb_hint>=0&&rgb_hint!=display_class);
+            // Color hints are provisional; never advertise a pure visible
+            // face as a confirmed BASE or an unpaired TOP as a real top.
+            const cv::Scalar color=pending_class?(rgb_hint==0||rgb_hint==1?classColor(rgb_hint):
+              cv::Scalar(175,175,175)):classColor(display_class);
             const cv::Point a(px(box.x1),py(box.y1)),b(px(box.x2),py(box.y2));
-            // Dashed box and numbered keypoints = original Pose output.
-            const auto dashed=[&](cv::Point u,cv::Point v){
-              const double len=cv::norm(v-u);if(len<1)return;
-              for(double t=0;t<len;t+=12)
-                cv::line(display,u+(v-u)*(t/len),u+(v-u)*(std::min(t+6.,len)/len),color,1,cv::LINE_AA);
-            };
-            dashed(a,{b.x,a.y});dashed({b.x,a.y},b);dashed(b,{a.x,b.y});dashed({a.x,b.y},a);
-            const auto suffix=cv::format(" %.2f",box.score)+(merged_pose[bi]?" M":"");
-            labelBox("P "+name(box.class_id)+suffix,"P "+en(box.class_id)+suffix,
-              {a.x,b.y<h-22?b.y+14:std::max(32,b.y-6)},color);
-            for(size_t i=0;i<box.keypoints.size();++i){
+            if(merged_pose[bi]){
+              const cv::Scalar gray(170,170,170);
+              auto dashed=[&](cv::Point u,cv::Point v){
+                const double len=cv::norm(v-u);if(len<1)return;
+                for(double t=0;t<len;t+=12){
+                  const auto p=u+(v-u)*(t/len),q=u+(v-u)*(std::min(t+6.,len)/len);
+                  cv::line(display,p,q,gray,1);
+                }
+              };
+              dashed(a,{b.x,a.y});dashed({b.x,a.y},b);dashed(b,{a.x,b.y});dashed({a.x,b.y},a);
+              overlayText(display,"合并塔顶","MERGED TOP",{a.x,std::max(32,a.y-3)},.42,gray);
+              continue;
+            }
+            cv::rectangle(display,a,b,color,1,cv::LINE_AA);
+            std::string name=display_class>=0&&display_class<3?names[display_class]:"unknown";
+            if(pending_class)name=rgb_hint==0?"RED REGION?":rgb_hint==1?"BLUE REGION?":rgb_hint==2?"TWO COLOR?":"MODEL CANDIDATE?";
+            const bool seg_support=paired_seg>=0&&size_t(paired_seg)<instances.size()&&
+              instances[size_t(paired_seg)].box.class_id==box.class_id;
+            const std::string fusion_tag=paired_seg<0?"":
+              (stable_class<0?" F?":(stable_class==box.class_id?" F+":" F~"));
+            const std::string tag=name+cv::format(" %.2f",box.score)+
+              (conflict[bi]?" !X":"")+(edge?" EDGE":"")+
+              (seg_support?(job->seg_frame.strict_rejection.empty()?" S+":" Sp+"):" S-")+fusion_tag;
+            int baseline=0;
+            const std::string zh_name=pending_class?(rgb_hint==0?"红色候选":rgb_hint==1?"蓝色候选":rgb_hint==2?"双色候选":"网络候选"):
+              (display_class==0?"红块":display_class==1?"蓝块":display_class==2?"塔顶":"未知");
+            const std::string zh_tag=zh_name+cv::format(" %.2f",box.score)+(conflict[bi]?" !X":"")+(edge?" 出画":"")+(seg_support?" S+":" S-")+fusion_tag;
+            const auto text_size=overlayExtent(zh_tag,tag,.4,&baseline);
+            const cv::Point label_pos(std::clamp(a.x,0,std::max(0,w-text_size.width-2)),
+              std::clamp(std::max(32,a.y-4)+int(label_row[bi])*14,0,std::max(0,h-5)));
+            const cv::Point tl(label_pos.x,std::max(0,label_pos.y-text_size.height-2));
+            const cv::Point br(std::min(w-1,label_pos.x+text_size.width+2),
+              std::min(h-1,label_pos.y+baseline+1));
+            cv::rectangle(display,tl,br,ink,-1);
+            overlayText(display,zh_tag,tag,label_pos,.4,color);
+            for(size_t i=0;i<box.keypoints.size();++i) {
               const auto& k=box.keypoints[i];
               if(!std::isfinite(k.x)||!std::isfinite(k.y)||!std::isfinite(k.confidence)||
                  k.x<0||k.y<0||k.x>=im.width||k.y>=im.height)continue;
+              // Keep confidence visible: solid = high, hollow = low.
               const bool high=k.confidence>=.5f;
               const cv::Point p(px(k.x),py(k.y));
-              cv::circle(display,p,3,ink,high?-1:2,cv::LINE_AA);
-              cv::circle(display,p,2,color,high?-1:1,cv::LINE_AA);
+              cv::circle(display,p,4,ink,high?-1:3,cv::LINE_AA);
+              cv::circle(display,p,3,color,high?-1:1,cv::LINE_AA);
               if(high||verbose_kp){
                 const auto kp=std::to_string(i)+(verbose_kp?cv::format(":%.2f",k.confidence):"");
-                cv::putText(display,kp,p+cv::Point(3,-3),cv::FONT_HERSHEY_SIMPLEX,.30,color,1,cv::LINE_AA);
+                cv::putText(display,kp,p+cv::Point(3,-3),cv::FONT_HERSHEY_SIMPLEX,.32,color,1,cv::LINE_AA);
               }
             }
           }
         }
-        if(valid&&job->seg_ok){
-          // Solid boxes are original Seg detections, including instances
-          // rejected or unmatched by the later physical fusion pipeline.
-          // Draw last so a bad Pose candidate cannot cover a valid Seg TOP.
-          for(size_t si=0;si<instances.size();++si){
-            const auto& box=instances[si].box;if(!boxValid(box))continue;
-            seg_top+=box.class_id==2;
-            const auto color=classColor(box.class_id);
-            const cv::Point a(px(box.x1),py(box.y1)),b(px(box.x2),py(box.y2));
-            cv::rectangle(display,a,b,color,box.class_id==2?2:1,cv::LINE_AA);
-            const auto suffix=cv::format(" %.2f",box.score)+(merged_seg[si]?" M":"");
-            labelBox("S "+name(box.class_id)+suffix,"S "+en(box.class_id)+suffix,
-              {a.x,std::max(32,a.y-4)},color);
-          }
-        }
         cv::rectangle(display,cv::Point(0,0),cv::Point(w-1,18),ink,-1);
         const std::string label=valid?
-          "S "+(job->seg_ok?std::to_string(instances.size())+" TOP "+std::to_string(seg_top):"INVALID")+
-          " | P "+(job->pose_ok?std::to_string(job->pose_boxes.size())+" TOP "+std::to_string(pose_top):"INVALID")+
-          " | RAW, NOT CERTIFIED":"STALE FRAME";
+          "Pose "+(job->pose_ok?std::to_string(job->pose_boxes.size()):"INVALID")+
+          " | Seg "+(job->seg_ok?std::to_string(job->seg_frame.instances.size())+" "+job->seg_frame.reason:"INVALID")+
+          " | X "+std::to_string(conflict_pairs)+" M "+
+          std::to_string(std::count(merged_pose.begin(),merged_pose.end(),true))+" E "+std::to_string(edge_boxes):
+          "STALE FRAME";
         cv::putText(display,label,cv::Point(5,13),cv::FONT_HERSHEY_SIMPLEX,.36,cv::Scalar(255,255,255),1);
         if(depth_preview_) {
           GeometrySnapshot snap;
@@ -2204,13 +2258,7 @@ private:
             std::string("DEPTH SNAPSHOT WAITING / EXPIRED");
           const auto zh_banner=usable?cv::format("深度 %.1f FPS 序号=%llu 帧龄=%.0fms",geometry_fps_.load(),static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):std::string("等待深度结果 / 已过期");
           overlayText(panel,zh_banner,banner,{5,std::max(12,h-27)},.38,{255,255,255});
-          const std::string raw_counts=valid?
-            "S "+(job->seg_ok?std::to_string(instances.size())+" / TOP "+std::to_string(seg_top):"--")+
-            "   P "+(job->pose_ok?std::to_string(job->pose_boxes.size())+" / TOP "+std::to_string(pose_top):"--"):
-            "STALE";
-          cv::rectangle(display,{0,std::max(0,h-18)},{w-1,h-1},ink,-1);
-          overlayText(display,raw_counts+"  未认证",raw_counts+"  RAW / UNVERIFIED",
-            {5,std::max(12,h-5)},.38,{255,255,255});
+          overlayText(display,"实时 RGB","LIVE RGB",{5,std::max(12,h-7)},.38,{255,255,255});
           cv::Mat combined;cv::vconcat(display,panel,combined);display=std::move(combined);
         }
         if(!fresh(job->stamp_ns)){++render_dropped_;continue;}
@@ -2426,6 +2474,7 @@ private:
     out.status.push_back(std::move(s));stats_pub_->publish(out);
   }
 
+  nvwa::PreviewClassStabilizer preview_class_stabilizer_;
   nvwa::WeightedMaterialTracker weighted_tracker_;
   nvwa::GeometryFairOrder geometry_fair_;
   nvwa::FlipStabilizer flip_stabilizer_;
