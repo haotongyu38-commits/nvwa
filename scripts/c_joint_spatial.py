@@ -37,7 +37,9 @@ def main():
         p=m.pose.pose.position;q=m.pose.pose.orientation
         emit(f.odom(ns(m.header.stamp),tick(),now(),m.header.frame_id,m.child_frame_id,(p.x,p.y,p.z),(q.x,q.y,q.z,q.w)))
     def health(m): emit(f.health_update(ns(m.header.stamp),tick(),m.odom_valid,now()))
+    local_epoch=None
     def geometry(m):
+        nonlocal local_epoch
         targets=[]
         for row in m.status:
             d={v.key:v.value for v in row.values}
@@ -45,7 +47,10 @@ def main():
                 try:
                     p=tuple(map(float,d["c_observed_optical_center_m"].split(",")))
                     if len(p)==3 and all(__import__("math").isfinite(x) for x in p):
-                        targets.append((d["track_id"],p))
+                        epoch=d.get("local_calibration_epoch")
+                        if local_epoch is not None and epoch!=local_epoch: emit(f.reset("OPTICAL_CALIBRATION_CHANGED",tick()))
+                        local_epoch=epoch
+                        targets.append((str(epoch)+":"+d["track_id"],p))
                 except ValueError: pass
         if targets: emit(f.enqueue("spatial",ns(m.header.stamp),m.header.frame_id,tick(),now(),targets))
     subs=[n.create_subscription(Header,"/br/c_joint/rgb_header",rgb,qos_profile_sensor_data),

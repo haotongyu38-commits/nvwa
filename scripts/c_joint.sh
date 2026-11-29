@@ -103,7 +103,10 @@ start ros2 launch nvwa_lidar_bringup lidar_driver.launch.py profile:="$profile" 
 start ros2 launch nvwa_lidar_bringup br_lidar_odometry.launch.py
 start ros2 run point_lio_adapter point_lio_adapter_node --ros-args -p mode:=odom_only -p odom_topic:=/aft_mapped_to_init
 start ros2 run nvwa_localization_health nvwa_localization_health_node --ros-args -p require_global_localization:=false
-if [[ "$mode" == run ]]; then start bash scripts/b54_all_vision.sh; fi
+if [[ "$mode" == run ]]; then
+  start /usr/bin/python3 scripts/c_joint_spatial.py
+  start bash scripts/b54_all_vision.sh
+fi
 echo "[C] domain=$ROS_DOMAIN_ID localhost-only; odom-only, no Nav2, no motor control, no global certification."
 rc=0
 wait -n "${pids[@]}" || rc=$?

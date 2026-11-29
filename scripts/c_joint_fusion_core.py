@@ -40,22 +40,22 @@ class Fusion:
         self.last_mode=False
         self.last_odom_arrival=None
 
-    def reset(self,reason):
+    def reset(self,reason,arrival=None):
         self.epoch+=1
         self.counters["reset_"+reason]+=1
         self.samples.clear()
         self.last_odom_arrival=None
-        out=[self.finish(x,False,reason,x["arrival"]) for x in self.pending]
+        out=[self.finish(x,False,reason,x["arrival"] if arrival is None else arrival) for x in self.pending]
         self.pending.clear()
         return out
 
     def health_update(self,stamp,arrival,valid,now):
         out=[]
         if not valid or stamp<=0 or stamp>now+50*MS or now-stamp>300*MS:
-            if self.health is not None or self.samples or self.pending: out=self.reset("HEALTH_INVALID")
+            if self.health is not None or self.samples or self.pending: out=self.reset("HEALTH_INVALID",arrival)
             self.health=None
         elif self.health and stamp<self.health[0]:
-            out=self.reset("HEALTH_ROLLBACK")
+            out=self.reset("HEALTH_ROLLBACK",arrival)
             self.health=None
         else: self.health=(stamp,arrival)
         return out
@@ -70,13 +70,13 @@ class Fusion:
             if frame!="camera_init" or child!="body" or stamp<=0 or not finite(p) or len(p)!=3 or not -50*MS<=now-stamp<=250*MS:
                 raise ValueError("invalid odom")
         except ValueError:
-            return self.reset("INVALID_ODOM")
+            return self.reset("INVALID_ODOM",arrival)
         if self.samples:
             prev=self.samples[-1]
             dt=(stamp-prev[0])/1e9
             angle=2*math.acos(min(1.,abs(sum(x*y for x,y in zip(q,prev[2])))))
             if dt<=0 or dt>.18 or arrival-prev[3]>250*MS or norm(tuple(x-y for x,y in zip(p,prev[1])))>.10+5*dt or angle>.15+6.2832*dt:
-                out=self.reset("LIO_DISCONTINUITY")
+                out=self.reset("LIO_DISCONTINUITY",arrival)
         self.samples.append((stamp,tuple(p),q,arrival))
         self.last_odom_arrival=arrival
         return out+self.drain(now,arrival)
@@ -86,7 +86,7 @@ class Fusion:
         self.counters[kind+"_total"]+=1
         out=[]
         if kind=="rgb":
-            if self.last_rgb and stamp<=self.last_rgb: out=self.reset("RGB_ROLLBACK");x["epoch"]=self.epoch
+            if self.last_rgb and stamp<=self.last_rgb: out=self.reset("RGB_ROLLBACK",arrival);x["epoch"]=self.epoch
             self.last_rgb=stamp
         if not self.cal or frame!=self.cal["frame"]: return out+[self.finish(x,False,"EXTRINSIC_UNKNOWN_OR_FRAME",arrival)]
         if stamp<=0 or not 0<=now-stamp<=300*MS: return out+[self.finish(x,False,"CAMERA_TIME_INVALID",arrival)]
@@ -124,10 +124,10 @@ class Fusion:
 
     def drain(self,now,arrival):
         if self.last_odom_arrival is not None and arrival-self.last_odom_arrival>250*MS:
-            return self.reset("LIO_TIMEOUT")
+            return self.reset("LIO_TIMEOUT",arrival)
         if self.health and not self.healthy(now,arrival):
             self.health=None
-            return self.reset("HEALTH_TIMEOUT")
+            return self.reset("HEALTH_TIMEOUT",arrival)
         out=[];waiting=deque()
         while self.pending:
             x=self.pending.popleft()
