@@ -15,6 +15,9 @@ struct TowerDisplaySample {
  std::array<double,3> anchor{}; bool anchor_valid=false;
  bool rigid_box=false; // exact extent of the current filtered CAD vertices
  bool partial_supported=false; // current visible lower-layer evidence, not full certification
+ bool metric_full_observed=false,bottom_out_of_frame=false;
+ bool cropped_extent_valid=false;std::array<double,4> cropped_extent{};
+ bool remembered_full=false; // output only; not new structure evidence
 };
 struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;std::array<double,3> direction_p{};std::array<double,2> structure_p{};};
 class TowerSemanticDisplay {
@@ -25,6 +28,7 @@ class TowerSemanticDisplay {
    PreviewCategoricalFilter<2> structure;
    PreviewCategoricalFilter<3> direction;
    std::string visual_category;int64_t visual_seen=0;
+   std::string measured_full_type;int64_t measured_full_at=0;
    std::array<DisplayKalmanAxis,4> filter;
  };
  std::vector<Entry> tracks_;int64_t last_=0;uint64_t serial_=0;
@@ -60,8 +64,8 @@ class TowerSemanticDisplay {
      // produce an envelope that no longer encloses the rendered CAD.
      e.stable.box=b;e.stable.rigid_box=true;e.box_seen=now;e.filter={};return;
    }
-   // A temporary fallback rectangle must not replace a known rigid box.
-   if(e.stable.rigid_box&&!reset)return;
+   // Current fallback geometry must not inherit obsolete image pixels.
+   if(e.stable.rigid_box){e.stable.box=b;e.filter={};e.stable.rigid_box=false;e.box_seen=now;return;}
    e.stable.rigid_box=false;
    const std::array<double,4> z{{(b[0]+b[2])*.5,(b[1]+b[3])*.5,b[2]-b[0],b[3]-b[1]}};
    const double dt=e.box_seen>0?std::min(.10,(now-e.box_seen)*1e-9):0.;
@@ -98,7 +102,9 @@ public:
      else {e.stable=s;e.stable.id=++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}
      push(e.types,s.type,7);
      const int old_kind=kind(e.stable.type),new_kind=kind(s.type);
-     if(new_kind!=1)e.structure.observe(new_kind==3?0:1,.78);
+     // A partial view is missing evidence, not an independent full/absent vote.
+     if(new_kind==2||s.metric_full_observed)e.structure.observe(new_kind==3?0:1,.78);
+     if(new_kind==3&&s.metric_full_observed){e.measured_full_type=s.type;e.measured_full_at=now;}
      bool changed=false;
      if(s.type==e.stable.type)e.type_seen=now;
      else if(new_kind!=1&&(
@@ -107,7 +113,7 @@ public:
        e.stable.type=s.type;e.type_seen=now;changed=true;
      }
      const bool structure_change=changed&&old_kind!=kind(e.stable.type);
-     if(structure_change){e.direction.reset();e.stable.action="UNKNOWN";e.action_seen=0;}
+     if(structure_change){e.direction.reset();e.stable.action="UNKNOWN";e.action_seen=0;if(new_kind==2){e.measured_full_type.clear();e.measured_full_at=0;}}
      // Hold the whole extent during a short missing-layer observation.
      // Color-only changes do not reset the geometric state.
      // Every rendered rectangle must follow the current acquisition, even
@@ -117,7 +123,7 @@ public:
      e.stable.partial_supported=s.partial_supported;
      const bool current_structure=kind(e.stable.type)==new_kind&&new_kind!=1;
      if(new_kind==2&&kind(e.stable.type)==2){e.direction.reset();e.stable.action="NO_ACT";e.action_seen=0;}
-     else if(current_structure&&new_kind==3&&knownAction(s.action)){
+     else if(current_structure&&new_kind==3&&s.metric_full_observed&&knownAction(s.action)){
        const int candidate=actionIndex(s.action);
        e.direction.observe(candidate);
        if(s.action==e.stable.action)e.action_seen=now;
@@ -142,7 +148,26 @@ public:
      }
      // While identity is still observed, absence of direction is not a new
      // color vote. The historical action is explicitly marked stale.
-     out.push_back({shown,false,confirming,action_held,new_kind!=3||action_held||s.partial_supported,e.visual_category,e.direction.p,e.structure.p});
+     // Recover a previously measured sequence only for an associated,
+     // currently observed top+middle chain with the same visible suffix.
+     // The 10s clock is refreshed by measured full structures only.
+     const auto suffix=s.type.substr(0,s.type.find(' '));
+     const bool matching_suffix=suffix.size()==2&&suffix.back()=='T'&&
+       e.measured_full_type.size()>=suffix.size()&&
+       e.measured_full_type.compare(e.measured_full_type.size()-suffix.size(),suffix.size(),suffix)==0;
+     const bool crop_memory=s.bottom_out_of_frame&&new_kind==1&&matching_suffix&&
+       e.measured_full_at>0&&now-e.measured_full_at<=10000000000LL&&kind(e.stable.type)==3;
+     auto hue=e.visual_category;
+     if(crop_memory){
+       shown.type=e.measured_full_type;shown.remembered_full=true;
+       if(s.cropped_extent_valid){shown.box=s.cropped_extent;shown.rigid_box=true;}
+       shown.action="NO_ACT";
+     }else if(s.bottom_out_of_frame&&new_kind==1){
+       shown.type=s.type;shown.action="NO_ACT";hue="PENDING";
+     }else if(s.partial_supported){shown.action="NO_ACT";}
+     const bool limited=crop_memory||s.partial_supported||(s.bottom_out_of_frame&&new_kind==1);
+     out.push_back({shown,false,confirming||limited,action_held&&!limited,
+       new_kind!=3||action_held||limited||!s.metric_full_observed,hue,e.direction.p,e.structure.p});
      e.raw=s;e.seen=now;next.push_back(std::move(e));
    }
    for(size_t j=0;j<tracks_.size();++j){
