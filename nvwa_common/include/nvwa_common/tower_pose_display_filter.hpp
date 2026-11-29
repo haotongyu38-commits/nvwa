@@ -1,0 +1,34 @@
+#pragma once
+#include <nvwa_common/preview_tower_pose.hpp>
+#include <cstdint>
+namespace nvwa {
+// Current-observation-only preview, never a historical measurement or an
+// execution pose. A missing frame, changed layer count or target clears it.
+class TowerPoseDisplayFilter {
+  TowerPosePreview previous_;
+  uint64_t track_=0;
+  size_t layers_=0;
+  int64_t stamp_=0;
+public:
+  void reset(){previous_={};track_=0;layers_=0;stamp_=0;}
+  TowerPosePreview update(const TowerPosePreview& raw,uint64_t track,size_t layers,int64_t stamp){
+    if(!raw.valid||!track||stamp<=0){reset();return raw;}
+    TowerPosePreview out=raw;
+    if(previous_.valid&&track_==track&&layers_==layers&&stamp>stamp_&&stamp-stamp_<=120000000LL){
+      const Eigen::Matrix3d aligned=towerUprightAxes(raw.rotation,previous_.rotation.col(0));
+      const double distance=(raw.bottom-previous_.bottom).norm();
+      const double angle=towerRotationDifference(previous_.rotation,aligned);
+      // Only suppress small jitter. Real motion, association jumps and
+      // prolonged dropouts bypass the filter rather than dragging old data.
+      if(distance<=.035&&angle<=6.){
+        const double alpha=std::clamp(std::max(distance/.035,angle/6.),.35,1.);
+        out.bottom=(1.-alpha)*previous_.bottom+alpha*raw.bottom;
+        out.rotation=Eigen::Quaterniond(previous_.rotation).slerp(alpha,Eigen::Quaterniond(aligned)).normalized().toRotationMatrix();
+        towerPoseAngles(out);
+      }
+    }
+    previous_=out;track_=track;layers_=layers;stamp_=stamp;
+    return out;
+  }
+};
+}
