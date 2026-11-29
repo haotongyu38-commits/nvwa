@@ -2720,6 +2720,24 @@ private:
           add(frame,"tower_display_held",std::to_string(held_towers));
           add(frame,"tower_display_count",std::to_string(shown_towers.size()));
           audit.status.push_back(std::move(frame));
+          // Full per-acquisition decisions, including rejected candidates,
+          // not just the successful pose/color subset below.
+          for(const auto& row:task.status) audit.status.push_back(row);
+          for(size_t i=0;i<r.job->pose_boxes.size();++i){
+            const auto& p=r.job->pose_boxes[i];Status row;row.name="b54/debug/raw_pose";
+            add(row,"index",std::to_string(i));add(row,"class",std::to_string(p.class_id));
+            add(row,"score",std::to_string(p.score));
+            add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",p.x1,p.y1,p.x2,p.y2));
+            audit.status.push_back(std::move(row));
+          }
+          for(const auto& t:shown_towers){
+            Status row;row.name="b54/debug/rendered_tower";const auto& v=t.value;
+            add(row,"id",std::to_string(v.id));add(row,"type",v.type);add(row,"action",v.action);
+            add(row,"category",t.visual_category);add(row,"current_veto",t.current_veto?"true":"false");
+            add(row,"remembered_full",v.remembered_full?"true":"false");
+            add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",v.box[0],v.box[1],v.box[2],v.box[3]));
+            audit.status.push_back(std::move(row));
+          }
           for(size_t i=0;i<weighted.size();++i){
             const auto& w=weighted[i];
             if(!stable[i].track||w.pose_index<0||size_t(w.pose_index)>=r.job->pose_boxes.size()||
