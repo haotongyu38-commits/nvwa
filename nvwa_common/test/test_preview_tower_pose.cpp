@@ -50,6 +50,24 @@ int main(){
   cv::rectangle(holes,cv::Rect(bounds.x+bounds.width/4,bounds.y+bounds.height/4,bounds.width/2,bounds.height/2),cv::Scalar(0),-1);
   assert(previewFrontMaskQuad(holes,.5,.5).empty());
 
+  // Original resolution color edge: shifted low-resolution mask seed.
+  cv::Mat rgb(240,320,CV_8UC3,cv::Scalar(25,25,25));
+  cv::rectangle(rgb,cv::Point(80,60),cv::Point(220,180),cv::Scalar(220,70,35),-1);
+  const std::vector<cv::Point2d> truth{{79.5,59.5},{220.5,59.5},{220.5,180.5},{79.5,180.5}};
+  auto seed=truth;
+  for(auto& p:seed)p+=cv::Point2d(3.,-2.);
+  const auto refined=previewRefineFrontRgbQuad(rgb,seed);
+  assert(refined.size()==4);
+  for(size_t i=0;i<4;++i)assert(cv::norm(refined[i]-truth[i])<1.);
+  cv::Mat flat(rgb.size(),rgb.type(),cv::Scalar(80,80,80));
+  assert(previewRefineFrontRgbQuad(flat,seed).empty());
+  auto clipped_seed=seed;clipped_seed[0].x=2.;
+  assert(previewRefineFrontRgbQuad(rgb,clipped_seed).empty());
+  // A missing side must not produce four inferred RGB boundaries.
+  cv::Mat missing_edge=rgb.clone();
+  cv::rectangle(missing_edge,cv::Point(65,45),cv::Point(235,70),cv::Scalar(25,25,25),-1);
+  assert(previewRefineFrontRgbQuad(missing_edge,seed).empty());
+
   const auto pose=previewTowerPose(recovered->center,recovered->axes,edge,kp,K,D,1280,720,true);
   assert(pose.valid&&pose.source=="DEPTH_PNP"&&pose.pnp_method=="IPPE_FACE");
   assert(pose.points==4&&pose.pnp_rms<.1&&pose.center_delta<.005);
