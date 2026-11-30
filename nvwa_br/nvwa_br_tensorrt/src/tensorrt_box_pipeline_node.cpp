@@ -102,6 +102,7 @@ class BoxPipeline final:public rclcpp::Node {
     nvwa::SegFrame seg_frame;
     bool pose_ok=false,seg_ok=false;
     std::chrono::steady_clock::time_point dispatched;
+    int64_t rx_steady_ns=0,rx_ros_ns=0,dispatch_begin_ns=0,preprocess_end_ns=0,pair_done_ns=0;
   };
 public:
   explicit BoxPipeline(const rclcpp::NodeOptions& options=rclcpp::NodeOptions()):Node("br_tensorrt_box_pipeline",options) {
@@ -361,6 +362,7 @@ private:
       std::lock_guard<std::mutex> lock(mutex_);
       if(pending_)++overwritten_;
       pending_=image;
+      pending_rx_steady_ns_=steadyNs();pending_rx_ros_ns_=now().nanoseconds();
     }
     dispatch_cv_.notify_one();
     if(optical_raw_shm_)optical_raw_shm_->submit(image);
@@ -407,7 +409,7 @@ private:
   void dispatchLoop() {
     for(;;) {
       Image::ConstSharedPtr image;
-      uint64_t sequence=0;
+      uint64_t sequence=0;int64_t rx_steady=0,rx_ros=0;
       {
         std::unique_lock<std::mutex> lock(mutex_);
         dispatch_cv_.wait(lock,[this]{
@@ -415,6 +417,7 @@ private:
         });
         if(stopping_)return;
         image=std::move(pending_);
+        rx_steady=pending_rx_steady_ns_;rx_ros=pending_rx_ros_ns_;
         pending_.reset();
         pose_busy_=true;seg_busy_=true;
         sequence=++sequence_;
@@ -445,6 +448,8 @@ private:
         job->sequence=sequence;job->image=std::move(image);
         job->input=std::move(input);job->stamp_ns=stamp;job->rgbd=std::move(early);
         job->dispatched=std::chrono::steady_clock::now();
+        job->rx_steady_ns=rx_steady;job->rx_ros_ns=rx_ros;
+        job->dispatch_begin_ns=begin_ns;job->preprocess_end_ns=end_ns;
         // The viewer receives only frames admitted to the paired Pose+Seg pipeline.
         if(debug_pub_)debug_pub_->publish(*job->image);
         {
@@ -526,6 +531,7 @@ private:
   }
   // Called under mutex_ only when both inference workers finished this job.
   void finishPair(const std::shared_ptr<Job>& job) {
+    job->pair_done_ns=steadyNs();
     pipeline_ms_=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-job->dispatched).count();
     if(depth_preview_&&!stopping_) {
       // Only pointer transfer under the inference mutex. The geometry worker
@@ -1866,6 +1872,16 @@ private:
         add(summary,"display_reset_count",std::to_string(display_reset_count));
         add(summary,"cert_reset_count",std::to_string(cert_reset_count));
         add(summary,"sequence",std::to_string(r.job->sequence));
+        // Separate ROS acquisition timestamp from monotonic software stages.
+        // The first duration includes upstream driver/transport and clock error.
+        const auto stage=[&](const char* key,int64_t a,int64_t b){
+          add(summary,key,a>0&&b>=a?cv::format("%.3f",(b-a)*1e-6):"--");
+        };
+        stage("stamp_to_rgb_rx_ms",r.job->stamp_ns,r.job->rx_ros_ns);
+        stage("rgb_rx_to_dispatch_ms",r.job->rx_steady_ns,r.job->dispatch_begin_ns);
+        stage("dispatch_preprocess_ms",r.job->dispatch_begin_ns,r.job->preprocess_end_ns);
+        stage("preprocess_to_pair_done_ms",r.job->preprocess_end_ns,r.job->pair_done_ns);
+        stage("pair_done_to_geometry_ms",r.job->pair_done_ns,begin);
         add(summary,"track_reference",reference.world?"ODOM":"OPTICAL_LOCAL");
         add(summary,"track_reference_epoch",std::to_string(reference.epoch));
         add(summary,"track_reference_reason",reference.reason);
@@ -3771,6 +3787,7 @@ private:
   std::condition_variable dispatch_cv_,pose_cv_,seg_cv_,render_cv_;
   bool stopping_=false,pose_busy_=false,seg_busy_=false;
   Image::ConstSharedPtr pending_;
+  int64_t pending_rx_steady_ns_=0,pending_rx_ros_ns_=0; // under mutex_
   std::shared_ptr<Job> pose_job_,seg_job_,render_pending_;
    bool geometry_refresh_pending_=false; // under mutex_
    std::atomic<uint64_t> geometry_refresh_published_{0};

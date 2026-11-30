@@ -164,7 +164,7 @@ public:
   void traceGui(uint64_t shm_ns,bool oldfresh,bool lower_shm,int64_t task_ns,
                 const std::string& sequence,const std::string& state,const std::string& context,
                 const std::string& action,bool rebuilt,const std::string& segment,
-                bool flow_shown,int flow_inliers,double flow_rms,int64_t flow_stamp){
+                bool flow_shown,int flow_inliers,double flow_rms,int64_t flow_stamp,const std::string& flow_box){
     if(!gui_trace_)return;
     Diag msg;msg.header.stamp=now();Status row;row.name="b54/trace/gui";
     const auto put=[&](const std::string& k,const std::string& v){
@@ -179,6 +179,7 @@ public:
     put("motion_segment",segment);put("flow_shown",flow_shown?"true":"false");
     put("flow_inliers",std::to_string(flow_inliers));put("flow_rms_px",std::to_string(flow_rms));
     put("flow_target_stamp_ns",std::to_string(flow_shown?flow_stamp:0));
+    put("flow_box_native",flow_box);
     msg.status.push_back(std::move(row));gui_trace_->publish(msg);
   }
   bool gravity()const{return gravity_;}
@@ -522,7 +523,7 @@ int main(int argc,char** argv){
         }
       }
       bool flow_shown=false;
-      int flow_inliers=0;double flow_rms=0.;
+      int flow_inliers=0;double flow_rms=0.;std::string flow_box_native;
       if(flow_enabled&&old_compare&&snapshot_task&&!flow_frames.empty()&&
          field(snapshot_task,"tower_display_count")=="1"&&
          field(snapshot_task,"tower_display_category")=="COMPLETE"){
@@ -551,6 +552,9 @@ int main(int argc,char** argv){
             dashedTowerBox(upper,{cvRound(b.x),cvRound(b.y)},
               {cvRound(b.x+b.width),cvRound(b.y+b.height)},cv::Scalar(255,210,70));
             flow_shown=true;flow_inliers=flow_result->inliers;flow_rms=flow_result->rms;
+            const double sx=dst.sw/640.,sy=dst.sh/360.;
+            flow_box_native=cv::format("%.3f,%.3f,%.3f,%.3f",b.x*sx,b.y*sy,
+              (b.x+b.width)*sx,(b.y+b.height)*sy);
           }
         }
       }
@@ -685,7 +689,7 @@ int main(int argc,char** argv){
         p(701,"仅供观察，不控制机器人","Preview only / no control",15);
       }
       cv::Mat left,out;cv::vconcat(upper,bottom,left);cv::hconcat(left,panel,out);cv::imshow(win,out);
-      node->traceGui(oldstamp,oldfresh,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_target);
+      node->traceGui(oldstamp,oldfresh,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_target,flow_box_native);
       int key=cv::waitKey(1)&255;if(key==27||key=='q')break;
       if(key=='f'||key=='F')flow_enabled=!flow_enabled;
       if(key=='1')motion_segment="STATIC";
