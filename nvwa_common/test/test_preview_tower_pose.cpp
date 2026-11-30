@@ -30,6 +30,11 @@ int main(){
   const auto recovered=previewFrontFaceCube(m,cloud,edge,kp,K,D,1280,720);
   assert(recovered&&(recovered->center-center).norm()<.005);
   assert(!previewFrontFaceCube(m,cloud,.20,kp,K,D,1280,720));
+  std::string why;
+  assert(previewFrontFaceCube(m,cloud,edge,kp,K,D,1280,720,&why)&&why=="OK");
+  assert(!previewFrontFaceCube(m,cloud,.20,kp,K,D,1280,720,&why)&&why=="EDGE_LENGTH");
+  std::array<TowerPoseKeypoint,8> missing_kp{};
+  assert(!previewFrontFaceCube(m,cloud,edge,missing_kp,K,D,1280,720,&why)&&why=="NO_VALID_INDEXED_FACE");
   // Frontal silhouette recovery does not need any indexed Pose point.
   cv::Mat mask=cv::Mat::zeros(360,640,CV_8UC1);
   std::vector<cv::Point> polygon;
@@ -40,6 +45,13 @@ int main(){
   const auto from_mask=previewFrontQuadCube(m,cloud,edge,quad,K,D,true);
   assert(from_mask&&(from_mask->center-center).norm()<.008);
   assert(!previewFrontQuadCube(m,cloud,.20,quad,K,D,true));
+  assert(previewFrontQuadCube(m,cloud,edge,quad,K,D,true,&why)&&why=="OK");
+  assert(!previewFrontQuadCube(m,cloud,.20,quad,K,D,true,&why)&&why=="EDGE_LENGTH");
+  assert(!previewFrontQuadCube(m,std::vector<Eigen::Vector3d>(79),edge,quad,K,D,true,&why)&&why=="POINTS_LOW");
+  assert(!previewFrontQuadCube(m,std::vector<Eigen::Vector3d>(1601),edge,quad,K,D,true,&why)&&why=="POINTS_HIGH");
+  auto noisy=m;noisy.single_face->rmse=.007;
+  assert(!previewFrontQuadCube(noisy,cloud,edge,quad,K,D,true,&why)&&why=="PLANE_RMSE");
+  assert(previewFrontMaskQuad(mask,.5,.5,&why).size()==4&&why=="OK");
   cv::Mat occluded=mask.clone();
   const auto bounds=cv::boundingRect(polygon);
   cv::rectangle(occluded,cv::Rect(bounds.x,bounds.y,bounds.width/2,bounds.height/2),cv::Scalar(0),-1);
@@ -47,6 +59,7 @@ int main(){
   cv::Mat clipped=cv::Mat::zeros(mask.size(),mask.type());
   cv::rectangle(clipped,cv::Rect(0,50,100,100),cv::Scalar(1),-1);
   assert(previewFrontMaskQuad(clipped,.5,.5).empty());
+  assert(previewFrontMaskQuad(clipped,.5,.5,&why).empty()&&why=="MASK_CLIPPED");
   cv::Mat holes=mask.clone();
   cv::rectangle(holes,cv::Rect(bounds.x+bounds.width/4,bounds.y+bounds.height/4,bounds.width/2,bounds.height/2),cv::Scalar(0),-1);
   assert(previewFrontMaskQuad(holes,.5,.5).empty());
