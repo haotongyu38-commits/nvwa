@@ -34,6 +34,7 @@ struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=f
    std::string visual_category;
    std::string measured_full_type;
    int64_t type_seen=0,action_seen=0,visual_seen=0,measured_full_at=0;
+   int empty_slot=-1,empty_streak=0;
  };
 class TowerSemanticDisplay {
  struct Entry : TowerModel {
@@ -121,10 +122,25 @@ public:
    for(int j:assoc)if(j>=0)used[size_t(j)]=true;
    std::vector<Entry> next;std::vector<TowerDisplayResult> out;
    for(size_t i=0;i<input.size();++i){
-     if(!unique(i))continue;const auto& s=input[i];Entry e;
+     if(!unique(i))continue;auto s=input[i];Entry e;
      const bool fresh=assoc[i]<0;
      if(!fresh)e=tracks_[size_t(assoc[i])];
      else {e.stable=s;e.stable.id=++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}
+     // A projected nominal volume is not a measured cube. Require three
+     // consecutive corroborating free-space samples before the display
+     // promotes empty evidence. Veto historical green immediately.
+     if(s.missing_slot_state=="EMPTY_CANDIDATE"&&(s.missing_slot==0||s.missing_slot==2)){
+       if(!fresh&&e.empty_slot==s.missing_slot&&now-e.seen<=100000000LL)++e.empty_streak;
+       else e.empty_streak=1;
+       e.empty_slot=s.missing_slot;
+       if(e.empty_streak>=3){
+         const auto sep=s.type.find(' ');
+         if(sep!=std::string::npos&&kind(s.type)==1){
+           s.type=s.type.substr(0,sep)+" WRONG";s.action="NO_ACT";
+           s.missing_slot_state="CONFIRMED_EMPTY";
+         }
+       }
+     }else{e.empty_streak=0;e.empty_slot=-1;}
      if(s.metric_full_observed||s.partial_supported||kind(s.type)==2)push(e.types,s.type,7);
      const int old_kind=kind(e.stable.type),new_kind=kind(s.type);
      // A partial view is missing evidence, not an independent full/absent vote.
@@ -184,7 +200,7 @@ public:
        e.measured_full_at>0&&kind(e.stable.type)==3;
      auto hue=e.visual_category;
      // Positive contradictory evidence is not a mere out-of-view observation.
-     if(new_kind==2&&kind(shown.type)!=2)hue="PENDING";
+     if((new_kind==2&&kind(shown.type)!=2)||s.missing_slot_state=="EMPTY_CANDIDATE")hue="PENDING";
      const auto seq=e.measured_full_type.rfind("STANDARD ",0)==0?e.measured_full_type.substr(9):std::string{};
      const auto& ext=s.missing_extent;
      const bool matching=seq.size()==3&&suffix.size()==2&&
@@ -195,12 +211,12 @@ public:
      const bool supported=s.missing_depth_support||s.missing_slot_state=="OUT_OF_FRAME"||
        s.missing_slot_state=="CLIPPED"||s.missing_slot_state=="OCCLUDED";
      const bool slot_memory=new_kind==1&&matching&&extent_ok&&s.anchor_valid&&e.measured_full_at>0&&
-       kind(shown.type)==3&&s.missing_slot_state!="CONFIRMED_EMPTY"&&
+       kind(shown.type)==3&&s.missing_slot_state!="CONFIRMED_EMPTY"&&s.missing_slot_state!="EMPTY_CANDIDATE"&&
        (supported||now-e.measured_full_at<=1000000000LL);
      if(slot_memory){
        shown.type=e.measured_full_type;shown.projected_history=true;
        shown.box=ext;shown.rigid_box=true;shown.action="NO_ACT";hue="COMPLETE";
-     }else if(crop_memory){
+     }else if(crop_memory&&s.missing_slot_state!="EMPTY_CANDIDATE"){
        shown.type=e.measured_full_type;shown.remembered_full=true;
        if(s.cropped_extent_valid){shown.box=s.cropped_extent;shown.rigid_box=true;}
        shown.action="NO_ACT";

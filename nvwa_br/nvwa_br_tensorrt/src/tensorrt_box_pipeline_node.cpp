@@ -2053,6 +2053,10 @@ private:
           {
             if(st.id>=0)++verified;
             if(st.id==2)++stable_tops;
+          }
+          // Normal lower-pane boxes require current CAD plus material
+          // evidence, not a network label or an arbitrary plane alone.
+          if(w.cube&&(w.observation.observed_color>=0||w.observation.mixed||w.pure_front_color>=0)){
             const int shown=w.metric_top?2:st.id>=0?st.id:st.display_id>=0?st.display_id:w.observation.cls.id;
             const char* name=shown==0?"RED350":shown==1?"BLUE350":shown==2?"TOP200":"UNKNOWN";
             const auto& b=w.cad_display_valid?w.cad_display_box:w.display_box;
@@ -2459,9 +2463,11 @@ private:
                 }
                 ui.missing_depth_support=material>=5;
                 if(!clipped&&seen==9&&free>=8&&material==0&&near==0){
-                  ui.missing_slot_state="CONFIRMED_EMPTY";
-                  // Display-only contradiction: never authorize a task.
-                  ui.type=compact+" WRONG";ui.action="NO_ACT";
+                  ui.missing_slot_state="EMPTY_CANDIDATE";
+                  // The display tracker requires consecutive current
+                  // evidence before promotion. One nominal probe cannot
+                  // certify that the real physical slot is empty.
+                  ui.action="NO_ACT";
                 }else if(!clipped&&seen>=6&&near>=6)ui.missing_slot_state="OCCLUDED";
                 add(task.status[0],"tower_slot_probe_"+std::to_string(tower_id),
                   cv::format("slot=%d seen=%d free=%d nearer=%d material=%d",ui.missing_slot,seen,free,near,material));

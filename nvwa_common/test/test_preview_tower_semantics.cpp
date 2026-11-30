@@ -115,9 +115,13 @@ int main(){
    assert(a.value.projected_history&&a.value.box==projected.missing_extent);
    assert(towerStructureHistory(a)&&!a.value.metric_full_observed&&towerCurrentAdvisory(a)=="UNKNOWN");
  }
- auto empty=projected;empty.type="RR WRONG";empty.missing_slot_state="CONFIRMED_EMPTY";
- a=step(empty);assert(!a.value.projected_history&&a.visual_category!="COMPLETE"&&towerCurrentAdvisory(a)=="UNKNOWN");
- for(int i=0;i<8;++i)a=step(empty);
+ auto empty_slot_fixture=projected;empty_slot_fixture.missing_slot_state="EMPTY_CANDIDATE";
+ empty_slot_fixture.missing_depth_support=false;
+ a=step(empty_slot_fixture);assert(!a.value.projected_history&&a.visual_category!="COMPLETE"&&towerCurrentAdvisory(a)=="UNKNOWN");
+ assert(a.value.missing_slot_state=="EMPTY_CANDIDATE");
+ a=step(empty_slot_fixture);assert(a.value.missing_slot_state=="EMPTY_CANDIDATE");
+ a=step(empty_slot_fixture);assert(a.value.missing_slot_state=="CONFIRMED_EMPTY");
+ for(int i=0;i<8;++i)a=step(empty_slot_fixture);
  assert(a.value.type=="RR WRONG");
  f.reset();a=step(projected);assert(!a.value.projected_history&&a.value.box==projected.box);
  // Separate tower must not inherit direction from a previous identity.
