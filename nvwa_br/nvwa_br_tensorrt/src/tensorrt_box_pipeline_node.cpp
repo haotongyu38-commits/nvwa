@@ -2990,6 +2990,11 @@ private:
           if(render_enabled_)geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence,r.job->rgbd.calibration_epoch,std::move(task_bytes)};
         }
         ++geometry_completed_;
+        // Wake the single mailbox writer after releasing geometry_mutex_.
+        if(render_enabled_&&preview_shm_){
+          {std::lock_guard<std::mutex> lock(mutex_);if(!stopping_)geometry_refresh_pending_=true;}
+          render_cv_.notify_one();
+        }
         // Opt-in per-completed-acquisition audit, separate from the ordinary
         // throttled task topic. Nothing here changes certification.
         if(jitter_pub_){
@@ -3171,16 +3176,59 @@ private:
     }
   }
   void renderLoop() {
+    cv::Mat cached_upper;
+    Image::ConstSharedPtr cached_image;
+    uint64_t cached_sequence=0,cached_epoch=0,last_lower_sequence=0;
+    int64_t cached_stamp=0;
     std::string display_frame;uint64_t display_epoch=0;uint32_t display_width=0,display_height=0;
     for(;;) {
       std::shared_ptr<Job> job;
       {
         std::unique_lock<std::mutex> lock(mutex_);
-        render_cv_.wait(lock,[this]{return stopping_||render_pending_;});
+        render_cv_.wait(lock,[this]{return stopping_||render_pending_||geometry_refresh_pending_;});
         if(stopping_)return;
         job=std::move(render_pending_);
+        geometry_refresh_pending_=false;
       }
       try {
+        if(!job){
+          // Geometry completion alone can refresh the lower pane. Keep one
+          // SHM writer; do not rerun inference or the upper display filter.
+          if(!preview_shm_||cached_upper.empty()||!cached_image||
+             cached_epoch!=calibration_epoch_->load()||!fresh(cached_stamp))continue;
+          GeometrySnapshot snap;
+          {std::lock_guard<std::mutex> lock(geometry_mutex_);if(geometry_snapshot_)snap=*geometry_snapshot_;}
+          if(snap.sequence<=last_lower_sequence||snap.calibration_epoch!=cached_epoch||
+             !snap.stamp||!fresh(snap.stamp)||snap.image.empty()||snap.image.size()!=cached_upper.size())continue;
+          const auto age_ns=now().nanoseconds()-snap.stamp;
+          cv::Mat panel=snap.image.clone();
+          const int w=panel.cols,h=panel.rows;
+          cv::rectangle(panel,cv::Point(0,std::max(0,h-40)),cv::Point(w-1,h-1),cv::Scalar(15,15,15),-1);
+          const auto banner=cv::format("DEPTH %.1f FPS seq=%llu age=%.0fms",geometry_fps_.load(),
+            static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6);
+          const auto zh=cv::format("深度 %.1f FPS 序号=%llu 帧龄=%.0fms",geometry_fps_.load(),
+            static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6);
+          overlayText(panel,zh,banner,{5,std::max(12,h-27)},.38,{255,255,255});
+          cv::Mat combined;cv::vconcat(cached_upper,panel,combined);
+          if(!combined.isContinuous())combined=combined.clone();
+          if(!fresh(snap.stamp)||snap.calibration_epoch!=calibration_epoch_->load())continue;
+          if(!preview_shm_->write(combined.data,combined.cols,combined.rows,combined.cols*3,snap.stamp,
+             snap.task_bytes?snap.task_bytes->data():nullptr,snap.task_bytes?snap.task_bytes->size():0)){
+            ++preview_busy_;continue;
+          }
+          last_lower_sequence=snap.sequence;++geometry_refresh_published_;
+          if(trace_pub_){
+            Array trace;trace.header=cached_image->header;Status meta;meta.name="b54/trace/render_refresh";
+            add(meta,"sequence",std::to_string(cached_sequence));
+            add(meta,"lower_sequence",std::to_string(snap.sequence));
+            add(meta,"lower_stamp_ns",std::to_string(snap.stamp));
+            add(meta,"lower_usable","true");
+            add(meta,"shm_ns",std::to_string(preview_shm_->lastPublishedNs()));
+            add(meta,"monotonic_ns",std::to_string(steadyNs()));
+            trace.status.push_back(std::move(meta));trace_pub_->publish(trace);
+          }
+          continue;
+        }
         if(!fresh(job->stamp_ns)) {++render_dropped_;continue;}
         const auto& im=*job->image;
         if(!im.width||!im.height||im.width>4096||im.height>4096||
@@ -3388,6 +3436,10 @@ private:
           const auto zh_banner=usable?cv::format("深度 %.1f FPS 序号=%llu 帧龄=%.0fms",geometry_fps_.load(),static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):std::string("等待深度结果 / 已过期");
           overlayText(panel,zh_banner,banner,{5,std::max(12,h-27)},.38,{255,255,255});
           overlayText(display,display_kf?"实时 RGB · KF":"实时 RGB",display_kf?"LIVE RGB / KF":"LIVE RGB",{5,std::max(12,h-7)},.38,{255,255,255});
+          if(preview_shm_){
+            cached_upper=display.clone();cached_image=job->image;cached_sequence=job->sequence;
+            cached_stamp=job->stamp_ns;cached_epoch=epoch;
+          }
           cv::Mat combined;cv::vconcat(display,panel,combined);display=std::move(combined);
         }
         if(!fresh(job->stamp_ns)){++render_dropped_;continue;}
@@ -3398,6 +3450,7 @@ private:
               lower_usable?lower_stamp:0,lower_task?lower_task->data():nullptr,lower_task?lower_task->size():0)) {
             ++preview_busy_;continue;
           }
+          if(lower_usable)last_lower_sequence=std::max(last_lower_sequence,lower_sequence);
         } else {
           auto out=std::make_unique<Image>();
           out->header=im.header;out->height=display.rows;out->width=display.cols;
@@ -3590,6 +3643,7 @@ private:
     last_rendered_=rendered;
     put("render_dropped_total",render_dropped_.load());put("render_errors_total",render_errors_.load());
     put("preview_busy_total",preview_busy_.load());
+     put("geometry_refresh_published_total",geometry_refresh_published_.load());
     if(optical_raw_shm_){put("raw_preview_written",optical_raw_shm_->written());put("raw_preview_dropped",optical_raw_shm_->dropped());put("raw_preview_errors",optical_raw_shm_->errors());}
     put("depth_preview_ms",depth_preview_ms_.load());
     const auto geo_done=geometry_completed_.load();
@@ -3658,6 +3712,8 @@ private:
   bool stopping_=false,pose_busy_=false,seg_busy_=false;
   Image::ConstSharedPtr pending_;
   std::shared_ptr<Job> pose_job_,seg_job_,render_pending_;
+   bool geometry_refresh_pending_=false; // under mutex_
+   std::atomic<uint64_t> geometry_refresh_published_{0};
   uint64_t sequence_=0;
   std::thread dispatcher_,pose_worker_,seg_worker_,render_worker_;
   std::atomic<uint64_t> render_completed_{0},render_dropped_{0},render_errors_{0};

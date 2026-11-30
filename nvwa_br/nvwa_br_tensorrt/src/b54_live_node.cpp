@@ -416,8 +416,9 @@ static cv::Mat annotate(const Snapshot& s,bool depth,bool all){
   else img=s.rgb.clone();
   cv::resize(img,img,{640,360});
   auto pt=[&](cv::Point p){return cv::Point(p.x*640/s.rgb.cols,p.y*360/s.rgb.rows);};
+  // Experimental geometry proposals are explicitly opt-in.
+  if(!all)return img;
   for(const auto& p:s.result.patches){
-    if(!p.kind&&!all)continue;
     cv::Scalar col=p.kind==1?cv::Scalar(0,220,255):p.kind?(p.color==1?cv::Scalar(255,190,60):cv::Scalar(70,100,255)):cv::Scalar(130,130,130);
     std::vector<cv::Point> hull;for(auto q:p.hull)hull.push_back(pt(q));
     if(hull.size()>2)cv::polylines(img,std::vector<std::vector<cv::Point>>{hull},true,col,p.kind?2:1,cv::LINE_AA);
@@ -488,7 +489,7 @@ int main(int argc,char** argv){
       bool oldfresh=!old.empty()&&now>=oldstamp&&now-oldstamp<=250000000ULL;
       upper=oldfresh?old(cv::Rect(0,0,640,360)).clone():raw?rawimg.clone():blank.clone();
       auto s=node->snapshot();bool fresh=s&&begin-s->arrival<=250ms;
-      if(fresh&&s!=last){lower=annotate(*s,depth,all);last=s;}
+      if(node->experimental()&&!compare&&fresh&&s!=last){lower=annotate(*s,depth,all);last=s;}
       const bool old_compare=compare&&oldfresh&&old.rows==720;
       const bool experimental_view=node->experimental()&&!compare;
       // The old image is already a same-acquisition geometry snapshot.
@@ -497,7 +498,7 @@ int main(int argc,char** argv){
         experimental_view&&fresh?lower.clone():raw?rawimg.clone():blank.clone();
       cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,oldfresh?"模型识别（独立帧）":"实时 RGB",oldfresh?"Model detections / independent frame":"LIVE RGB",{8,20},17,{230,240,245});
       cv::rectangle(bottom,{0,0,640,26},{18,24,32},-1);text.put(bottom,
-        old_compare?"RGB-D 几何融合":experimental_view&&fresh?"实验局部平面候选":raw?"RGB · 等待融合":"等待融合",
+        old_compare?"RGB-D 几何融合":experimental_view&&fresh?(all?"实验局部平面候选":"实验候选关闭 · A键查看"):raw?"RGB · 等待融合":"等待融合",
         old_compare?"B53 DEPTH FUSION / EDGES / CORNERS":experimental_view&&fresh?"EXPERIMENTAL GEOMETRY":raw?"LIVE RGB / NO GEOMETRY":"WAIT DEPTH PREVIEW",
         {8,20},17,{230,240,245});
       if(begin-tick>=1s){double dt=std::chrono::duration<double>(begin-tick).count();auto n=node->received.load(),g=node->done.load();fps=(n-oldn)/dt;gfps=(g-oldg)/dt;oldn=n;oldg=g;tick=begin;}
@@ -628,7 +629,8 @@ int main(int argc,char** argv){
         if(key=='b'&&old.rows==720){compare=!compare;next=Clock::now();}
       }
       double vis=cv::getWindowProperty(win,cv::WND_PROP_VISIBLE);if(seen&&vis<1)break;seen|=vis>=1;
-      std::this_thread::sleep_until(begin+33ms);
+      // Poll the latest mailbox at 60Hz, independent of inference cadence.
+      std::this_thread::sleep_until(begin+16ms);
     }
   }catch(const std::exception& e){RCLCPP_ERROR(node->get_logger(),"%s",e.what());ex.cancel();spin.join();rclcpp::shutdown();return 1;}
   ex.cancel();spin.join();cv::destroyAllWindows();node.reset();rclcpp::shutdown();return 0;
