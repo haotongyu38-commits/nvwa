@@ -2383,6 +2383,10 @@ private:
           ui.rigid_box=partial_full||std::all_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].cad_display_valid;});
           ui.partial_supported=partial_full;
           ui.metric_full_observed=metric_full;
+          if(metric_full){
+            ui.measured_slot_tracks={stable[candidates[chain[2]]].track,
+              stable[candidates[chain[1]]].track,stable[candidates[chain[0]]].track};
+          }
           // Build one current three-slot model for full and partial chains.
           // Keep the independently measured chain untouched for task logic.
           std::optional<nvwa::PreviewTowerModel> common;
@@ -2711,7 +2715,52 @@ private:
           ++soft_full_towers;
         }
         add(task.status[0],"tower_display_soft_contact",std::to_string(soft_full_towers));
-        const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns);
+        // A single reliable base can anchor a short current-frame
+        // projection. No assembly, class, or task evidence is manufactured.
+        std::vector<nvwa::TowerSingleSlotCandidate> single_slots;
+        if(tower_display_input.empty()&&assembly_ambiguous==0&&layers.size()==1&&
+           r.job->rgbd.info&&layers[0].cls<2&&level_assumed_&&
+           (get(task.status[0],"rgbd_sync")=="EXACT"||get(task.status[0],"rgbd_sync")=="APPROX")){
+          const auto idx=candidates[0];const auto& w=weighted[idx];
+          if(w.cube&&!w.inferred&&!w.cube->inferred&&w.cube->coverage>=.78&&
+             stable[idx].track&&w.observation.observed_color==layers[0].cls&&!w.observation.mixed){
+            const auto& q=*w.cube;
+            const auto& info=*r.job->rgbd.info;
+            const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
+            const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
+            int vertical=0;for(int k=1;k<3;++k)if(std::abs(q.axes(1,k))>std::abs(q.axes(1,vertical)))vertical=k;
+            Eigen::Vector3d down=q.axes.col(vertical);if(down.y()<0.)down=-down;
+            for(int slot:{0,1}){
+              const Eigen::Vector3d mid=q.center-(slot==0?.35:0.)*down;
+              std::vector<cv::Point3d> xyz;bool valid=true;
+              for(int k=0;k<3;++k){
+                auto layer=q;layer.edge=k==2?.20:.35;
+                layer.center=mid+(k==0?.35:k==2?-.275:0.)*down;
+                for(const auto& pt:layer.vertices()){
+                  if(!pt.allFinite()||pt.z()<=.15){valid=false;break;}
+                  xyz.emplace_back(pt.x(),pt.y(),pt.z());
+                }
+              }
+              if(!valid||xyz.size()!=24)continue;
+              std::vector<cv::Point2d> uv;
+              try{cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);}catch(const cv::Exception&){continue;}
+              std::array<double,4> b{{double(im.width),double(im.height),0.,0.}};
+              valid=uv.size()==xyz.size();
+              for(const auto& pt:uv){
+                if(!std::isfinite(pt.x)||!std::isfinite(pt.y)){valid=false;break;}
+                b[0]=std::min(b[0],std::clamp(pt.x,0.,double(im.width)));
+                b[1]=std::min(b[1],std::clamp(pt.y,0.,double(im.height)));
+                b[2]=std::max(b[2],std::clamp(pt.x,0.,double(im.width)));
+                b[3]=std::max(b[3],std::clamp(pt.y,0.,double(im.height)));
+              }
+              if(valid&&b[2]>b[0]&&b[3]>b[1])single_slots.push_back({
+                stable[idx].track,slot,layers[0].cls==0?'R':'B',b,{mid.x(),mid.y(),mid.z()}});
+            }
+          }
+        }
+        add(task.status[0],"tower_current_chain_count",std::to_string(tower_display_input.size()));
+        add(task.status[0],"tower_single_slot_hypotheses",std::to_string(single_slots.size()));
+        const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns,single_slots);
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
         for(const auto& t:shown_towers){
           const auto& v=t.value;held_towers+=t.held;
@@ -2725,7 +2774,7 @@ private:
           else b54::hatchBox(r.base,a,b,col,8);
           const std::string zh=(history_structure?"历史结构 · ":"")+b54::towerCategoryLabel(v.type,category);
           const auto current_action=nvwa::towerCurrentAdvisory(t);
-          const std::string action=t.held?"历史复核":v.projected_history?"缺测槽位·待复核":v.remembered_full?"底层出画·待复核":
+          const std::string action=v.single_slot_history?"单层锚定·待复核":t.held?"历史复核":v.projected_history?"缺测槽位·待复核":v.remembered_full?"底层出画·待复核":
             v.partial_supported?"底层局部·待复核":current_action=="NO_ACT"?"暂无翻转建议":
             current_action=="QUARTER_TURN"?"翻转90°":current_action=="HALF_TURN"?"翻转180°":
             current_action=="KEEP"?"无需翻转":"证据不足·待复核";
@@ -2771,6 +2820,7 @@ private:
         if(shown_towers.size()==1){
           const auto& t=shown_towers.front();
           add(task.status[0],"tower_display_type",t.value.type);
+          add(task.status[0],"tower_display_single_slot_history",t.value.single_slot_history?"true":"false");
           add(task.status[0],"tower_display_id",std::to_string(t.value.id));
           add(task.status[0],"tower_display_box_native",cv::format("%.3f,%.3f,%.3f,%.3f",t.value.box[0],t.value.box[1],t.value.box[2],t.value.box[3]));
           add(task.status[0],"tower_display_common_model",t.value.common_model?"true":"false");
@@ -3233,6 +3283,7 @@ private:
               add(row,"remembered",s.remembered_full?"true":"false");
               add(row,"structure_history",nvwa::towerStructureHistory(t)?"true":"false");
                add(row,"projected_history",s.projected_history?"true":"false");
+               add(row,"single_slot_history",s.single_slot_history?"true":"false");
                add(row,"common_model",s.common_model?"true":"false");
                add(row,"projection_reason",s.projection_reason);
                add(row,"missing_slot",std::to_string(s.missing_slot));

@@ -133,6 +133,21 @@ int main(){
  a=step(first_measured);
  a=step(projected);
  assert(a.value.projected_history&&towerStructureHistory(a)&&towerCurrentAdvisory(a)=="UNKNOWN");
+ // One current base with an exact historical slot ID can bridge a short
+ // chain dropout, but no stale pixels, fresh measurement, or current action.
+ f.reset();auto slot_seed=green;slot_seed.measured_slot_tracks={11,12,13};
+ for(int i=0;i<3;++i)a=step(slot_seed);
+ const auto slot_history_id=a.value.id;
+ TowerSingleSlotCandidate base_hint{12,1,'R',{2.,0.,102.,200.},{.005,0.,.8}};
+ auto bridge=f.update({},t+=33333333LL,{base_hint});
+ assert(bridge.size()==1&&bridge[0].value.id==slot_history_id);
+ assert(bridge[0].value.box==base_hint.box&&bridge[0].value.single_slot_history);
+ assert(bridge[0].held&&towerStructureHistory(bridge[0])&&towerCurrentAdvisory(bridge[0])=="UNKNOWN");
+ assert(f.update({},t+=33333333LL,{}).empty());
+ auto bad_hint=base_hint;bad_hint.track=99;
+ assert(f.update({},t+=33333333LL,{bad_hint}).empty());
+ assert(f.update({},t+=33333333LL,{base_hint,base_hint}).empty());
+ assert(f.update({},t+=300000000LL,{base_hint}).empty());
  // Separate tower must not inherit direction from a previous identity.
  f.reset();for(int i=0;i<3;++i)step(full);
  auto other=full;other.id=8;other.anchor[0]=.3;other.box={300,0,400,200};

@@ -25,6 +25,17 @@ struct TowerDisplaySample {
  bool projected_history=false; // display only, never current measurement
  bool common_model=false;
  std::string projection_reason;
+ std::array<uint64_t,3> measured_slot_tracks{};
+ bool single_slot_history=false;
+};
+// Current independently measured base; only a prior complete measurement
+// with the same slot identity may select this hypothesis.
+struct TowerSingleSlotCandidate {
+ uint64_t track=0;
+ int slot=-1;
+ char color='?';
+ std::array<double,4> box{};
+ std::array<double,3> middle{};
 };
 struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;std::array<double,3> direction_p{};std::array<double,2> structure_p{};};
 // Semantic state belongs to the associated object, not the current rectangle.
@@ -37,6 +48,7 @@ struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=f
    std::string measured_full_type;
    int64_t type_seen=0,action_seen=0,visual_seen=0,measured_full_at=0;
    int empty_slot=-1,empty_streak=0;
+   std::array<uint64_t,3> full_slot_tracks{};
  };
 class TowerSemanticDisplay {
  struct Entry : TowerModel {
@@ -92,7 +104,8 @@ class TowerSemanticDisplay {
  }
 public:
  void reset(){tracks_.clear();last_=0;}
- std::vector<TowerDisplayResult> update(const std::vector<TowerDisplaySample>& input,int64_t now){
+ std::vector<TowerDisplayResult> update(const std::vector<TowerDisplaySample>& input,int64_t now,
+     const std::vector<TowerSingleSlotCandidate>& single_slots={}){
    if(now<=0||input.size()>32){reset();return {};}
    if(now<=last_||now-last_>1000000000LL)reset();last_=now;
    std::vector<bool> used(tracks_.size(),false);
@@ -155,11 +168,13 @@ public:
        e.stable.type=s.type;e.type_seen=now;changed=true;
      }
      // Physical full-chain evidence is independent of categorical debounce.
-     if(new_kind==3&&s.metric_full_observed){e.measured_full_type=s.type;e.measured_full_at=now;}
+     if(new_kind==3&&s.metric_full_observed){
+       e.measured_full_type=s.type;e.measured_full_at=now;e.full_slot_tracks=s.measured_slot_tracks;
+     }
      // Positive contradiction invalidates remembered geometry immediately.
-     if(new_kind==2){e.measured_full_type.clear();e.measured_full_at=0;}
+     if(new_kind==2){e.measured_full_type.clear();e.measured_full_at=0;e.full_slot_tracks={};}
      const bool structure_change=changed&&old_kind!=kind(e.stable.type);
-     if(structure_change){e.direction.reset();e.stable.action="UNKNOWN";e.action_seen=0;if(new_kind==2){e.measured_full_type.clear();e.measured_full_at=0;}}
+     if(structure_change){e.direction.reset();e.stable.action="UNKNOWN";e.action_seen=0;if(new_kind==2){e.measured_full_type.clear();e.measured_full_at=0;e.full_slot_tracks={};}}
      // Hold the whole extent during a short missing-layer observation.
      // Color-only changes do not reset the geometric state.
      // Every rendered rectangle must follow the current acquisition, even
@@ -241,9 +256,35 @@ public:
    }
    for(size_t j=0;j<tracks_.size();++j){
      auto e=tracks_[j];if(used[j]||now-e.seen>1000000000LL||next.size()>=32)continue;
-     // A nearby current object is not proof that a dormant identity vanished.
-     // Dormant identity is retained only for reacquisition. Without a
-     // current observation or motion-compensated projection, never draw.
+     // No stale pixels. One current base may bridge a SHORT chain loss,
+     // only by a unique historical slot identity and compatible geometry.
+     // Do not refresh full evidence or last assembled-chain timestamp.
+     if(input.empty()&&tracks_.size()==1&&e.measured_full_at>0&&
+        now-e.measured_full_at<=1000000000LL&&now-e.seen<=250000000LL&&
+        e.measured_full_type.rfind("STANDARD ",0)==0&&e.measured_full_type.size()==12&&
+        e.raw.anchor_valid&&e.empty_streak==0&&kind(e.raw.type)!=2&&
+        e.raw.missing_slot_state!="EMPTY_CANDIDATE"&&e.raw.missing_slot_state!="CONFIRMED_EMPTY"){
+       const TowerSingleSlotCandidate* match=nullptr;bool ambiguous=false;
+       for(const auto& q:single_slots){
+         if(q.slot<0||q.slot>1||!q.track||q.track!=e.full_slot_tracks[size_t(q.slot)]||
+            q.color!=e.measured_full_type[9+q.slot]||
+            !std::all_of(q.box.begin(),q.box.end(),[](double x){return std::isfinite(x);})||
+            q.box[2]<=q.box[0]||q.box[3]<=q.box[1]||overlap(q.box,e.stable.box)<.40)continue;
+         double dist=0.;for(int k=0;k<3;++k){const double v=q.middle[k]-e.raw.anchor[k];dist+=v*v;}
+         if(!std::isfinite(dist)||dist>.18*.18)continue;
+         if(match){ambiguous=true;break;}match=&q;
+       }
+       if(match&&!ambiguous){
+         auto shown=e.stable;
+         shown.type=e.measured_full_type;shown.box=match->box;shown.rigid_box=true;
+         shown.anchor=match->middle;shown.anchor_valid=true;
+         shown.action="UNKNOWN";shown.current=false;shown.metric_full_observed=false;
+         shown.partial_supported=false;shown.remembered_full=false;shown.projected_history=true;
+         shown.single_slot_history=true;shown.common_model=false;shown.missing_slot=-1;
+         shown.missing_slot_state="SINGLE_BASE_ANCHOR";shown.projection_reason="SINGLE_SLOT_HISTORY";
+         out.push_back({shown,true,true,false,true,"COMPLETE",e.direction.p,e.structure.p});
+       }
+     }
      next.push_back(std::move(e));
    }
    tracks_=std::move(next);return out;
