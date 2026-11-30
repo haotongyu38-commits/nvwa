@@ -53,6 +53,18 @@ int main(){
   auto noisy_plane_fixture=m;noisy_plane_fixture.single_face->rmse=.007;
   assert(!previewFrontQuadCube(noisy_plane_fixture,cloud,edge,quad,K,D,true,&why)&&why=="PLANE_RMSE");
   assert(previewFrontMaskQuad(mask,.5,.5,&why).size()==4&&why=="OK");
+  // A narrow bridge to a floor-like component must not make the floor
+  // the winning quadrilateral; the Pose/Seg centre selects the cube face.
+  cv::Mat joined=cv::Mat::zeros(mask.size(),CV_8UC1);
+  cv::rectangle(joined,cv::Rect(250,120,100,100),cv::Scalar(1),-1);
+  cv::rectangle(joined,cv::Rect(180,226,240,74),cv::Scalar(1),-1);
+  cv::line(joined,cv::Point(300,220),cv::Point(300,226),cv::Scalar(1),1);
+  const auto split_quad=previewFrontMaskQuad(joined,1.,1.,&why,{300.,170.});
+  assert(split_quad.size()==4&&why=="OK");
+  cv::Point2d split_center;
+  for(const auto& p:split_quad)split_center+=p*.25;
+  assert(cv::norm(split_center-cv::Point2d(300.,170.))<4.);
+
   cv::Mat occluded=mask.clone();
   const auto bounds=cv::boundingRect(polygon);
   cv::rectangle(occluded,cv::Rect(bounds.x,bounds.y,bounds.width/2,bounds.height/2),cv::Scalar(0),-1);

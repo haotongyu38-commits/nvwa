@@ -18,6 +18,7 @@
 #include <nvwa_common/preview_tower_pose.hpp>
 #include <nvwa_common/tower_pose_display_filter.hpp>
 #include <nvwa_common/preview_front_face.hpp>
+#include <nvwa_common/adaptive_depth_sampling.hpp>
 #include <nvwa_common/preview_dual_face.hpp>
 #include <nvwa_common/preview_geometry_kalman.hpp>
 #include <tf2_ros/buffer.h>
@@ -689,7 +690,11 @@ private:
       return cv::Point(int(std::lround(uv->x*sx)),int(std::lround(uv->y*sy)));
     };
     size_t dense_small_roi_samples=0,adaptive_depth_retries=0;
-    struct SampleAudit {int stride=0,mask=0,raw_valid=0,eroded_valid=0,used=0;};
+    struct SampleAudit {
+      int stride=0,base_stride=0,mask=0,raw_valid=0,eroded_mask=0,eroded_valid=0,used=0;
+      int base_mask=0,base_raw_valid=0,base_eroded_mask=0,base_eroded_valid=0,base_used=0;
+      size_t raw_mask_pixels=0,eroded_mask_pixels=0;
+    };
     std::map<std::array<int,4>,SampleAudit> sample_audit;
     const auto sample=[&](const nvwa::SegInstance& inst,int requested){
       std::vector<nvwa::PhysicalSample> result;
@@ -697,40 +702,66 @@ private:
       const int x0=std::max(1,int(std::ceil(b.x1))),y0=std::max(1,int(std::ceil(b.y1)));
       const int x1=std::min(int(im.width)-1,int(std::ceil(b.x2)));
       const int y1=std::min(int(im.height)-1,int(std::ceil(b.y2)));
-      const double area=double(std::max(0,x1-x0))*std::max(0,y1-y0);
-      // The native aligned depth grid may already be sparse at distance.
-      // Densify only small ROIs (<=1600 examined pixels), not full frames.
-      // Keep existing mask erosion and explicit sampling modes unchanged.
-      const int stride=requested?requested:area<=1600.?1:std::max(2,int(std::ceil(std::sqrt(area/1000.))));
+      const size_t area=size_t(std::max(0,x1-x0))*size_t(std::max(0,y1-y0));
+      const int stride=requested?requested:area<=1600?1:
+        std::max(2,int(std::ceil(std::sqrt(double(area)/1000.))));
       if(!requested&&stride==1)++dense_small_roi_samples;
       std::vector<cv::Point2d> uv,norm;std::vector<double> z;
       SampleAudit audit;
+      size_t raw_mask_pixels=0,eroded_mask_pixels=0;
+      if(area>0){
+        cv::Mat mask_view(int(im.height),int(im.width),CV_8UC1,
+          const_cast<uint8_t*>(inst.mask.data()));
+        const cv::Rect roi(x0,y0,x1-x0,y1-y0);
+        raw_mask_pixels=cv::countNonZero(mask_view(roi));
+        const cv::Rect expanded(x0-1,y0-1,roi.width+2,roi.height+2);
+        cv::Mat eroded;
+        cv::erode(mask_view(expanded),eroded,
+          cv::getStructuringElement(cv::MORPH_CROSS,cv::Size(3,3)));
+        eroded_mask_pixels=cv::countNonZero(eroded(cv::Rect(1,1,roi.width,roi.height)));
+      }
       auto collect=[&](int step){
         uv.clear();z.clear();audit={};audit.stride=step;
         for(int y=y0;y<y1;y+=step)for(int x=x0;x<x1;x+=step){
           const size_t q=size_t(y)*im.width+x;
           if(!inst.mask[q])continue;
           ++audit.mask;
+          const bool interior=inst.mask[q-1]&&inst.mask[q+1]&&
+            inst.mask[q-im.width]&&inst.mask[q+im.width];
+          if(interior)++audit.eroded_mask;
           const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
           float v=0.;if(bytes==2){uint16_t raw;std::memcpy(&raw,ptr,2);v=float(raw)*.001f;}
           else std::memcpy(&v,ptr,4);
           if(!std::isfinite(v)||v<.15f||v>4.f)continue;
           ++audit.raw_valid;
-          const bool interior=inst.mask[q-1]&&inst.mask[q+1]&&inst.mask[q-im.width]&&inst.mask[q+im.width];
           if(interior)++audit.eroded_valid;
           if(!requested&&!interior)continue;
           uv.emplace_back(x,y);z.push_back(v);
         }
       };
       collect(stride);
-      // Retry only sparse ROIs, up to approximately 24000 grid probes.
-      // Keep the existing 1600-point cap and mask erosion.
-      if(!requested&&stride>1&&uv.size()<450&&fresh(job.stamp_ns)&&
-         steadyNs()-work_start<18000000LL){
-        const int floor_stride=std::max(1,int(std::ceil(std::sqrt(area/24000.))));
-        const int next=std::max(floor_stride,std::min(stride-1,int(std::floor(stride*std::sqrt(std::max(1.,double(uv.size()))/650.)))));
-        if(next<stride){collect(next);++adaptive_depth_retries;}
+      const SampleAudit base_audit=audit;
+      const auto base_uv=uv;const auto base_z=z;
+      if(!requested&&stride>1&&fresh(job.stamp_ns)&&steadyNs()-work_start<18000000LL){
+        const double ratio=base_audit.eroded_mask?
+          double(base_audit.eroded_valid)/base_audit.eroded_mask:0.;
+        const auto plan=nvwa::adaptiveDepthSamplePlan(area,stride,base_audit.eroded_valid,
+          eroded_mask_pixels,ratio,640,24000);
+        if(plan.densified){
+          collect(plan.final_stride);++adaptive_depth_retries;
+          if(uv.size()<=base_uv.size()){
+            uv=base_uv;z=base_z;audit=base_audit;
+          }
+        }
       }
+      audit.base_stride=base_audit.stride;
+      audit.base_mask=base_audit.mask;
+      audit.base_raw_valid=base_audit.raw_valid;
+      audit.base_eroded_mask=base_audit.eroded_mask;
+      audit.base_eroded_valid=base_audit.eroded_valid;
+      audit.base_used=int(base_uv.size());
+      audit.raw_mask_pixels=raw_mask_pixels;
+      audit.eroded_mask_pixels=eroded_mask_pixels;
       if(!requested&&uv.size()>1600){
         std::vector<cv::Point2d> sub;std::vector<double> zz;
         sub.reserve(1600);zz.reserve(1600);
@@ -742,7 +773,8 @@ private:
       if(uv.empty())return result;
       cv::undistortPoints(uv,norm,K,D);result.reserve(uv.size());
       for(size_t i=0;i<uv.size();++i)if(std::isfinite(norm[i].x)&&std::isfinite(norm[i].y))
-        result.push_back({cv::Point(int(uv[i].x),int(uv[i].y)),Eigen::Vector3d(norm[i].x*z[i],norm[i].y*z[i],z[i])});
+        result.push_back({cv::Point(int(uv[i].x),int(uv[i].y)),
+          Eigen::Vector3d(norm[i].x*z[i],norm[i].y*z[i],z[i])});
       return result;
     };
     std::vector<nvwa::PhysicalHint> hints;
@@ -1227,23 +1259,36 @@ private:
       const auto recovered_cad=pose_recovered_cad.find(si);
       if(!base_cube&&!top_cube&&!size.rejects_top&&recovered_cad!=pose_recovered_cad.end())top_cube=recovered_cad->second;
       bool front_recovery=false,front_mask_recovery=false,front_rgb_recovery=false,dual_recovery=false;
-      std::string dual350="NOT_ATTEMPTED",dual200="NOT_ATTEMPTED";
+      std::string dual350="NOT_ATTEMPTED",dual200="NOT_ATTEMPTED",dual_mask_source="NOT_ATTEMPTED";
       if(!base_cube&&!top_cube&&measured.plane_count>=2&&hint.source=="RAW_MASK"&&
          size.outline_m<=.40&&size.supported_span_m<=.40&&dual_attempts<2&&
          fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL){
         ++dual_attempts;
         try{
-          auto a=nvwa::previewDualFaceCube(measured,points,.35,small_mask,sx,sy,K,D,&dual350);
-          auto t=size.rejects_top?std::optional<nvwa::LocalCube>{}:
-            nvwa::previewDualFaceCube(measured,points,.20,small_mask,sx,sy,K,D,&dual200);
-          if(size.rejects_top)dual200="SIZE_VETO";
-          if(bool(a)!=bool(t)&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
-            base_cube=a;top_cube=t;dual_recovery=true;++dual_recovered;
+          const auto try_dual_mask=[&](const cv::Mat& candidate,const char* source){
+            auto a=nvwa::previewDualFaceCube(measured,points,.35,candidate,sx,sy,K,D,&dual350);
+            auto t=size.rejects_top?std::optional<nvwa::LocalCube>{}:
+              nvwa::previewDualFaceCube(measured,points,.20,candidate,sx,sy,K,D,&dual200);
+            if(size.rejects_top)dual200="SIZE_VETO";
+            if(bool(a)!=bool(t)&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+              base_cube=a;top_cube=t;dual_recovery=true;dual_mask_source=source;
+              ++dual_recovered;return true;
+            }
+            return false;
+          };
+          bool recovered=try_dual_mask(small_mask,"RAW_MASK");
+          if(!recovered&&material_mask_attempts<2&&steadyNs()-work_start<20000000LL){
+            ++material_mask_attempts;
+            const auto material_mask=nvwa::previewMaterialSilhouette(small_mask,hsv);
+            if(!material_mask.empty())recovered=try_dual_mask(material_mask,"MATERIAL_MASK");
           }
         }catch(const cv::Exception&){dual350="CV_EXCEPTION";}
       }
       std::string face350="NOT_ATTEMPTED",face200="NOT_ATTEMPTED",mask_quad="NOT_ATTEMPTED";
       std::string mask350="NOT_ATTEMPTED",mask200="NOT_ATTEMPTED",rgb350="NOT_ATTEMPTED",rgb200="NOT_ATTEMPTED",rgb_quad="NOT_ATTEMPTED";
+      std::string mask_source="NOT_ATTEMPTED",mask_face_reason="NOT_ATTEMPTED";
+      size_t mask_plane_samples=0,mask_face_points=0;double mask_face_ratio=0.;
+      int mask_kernel_px=0;
       const auto gate=[&](bool mask)->std::string{
         if(base_cube||top_cube)return "CAD_AVAILABLE";
         if(!measured.single_face)return "NO_FACE";
@@ -1287,55 +1332,119 @@ private:
          front_mask_attempts<2&&steadyNs()-work_start<21000000LL){
         ++front_mask_attempts;
         try{
-          auto quad=nvwa::previewFrontMaskQuad(small_mask,sx,sy,&mask_quad);
-          if(quad.empty()&&mask_quad!="MASK_CLIPPED"&&steadyNs()-work_start<20000000LL){
-            quad=nvwa::previewRectifiedMaskQuad(measured,small_mask,sx,sy,K,D);
-            if(!quad.empty())mask_quad="RECTIFIED_OK";
-            else if(material_mask_attempts<2&&steadyNs()-work_start<20000000LL){
-              ++material_mask_attempts;
-              const auto material_mask=nvwa::previewMaterialSilhouette(small_mask,hsv);
-              if(!material_mask.empty()){
-                quad=nvwa::previewRectifiedMaskQuad(measured,material_mask,sx,sy,K,D);
-                if(!quad.empty())mask_quad="MATERIAL_RECTIFIED_OK";
-              }
-            }
+          const auto& expected_box=(pi>=0&&job.pose_ok)?job.pose_boxes[size_t(pi)]:b;
+          const cv::Point2d expected_center((expected_box.x1+expected_box.x2)*.5*sx,
+            (expected_box.y1+expected_box.y2)*.5*sy);
+          // Use the current measured plane to remove floor pixels before
+          // attempting a silhouette fit. Only existing depth samples are used.
+          cv::Mat plane_mask=cv::Mat::zeros(small_mask.size(),CV_8UC1);
+          for(const auto& q:samples){
+            if(std::abs(nvwa::signedDistance(*measured.single_face,q.point))>.012)continue;
+            const int x=cvRound(q.pixel.x*sx),y=cvRound(q.pixel.y*sy);
+            if(x<0||y<0||x>=plane_mask.cols||y>=plane_mask.rows||!small_mask.at<uint8_t>(y,x))continue;
+            plane_mask.at<uint8_t>(y,x)=255;++mask_plane_samples;
           }
-          if(!quad.empty()){
-            auto a=nvwa::previewFrontQuadCube(measured,points,.35,quad,K,D,true,&mask350);
-            if(size.rejects_top)mask200="SIZE_VETO";
-            auto t=size.rejects_top?std::optional<nvwa::LocalCube>{}:
-              nvwa::previewFrontQuadCube(measured,points,.20,quad,K,D,true,&mask200);
-            // Refine only the raw frontal silhouette in the original RGB grid.
-             // Keep the original certified result if refinement fails.
-             if(!a&&!t&&front_rgb_attempts<2&&steadyNs()-work_start<20000000LL){
-               ++front_rgb_attempts;
-               try{
-                 const auto refined=nvwa::previewRefineFrontRgbQuad(color_raw,quad);
-                 rgb_quad=refined.empty()?"RGB_REFINE_FAILED":"OK";
-                 if(!refined.empty()){
-                   auto ra=nvwa::previewFrontQuadCube(measured,points,.35,refined,K,D,true,&rgb350);
-                   if(size.rejects_top)rgb200="SIZE_VETO";
-                   auto rt=size.rejects_top?std::optional<nvwa::LocalCube>{}:
-                     nvwa::previewFrontQuadCube(measured,points,.20,refined,K,D,true,&rgb200);
-                   if(bool(ra)!=bool(rt)&&!(a&&t)){
-                     const auto& proposed=ra?*ra:*rt;
-                     const bool raw_valid=bool(a)!=bool(t);
-                     const auto& old=a?a:t;
-                     if(!raw_valid||(bool(a)==bool(ra)&&
-                         (proposed.center-old->center).norm()<=.015&&
-                         proposed.coverage+.02>=old->coverage)){
-                       a=ra;t=rt;front_rgb_recovery=true;++front_rgb_recovered;
-                     }
-                   }
-                 }
-               }catch(const cv::Exception&){rgb_quad="CV_EXCEPTION";}
-             }
-             if(bool(a)!=bool(t)){
+          if(mask_plane_samples>=80){
+            int sample_stride=3;
+            const auto sa=sample_audit.find({x0,y0,x1,y1});
+            if(sa!=sample_audit.end())sample_stride=std::max(1,sa->second.stride);
+            mask_kernel_px=std::clamp(
+              2*int(std::ceil(sample_stride*std::min(sx,sy)*.5))+1,3,9);
+            const auto kernel=cv::getStructuringElement(cv::MORPH_RECT,
+              cv::Size(mask_kernel_px,mask_kernel_px));
+            cv::morphologyEx(plane_mask,plane_mask,cv::MORPH_CLOSE,kernel);
+            cv::dilate(plane_mask,plane_mask,kernel);
+          }
+          const auto try_mask_quad=[&](const std::vector<cv::Point2d>& quad,const std::string& source){
+            if(quad.size()!=4)return false;
+            mask_source=source;
+            std::vector<cv::Point2f> polygon;polygon.reserve(4);
+            for(const auto& v:quad)polygon.emplace_back(float(v.x),float(v.y));
+            std::vector<nvwa::PhysicalSample> face_samples;face_samples.reserve(samples.size());
+            for(const auto& q:samples){
+              if(cv::pointPolygonTest(polygon,cv::Point2f(float(q.pixel.x),float(q.pixel.y)),true)<-2.)continue;
+              if(std::abs(nvwa::signedDistance(*measured.single_face,q.point))>.012)continue;
+              face_samples.push_back(q);
+            }
+            mask_face_points=face_samples.size();
+            mask_face_ratio=samples.empty()?0.:double(mask_face_points)/samples.size();
+            if(face_samples.size()<80){mask_face_reason="PLANE_INLIERS_LOW";return false;}
+            const auto face_cloud=nvwa::physicalCloud(face_samples);
+            const auto face_measured=nvwa::measureVisibleEdges(face_cloud);
+            const auto& face_geometry=face_measured.single_face?face_measured:measured;
+            const auto face_size=nvwa::previewSizeEvidence(face_geometry);
+            const bool veto_mask_top=size.rejects_top||face_size.rejects_top||
+              face_size.outline_m>.26||face_size.supported_span_m>.26||
+              bool(nvwa::fitLocalCube(face_geometry,face_cloud,.35,false,up));
+            auto a=nvwa::previewFrontQuadCube(measured,face_cloud,.35,quad,K,D,true,&mask350);
+            if(veto_mask_top)mask200="SIZE_VETO";
+            auto t=veto_mask_top?std::optional<nvwa::LocalCube>{}:
+              nvwa::previewFrontQuadCube(measured,face_cloud,.20,quad,K,D,true,&mask200);
+            // RGB may refine a measured boundary, but cannot add points or
+            // bypass the same 350/200 metric disambiguation.
+            if(!a&&!t&&front_rgb_attempts<2&&steadyNs()-work_start<20000000LL){
+              ++front_rgb_attempts;
+              try{
+                const auto refined=nvwa::previewRefineFrontRgbQuad(color_raw,quad);
+                rgb_quad=refined.empty()?"RGB_REFINE_FAILED":"OK";
+                if(!refined.empty()){
+                  auto ra=nvwa::previewFrontQuadCube(measured,face_cloud,.35,refined,K,D,true,&rgb350);
+                  if(veto_mask_top)rgb200="SIZE_VETO";
+                  auto rt=veto_mask_top?std::optional<nvwa::LocalCube>{}:
+                    nvwa::previewFrontQuadCube(measured,face_cloud,.20,refined,K,D,true,&rgb200);
+                  if(bool(ra)!=bool(rt)&&!(a&&t)){
+                    const auto& proposed=ra?*ra:*rt;
+                    const bool raw_valid=bool(a)!=bool(t);
+                    const auto& old=a?a:t;
+                    if(!raw_valid||(bool(a)==bool(ra)&&
+                       (proposed.center-old->center).norm()<=.015&&
+                       proposed.coverage+.02>=old->coverage)){
+                      a=ra;t=rt;front_rgb_recovery=true;++front_rgb_recovered;
+                    }
+                  }
+                }
+              }catch(const cv::Exception&){rgb_quad="CV_EXCEPTION";}
+            }
+            if(bool(a)!=bool(t)){
               base_cube=a;top_cube=t;front_mask_recovery=true;
-              ++front_mask_recovered;
+              mask_face_reason="UNIQUE_METRIC_SIZE";++front_mask_recovered;return true;
+            }
+            mask_face_reason=(a&&t)?"AMBIGUOUS_BOTH_SIZES":"NO_METRIC_SIZE_FIT";
+            return false;
+          };
+          std::string qr;
+          if(mask_plane_samples>=80&&cv::countNonZero(plane_mask)>=400){
+            auto quad=nvwa::previewFrontMaskQuad(plane_mask,sx,sy,&qr,expected_center);
+            mask_quad="PLANE_INLIER:"+qr;
+            if(try_mask_quad(quad,"PLANE_INLIER_MASK")){}
+          }
+          if(!front_mask_recovery){
+            qr.clear();
+            auto quad=nvwa::previewFrontMaskQuad(small_mask,sx,sy,&qr,expected_center);
+            mask_quad="RAW_SEG:"+qr;
+            if(quad.empty()&&qr!="MASK_CLIPPED"&&steadyNs()-work_start<20000000LL){
+              quad=nvwa::previewRectifiedMaskQuad(measured,small_mask,sx,sy,K,D);
+              if(!quad.empty())mask_quad="RAW_SEG:RECTIFIED_OK";
+            }
+            if(try_mask_quad(quad,"RAW_SEG_MASK")){}
+          }
+          if(!front_mask_recovery&&material_mask_attempts<2&&steadyNs()-work_start<20000000LL){
+            ++material_mask_attempts;
+            const auto material_mask=nvwa::previewMaterialSilhouette(small_mask,hsv);
+            if(!material_mask.empty()){
+              qr.clear();
+              auto quad=nvwa::previewFrontMaskQuad(material_mask,sx,sy,&qr,expected_center);
+              mask_quad="MATERIAL:"+qr;
+              if(quad.empty()&&qr!="MASK_CLIPPED"){
+                quad=nvwa::previewRectifiedMaskQuad(measured,material_mask,sx,sy,K,D);
+                if(!quad.empty())mask_quad="MATERIAL:RECTIFIED_OK";
+              }
+              if(try_mask_quad(quad,"MATERIAL_MASK")){}
             }
           }
-        }catch(const cv::Exception&){mask_quad="CV_EXCEPTION";}
+          if(!front_mask_recovery&&mask_face_reason=="NOT_ATTEMPTED")
+            mask_face_reason="NO_QUAD_OR_PLANE_SUPPORT";
+        }catch(const cv::Exception&){mask_quad="CV_EXCEPTION";mask_face_reason="CV_EXCEPTION";}
       }
       if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
       std::optional<nvwa::NearTopRefinement> near_top;
@@ -1553,12 +1662,19 @@ private:
       add(evidence,"size_reject_reason",oversized?"OVERSIZE_REGION":size.reason);
       add(evidence,"physical_source",dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
       add(evidence,"dual_face_recovery",dual_recovery?"true":"false");
+      add(evidence,"dual_face_mask_source",dual_mask_source);
       add(evidence,"dual_face_350",dual350);add(evidence,"dual_face_200",dual200);
       add(evidence,"front_face_recovery",front_recovery||front_mask_recovery?"true":"false");
       add(evidence,"front_mask_recovery",front_mask_recovery?"true":"false");
       add(evidence,"front_face_gate",face_gate);add(evidence,"front_mask_gate",mask_gate);
       add(evidence,"front_face_350",face350);add(evidence,"front_face_200",face200);
       add(evidence,"front_mask_quad",mask_quad);add(evidence,"front_mask_350",mask350);add(evidence,"front_mask_200",mask200);
+      add(evidence,"front_mask_source",mask_source);
+      add(evidence,"front_mask_face_reason",mask_face_reason);
+      add(evidence,"front_mask_plane_samples",std::to_string(mask_plane_samples));
+      add(evidence,"front_mask_face_points",std::to_string(mask_face_points));
+      add(evidence,"front_mask_face_ratio",cv::format("%.3f",mask_face_ratio));
+      add(evidence,"front_mask_kernel_px",std::to_string(mask_kernel_px));
       add(evidence,"front_rgb_quad",rgb_quad);add(evidence,"front_rgb_350",rgb350);add(evidence,"front_rgb_200",rgb200);
       add(evidence,"front_cloud_points",std::to_string(points.size()));
       add(evidence,"front_plane_rmse_mm",measured.single_face?cv::format("%.2f",1000.*measured.single_face->rmse):"--");
@@ -1567,11 +1683,24 @@ private:
       const auto sampling=sample_audit.find({x0,y0,x1,y1});
       if(sampling!=sample_audit.end()){
         const auto& a=sampling->second;
+        add(evidence,"depth_sampling_base_stride",std::to_string(a.base_stride));
         add(evidence,"depth_sampling_stride",std::to_string(a.stride));
+        add(evidence,"depth_raw_mask_pixels",std::to_string(a.raw_mask_pixels));
+        add(evidence,"depth_eroded_mask_pixels",std::to_string(a.eroded_mask_pixels));
+        add(evidence,"depth_sampling_base_mask",std::to_string(a.base_mask));
+        add(evidence,"depth_sampling_base_raw_valid",std::to_string(a.base_raw_valid));
+        add(evidence,"depth_sampling_base_eroded_mask",std::to_string(a.base_eroded_mask));
+        add(evidence,"depth_sampling_base_eroded_valid",std::to_string(a.base_eroded_valid));
+        add(evidence,"depth_sampling_base_used",std::to_string(a.base_used));
         add(evidence,"depth_sampling_mask",std::to_string(a.mask));
         add(evidence,"depth_sampling_raw_valid",std::to_string(a.raw_valid));
+        add(evidence,"depth_sampling_eroded_mask",std::to_string(a.eroded_mask));
         add(evidence,"depth_sampling_eroded_valid",std::to_string(a.eroded_valid));
         add(evidence,"depth_sampling_used",std::to_string(a.used));
+        add(evidence,"depth_sampling_base_valid_ratio",cv::format("%.3f",
+          a.base_eroded_mask?double(a.base_eroded_valid)/a.base_eroded_mask:0.));
+        add(evidence,"depth_sampling_final_valid_ratio",cv::format("%.3f",
+          a.eroded_mask?double(a.eroded_valid)/a.eroded_mask:0.));
       }
        add(evidence,"front_rgb_recovery",front_rgb_recovery?"true":"false");
       add(evidence,"inferred",inferred?"true":"false");

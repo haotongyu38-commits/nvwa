@@ -2,6 +2,10 @@
 #include <nvwa_common/physical_cad.hpp>
 #include <nvwa_common/preview_tower_pose.hpp>
 #include <opencv2/imgproc.hpp>
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <vector>
 namespace nvwa {
 // Shared metric verification for a four-corner RGB face proposal. Corners
 // are ray/plane boundary estimates, not independently observed 3D vertices.
@@ -113,46 +117,95 @@ inline std::optional<LocalCube> previewFrontFaceCube(const MeasuredCuboid& m,
 }
 // Independent of YOLO Pose indices: a convex, nearly complete Seg silhouette
 // supplies four ordered boundary pixels. No synthetic keypoint is passed to PnP.
-inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double sx,double sy,std::string* reason=nullptr){
+inline std::vector<cv::Point2d> previewFrontMaskQuad(
+    const cv::Mat& mask,double sx,double sy,std::string* reason=nullptr,
+    cv::Point2d expected_center=cv::Point2d(-1.,-1.)){
   const auto fail=[&](const char* why)->std::vector<cv::Point2d>{if(reason)*reason=why;return {};};
   if(mask.empty()||mask.type()!=CV_8UC1||!(sx>0.)||!(sy>0.))return fail("MASK_INVALID");
-  std::vector<std::vector<cv::Point>> contours;
-  cv::findContours(mask.clone(),contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
-  if(contours.empty())return fail("MASK_EMPTY");
-  const auto it=std::max_element(contours.begin(),contours.end(),[](const auto& a,const auto& b){
-    return cv::contourArea(a)<cv::contourArea(b);
-  });
-  const double area=cv::contourArea(*it);
-  if(area<400.)return fail("MASK_AREA");
-  std::vector<cv::Point> hull,quad;
-  cv::convexHull(*it,hull);
-  const double ha=cv::contourArea(hull),perimeter=cv::arcLength(hull,true);
-  if(ha<=0.||area/ha<.94)return fail("MASK_CONCAVITY");
-  for(double eps:{.01,.015,.02,.025,.03,.035,.04,.045}){
-    cv::approxPolyDP(hull,quad,eps*perimeter,true);
-    if(quad.size()==4)break;
-    if(quad.size()<4)return fail("MASK_QUAD_FAIL");
+  struct Candidate {double score=-1.;std::vector<cv::Point> quad;};
+  Candidate best;
+  bool saw_contour=false,saw_area=false,saw_clipped=false,saw_quad=false,saw_overlap=false;
+  const cv::Rect bounds(0,0,mask.cols,mask.rows);
+  // Opening separates thin bridges between the cube face and nearby floor.
+  for(const int k:{0,3,5}){
+    cv::Mat work;
+    if(k==0)work=mask;
+    else cv::morphologyEx(mask,work,cv::MORPH_OPEN,
+      cv::getStructuringElement(cv::MORPH_RECT,cv::Size(k,k)));
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(work.clone(),contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
+    if(!contours.empty())saw_contour=true;
+    for(const auto& contour:contours){
+      if(cv::contourArea(contour)<400.)continue;
+      saw_area=true;
+      std::vector<cv::Point> hull,quad;
+      cv::convexHull(contour,hull);
+      if(hull.size()<4)continue;
+      const double perimeter=cv::arcLength(hull,true);
+      for(double eps:{.01,.015,.02,.025,.03,.04,.05,.065,.08,.10}){
+        cv::approxPolyDP(hull,quad,eps*perimeter,true);
+        if(quad.size()==4&&cv::isContourConvex(quad))break;
+      }
+      // A min-area rectangle is only a proposal. Its IoU and the later metric
+      // edge/plane/cloud tests must still certify the physical cube.
+      if(quad.size()!=4||!cv::isContourConvex(quad)){
+        cv::RotatedRect rr=cv::minAreaRect(hull);
+        cv::Point2f p[4];rr.points(p);quad.clear();
+        for(const auto& v:p)quad.emplace_back(cvRound(v.x),cvRound(v.y));
+      }
+      if(quad.size()!=4||!cv::isContourConvex(quad))continue;
+      saw_quad=true;
+      if(cv::contourArea(quad)<400.)continue;
+      const cv::Rect qr=cv::boundingRect(quad);
+      if(qr.x<3||qr.y<3||qr.x+qr.width>mask.cols-3||qr.y+qr.height>mask.rows-3){
+        saw_clipped=true;continue;
+      }
+      bool edges_ok=true;
+      for(size_t i=0;i<4;++i){
+        const auto d=quad[(i+1)%4]-quad[i];
+        if(std::hypot(double(d.x),double(d.y))<12.)edges_ok=false;
+      }
+      if(!edges_ok)continue;
+      cv::Rect roi=cv::boundingRect(contour)|qr;
+      roi=roi&bounds;
+      if(roi.empty())continue;
+      cv::Mat component,polygon=cv::Mat::zeros(roi.size(),CV_8UC1);
+      cv::compare(work(roi),0,component,cv::CMP_GT);
+      std::vector<cv::Point> local;local.reserve(4);
+      for(const auto& v:quad)local.push_back(v-roi.tl());
+      cv::fillConvexPoly(polygon,local,cv::Scalar(255));
+      cv::Mat overlap;cv::bitwise_and(component,polygon,overlap);
+      const int inter=cv::countNonZero(overlap);
+      const int uni=cv::countNonZero(component)+cv::countNonZero(polygon)-inter;
+      const double iou=uni>0?double(inter)/uni:0.;
+      if(iou<.86){saw_overlap=true;continue;}
+      const cv::Moments moments=cv::moments(contour);
+      const cv::Point2d center=moments.m00>0.?
+        cv::Point2d(moments.m10/moments.m00,moments.m01/moments.m00):
+        cv::Point2d(qr.x+qr.width*.5,qr.y+qr.height*.5);
+      double center_score=1.;
+      if(expected_center.x>=0.&&expected_center.y>=0.&&
+         std::isfinite(expected_center.x)&&std::isfinite(expected_center.y)){
+        const double sigma=std::max(12.,.35*std::sqrt(cv::contourArea(quad)));
+        const double d=cv::norm(center-expected_center)/sigma;
+        center_score=1./(1.+d*d);
+      }
+      const double score=iou*std::sqrt(cv::contourArea(quad))*center_score;
+      if(score>best.score){best.score=score;best.quad=std::move(quad);}
+    }
   }
-  if(quad.size()!=4||!cv::isContourConvex(quad))return fail("MASK_QUAD_FAIL");
-  const auto roi=cv::boundingRect(quad);
-  if(roi.x<3||roi.y<3||roi.x+roi.width>mask.cols-3||roi.y+roi.height>mask.rows-3)return fail("MASK_CLIPPED");
-  cv::Mat polygon=cv::Mat::zeros(roi.size(),CV_8UC1);
-  std::vector<cv::Point> local;
-  for(const auto& p:quad)local.push_back(p-roi.tl());
-  cv::fillConvexPoly(polygon,local,cv::Scalar(255));
-  cv::Mat binary,overlap;
-  cv::compare(mask(roi),0,binary,cv::CMP_GT);
-  cv::bitwise_and(binary,polygon,overlap);
-  const int inter=cv::countNonZero(overlap),uni=cv::countNonZero(mask)+cv::countNonZero(polygon)-inter;
-  if(uni<=0||double(inter)/uni<.91)return fail("MASK_IOU");
-  std::vector<cv::Point2d> out;
-  for(const auto& p:quad)out.emplace_back(p.x/sx,p.y/sy);
-  if(reason)*reason="OK";
-  return out;
+  if(best.quad.size()==4){
+    std::vector<cv::Point2d> out;out.reserve(4);
+    for(const auto& p:best.quad)out.emplace_back(p.x/sx,p.y/sy);
+    if(reason)*reason="OK";
+    return out;
+  }
+  if(saw_clipped)return fail("MASK_CLIPPED");
+  if(saw_overlap)return fail("MASK_OVERLAP");
+  if(saw_quad||saw_area)return fail("MASK_QUAD_FAIL");
+  return fail(saw_contour?"MASK_AREA":"MASK_EMPTY");
 }
 
-// Recover a square in metric plane coordinates, never an image-space
-// bounding rectangle. Retain the independent mask IoU and depth gates.
 inline std::vector<cv::Point2d> previewRectifiedMaskQuad(const MeasuredCuboid& m,
     const cv::Mat& mask,double sx,double sy,const cv::Mat& K,const cv::Mat& D){
   if(!m.single_face||mask.empty()||mask.type()!=CV_8UC1||sx<=0||sy<=0)return {};
