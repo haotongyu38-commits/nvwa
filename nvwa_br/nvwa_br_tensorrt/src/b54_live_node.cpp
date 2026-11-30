@@ -164,7 +164,8 @@ public:
   void traceGui(uint64_t shm_ns,bool oldfresh,bool lower_shm,int64_t task_ns,
                 const std::string& sequence,const std::string& state,const std::string& context,
                 const std::string& action,bool rebuilt,const std::string& segment,
-                bool flow_shown,int flow_inliers,double flow_rms,int64_t flow_stamp,const std::string& flow_box){
+                bool flow_shown,int flow_inliers,double flow_rms,int64_t flow_stamp,const std::string& flow_box,
+                const std::string& flow_sequence,const std::string& flow_state,double flow_ms,bool flow_mode){
     if(!gui_trace_)return;
     Diag msg;msg.header.stamp=now();Status row;row.name="b54/trace/gui";
     const auto put=[&](const std::string& k,const std::string& v){
@@ -180,6 +181,8 @@ public:
     put("flow_inliers",std::to_string(flow_inliers));put("flow_rms_px",std::to_string(flow_rms));
     put("flow_target_stamp_ns",std::to_string(flow_shown?flow_stamp:0));
     put("flow_box_native",flow_box);
+    put("flow_source_sequence",flow_sequence);put("flow_state",flow_state);
+    put("flow_worker_ms",std::to_string(flow_ms));put("flow_mode",flow_mode?"true":"false");
     msg.status.push_back(std::move(row));gui_trace_->publish(msg);
   }
   bool gravity()const{return gravity_;}
@@ -447,6 +450,57 @@ static cv::Mat annotate(const Snapshot& s,bool depth,bool all){
   }
   return img;
 }
+// Optional, display-only LK worker. Input Mats are immutable shared views;
+// the worker never owns ROS task state or writes the geometry mailbox.
+struct FlowFrame {int64_t stamp;std::string frame;uint32_t sw,sh;cv::Mat gray,bgr;};
+struct FlowJob {
+  uint64_t generation=0;
+  int64_t source=0,target=0;
+  std::string id,sequence;
+  FlowFrame from{},to{};
+  cv::Rect2d box;
+};
+struct FlowOutput {
+  FlowJob job;
+  std::optional<b54::TowerFlowResult> result;
+  double ms=0.;
+};
+class PreviewFlowWorker {
+  std::mutex m_;std::condition_variable cv_;bool stop_=false;
+  std::optional<FlowJob> pending_;
+  std::shared_ptr<const FlowOutput> latest_;
+  std::thread thread_;
+  void loop(){
+    for(;;){
+      FlowJob job;
+      {std::unique_lock<std::mutex> lock(m_);
+        cv_.wait(lock,[&]{return stop_||pending_.has_value();});
+        if(stop_)return;job=std::move(*pending_);pending_.reset();}
+      auto out=std::make_shared<FlowOutput>();
+      out->job=std::move(job);
+      const auto begin=Clock::now();
+      try{out->result=b54::followTowerBox(out->job.from.gray,out->job.to.gray,out->job.box);}
+      catch(const std::exception&){out->result.reset();}
+      out->ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+      {std::lock_guard<std::mutex> lock(m_);if(!stop_)latest_=std::move(out);}
+    }
+  }
+public:
+  PreviewFlowWorker():thread_([this]{loop();}){}
+  ~PreviewFlowWorker(){
+    {std::lock_guard<std::mutex> lock(m_);stop_=true;pending_.reset();}
+    cv_.notify_one();if(thread_.joinable())thread_.join();
+  }
+  bool submit(FlowJob job){
+    std::unique_lock<std::mutex> lock(m_,std::try_to_lock);
+    if(!lock||stop_)return false;
+    pending_=std::move(job);lock.unlock();cv_.notify_one();return true;
+  }
+  std::shared_ptr<const FlowOutput> latest(){
+    std::unique_lock<std::mutex> lock(m_,std::try_to_lock);
+    return lock?latest_:nullptr;
+  }
+};
 int main(int argc,char** argv){
   rclcpp::init(argc,argv);cv::setNumThreads(1);
   auto node=std::make_shared<Live>();auto path=node->declare_parameter<std::string>("preview_shm_path","");
@@ -468,12 +522,13 @@ int main(int argc,char** argv){
     const std::string win="MEIC_nvwa_vision_debug";cv::namedWindow(win,cv::WINDOW_NORMAL);cv::resizeWindow(win,1120,720);
     cv::Mat old,blank(360,640,CV_8UC3,cv::Scalar(12,18,24)),upper=blank.clone(),lower=blank.clone(),panel;
     Diag::ConstSharedPtr snapshot_task;
-    struct FlowFrame {int64_t stamp;std::string frame;uint32_t sw,sh;cv::Mat gray,bgr;};
     std::deque<FlowFrame> flow_frames;
     nvwa_trt::RawPreviewFrame raw_frame;
-    bool flow_enabled=true;
-    int64_t flow_source=0,flow_target=0;
-    std::optional<b54::TowerFlowResult> flow_result;
+    bool flow_enabled=false; // normal upper pane never changes source on LK success
+    uint64_t flow_generation=0;
+    int64_t flow_source=0,flow_target=0,flow_display_stamp=0;
+    PreviewFlowWorker flow_worker;
+    std::shared_ptr<const FlowOutput> flow_output;
     std::string motion_segment="UNLABELED";
     // Upper-pane optical flow is explicitly a display estimate, never task evidence.
     uint64_t oldstamp=0,oldn=0,oldg=0;double fps=0,gfps=0;auto tick=Clock::now(),next=Clock::now();
@@ -509,12 +564,13 @@ int main(int argc,char** argv){
       auto s=node->snapshot();bool fresh=s&&begin-s->arrival<=250ms;
       if(node->experimental()&&!compare&&fresh&&s!=last){lower=annotate(*s,depth,all);last=s;}
       const bool old_compare=compare&&oldfresh&&old.rows==720;
-      if(raw_reader&&raw_reader->read(raw_frame)){
+      if(flow_enabled&&raw_reader&&raw_reader->read(raw_frame)){
         const auto& h=raw_frame.header;
         if(h.width==640&&h.height==360){
           if(!flow_frames.empty()&&(flow_frames.back().frame!=h.frame||flow_frames.back().sw!=h.source_width||
              flow_frames.back().sh!=h.source_height||flow_frames.back().stamp>=h.stamp_ns)){
-            flow_frames.clear();flow_source=flow_target=0;flow_result.reset();
+            flow_frames.clear();flow_source=flow_target=flow_display_stamp=0;
+            ++flow_generation;flow_output.reset();
           }
           FlowFrame f{h.stamp_ns,h.frame,h.source_width,h.source_height,{},{}};
           f.bgr=cv::Mat(360,640,CV_8UC3,raw_frame.pixels.data()).clone();
@@ -523,38 +579,65 @@ int main(int argc,char** argv){
         }
       }
       bool flow_shown=false;
-      int flow_inliers=0;double flow_rms=0.;std::string flow_box_native;
-      if(flow_enabled&&old_compare&&snapshot_task&&!flow_frames.empty()&&
-         field(snapshot_task,"tower_display_count")=="1"&&
-         field(snapshot_task,"tower_display_category")=="COMPLETE"){
-        const auto& dst=flow_frames.back();const int64_t origin=stamp(*snapshot_task);
-        const auto src=std::find_if(flow_frames.begin(),flow_frames.end(),[&](const auto& f){
-          return f.stamp==origin&&f.frame==snapshot_task->header.frame_id;});
-        const auto age=node->now().nanoseconds()-dst.stamp;
-        if(src!=flow_frames.end()&&src->frame==dst.frame&&dst.stamp>origin&&
-           dst.stamp-origin<=100000000LL&&age>=0&&age<=120000000LL){
-          if(origin!=flow_source||dst.stamp!=flow_target){
-            flow_source=origin;flow_target=dst.stamp;flow_result.reset();
-            try{
-              std::stringstream ss(field(snapshot_task,"tower_display_box_native"));
-              std::array<double,4> q{};char comma=0;
-              bool ok=bool(ss>>q[0]);
-              for(int i=1;i<4&&ok;++i)ok=bool(ss>>comma>>q[i])&&comma==',';
-              if(ok){
-                const double sx=640./src->sw,sy=360./src->sh;
-                flow_result=b54::followTowerBox(src->gray,dst.gray,
-                  {q[0]*sx,q[1]*sy,(q[2]-q[0])*sx,(q[3]-q[1])*sy});
+      int flow_inliers=0;double flow_rms=0.,flow_ms=0.;
+      int64_t flow_shown_stamp=0;
+      std::string flow_box_native,flow_sequence,flow_state=flow_enabled?"WAIT":"OFF";
+      if(flow_enabled){
+        // This is an explicit RAW mode. Failed LK must NEVER switch back
+        // to a differently timed, annotated model image.
+        upper=blank.clone();
+        if(!flow_frames.empty()){
+          const auto& dst=flow_frames.back();
+          const auto now_ros=node->now().nanoseconds();
+          const auto age=now_ros-dst.stamp;
+          if(age>=0&&age<=120000000LL){
+            if(old_compare&&snapshot_task&&field(snapshot_task,"tower_display_count")=="1"&&
+               field(snapshot_task,"tower_display_category")=="COMPLETE"){
+              const auto origin=stamp(*snapshot_task);
+              const auto src=std::find_if(flow_frames.begin(),flow_frames.end(),[&](const auto& f){
+                return f.stamp==origin&&f.frame==snapshot_task->header.frame_id;});
+              if(src!=flow_frames.end()&&src->frame==dst.frame&&dst.stamp>origin&&
+                 dst.stamp-origin<=100000000LL&&(origin!=flow_source||dst.stamp!=flow_target)){
+                std::stringstream ss(field(snapshot_task,"tower_display_box_native"));
+                std::array<double,4> q{};char comma=0;bool ok=bool(ss>>q[0]);
+                for(int i=1;i<4&&ok;++i)ok=bool(ss>>comma>>q[i])&&comma==',';
+                if(ok){
+                  const double sx=640./src->sw,sy=360./src->sh;
+                  FlowJob job;job.generation=flow_generation;job.source=origin;job.target=dst.stamp;
+                  job.id=field(snapshot_task,"tower_display_id");job.sequence=field(snapshot_task,"sequence");
+                  job.from=*src;job.to=dst;job.box={q[0]*sx,q[1]*sy,(q[2]-q[0])*sx,(q[3]-q[1])*sy};
+                  if(flow_worker.submit(std::move(job))){flow_source=origin;flow_target=dst.stamp;}
+                }
               }
-            }catch(const cv::Exception&){flow_result.reset();}
-          }
-          if(flow_result){
-            upper=dst.bgr.clone();const auto& b=flow_result->box;
-            dashedTowerBox(upper,{cvRound(b.x),cvRound(b.y)},
-              {cvRound(b.x+b.width),cvRound(b.y+b.height)},cv::Scalar(255,210,70));
-            flow_shown=true;flow_inliers=flow_result->inliers;flow_rms=flow_result->rms;
-            const double sx=dst.sw/640.,sy=dst.sh/360.;
-            flow_box_native=cv::format("%.3f,%.3f,%.3f,%.3f",b.x*sx,b.y*sy,
-              (b.x+b.width)*sx,(b.y+b.height)*sy);
+            }
+            if(auto ready=flow_worker.latest())flow_output=std::move(ready);
+            // Only show the exact clean image belonging to the completed
+            // estimate. Never paint future coordinates on an old RGB image.
+            // Do not go backwards in acquisition time.
+            const bool usable=flow_output&&flow_output->job.generation==flow_generation&&
+              flow_output->job.target>=flow_display_stamp&&
+              now_ros>=flow_output->job.target&&now_ros-flow_output->job.target<=120000000LL&&
+              old_compare&&snapshot_task&&field(snapshot_task,"tower_display_count")=="1"&&
+              field(snapshot_task,"tower_display_category")=="COMPLETE"&&
+              field(snapshot_task,"tower_display_id")==flow_output->job.id&&
+              stamp(*snapshot_task)>=flow_output->job.source&&
+              stamp(*snapshot_task)-flow_output->job.source<=100000000LL;
+            if(usable){
+              const auto& out=*flow_output;const auto& target=out.job.to;
+              upper=target.bgr.clone();flow_display_stamp=target.stamp;
+              flow_ms=out.ms;flow_state="NO_MATCH";
+              if(out.result){
+                const auto& b=out.result->box;
+                dashedTowerBox(upper,{cvRound(b.x),cvRound(b.y)},
+                  {cvRound(b.x+b.width),cvRound(b.y+b.height)},cv::Scalar(255,210,70));
+                flow_shown=true;flow_state="ESTIMATE";flow_inliers=out.result->inliers;flow_rms=out.result->rms;
+                flow_shown_stamp=target.stamp;flow_sequence=out.job.sequence;
+                const double sx=target.sw/640.,sy=target.sh/360.;
+                flow_box_native=cv::format("%.3f,%.3f,%.3f,%.3f",b.x*sx,b.y*sy,(b.x+b.width)*sx,(b.y+b.height)*sy);
+              }
+            }else{
+              upper=dst.bgr.clone();flow_display_stamp=dst.stamp;
+            }
           }
         }
       }
@@ -563,7 +646,7 @@ int main(int argc,char** argv){
       // Never require the experimental worker to publish before showing it.
       cv::Mat bottom=old_compare?old(cv::Rect(0,360,640,360)).clone():
         experimental_view&&fresh?lower.clone():raw?rawimg.clone():blank.clone();
-      cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,flow_shown?"实时跟随 · 光流估计":oldfresh?"模型识别（独立帧）":"实时 RGB",flow_shown?"LIVE FLOW / ESTIMATE":oldfresh?"Model detections / independent frame":"LIVE RGB",{8,20},17,{230,240,245});
+      cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,flow_enabled?(flow_shown?"实时跟随 · 光流估计":"实时跟随 · 暂无可靠框"):oldfresh?"模型识别（独立帧）":"实时 RGB",flow_enabled?(flow_shown?"LIVE FLOW / ESTIMATE":"LIVE FLOW / NO MATCH"):oldfresh?"Model detections / independent frame":"LIVE RGB",{8,20},17,{230,240,245});
       cv::rectangle(bottom,{0,0,640,26},{18,24,32},-1);text.put(bottom,
         old_compare?"RGB-D 几何融合":experimental_view&&fresh?(all?"实验局部平面候选":"实验候选关闭 · A键查看"):raw?"RGB · 等待融合":"等待融合",
         old_compare?"B53 DEPTH FUSION / EDGES / CORNERS":experimental_view&&fresh?"EXPERIMENTAL GEOMETRY":raw?"LIVE RGB / NO GEOMETRY":"WAIT DEPTH PREVIEW",
@@ -685,13 +768,16 @@ int main(int argc,char** argv){
         p(633,hint.state,hint.state,23,hint.color);
         p(654,hint.next,hint.next,14,{230,240,245});
         if(node->experimental())p(676,"B 切换融合/实验  D 深度  A 平面  Q 退出","B fusion/exp D depth A planes Q quit",15);
-        else p(676,"F 跟随  1静止  2平稳  3快速  Q退出","F flow / 1 static / 2 smooth / 3 fast / Q",15);
+        else p(676,"F 切换跟随  1静止  2平稳  3快速  Q退出","F flow mode / 1 static / 2 smooth / 3 fast / Q",15);
         p(701,"仅供观察，不控制机器人","Preview only / no control",15);
       }
       cv::Mat left,out;cv::vconcat(upper,bottom,left);cv::hconcat(left,panel,out);cv::imshow(win,out);
-      node->traceGui(oldstamp,oldfresh,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_target,flow_box_native);
+      node->traceGui(oldstamp,oldfresh,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_shown_stamp,flow_box_native,flow_sequence,flow_state,flow_ms,flow_enabled);
       int key=cv::waitKey(1)&255;if(key==27||key=='q')break;
-      if(key=='f'||key=='F')flow_enabled=!flow_enabled;
+      if(key=='f'||key=='F'){
+        flow_enabled=!flow_enabled;++flow_generation;flow_frames.clear();flow_output.reset();
+        flow_source=flow_target=flow_display_stamp=0;
+      }
       if(key=='1')motion_segment="STATIC";
       if(key=='2')motion_segment="SMOOTH";
       if(key=='3')motion_segment="FAST";

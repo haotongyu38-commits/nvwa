@@ -77,7 +77,8 @@ def main():
                     b=box(v.get("flow_box_native"))
                     try: target=int(v["flow_target_stamp_ns"])
                     except (KeyError,ValueError):continue
-                    if b:flow.setdefault((seq,target),b)
+                    source=v.get("flow_source_sequence",str(seq))
+                    if b and source.isdigit():flow.setdefault((int(source),target),b)
     label={s:manual.get(s,next(iter(labels[s])) if len(labels[s])==1 else "UNLABELED") for s in frames}
     # Do not measure across test boundaries or acquisition gaps.
     stats=defaultdict(list); jumps=defaultdict(int); coverage=defaultdict(int)

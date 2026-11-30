@@ -536,18 +536,28 @@ private:
     if(depth_preview_&&!stopping_) {
       // Only pointer transfer under the inference mutex. The geometry worker
       // independently prepares the same masks and RGB diagnostic canvas.
-      const auto tick=steadyNs();
-      if(tick>=next_geometry_ns_&&fresh(job->stamp_ns)){
+      // Gate on acquisition cadence, not variable GPU completion cadence.
+      // A 30Hz camera must not lose a frame just because this pair finished
+      // a few milliseconds sooner than the previous pair.
+      const auto tick=job->stamp_ns;
+      if(last_geometry_stamp_ns_>tick&&last_geometry_stamp_ns_-tick>1000000000LL)
+        last_geometry_stamp_ns_=0; // ROS clock reset
+      const bool rate_ok=!last_geometry_stamp_ns_||
+        (tick>last_geometry_stamp_ns_&&tick-last_geometry_stamp_ns_>=30000000LL);
+      const bool current=fresh(tick);
+      if(rate_ok&&current){
         // Give delayed aligned depth a second nonblocking chance before pinning
         // the job; never wait for it or block the RGB inference workers on DDS.
         if(!coherent(job->rgbd)||job->rgbd.depth_delta||job->rgbd.info_delta)
           improveRgbd(job->rgbd,captureRgbd(*job->image,job->stamp_ns,"PAIR_COMPLETE"));
-        next_geometry_ns_=tick+30000000LL;
         bool queued=false;
         {std::lock_guard<std::mutex> lock(geometry_mutex_);
           if(!geometry_stop_){if(geometry_pending_)++geometry_skipped_;geometry_pending_=job;queued=true;}}
-        if(queued){++geometry_enqueued_;geometry_cv_.notify_one();}
-      }else ++geometry_gate_skipped_;
+        if(queued){last_geometry_stamp_ns_=tick;++geometry_enqueued_;geometry_cv_.notify_one();}
+      }else{
+        ++geometry_gate_skipped_;
+        if(!current)++geometry_stale_gate_skipped_;else ++geometry_rate_gate_skipped_;
+      }
     }
     if(render_enabled_&&!stopping_) {
       if(render_pending_)++render_dropped_;
@@ -3729,6 +3739,8 @@ private:
     put("geometry_completed_total",geo_done);
     put("geometry_enabled",depth_preview_?1:0);put("render_enabled",render_enabled_?1:0);
     put("geometry_enqueued_total",geometry_enqueued_.load());put("geometry_gate_skipped_total",geometry_gate_skipped_.load());
+    put("geometry_rate_gate_skipped_total",geometry_rate_gate_skipped_.load());
+    put("geometry_stale_gate_skipped_total",geometry_stale_gate_skipped_.load());
     put("geometry_skipped_total",geometry_skipped_.load());
     put("geometry_expired_total",geometry_expired_.load());
     put("geometry_errors_total",geometry_errors_.load());
@@ -3840,10 +3852,11 @@ private:
   std::shared_ptr<Job> geometry_pending_;
   std::optional<GeometrySnapshot> geometry_snapshot_;
   std::thread geometry_worker_;
-  int64_t next_geometry_ns_=0;
+  int64_t last_geometry_stamp_ns_=0; // acquisition cadence, under mutex_
   uint64_t last_geometry_completed_=0;
   std::atomic<double> geometry_fps_{0};
   std::atomic<uint64_t> geometry_enqueued_{0},geometry_gate_skipped_{0};
+  std::atomic<uint64_t> geometry_rate_gate_skipped_{0},geometry_stale_gate_skipped_{0};
   std::atomic<uint64_t> geometry_completed_{0},geometry_skipped_{0},geometry_expired_{0},geometry_errors_{0};
   std::unique_ptr<nvwa_trt::PreviewShm> preview_shm_;
   std::unique_ptr<b54::RawPreviewProducer> optical_raw_shm_;
