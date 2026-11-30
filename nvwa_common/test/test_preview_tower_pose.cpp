@@ -1,4 +1,5 @@
 #include <nvwa_common/preview_front_face.hpp>
+#include <nvwa_common/preview_dual_face.hpp>
 #include <nvwa_common/preview_ordered_corners.hpp>
 #include <nvwa_common/tower_pose_display_filter.hpp>
 #include <cassert>
@@ -63,6 +64,45 @@ int main(){
   cv::Mat holes=mask.clone();
   cv::rectangle(holes,cv::Rect(bounds.x+bounds.width/4,bounds.y+bounds.height/4,bounds.width/2,bounds.height/2),cv::Scalar(0),-1);
   assert(previewFrontMaskQuad(holes,.5,.5).empty());
+
+  // Oblique metric square: mask can use the new range, Pose cannot.
+  {
+    const Eigen::Matrix3d rot=Eigen::AngleAxisd(.88,Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const Eigen::Vector3d c(0,0,1.5);
+    std::vector<Eigen::Vector3d> pts;
+    for(int i=0;i<25;++i)for(int j=0;j<25;++j)
+      pts.push_back(c+rot*Eigen::Vector3d(edge*(i/24.-.5),edge*(j/24.-.5),-edge*.5));
+    auto mm=measureVisibleEdges(pts);assert(mm.single_face);
+    std::vector<cv::Point3d> corners3;
+    for(const auto& p:std::array<Eigen::Vector3d,4>{{Eigen::Vector3d(-edge*.5,-edge*.5,-edge*.5),Eigen::Vector3d(edge*.5,-edge*.5,-edge*.5),
+      Eigen::Vector3d(edge*.5,edge*.5,-edge*.5),Eigen::Vector3d(-edge*.5,edge*.5,-edge*.5)}}){
+      const Eigen::Vector3d z=c+rot*p;corners3.emplace_back(z.x(),z.y(),z.z());
+    }
+    std::vector<cv::Point2d> pixels;cv::projectPoints(corners3,cv::Vec3d(),cv::Vec3d(),K,D,pixels);
+    assert(previewFrontQuadCube(mm,pts,edge,pixels,K,D,true,&why)&&why=="OK");
+    assert(!previewFrontQuadCube(mm,pts,edge,pixels,K,D,false,&why)&&why=="PLANE_GRAZING");
+    assert(!previewFrontQuadCube(mm,pts,.20,pixels,K,D,true,&why));
+  }
+  // Two perpendicular faces with a shared seam; competing size fails.
+  {
+    LocalCube truth;truth.edge=.20;truth.center=Eigen::Vector3d(0,0,1.2);
+    truth.axes=Eigen::AngleAxisd(.65,Eigen::Vector3d::UnitY()).toRotationMatrix();
+    std::vector<Eigen::Vector3d> pts;
+    for(int i=0;i<22;++i)for(int j=0;j<22;++j){
+      const double x=.20*(i/21.-.5),y=.20*(j/21.-.5);
+      pts.push_back(truth.center+truth.axes*Eigen::Vector3d(x,y,-.10));
+      pts.push_back(truth.center+truth.axes*Eigen::Vector3d(.10,y,x));
+    }
+    const auto mm=measureVisibleEdges(pts);
+    std::vector<cv::Point3d> xyz2;for(const auto& p:truth.vertices())xyz2.emplace_back(p.x(),p.y(),p.z());
+    std::vector<cv::Point2d> pix;cv::projectPoints(xyz2,cv::Vec3d(),cv::Vec3d(),K,D,pix);
+    std::vector<cv::Point> poly,hull;for(auto p:pix)poly.emplace_back(cvRound(p.x),cvRound(p.y));
+    cv::convexHull(poly,hull);cv::Mat m2=cv::Mat::zeros(720,1280,CV_8UC1);cv::fillConvexPoly(m2,hull,cv::Scalar(255));
+    const auto result=previewDualFaceCube(mm,pts,.20,m2,1.,1.,K,D,&why);
+    assert(result&&(result->center-truth.center).norm()<.02);
+    assert(!previewDualFaceCube(mm,pts,.35,m2,1.,1.,K,D,&why));
+    m2.setTo(0);assert(!previewDualFaceCube(mm,pts,.20,m2,1.,1.,K,D,&why));
+  }
 
   // Original resolution color edge: shifted low-resolution mask seed.
   cv::Mat rgb(240,320,CV_8UC3,cv::Scalar(25,25,25));

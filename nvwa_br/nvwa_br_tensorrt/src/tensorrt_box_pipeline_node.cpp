@@ -18,6 +18,7 @@
 #include <nvwa_common/preview_tower_pose.hpp>
 #include <nvwa_common/tower_pose_display_filter.hpp>
 #include <nvwa_common/preview_front_face.hpp>
+#include <nvwa_common/preview_dual_face.hpp>
 #include <nvwa_common/preview_geometry_kalman.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
@@ -667,6 +668,7 @@ private:
     size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
+    size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
     const bool joint_enabled=joint_top_enabled_;
     add(summary,"joint_top_enabled",joint_enabled?"true":"false");
@@ -831,6 +833,25 @@ private:
       if(size.rejects_top||size.outline_m>.26||size.supported_span_m>.26||
          nvwa::fitLocalCube(measured,cloud,.35,false,up)){report("result","SIZE_VETO");++top_rejected_size;continue;}
       auto fit=nvwa::fitLocalCube(measured,cloud,.20,false,up);
+      if(!fit&&measured.plane_count>=2&&recoveryBudget()){
+        // Current RGB material silhouette inside Pose ROI; not the holey
+        // depth-generated mask and not a rectangle filled by the detector.
+        cv::Mat material_mask=cv::Mat::zeros(color_clean.size(),CV_8UC1);
+        const int ax=std::max(0,int(std::floor(x0*sx))),ay=std::max(0,int(std::floor(y0*sy)));
+        const int bx=std::min(material_mask.cols,int(std::ceil(x1*sx))),by=std::min(material_mask.rows,int(std::ceil(y1*sy)));
+        for(int y=ay;y<by;++y)for(int x=ax;x<bx;++x){
+          const auto v=hsv.at<cv::Vec3b>(y,x);
+          if(v[1]>=55&&v[2]>=45&&(v[0]<=18||v[0]>=165||(v[0]>=90&&v[0]<=140)))
+            material_mask.at<uint8_t>(y,x)=255;
+        }
+        try{
+          std::string rt,rb;
+          auto t=nvwa::previewDualFaceCube(measured,cloud,.20,material_mask,sx,sy,K,D,&rt);
+          auto b=nvwa::previewDualFaceCube(measured,cloud,.35,material_mask,sx,sy,K,D,&rb);
+          report("dual_200",rt);report("dual_350",rb);
+          if(t&&!b)fit=t;
+        }catch(const cv::Exception&){report("dual_200","CV_EXCEPTION");}
+      }
       // Same metric face validator used by the normal Seg path, but use
       // current ordered Pose points when Seg is absent. Never trust the
       // network class alone; competing 350mm fits veto the candidate.
@@ -1205,7 +1226,22 @@ private:
       auto top_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::top_edge,false,up);
       const auto recovered_cad=pose_recovered_cad.find(si);
       if(!base_cube&&!top_cube&&!size.rejects_top&&recovered_cad!=pose_recovered_cad.end())top_cube=recovered_cad->second;
-      bool front_recovery=false,front_mask_recovery=false,front_rgb_recovery=false;
+      bool front_recovery=false,front_mask_recovery=false,front_rgb_recovery=false,dual_recovery=false;
+      std::string dual350="NOT_ATTEMPTED",dual200="NOT_ATTEMPTED";
+      if(!base_cube&&!top_cube&&measured.plane_count>=2&&hint.source=="RAW_MASK"&&
+         size.outline_m<=.40&&size.supported_span_m<=.40&&dual_attempts<2&&
+         fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL){
+        ++dual_attempts;
+        try{
+          auto a=nvwa::previewDualFaceCube(measured,points,.35,small_mask,sx,sy,K,D,&dual350);
+          auto t=size.rejects_top?std::optional<nvwa::LocalCube>{}:
+            nvwa::previewDualFaceCube(measured,points,.20,small_mask,sx,sy,K,D,&dual200);
+          if(size.rejects_top)dual200="SIZE_VETO";
+          if(bool(a)!=bool(t)&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+            base_cube=a;top_cube=t;dual_recovery=true;++dual_recovered;
+          }
+        }catch(const cv::Exception&){dual350="CV_EXCEPTION";}
+      }
       std::string face350="NOT_ATTEMPTED",face200="NOT_ATTEMPTED",mask_quad="NOT_ATTEMPTED";
       std::string mask350="NOT_ATTEMPTED",mask200="NOT_ATTEMPTED",rgb350="NOT_ATTEMPTED",rgb200="NOT_ATTEMPTED",rgb_quad="NOT_ATTEMPTED";
       const auto gate=[&](bool mask)->std::string{
@@ -1255,6 +1291,14 @@ private:
           if(quad.empty()&&mask_quad!="MASK_CLIPPED"&&steadyNs()-work_start<20000000LL){
             quad=nvwa::previewRectifiedMaskQuad(measured,small_mask,sx,sy,K,D);
             if(!quad.empty())mask_quad="RECTIFIED_OK";
+            else if(material_mask_attempts<2&&steadyNs()-work_start<20000000LL){
+              ++material_mask_attempts;
+              const auto material_mask=nvwa::previewMaterialSilhouette(small_mask,hsv);
+              if(!material_mask.empty()){
+                quad=nvwa::previewRectifiedMaskQuad(measured,material_mask,sx,sy,K,D);
+                if(!quad.empty())mask_quad="MATERIAL_RECTIFIED_OK";
+              }
+            }
           }
           if(!quad.empty()){
             auto a=nvwa::previewFrontQuadCube(measured,points,.35,quad,K,D,true,&mask350);
@@ -1507,7 +1551,9 @@ private:
       add(evidence,"outline_mm",cv::format("%.0f",size.outline_m*1000.));
       add(evidence,"supported_span_mm",cv::format("%.0f",size.supported_span_m*1000.));
       add(evidence,"size_reject_reason",oversized?"OVERSIZE_REGION":size.reason);
-      add(evidence,"physical_source",front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
+      add(evidence,"physical_source",dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
+      add(evidence,"dual_face_recovery",dual_recovery?"true":"false");
+      add(evidence,"dual_face_350",dual350);add(evidence,"dual_face_200",dual200);
       add(evidence,"front_face_recovery",front_recovery||front_mask_recovery?"true":"false");
       add(evidence,"front_mask_recovery",front_mask_recovery?"true":"false");
       add(evidence,"front_face_gate",face_gate);add(evidence,"front_mask_gate",mask_gate);
@@ -1811,6 +1857,9 @@ private:
     add(task.status[0],"front_mask_attempts",std::to_string(front_mask_attempts));
     add(task.status[0],"front_mask_recovered",std::to_string(front_mask_recovered));
     add(task.status[0],"adaptive_depth_retries",std::to_string(adaptive_depth_retries));
+    add(task.status[0],"dual_face_attempts",std::to_string(dual_attempts));
+    add(task.status[0],"dual_face_recovered",std::to_string(dual_recovered));
+    add(task.status[0],"material_mask_attempts",std::to_string(material_mask_attempts));
      add(task.status[0],"front_rgb_attempts",std::to_string(front_rgb_attempts));
      add(task.status[0],"front_rgb_recovered",std::to_string(front_rgb_recovered));
       add(task.status[0],"near_top_attempts",std::to_string(near_top_attempts));
