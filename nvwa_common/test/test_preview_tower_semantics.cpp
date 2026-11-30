@@ -124,6 +124,15 @@ int main(){
  for(int i=0;i<8;++i)a=step(empty_slot_fixture);
  assert(a.value.type=="RR WRONG");
  f.reset();a=step(projected);assert(!a.value.projected_history&&a.value.box==projected.box);
+ // Full physical evidence establishes history even while the category is
+ // still PARTIAL. The next partial may project, but cannot advise a flip.
+ f.reset();auto history_seed=projected;history_seed.missing_extent_valid=false;
+ a=step(history_seed);
+ auto first_measured=green;first_measured.rigid_box=true;
+ first_measured.box={59.,0.,159.,200.};
+ a=step(first_measured);
+ a=step(projected);
+ assert(a.value.projected_history&&towerStructureHistory(a)&&towerCurrentAdvisory(a)=="UNKNOWN");
  // Separate tower must not inherit direction from a previous identity.
  f.reset();for(int i=0;i<3;++i)step(full);
  auto other=full;other.id=8;other.anchor[0]=.3;other.box={300,0,400,200};

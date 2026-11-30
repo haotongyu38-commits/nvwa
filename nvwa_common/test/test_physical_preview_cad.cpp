@@ -1,4 +1,5 @@
 #include <nvwa_common/physical_cad.hpp>
+#include <nvwa_common/preview_tower_model.hpp>
 #include <nvwa_common/preview_geometry_kalman.hpp>
 #include <cassert>
 #include <iostream>
@@ -50,6 +51,22 @@ int main(){
     auto offset=hi;offset.center+=rot*Eigen::Vector3d(.10,0,0);
     assert(!measurePreviewLayerContact(lo,offset).within_limits);
     assert(!measurePreviewLayerContact(hi,lo).within_limits);
+  }
+  // A common nominal envelope uses identical geometry for full and either
+  // partial view. Measurements remain unchanged; a real displacement fails.
+  {
+    auto base=*q;base.center.y()+=.35;base.inferred=false;
+    const auto all=fitPreviewTowerModel({&base,&*q,&*top});
+    const auto rr=fitPreviewTowerModel({&base,&*q,nullptr});
+    const auto rt=fitPreviewTowerModel({nullptr,&*q,&*top});
+    assert(all&&rr&&rt);
+    for(int i=0;i<3;++i){
+      assert((all->slots[i].center-rr->slots[i].center).norm()<1e-8);
+      assert((all->slots[i].center-rt->slots[i].center).norm()<1e-8);
+    }
+    assert(!rr->observed[2]&&!rt->observed[0]);
+    base.center.x()+=.12;
+    assert(!fitPreviewTowerModel({&base,&*q,&*top}));
   }
   top->center.x()+=.4;assert(!physicalLayerContact(*q,*top));
   m.outlines={face(.35,0,.70,1.)};

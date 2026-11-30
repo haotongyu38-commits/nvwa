@@ -23,6 +23,8 @@ struct TowerDisplaySample {
  bool missing_extent_valid=false,missing_depth_support=false;
  std::array<double,4> missing_extent{};
  bool projected_history=false; // display only, never current measurement
+ bool common_model=false;
+ std::string projection_reason;
 };
 struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;std::array<double,3> direction_p{};std::array<double,2> structure_p{};};
 // Semantic state belongs to the associated object, not the current rectangle.
@@ -152,7 +154,10 @@ public:
        (old_kind==new_kind&&count(e.types,s.type)>=4&&count(e.types,s.type)*2>int(e.types.size())))){
        e.stable.type=s.type;e.type_seen=now;changed=true;
      }
-     if(new_kind==3&&s.metric_full_observed&&s.type==e.stable.type){e.measured_full_type=s.type;e.measured_full_at=now;}
+     // Physical full-chain evidence is independent of categorical debounce.
+     if(new_kind==3&&s.metric_full_observed){e.measured_full_type=s.type;e.measured_full_at=now;}
+     // Positive contradiction invalidates remembered geometry immediately.
+     if(new_kind==2){e.measured_full_type.clear();e.measured_full_at=0;}
      const bool structure_change=changed&&old_kind!=kind(e.stable.type);
      if(structure_change){e.direction.reset();e.stable.action="UNKNOWN";e.action_seen=0;if(new_kind==2){e.measured_full_type.clear();e.measured_full_at=0;}}
      // Hold the whole extent during a short missing-layer observation.
@@ -175,7 +180,8 @@ public:
      const bool stale_action=knownAction(e.stable.action)&&now-e.action_seen>1000000000LL;
      auto shown=e.stable;shown.current=true;
      shown.missing_slot=s.missing_slot;shown.missing_slot_state=s.missing_slot_state;
-     shown.projected_history=false;
+     shown.projected_history=false;shown.common_model=s.common_model;
+     shown.projection_reason="NOT_PARTIAL";
      // A current confirmed missing layer always vetoes the suggestion,
      // regardless of the smoothed category. A mere partial view is history.
      if(kind(shown.type)==2||kind(shown.type)==1)shown.action="NO_ACT";
@@ -197,7 +203,7 @@ public:
        e.measured_full_type.size()>=suffix.size()&&
        e.measured_full_type.compare(e.measured_full_type.size()-suffix.size(),suffix.size(),suffix)==0;
      const bool crop_memory=s.bottom_out_of_frame&&new_kind==1&&matching_suffix&&
-       e.measured_full_at>0&&kind(e.stable.type)==3;
+       e.measured_full_at>0;
      auto hue=e.visual_category;
      // Positive contradictory evidence is not a mere out-of-view observation.
      if((new_kind==2&&kind(shown.type)!=2)||s.missing_slot_state=="EMPTY_CANDIDATE")hue="PENDING";
@@ -210,13 +216,18 @@ public:
        ext[2]>=s.box[2]-1.&&ext[3]>=s.box[3]-1.;
      const bool supported=s.missing_depth_support||s.missing_slot_state=="OUT_OF_FRAME"||
        s.missing_slot_state=="CLIPPED"||s.missing_slot_state=="OCCLUDED";
+     const bool empty_evidence=s.missing_slot_state=="CONFIRMED_EMPTY"||s.missing_slot_state=="EMPTY_CANDIDATE";
+     const bool fresh_history=supported||(e.measured_full_at>0&&now-e.measured_full_at<=1000000000LL);
      const bool slot_memory=new_kind==1&&matching&&extent_ok&&s.anchor_valid&&e.measured_full_at>0&&
-       kind(shown.type)==3&&s.missing_slot_state!="CONFIRMED_EMPTY"&&s.missing_slot_state!="EMPTY_CANDIDATE"&&
-       (supported||now-e.measured_full_at<=1000000000LL);
+       !empty_evidence&&fresh_history;
+     if(new_kind==1)shown.projection_reason=empty_evidence?"EMPTY_VETO":
+       s.missing_slot<0?"NO_SLOT":!s.anchor_valid?"NO_ANCHOR":
+       e.measured_full_at<=0?"NO_MEASURED_HISTORY":!matching?"SEQUENCE_MISMATCH":
+       !extent_ok?"INVALID_EXTENT":!fresh_history?"HISTORY_EXPIRED":"OK";
      if(slot_memory){
        shown.type=e.measured_full_type;shown.projected_history=true;
        shown.box=ext;shown.rigid_box=true;shown.action="NO_ACT";hue="COMPLETE";
-     }else if(crop_memory&&s.missing_slot_state!="EMPTY_CANDIDATE"){
+     }else if(crop_memory&&!empty_evidence){
        shown.type=e.measured_full_type;shown.remembered_full=true;
        if(s.cropped_extent_valid){shown.box=s.cropped_extent;shown.rigid_box=true;}
        shown.action="NO_ACT";

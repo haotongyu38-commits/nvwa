@@ -6,6 +6,7 @@
 #include "b54_chinese_text.hpp"
 #include "b54_hatch.hpp"
 #include <nvwa_common/preview_tower_semantics.hpp>
+#include <nvwa_common/preview_tower_model.hpp>
 #include <nvwa_common/preview_ordered_corners.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
@@ -1312,11 +1313,14 @@ private:
       }
       // Only the render projection is transformed; project() remains the
       // current raw measurement for every PnP / color / size test.
+      // A historical pose hold is not a rejection of the current measured
+      // CAD. On hold draw current raw geometry, keeping the action veto.
+      const bool use_display_pose=display_cube&&!display_cube->pose_rejected;
       const auto drawProject=[&](const Eigen::Vector3d& pt,bool inside=true){
-        return project(display_cube?display_cube->map(pt):pt,inside);
+        return project(use_display_pose?display_cube->map(pt):pt,inside);
       };
       const auto drawMeasuredProject=[&](const Eigen::Vector3d& pt){
-        return project(display_cube?display_cube->mapMeasured(pt):pt);
+        return project(use_display_pose?display_cube->mapMeasured(pt):pt);
       };
       const auto display_box=si<display_tracks.size()&&display_tracks[si].id?
         display_tracks[si].sample.box:std::array<double,4>{{b.x1,b.y1,b.x2,b.y2}};
@@ -1369,7 +1373,7 @@ private:
       // two-/three-plane intersections. Suppress image-border corner claims.
       for(const auto& face:measured.outlines){
         for(size_t i=0;i<4;++i){
-          const auto edge=display_cube?display_cube->mapEdge(face.corners[i],face.corners[(i+1)%4]):std::make_pair(face.corners[i],face.corners[(i+1)%4]);
+          const auto edge=use_display_pose?display_cube->mapEdge(face.corners[i],face.corners[(i+1)%4]):std::make_pair(face.corners[i],face.corners[(i+1)%4]);
           auto a=project(edge.first),z=project(edge.second);
           if(!a||!z||!face.side_supported[i])continue;
           cv::line(display,*a,*z,outline_color,1,cv::LINE_AA);
@@ -1603,7 +1607,7 @@ private:
       std::array<double,4> cad_box{{double(im.width),double(im.height),0.,0.}};
       bool cad_box_valid=bool(cube)&&!inferred;
       if(cad_box_valid){
-        const auto& shown=display_cube?display_cube->shown:*cube;
+        const auto& shown=use_display_pose?display_cube->shown:*cube;
         for(const auto& v:shown.vertices()){
           const auto uv=projectFull(v,false);
           if(!uv||!std::isfinite(uv->x)||!std::isfinite(uv->y)){cad_box_valid=false;break;}
@@ -1614,7 +1618,7 @@ private:
         }
         cad_box_valid=cad_box_valid&&cad_box[2]>cad_box[0]&&cad_box[3]>cad_box[1];
       }
-      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,display_cube?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0,display_cube&&display_cube->pose_rejected});
+      weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,use_display_pose?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0,display_cube&&display_cube->pose_rejected});
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -1707,7 +1711,7 @@ private:
       const bool conflict=top&&veto_top;
       if(conflict)++top_conflicts;
       for(const auto& e:measured.edges){
-        const auto segment=display_cube?display_cube->mapEdge(e.a,e.b):std::make_pair(Eigen::Vector3d(e.a),Eigen::Vector3d(e.b));
+        const auto segment=use_display_pose?display_cube->mapEdge(e.a,e.b):std::make_pair(Eigen::Vector3d(e.a),Eigen::Vector3d(e.b));
         auto a=project(segment.first),z=project(segment.second);if(!a||!z)continue;
         cv::line(display,*a,*z,black,3);cv::line(display,*a,*z,white,1,cv::LINE_AA);
         const auto at=(*a+*z)*.5;
@@ -2353,6 +2357,47 @@ private:
           ui.rigid_box=partial_full||std::all_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].cad_display_valid;});
           ui.partial_supported=partial_full;
           ui.metric_full_observed=metric_full;
+          // Build one current three-slot model for full and partial chains.
+          // Keep the independently measured chain untouched for task logic.
+          std::optional<nvwa::PreviewTowerModel> common;
+          if((full||chain.size()==2)&&!partial_full&&!missing_bottom&&ui.anchor_valid&&
+             r.job->rgbd.info){
+            std::array<const nvwa::LocalCube*,3> observed{};
+            for(size_t k=0;k<chain.size();++k){
+              const auto& w=weighted[candidates[chain[k]]];
+              const int slot_index=layers[chain[k]].cls==2?2:
+                candidates[chain[k]]==identity_i?1:0;
+              if(w.cube&&!w.inferred&&!w.cube->inferred)observed[slot_index]=&*w.cube;
+            }
+            common=nvwa::fitPreviewTowerModel(observed);
+            if(common){
+              const auto& info=*r.job->rgbd.info;
+              const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
+              const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
+              std::vector<cv::Point3d> xyz;bool valid=true;
+              for(int k=0;k<3;++k)if(common->observed[k])for(const auto& v:common->slots[k].vertices()){
+                if(!v.allFinite()||v.z()<=.15){valid=false;break;}
+                xyz.emplace_back(v.x(),v.y(),v.z());
+              }
+              std::vector<cv::Point2d> uv;
+              if(valid)try{cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);}catch(const cv::Exception&){uv.clear();}
+              std::array<double,4> box{{double(im.width),double(im.height),0.,0.}};
+              valid=valid&&!xyz.empty()&&uv.size()==xyz.size();
+              for(const auto& p:uv){
+                if(!std::isfinite(p.x)||!std::isfinite(p.y)){valid=false;break;}
+                box[0]=std::min(box[0],std::clamp(p.x,0.,double(im.width)));
+                box[1]=std::min(box[1],std::clamp(p.y,0.,double(im.height)));
+                box[2]=std::max(box[2],std::clamp(p.x,0.,double(im.width)));
+                box[3]=std::max(box[3],std::clamp(p.y,0.,double(im.height)));
+              }
+              if(valid&&box[2]>box[0]&&box[3]>box[1]){
+                ui.box=box;ui.rigid_box=true;ui.common_model=true;
+              }else common.reset();
+            }
+            add(task.status[0],"tower_common_model_"+std::to_string(tower_id),common?
+              cv::format("OK residual_mm=%.2f axis_deg=%.2f",1000.*common->max_center_residual,57.295779513*common->max_axis_error):
+              std::string("REJECTED"));
+          }
           const auto& lowest=weighted[candidates[chain.back()]];
           ui.bottom_out_of_frame=two_with_top&&!missing_bottom&&!partial_full&&anchor.metric_top&&
             lowest.cube&&!lowest.inferred&&!lowest.cube->inferred&&
@@ -2360,7 +2405,7 @@ private:
              (cropped_box[2]>cropped_box[0]&&cropped_box[3]>=double(im.height)-2.));
           // Reproject the remembered lower layer from the CURRENT filtered
           // middle pose. The result is used only after identity/history match.
-          if(ui.bottom_out_of_frame&&lowest.shown_cube&&!lowest.rigid_display_rejected&&
+          if(ui.bottom_out_of_frame&&lowest.shown_cube&&
              r.job->rgbd.info&&lowest.cad_display_valid&&anchor.cad_display_valid){
             auto lower=*lowest.shown_cube;
             int vertical=0;for(int k=1;k<3;++k)if(std::abs(lower.axes(1,k))>std::abs(lower.axes(1,vertical)))vertical=k;
@@ -2389,7 +2434,7 @@ private:
           // Project a nominal missing slot from the CURRENT measured middle CAD.
           // The semantic tracker may use it only with a compatible full history.
           if(chain.size()==2&&!partial_full&&!missing_bottom&&identity.cube&&
-             !identity.inferred&&!identity.cube->inferred&&!identity.rigid_display_rejected&&
+             !identity.inferred&&!identity.cube->inferred&&
              ui.anchor_valid&&r.job->rgbd.info&&r.job->rgbd.depth&&
              (get(task.status[0],"rgbd_sync")=="EXACT"||get(task.status[0],"rgbd_sync")=="APPROX")){
             ui.missing_slot=two_with_top?0:2;ui.missing_slot_state="SIZE_UNKNOWN";
@@ -2399,6 +2444,7 @@ private:
             Eigen::Vector3d down=mid.axes.col(vertical);if(down.y()<0.)down=-down;
             slot.edge=two_with_top?.35:.20;
             slot.center=mid.center+(two_with_top?1.:-1.)*down*((mid.edge+slot.edge)*.5);
+            if(common)slot=common->slots[ui.missing_slot];
             const auto& info=*r.job->rgbd.info;const auto& d=*r.job->rgbd.depth;
             const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
             const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
@@ -3141,6 +3187,7 @@ private:
                add(row,"missing_slot",std::to_string(s.missing_slot));
                add(row,"missing_slot_state",s.missing_slot_state);
                add(row,"missing_extent_valid",s.missing_extent_valid?"true":"false");
+               add(row,"common_model",s.common_model?"true":"false");
                add(row,"missing_depth_support",s.missing_depth_support?"true":"false");
               add(row,"anchor_valid",s.anchor_valid?"true":"false");
               add(row,"anchor",cv::format("%.6f,%.6f,%.6f",s.anchor[0],s.anchor[1],s.anchor[2]));
@@ -3156,6 +3203,9 @@ private:
               add(row,"remembered",s.remembered_full?"true":"false");
               add(row,"structure_history",nvwa::towerStructureHistory(t)?"true":"false");
                add(row,"projected_history",s.projected_history?"true":"false");
+               add(row,"common_model",s.common_model?"true":"false");
+               add(row,"projection_reason",s.projection_reason);
+               add(row,"missing_slot",std::to_string(s.missing_slot));
                add(row,"missing_slot_state",s.missing_slot_state);
               add(row,"metric_full_current",s.metric_full_observed?"true":"false");
               add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",s.box[0],s.box[1],s.box[2],s.box[3]));
