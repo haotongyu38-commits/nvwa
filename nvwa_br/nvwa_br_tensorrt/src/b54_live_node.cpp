@@ -783,6 +783,7 @@ int main(int argc,char** argv){
           (task_tower.empty()||task_tower=="0");
         const bool contradiction=experimental_view||!synced||!target_ok||
           (count!="0"&&count!="1")||category=="WRONG"||
+          field(evidence,"tower_current_structure_contradiction")=="true"||
           field(evidence,"tower_display_type").find(" WRONG")!=std::string::npos||
           field(evidence,"tower_display_missing_slot_state")=="EMPTY_CANDIDATE"||
           field(evidence,"tower_display_missing_slot_state")=="CONFIRMED_EMPTY"||

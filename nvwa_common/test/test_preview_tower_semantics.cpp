@@ -146,6 +146,10 @@ int main(){
  assert(f.update({},t+=33333333LL,{}).empty());
  auto bad_hint=base_hint;bad_hint.track=99;
  assert(f.update({},t+=33333333LL,{bad_hint}).empty());
+ bad_hint=base_hint;bad_hint.color='B';
+ assert(f.update({},t+=33333333LL,{bad_hint}).empty());
+ bad_hint=base_hint;bad_hint.middle[0]=.3;
+ assert(f.update({},t+=33333333LL,{bad_hint}).empty());
  assert(f.update({},t+=33333333LL,{base_hint,base_hint}).empty());
  assert(f.update({},t+=300000000LL,{base_hint}).empty());
  // Separate tower must not inherit direction from a previous identity.

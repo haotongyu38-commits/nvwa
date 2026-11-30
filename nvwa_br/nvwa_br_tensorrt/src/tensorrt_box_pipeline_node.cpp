@@ -2759,6 +2759,11 @@ private:
           }
         }
         add(task.status[0],"tower_current_chain_count",std::to_string(tower_display_input.size()));
+        const bool current_structure_contradiction=std::any_of(tower_display_input.begin(),tower_display_input.end(),[](const auto& s){
+          return s.type.find(" WRONG")!=std::string::npos||s.missing_slot_state=="EMPTY_CANDIDATE"||
+            s.missing_slot_state=="CONFIRMED_EMPTY";
+        });
+        add(task.status[0],"tower_current_structure_contradiction",current_structure_contradiction?"true":"false");
         add(task.status[0],"tower_single_slot_hypotheses",std::to_string(single_slots.size()));
         const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns,single_slots);
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
