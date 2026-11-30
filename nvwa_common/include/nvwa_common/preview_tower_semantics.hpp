@@ -18,6 +18,11 @@ struct TowerDisplaySample {
  bool metric_full_observed=false,bottom_out_of_frame=false;
  bool cropped_extent_valid=false;std::array<double,4> cropped_extent{};
  bool remembered_full=false; // output only; not new structure evidence
+ int missing_slot=-1; // bottom=0, top=2; middle is currently measured
+ std::string missing_slot_state;
+ bool missing_extent_valid=false,missing_depth_support=false;
+ std::array<double,4> missing_extent{};
+ bool projected_history=false; // display only, never current measurement
 };
 struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;std::array<double,3> direction_p{};std::array<double,2> structure_p{};};
 // Semantic state belongs to the associated object, not the current rectangle.
@@ -153,6 +158,8 @@ public:
      }
      const bool stale_action=knownAction(e.stable.action)&&now-e.action_seen>1000000000LL;
      auto shown=e.stable;shown.current=true;
+     shown.missing_slot=s.missing_slot;shown.missing_slot_state=s.missing_slot_state;
+     shown.projected_history=false;
      // A current confirmed missing layer always vetoes the suggestion,
      // regardless of the smoothed category. A mere partial view is history.
      if(kind(shown.type)==2||kind(shown.type)==1)shown.action="NO_ACT";
@@ -178,14 +185,29 @@ public:
      auto hue=e.visual_category;
      // Positive contradictory evidence is not a mere out-of-view observation.
      if(new_kind==2&&kind(shown.type)!=2)hue="PENDING";
-     if(crop_memory){
+     const auto seq=e.measured_full_type.rfind("STANDARD ",0)==0?e.measured_full_type.substr(9):std::string{};
+     const auto& ext=s.missing_extent;
+     const bool matching=seq.size()==3&&suffix.size()==2&&
+       ((s.missing_slot==0&&seq.substr(1)==suffix)||(s.missing_slot==2&&seq.substr(0,2)==suffix));
+     const bool extent_ok=s.missing_extent_valid&&std::all_of(ext.begin(),ext.end(),[](double x){return std::isfinite(x);})&&
+       ext[2]>ext[0]&&ext[3]>ext[1]&&ext[0]<=s.box[0]+1.&&ext[1]<=s.box[1]+1.&&
+       ext[2]>=s.box[2]-1.&&ext[3]>=s.box[3]-1.;
+     const bool supported=s.missing_depth_support||s.missing_slot_state=="OUT_OF_FRAME"||
+       s.missing_slot_state=="CLIPPED"||s.missing_slot_state=="OCCLUDED";
+     const bool slot_memory=new_kind==1&&matching&&extent_ok&&s.anchor_valid&&e.measured_full_at>0&&
+       kind(shown.type)==3&&s.missing_slot_state!="CONFIRMED_EMPTY"&&
+       (supported||now-e.measured_full_at<=1000000000LL);
+     if(slot_memory){
+       shown.type=e.measured_full_type;shown.projected_history=true;
+       shown.box=ext;shown.rigid_box=true;shown.action="NO_ACT";hue="COMPLETE";
+     }else if(crop_memory){
        shown.type=e.measured_full_type;shown.remembered_full=true;
        if(s.cropped_extent_valid){shown.box=s.cropped_extent;shown.rigid_box=true;}
        shown.action="NO_ACT";
      }else if(s.bottom_out_of_frame&&new_kind==1){
        shown.type=s.type;shown.action="NO_ACT";hue="PENDING";
      }else if(s.partial_supported||(new_kind==3&&!s.metric_full_observed)){shown.action="NO_ACT";}
-     const bool limited=crop_memory||s.partial_supported||(new_kind==3&&!s.metric_full_observed)||(s.bottom_out_of_frame&&new_kind==1);
+     const bool limited=slot_memory||crop_memory||s.partial_supported||(new_kind==3&&!s.metric_full_observed)||(s.bottom_out_of_frame&&new_kind==1);
      out.push_back({shown,false,confirming||limited,action_held&&!limited,
        new_kind!=3||action_held||limited||!s.metric_full_observed,hue,e.direction.p,e.structure.p});
      e.raw=s;e.seen=now;next.push_back(std::move(e));
@@ -205,7 +227,7 @@ public:
 // diagnostics; every user-visible current decision uses this gate.
 inline std::string towerCurrentAdvisory(const TowerDisplayResult& t){
  if(t.held||t.confirming||t.action_held||t.current_veto||
-    t.value.remembered_full||t.value.partial_supported)return "UNKNOWN";
+    t.value.remembered_full||t.value.projected_history||t.value.partial_supported)return "UNKNOWN";
  return t.value.action;
 }
 // A green history rectangle must be visibly distinct from a measured full chain.

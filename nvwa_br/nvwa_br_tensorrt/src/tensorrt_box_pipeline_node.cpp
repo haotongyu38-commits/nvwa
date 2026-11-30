@@ -2382,6 +2382,92 @@ private:
             }
             ui.cropped_extent_valid=valid;ui.cropped_extent=extent;
           }
+          // Project a nominal missing slot from the CURRENT measured middle CAD.
+          // The semantic tracker may use it only with a compatible full history.
+          if(chain.size()==2&&!partial_full&&!missing_bottom&&identity.cube&&
+             !identity.inferred&&!identity.cube->inferred&&!identity.rigid_display_rejected&&
+             ui.anchor_valid&&r.job->rgbd.info&&r.job->rgbd.depth&&
+             (get(task.status[0],"rgbd_sync")=="EXACT"||get(task.status[0],"rgbd_sync")=="APPROX")){
+            ui.missing_slot=two_with_top?0:2;ui.missing_slot_state="SIZE_UNKNOWN";
+            const auto& mid=*identity.cube;auto slot=mid;
+            int vertical=0;for(int k=1;k<3;++k)
+              if(std::abs(mid.axes(1,k))>std::abs(mid.axes(1,vertical)))vertical=k;
+            Eigen::Vector3d down=mid.axes.col(vertical);if(down.y()<0.)down=-down;
+            slot.edge=two_with_top?.35:.20;
+            slot.center=mid.center+(two_with_top?1.:-1.)*down*((mid.edge+slot.edge)*.5);
+            const auto& info=*r.job->rgbd.info;const auto& d=*r.job->rgbd.depth;
+            const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
+            const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
+            std::vector<cv::Point3d> xyz;double far_z=0.,near_z=1e9;bool valid=true;
+            for(const auto& p:slot.vertices()){
+              if(!p.allFinite()||p.z()<=.15){valid=false;break;}
+              far_z=std::max(far_z,p.z());near_z=std::min(near_z,p.z());
+              xyz.emplace_back(p.x(),p.y(),p.z());
+            }
+            std::vector<cv::Point2d> uv;
+            if(valid)try{cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);}catch(const cv::Exception&){uv.clear();}
+            auto extent=ui.box;valid=uv.size()==8;
+            double lx=1e9,ly=1e9,hx=-1e9,hy=-1e9;
+            for(const auto& p:uv){
+              if(!std::isfinite(p.x)||!std::isfinite(p.y)){valid=false;break;}
+              lx=std::min(lx,p.x);ly=std::min(ly,p.y);hx=std::max(hx,p.x);hy=std::max(hy,p.y);
+              extent[0]=std::min(extent[0],std::clamp(p.x,0.,double(im.width)));
+              extent[1]=std::min(extent[1],std::clamp(p.y,0.,double(im.height)));
+              extent[2]=std::max(extent[2],std::clamp(p.x,0.,double(im.width)));
+              extent[3]=std::max(extent[3],std::clamp(p.y,0.,double(im.height)));
+            }
+            if(valid){
+              const bool outside=hx<0||hy<0||lx>=im.width||ly>=im.height;
+              const bool clipped=lx<2||ly<2||hx>=im.width-2||hy>=im.height-2;
+              ui.missing_extent=outside?ui.box:extent;ui.missing_extent_valid=true;
+              if(outside)ui.missing_slot_state="OUT_OF_FRAME";
+              else if(clipped)ui.missing_slot_state="CLIPPED";
+              const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
+              if(!outside&&bytes&&!d.is_bigendian&&d.width==im.width&&d.height==im.height&&
+                 d.step>=size_t(d.width)*bytes&&d.data.size()>=size_t(d.step)*d.height){
+                // Distributed current depth probes, not nominal measured points.
+                int facing=0;const Eigen::Vector3d view=slot.center.normalized();
+                for(int k=1;k<3;++k)if(std::abs(slot.axes.col(k).dot(view))>
+                  std::abs(slot.axes.col(facing).dot(view)))facing=k;
+                const double sign=slot.axes.col(facing).dot(view)>0.?-1.:1.;
+                std::vector<cv::Point3d> probes;
+                for(int a:{-1,0,1})for(int b:{-1,0,1}){
+                  const Eigen::Vector3d p=slot.center+sign*slot.edge*.5*slot.axes.col(facing)+
+                    .28*slot.edge*a*slot.axes.col((facing+1)%3)+.28*slot.edge*b*slot.axes.col((facing+2)%3);
+                  probes.emplace_back(p.x(),p.y(),p.z());
+                }
+                std::vector<cv::Point2d> pixels;
+                try{cv::projectPoints(probes,cv::Vec3d(),cv::Vec3d(),K,D,pixels);}catch(const cv::Exception&){pixels.clear();}
+                int seen=0,free=0,near=0,material=0;std::vector<cv::Point> sampled;
+                for(size_t k=0;k<pixels.size();++k){
+                  const auto& p=pixels[k];
+                  if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<2||p.y<2||p.x>=d.width-2||p.y>=d.height-2)continue;
+                  const cv::Point pixel(cvRound(p.x),cvRound(p.y));
+                  if(std::find(sampled.begin(),sampled.end(),pixel)!=sampled.end())continue;
+                  sampled.push_back(pixel);++seen;
+                  const auto* ptr=d.data.data()+size_t(pixel.y)*d.step+size_t(pixel.x)*bytes;
+                  double z=0.;if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}else{float n;std::memcpy(&n,ptr,4);z=n;}
+                  if(!std::isfinite(z)||z<.15||z>4.)continue;
+                  if(z>far_z+.05)++free;
+                  else if(z<near_z-.05)++near;
+                  else if(std::abs(z-probes[k].z)<=.035){
+                    const auto rgb=raw.at<cv::Vec3b>(pixel.y,pixel.x);
+                    const int red=im.encoding=="rgb8"?rgb[0]:rgb[2],blue=im.encoding=="rgb8"?rgb[2]:rgb[0],green=rgb[1];
+                    if((red>65&&red>1.25*blue&&red>1.25*green)||
+                       (blue>55&&blue>1.20*red&&blue>1.12*green))++material;
+                  }
+                }
+                ui.missing_depth_support=material>=5;
+                if(!clipped&&seen==9&&free>=8&&material==0&&near==0){
+                  ui.missing_slot_state="CONFIRMED_EMPTY";
+                  // Display-only contradiction: never authorize a task.
+                  ui.type=compact+" WRONG";ui.action="NO_ACT";
+                }else if(!clipped&&seen>=6&&near>=6)ui.missing_slot_state="OCCLUDED";
+                add(task.status[0],"tower_slot_probe_"+std::to_string(tower_id),
+                  cv::format("slot=%d seen=%d free=%d nearer=%d material=%d",ui.missing_slot,seen,free,near,material));
+              }
+            }
+          }
           if(std::any_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].rigid_display_rejected;}))ui.action=full?"UNKNOWN":"NO_ACT";
           tower_display_input.push_back(std::move(ui));
           // Pose origin is the bottom of the lowest visible base, not a
@@ -2561,7 +2647,7 @@ private:
           else b54::hatchBox(r.base,a,b,col,8);
           const std::string zh=(history_structure?"历史结构 · ":"")+b54::towerCategoryLabel(v.type,category);
           const auto current_action=nvwa::towerCurrentAdvisory(t);
-          const std::string action=t.held?"历史复核":v.remembered_full?"底层出画·待复核":
+          const std::string action=t.held?"历史复核":v.projected_history?"缺测槽位·待复核":v.remembered_full?"底层出画·待复核":
             v.partial_supported?"底层局部·待复核":current_action=="NO_ACT"?"暂无翻转建议":
             current_action=="QUARTER_TURN"?"翻转90°":current_action=="HALF_TURN"?"翻转180°":
             current_action=="KEEP"?"无需翻转":"证据不足·待复核";
@@ -2616,6 +2702,9 @@ private:
           add(task.status[0],"tower_display_remembered_full",t.value.remembered_full?"true":"false");
           add(task.status[0],"tower_display_structure_history",nvwa::towerStructureHistory(t)?"true":"false");
           add(task.status[0],"tower_display_metric_full_current",t.value.metric_full_observed?"true":"false");
+          add(task.status[0],"tower_display_projected_history",t.value.projected_history?"true":"false");
+          add(task.status[0],"tower_display_missing_slot",std::to_string(t.value.missing_slot));
+          add(task.status[0],"tower_display_missing_slot_state",t.value.missing_slot_state);
           add(task.status[0],"tower_structure_p",cv::format("%.4f,%.4f",t.structure_p[0],t.structure_p[1]));
           add(task.status[0],"tower_direction_p",cv::format("%.4f,%.4f,%.4f",t.direction_p[0],t.direction_p[1],t.direction_p[2]));
           add(task.status[0],"tower_display_state",t.held?"HISTORY":t.action_held?"ACTION_HISTORY":t.confirming?"CONFIRMING":"CURRENT");
@@ -3038,6 +3127,10 @@ private:
               Status row;row.name="b54/trace/tower_input";
               add(row,"id",std::to_string(s.id));add(row,"type",s.type);add(row,"action",s.action);
               add(row,"metric_full",s.metric_full_observed?"true":"false");
+               add(row,"missing_slot",std::to_string(s.missing_slot));
+               add(row,"missing_slot_state",s.missing_slot_state);
+               add(row,"missing_extent_valid",s.missing_extent_valid?"true":"false");
+               add(row,"missing_depth_support",s.missing_depth_support?"true":"false");
               add(row,"anchor_valid",s.anchor_valid?"true":"false");
               add(row,"anchor",cv::format("%.6f,%.6f,%.6f",s.anchor[0],s.anchor[1],s.anchor[2]));
               add(row,"partial_supported",s.partial_supported?"true":"false");
@@ -3051,6 +3144,8 @@ private:
               add(row,"category",t.visual_category);add(row,"veto",t.current_veto?"true":"false");
               add(row,"remembered",s.remembered_full?"true":"false");
               add(row,"structure_history",nvwa::towerStructureHistory(t)?"true":"false");
+               add(row,"projected_history",s.projected_history?"true":"false");
+               add(row,"missing_slot_state",s.missing_slot_state);
               add(row,"metric_full_current",s.metric_full_observed?"true":"false");
               add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",s.box[0],s.box[1],s.box[2],s.box[3]));
               add(row,"structure_p",cv::format("%.6f,%.6f",t.structure_p[0],t.structure_p[1]));

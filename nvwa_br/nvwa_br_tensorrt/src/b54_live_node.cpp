@@ -277,6 +277,10 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     if(type.find("PARTIAL")!=std::string::npos){
       h.state="塔结构待确认";h.next="可见两层 · 缺层未证实";return h;
     }
+    if(field(evidence,"tower_display_projected_history")=="true"){
+      h.state=field(evidence,"tower_display_missing_slot")=="2"?"塔顶缺测 · 历史投影":"底层缺测 · 历史投影";
+      h.next="当前槽位未实测 · 不翻动";return h;
+    }
     if(field(evidence,"tower_display_structure_history")=="true"){
       h.state="历史三层 · 当前局部";h.next="结构待复核 · 不翻动";return h;
     }

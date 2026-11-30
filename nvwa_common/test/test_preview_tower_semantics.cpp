@@ -103,6 +103,23 @@ int main(){
    assert(a.visual_category=="COMPLETE"&&a.current_veto&&towerStructureHistory(a));
  }
  assert(f.update({},t+=33333333LL).empty());
+ // Current projected missing slot follows movement, without certifying it.
+ f.reset();for(int i=0;i<3;++i)a=step(green);
+ auto projected=bases;projected.id=green.id;projected.rigid_box=true;
+ projected.missing_slot=2;projected.missing_slot_state="SIZE_UNKNOWN";
+ projected.missing_extent_valid=true;projected.missing_depth_support=true;
+ for(int i=0;i<60;++i){
+   projected.box={double(i),60.,100.+i,200.};
+   projected.missing_extent={double(i),0.,100.+i,200.};
+   a=step(projected);
+   assert(a.value.projected_history&&a.value.box==projected.missing_extent);
+   assert(towerStructureHistory(a)&&!a.value.metric_full_observed&&towerCurrentAdvisory(a)=="UNKNOWN");
+ }
+ auto empty=projected;empty.type="RR WRONG";empty.missing_slot_state="CONFIRMED_EMPTY";
+ a=step(empty);assert(!a.value.projected_history&&a.visual_category!="COMPLETE"&&towerCurrentAdvisory(a)=="UNKNOWN");
+ for(int i=0;i<8;++i)a=step(empty);
+ assert(a.value.type=="RR WRONG");
+ f.reset();a=step(projected);assert(!a.value.projected_history&&a.value.box==projected.box);
  // Separate tower must not inherit direction from a previous identity.
  f.reset();for(int i=0;i<3;++i)step(full);
  auto other=full;other.id=8;other.anchor[0]=.3;other.box={300,0,400,200};
