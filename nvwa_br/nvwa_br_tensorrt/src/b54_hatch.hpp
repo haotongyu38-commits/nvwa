@@ -13,7 +13,7 @@ inline cv::Scalar towerCategoryColor(const std::string& category){
 inline std::string towerCategoryLabel(const std::string& type,const std::string& category){
   if(category=="HISTORY")return "历史塔 "+type;
   if(type.rfind("STANDARD ",0)==0){
-    const std::string name=category=="COMPLETE"?"完全塔 ":category=="THREE_LAYER"?"三层塔 ":"结构待确认 ";
+    const std::string name=category=="COMPLETE"?"三层塔 ":category=="THREE_LAYER"?"三层塔 · 尺寸待实测 ":"结构待确认 ";
     return name+type.substr(9);
   }
   if(type.rfind("PENDING ",0)==0)return "结构待确认 "+type.substr(8);
@@ -22,6 +22,18 @@ inline std::string towerCategoryLabel(const std::string& type,const std::string&
   return type;
 }
 
+// History: draw a dashed current extent, never fill with historical pixels.
+inline void dashedTowerBox(cv::Mat& im,cv::Point a,cv::Point b,const cv::Scalar& color){
+  if(im.empty()||b.x<=a.x||b.y<=a.y)return;
+  for(int x=a.x;x<b.x;x+=12){
+    cv::line(im,{x,a.y},{std::min(x+6,b.x),a.y},color,2,cv::LINE_AA);
+    cv::line(im,{x,b.y},{std::min(x+6,b.x),b.y},color,2,cv::LINE_AA);
+  }
+  for(int y=a.y;y<b.y;y+=12){
+    cv::line(im,{a.x,y},{a.x,std::min(y+6,b.y)},color,2,cv::LINE_AA);
+    cv::line(im,{b.x,y},{b.x,std::min(y+6,b.y)},color,2,cv::LINE_AA);
+  }
+}
 // Lightweight, clipped hatch. Blend only the line color, never fill the ROI.
 inline void hatchBox(cv::Mat& im,cv::Point a,cv::Point b,const cv::Scalar& color,int spacing=6){
   if(im.empty()||im.type()!=CV_8UC3)return;

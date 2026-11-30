@@ -197,4 +197,45 @@ inline bool physicalLayerContact(const LocalCube& lower,const LocalCube& upper){
     localCubeBottomPose(upper),upper.edge,.2618,.045,.65);
   return contact&&contact->within_limits;
 }
+// B54 preview contact only: preserve shared task/placement contact semantics.
+// Choose the upward cube axis through localCubeBottomPose (the raw third
+// column may be a side normal), then express upper contact in lower frame.
+struct PreviewLayerContact {
+  double normal_gap_m=0.,tangential_m=0.,relative_tilt_rad=0.;
+  double worst_gap_m=0.,support_ratio=0.,lower_tilt_rad=0.;
+  bool within_limits=false;
+  const char* reason="INVALID_POSE";
+};
+inline PreviewLayerContact measurePreviewLayerContact(const LocalCube& lower,const LocalCube& upper){
+  PreviewLayerContact c;
+  const auto valid=[](const LocalCube& q){
+    return q.center.allFinite()&&q.axes.allFinite()&&std::isfinite(q.edge)&&q.edge>0.&&
+      (q.axes.transpose()*q.axes).isApprox(Eigen::Matrix3d::Identity(),1e-5)&&
+      std::abs(q.axes.determinant()-1.)<=1e-5;
+  };
+  if(!valid(lower)||!valid(upper))return c;
+  const Eigen::Isometry3d lo=localCubeBottomPose(lower),up=localCubeBottomPose(upper);
+  const Eigen::Isometry3d rel=lo.inverse()*up;
+  c.normal_gap_m=rel.translation().z()-lower.edge;
+  c.tangential_m=rel.translation().head<2>().norm();
+  c.lower_tilt_rad=std::acos(std::clamp(lo.linear()(2,2),-1.,1.));
+  c.relative_tilt_rad=std::acos(std::clamp(rel.linear()(2,2),-1.,1.));
+  const double h=upper.edge*.5;
+  for(double x:{-h,h})for(double y:{-h,h})
+    c.worst_gap_m=std::max(c.worst_gap_m,std::abs((rel*Eigen::Vector3d(x,y,0.)).z()-lower.edge));
+  // Retain corner-gap and overlap limits, now in the lower contact plane.
+  // No angle-dependent gap allowance and no enlarged offset tolerance.
+  const auto m=measureLayerContact(Eigen::Isometry3d::Identity(),lower.edge,
+    rel,upper.edge,.3491,.045,.65);
+  if(m)c.support_ratio=m->support_ratio;
+  if(c.relative_tilt_rad>.3491)c.reason="RELATIVE_TILT";
+  else if(std::abs(c.normal_gap_m)>.045)c.reason="NORMAL_GAP";
+  else if(c.tangential_m>.085)c.reason="TANGENTIAL";
+  else if(c.worst_gap_m>.045)c.reason="CORNER_GAP";
+  else if(!m)c.reason="INVALID_FOOTPRINT";
+  else if(c.support_ratio<.65)c.reason="SUPPORT_RATIO";
+  else if(!m->within_limits)c.reason="CONTACT_LIMIT";
+  else {c.within_limits=true;c.reason="OK";}
+  return c;
+}
 } // namespace nvwa

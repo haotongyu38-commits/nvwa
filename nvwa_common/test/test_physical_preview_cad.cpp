@@ -34,6 +34,23 @@ int main(){
   m.outlines={face(.20,-.20,0,1.075)};
   auto top=fitLocalCube(m,cloud(m.outlines[0]),.20,false,up);
   assert(top&&physicalLayerContact(*q,*top));
+  assert(measurePreviewLayerContact(*q,*top).within_limits);
+  // Optical pose rotates, not the physical tower. Permute axes to ensure
+  // the raw third axis is NOT assumed to be the upward contact normal.
+  for(double deg:{-14.,-10.,0.,10.,14.}){
+    const auto rot=Eigen::AngleAxisd(deg*3.141592653589793/180.,Eigen::Vector3d::UnitX()).toRotationMatrix();
+    auto lo=*q,hi=*top;
+    lo.center=rot*lo.center;hi.center=rot*hi.center;
+    lo.axes=rot*lo.axes;hi.axes=rot*hi.axes;
+    auto m=measurePreviewLayerContact(lo,hi);
+    assert(m.within_limits&&std::abs(m.normal_gap_m)<1e-8&&m.tangential_m<1e-8);
+    // Real 60mm gap, 100mm lateral offset, reversed layer order all fail.
+    auto gap=hi;gap.center+=rot*Eigen::Vector3d(0,-.06,0);
+    assert(!measurePreviewLayerContact(lo,gap).within_limits);
+    auto offset=hi;offset.center+=rot*Eigen::Vector3d(.10,0,0);
+    assert(!measurePreviewLayerContact(lo,offset).within_limits);
+    assert(!measurePreviewLayerContact(hi,lo).within_limits);
+  }
   top->center.x()+=.4;assert(!physicalLayerContact(*q,*top));
   m.outlines={face(.35,0,.70,1.)};
   assert(!fitLocalCube(m,cloud(m.outlines[0]),.35,false,up));

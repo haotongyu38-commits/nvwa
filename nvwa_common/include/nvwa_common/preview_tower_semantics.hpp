@@ -158,16 +158,14 @@ public:
      if(kind(shown.type)==2||kind(shown.type)==1)shown.action="NO_ACT";
      const bool action_held=knownAction(shown.action)&&(stale_action||!current_structure||s.action!=shown.action||s.type!=shown.type);
      const bool confirming=s.type!=shown.type||!current_structure;
-     // Color represents the last supported structural/orientation class, not
-     // instantaneous freshness. Freshness is carried separately in text.
-     const std::string proposed=kind(shown.type)==2?"WRONG":kind(shown.type)==3?
-       (shown.action=="KEEP"?"COMPLETE":"THREE_LAYER"):"PENDING";
-     if(e.visual_category.empty()||structure_change||proposed=="WRONG"||
-       (current_structure&&knownAction(s.action)&&s.action==shown.action)){
-       e.visual_category=proposed;e.visual_seen=now;
-     }
-     // While identity is still observed, absence of direction is not a new
-     // color vote. The historical action is explicitly marked stale.
+     // Structure certainty is independent of flip direction. Only a current
+     // measured full chain (or explicitly marked history) earns green.
+     shown.metric_full_observed=new_kind==3&&s.metric_full_observed&&s.type==shown.type;
+     if(kind(shown.type)==2)e.visual_category="WRONG";
+     else if(kind(shown.type)!=3)e.visual_category="PENDING";
+     else if(shown.metric_full_observed||e.measured_full_at>0)e.visual_category="COMPLETE";
+     else e.visual_category="THREE_LAYER";
+     e.visual_seen=now;
      // Recover a previously measured sequence only for an associated,
      // currently observed top+middle chain with the same visible suffix.
      // The associated object's structure is not erased by lack of evidence.
@@ -178,6 +176,8 @@ public:
      const bool crop_memory=s.bottom_out_of_frame&&new_kind==1&&matching_suffix&&
        e.measured_full_at>0&&kind(e.stable.type)==3;
      auto hue=e.visual_category;
+     // Positive contradictory evidence is not a mere out-of-view observation.
+     if(new_kind==2&&kind(shown.type)!=2)hue="PENDING";
      if(crop_memory){
        shown.type=e.measured_full_type;shown.remembered_full=true;
        if(s.cropped_extent_valid){shown.box=s.cropped_extent;shown.rigid_box=true;}
@@ -208,11 +208,16 @@ inline std::string towerCurrentAdvisory(const TowerDisplayResult& t){
     t.value.remembered_full||t.value.partial_supported)return "UNKNOWN";
  return t.value.action;
 }
-// Structural class is independent of transient direction confirmation.
-inline std::string towerDisplayCategory(const std::string& type,const std::string& action,bool held,bool confirming){
- if(held)return "HISTORY"; // legacy stateless helper; tracked visual_category preserves hue
+// A green history rectangle must be visibly distinct from a measured full chain.
+inline bool towerStructureHistory(const TowerDisplayResult& t){
+ return t.visual_category=="COMPLETE"&&(t.held||t.value.remembered_full||!t.value.metric_full_observed);
+}
+// Legacy fallback has no measured-chain bit. A confirming STANDARD is not
+// a current complete measurement; direction does not affect either category.
+inline std::string towerDisplayCategory(const std::string& type,const std::string& /*action*/,bool held,bool confirming){
+ if(held)return "HISTORY";
  if(type.find(" WRONG")!=std::string::npos)return "WRONG";
- if(type.rfind("STANDARD ",0)==0)return action=="KEEP"?"COMPLETE":"THREE_LAYER";
+ if(type.rfind("STANDARD ",0)==0)return confirming?"THREE_LAYER":"COMPLETE";
  return "PENDING";
 }
 inline std::string towerDisplayActionFromFront(bool full,int direction,int front_color,bool red_team){

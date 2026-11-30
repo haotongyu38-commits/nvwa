@@ -17,7 +17,7 @@ int main(){
 
  assert(towerDisplayCategory("STANDARD RRT","KEEP",false,false)=="COMPLETE");
  assert(towerDisplayCategory("STANDARD RBT","QUARTER_TURN",false,true)=="THREE_LAYER");
- assert(towerDisplayCategory("STANDARD BRT","UNKNOWN",false,false)=="THREE_LAYER");
+ assert(towerDisplayCategory("STANDARD BRT","UNKNOWN",false,false)=="COMPLETE");
  assert(towerDisplayCategory("RT WRONG","NO_ACT",false,true)=="WRONG");
  assert(towerDisplayCategory("RT PARTIAL","NO_ACT",false,false)=="PENDING");
  assert(towerDisplayCategory("STANDARD RRT","KEEP",true,false)=="HISTORY");
@@ -69,7 +69,15 @@ int main(){
  assert(held.empty());
  auto turned=green;turned.action="QUARTER_TURN";
  for(int i=0;i<8;++i)a=step(turned);
- assert(a.visual_category=="THREE_LAYER"&&a.value.action=="QUARTER_TURN");
+ assert(a.visual_category=="COMPLETE"&&a.value.action=="QUARTER_TURN");
+ assert(!towerStructureHistory(a));
+ // A measured tower is green even when a flip is necessary or unknown.
+ f.reset();auto half=full;half.action="HALF_TURN";
+ a=step(half);assert(a.visual_category=="COMPLETE"&&!towerStructureHistory(a));
+ step(half);a=step(half);assert(towerCurrentAdvisory(a)=="HALF_TURN");
+ auto soft=half;soft.metric_full_observed=false;soft.action="UNKNOWN";
+ a=step(soft);assert(towerStructureHistory(a)&&towerCurrentAdvisory(a)=="UNKNOWN");
+ f.reset();a=step(soft);assert(a.visual_category=="THREE_LAYER"&&!towerStructureHistory(a));
  // Global assignment must solve a conflict that mutual-best matching loses.
  assert(previewAssignment({{.10,.20},{.11,1e6}})==std::vector<int>({1,0}));
  assert(previewAssignment({{1e6},{1e6}})==std::vector<int>({-1,-1}));
@@ -92,7 +100,7 @@ int main(){
  for(int i=0;i<120;++i){
    bases.id=(i%2?uint64_t(1)<<63:0)+100+i;
    a=step(bases);assert(a.value.id==stable_id&&a.structure_p==stable_p);
-   assert(a.visual_category=="COMPLETE"&&a.current_veto);
+   assert(a.visual_category=="COMPLETE"&&a.current_veto&&towerStructureHistory(a));
  }
  assert(f.update({},t+=33333333LL).empty());
  // Separate tower must not inherit direction from a previous identity.

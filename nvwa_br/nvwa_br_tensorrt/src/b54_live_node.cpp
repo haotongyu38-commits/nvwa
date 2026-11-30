@@ -277,11 +277,14 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     if(type.find("PARTIAL")!=std::string::npos){
       h.state="塔结构待确认";h.next="可见两层 · 缺层未证实";return h;
     }
+    if(field(evidence,"tower_display_structure_history")=="true"){
+      h.state="历史三层 · 当前局部";h.next="结构待复核 · 不翻动";return h;
+    }
     if(field(evidence,"tower_display_current_veto")=="true"||ds_tower=="ACTION_HISTORY"){
       h.state="方向待复核";h.next="历史方向仅供参考 · 当前证据不足";return h;
     }
     if(act_tower=="NO_ACT"){h.state="暂无翻转建议";h.next="当前结构证据不足";return h;}
-    if(ds_tower=="CONFIRMING"){h.state=category=="THREE_LAYER"?"三层塔 · 方向复核":"结构复核";h.next="保持观测";return h;}
+    if(ds_tower=="CONFIRMING"){h.state=category=="THREE_LAYER"?"三层塔 · 尺寸复核":"结构复核";h.next="保持观测";return h;}
     if(act_tower=="QUARTER_TURN"||act_tower=="HALF_TURN"||act_tower=="KEEP"){
       h.state=act_tower=="QUARTER_TURN"?"需要翻转90°":act_tower=="HALF_TURN"?"需要翻转180°":"无需翻转";
       h.next="局部建议 · 不授权动作";

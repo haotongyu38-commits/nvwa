@@ -2066,15 +2066,36 @@ private:
         size_t best_pose_number=0,best_pose_planes=0,pose_attempts=0;
         uint64_t best_pose_track=0;
         const auto tower_pose_start=steadyNs();
-        const auto supports=[&](size_t lower,size_t upper){
-          return lower!=upper&&nvwa::localLayerContact(layers[lower],layers[upper])&&
-            nvwa::physicalLayerContact(*weighted[candidates[lower]].cube,*weighted[candidates[upper]].cube);
-        };
-        size_t contact_pairs=0,nominal_contact_pairs=0;
-        for(size_t i=0;i<layers.size();++i)for(size_t j=0;j<layers.size();++j)
-          if(i!=j&&nvwa::localLayerContact(layers[i],layers[j])){
-            ++nominal_contact_pairs;if(supports(i,j))++contact_pairs;
+        // Cache each ordered candidate pair once. The legacy optical-XY
+        // screen is diagnostic only: pitch/roll must not veto local contact.
+        std::vector<std::vector<bool>> contact_ok(layers.size(),std::vector<bool>(layers.size(),false));
+        size_t contact_pairs=0,nominal_contact_pairs=0,contact_local_recovered=0,contact_tested=0;
+        size_t contact_logged=0;
+        for(size_t i=0;i<layers.size();++i)for(size_t j=0;j<layers.size();++j){
+          if(i==j||layers[i].cls<0||layers[i].cls>=2||layers[j].cls<0||layers[j].cls>2)continue;
+          const bool nominal=nvwa::localLayerContact(layers[i],layers[j]);
+          if(nominal)++nominal_contact_pairs;
+          const auto& lo=*weighted[candidates[i]].cube;
+          const auto& up=*weighted[candidates[j]].cube;
+          // Conservative, rotation-invariant distance bound. Includes the
+          // face-center offsets plus both allowed gap components.
+          if((up.center-lo.center).norm()>(lo.edge+up.edge)*.5+.100)continue;
+          ++contact_tested;
+          const auto m=nvwa::measurePreviewLayerContact(lo,up);
+          contact_ok[i][j]=m.within_limits;
+          if(m.within_limits){++contact_pairs;if(!nominal)++contact_local_recovered;}
+          if(contact_logged<32){
+            // Compact per-pair telemetry on the acquisition's frame row.
+            const auto key="layer_contact_pair_"+std::to_string(contact_logged++);
+            add(task.status[0],key,cv::format("lo=%zu up=%zu old=%d reason=%s gap_mm=%.2f tangent_mm=%.2f corner_mm=%.2f support=%.4f rel_deg=%.2f lower_deg=%.2f",
+              candidates[i],candidates[j],int(nominal),m.reason,1000.*m.normal_gap_m,1000.*m.tangential_m,
+              1000.*m.worst_gap_m,m.support_ratio,57.295779513*m.relative_tilt_rad,57.295779513*m.lower_tilt_rad));
           }
+        }
+        const auto supports=[&](size_t lower,size_t upper){return contact_ok[lower][upper];};
+        add(task.status[0],"layer_contact_tested",std::to_string(contact_tested));
+        add(task.status[0],"layer_contact_local_recovered",std::to_string(contact_local_recovered));
+        add(task.status[0],"layer_contact_pairs_unlogged",std::to_string(contact_tested-contact_logged));
         // Prefer top-anchored chains. A two-base tower without an observed
         // top is also a useful incomplete candidate (never a full tower).
         std::vector<size_t> starts;
@@ -2496,8 +2517,10 @@ private:
           complete_towers+=category=="COMPLETE";three_layer_towers+=category=="THREE_LAYER";wrong_towers+=category=="WRONG";
           const cv::Point a(std::clamp(int(v.box[0]*r.sx)-5,0,r.base.cols-1),std::clamp(int(v.box[1]*r.sy)-5,36,r.base.rows-1));
           const cv::Point b(std::clamp(int(v.box[2]*r.sx)+5,0,r.base.cols-1),std::clamp(int(v.box[3]*r.sy)+5,36,r.base.rows-1));
-          b54::hatchBox(r.base,a,b,col,8);
-          const std::string zh=b54::towerCategoryLabel(v.type,category);
+          const bool history_structure=nvwa::towerStructureHistory(t);
+          if(history_structure)b54::dashedTowerBox(r.base,a,b,col);
+          else b54::hatchBox(r.base,a,b,col,8);
+          const std::string zh=(history_structure?"历史结构 · ":"")+b54::towerCategoryLabel(v.type,category);
           const auto current_action=nvwa::towerCurrentAdvisory(t);
           const std::string action=t.held?"历史复核":v.remembered_full?"底层出画·待复核":
             v.partial_supported?"底层局部·待复核":current_action=="NO_ACT"?"暂无翻转建议":
@@ -2552,6 +2575,8 @@ private:
           add(task.status[0],"tower_display_rigid_box",t.value.rigid_box?"true":"false");
           add(task.status[0],"tower_display_partial_bottom",t.value.partial_supported?"true":"false");
           add(task.status[0],"tower_display_remembered_full",t.value.remembered_full?"true":"false");
+          add(task.status[0],"tower_display_structure_history",nvwa::towerStructureHistory(t)?"true":"false");
+          add(task.status[0],"tower_display_metric_full_current",t.value.metric_full_observed?"true":"false");
           add(task.status[0],"tower_structure_p",cv::format("%.4f,%.4f",t.structure_p[0],t.structure_p[1]));
           add(task.status[0],"tower_direction_p",cv::format("%.4f,%.4f,%.4f",t.direction_p[0],t.direction_p[1],t.direction_p[2]));
           add(task.status[0],"tower_display_state",t.held?"HISTORY":t.action_held?"ACTION_HISTORY":t.confirming?"CONFIRMING":"CURRENT");
@@ -2986,6 +3011,8 @@ private:
               add(row,"id",std::to_string(s.id));add(row,"type",s.type);add(row,"action",s.action);
               add(row,"category",t.visual_category);add(row,"veto",t.current_veto?"true":"false");
               add(row,"remembered",s.remembered_full?"true":"false");
+              add(row,"structure_history",nvwa::towerStructureHistory(t)?"true":"false");
+              add(row,"metric_full_current",s.metric_full_observed?"true":"false");
               add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",s.box[0],s.box[1],s.box[2],s.box[3]));
               add(row,"structure_p",cv::format("%.6f,%.6f",t.structure_p[0],t.structure_p[1]));
               add(row,"direction_p",cv::format("%.6f,%.6f,%.6f",t.direction_p[0],t.direction_p[1],t.direction_p[2]));
