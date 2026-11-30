@@ -49,8 +49,8 @@ int main(){
   assert(!previewFrontQuadCube(m,cloud,.20,quad,K,D,true,&why)&&why=="EDGE_LENGTH");
   assert(!previewFrontQuadCube(m,std::vector<Eigen::Vector3d>(79),edge,quad,K,D,true,&why)&&why=="POINTS_LOW");
   assert(!previewFrontQuadCube(m,std::vector<Eigen::Vector3d>(1601),edge,quad,K,D,true,&why)&&why=="POINTS_HIGH");
-  auto noisy=m;noisy.single_face->rmse=.007;
-  assert(!previewFrontQuadCube(noisy,cloud,edge,quad,K,D,true,&why)&&why=="PLANE_RMSE");
+  auto noisy_plane_fixture=m;noisy_plane_fixture.single_face->rmse=.007;
+  assert(!previewFrontQuadCube(noisy_plane_fixture,cloud,edge,quad,K,D,true,&why)&&why=="PLANE_RMSE");
   assert(previewFrontMaskQuad(mask,.5,.5,&why).size()==4&&why=="OK");
   cv::Mat occluded=mask.clone();
   const auto bounds=cv::boundingRect(polygon);
