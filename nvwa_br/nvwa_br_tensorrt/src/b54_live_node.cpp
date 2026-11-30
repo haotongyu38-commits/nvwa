@@ -769,19 +769,22 @@ int main(int argc,char** argv){
         p(654,hint.next,hint.next,14,{230,240,245});
         if(node->experimental())p(676,"B 切换融合/实验  D 深度  A 平面  Q 退出","B fusion/exp D depth A planes Q quit",15);
         else p(676,"F 切换跟随  1静止  2平稳  3快速  Q退出","F flow mode / 1 static / 2 smooth / 3 fast / Q",15);
-        p(701,"仅供观察，不控制机器人","Preview only / no control",15);
+        const std::string segment_zh=motion_segment=="STATIC"?"静止":
+          motion_segment=="SMOOTH"?"平稳运动":motion_segment=="FAST"?"快速运动":"未标记";
+        p(701,"只读 · 测试："+segment_zh+" · "+(flow_enabled?"光流模式":"识别模式"),
+          "READ ONLY / "+motion_segment,15);
       }
       cv::Mat left,out;cv::vconcat(upper,bottom,left);cv::hconcat(left,panel,out);cv::imshow(win,out);
-      node->traceGui(oldstamp,oldfresh,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_shown_stamp,flow_box_native,flow_sequence,flow_state,flow_ms,flow_enabled);
+      node->traceGui(oldstamp,oldfresh&&!flow_enabled,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_shown_stamp,flow_box_native,flow_sequence,flow_state,flow_ms,flow_enabled);
       int key=cv::waitKey(1)&255;if(key==27||key=='q')break;
       if(key=='f'||key=='F'){
         flow_enabled=!flow_enabled;++flow_generation;flow_frames.clear();flow_output.reset();
-        flow_source=flow_target=flow_display_stamp=0;
+        flow_source=flow_target=flow_display_stamp=0;next=Clock::now();
       }
-      if(key=='1')motion_segment="STATIC";
-      if(key=='2')motion_segment="SMOOTH";
-      if(key=='3')motion_segment="FAST";
-      if(key=='0')motion_segment="UNLABELED";
+      if(key=='1'){motion_segment="STATIC";next=Clock::now();}
+      if(key=='2'){motion_segment="SMOOTH";next=Clock::now();}
+      if(key=='3'){motion_segment="FAST";next=Clock::now();}
+      if(key=='0'){motion_segment="UNLABELED";next=Clock::now();}
       if(node->experimental()){
         if(key=='d'){depth=!depth;last.reset();compare=false;next=Clock::now();}
         if(key=='a'){all=!all;last.reset();}
