@@ -7,6 +7,8 @@ int main(){
   assert(sparse.densified&&sparse.final_stride==3);
   assert(sparse.estimated_full_valid==6000);
   assert(sparse.predicted_final_valid>=600&&sparse.predicted_final_valid<=700);
+  const auto sparse_ratio=adaptiveDepthSamplePlan(40000,7,1,1000,.0001);
+  assert(sparse_ratio.densified&&sparse_ratio.final_stride==2);
   const auto empty=adaptiveDepthSamplePlan(40000,7,0,10000,0.);
   assert(empty.densified&&empty.final_stride==3);
   const auto healthy=adaptiveDepthSamplePlan(40000,7,520,10000,.80);

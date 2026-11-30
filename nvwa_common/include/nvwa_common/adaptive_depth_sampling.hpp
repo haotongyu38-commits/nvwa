@@ -23,6 +23,8 @@ inline AdaptiveDepthSamplePlan adaptiveDepthSamplePlan(
   p.estimated_full_valid=eroded_mask_pixels?
     size_t(std::llround(eroded_mask_pixels*ratio)):
     base_valid*size_t(p.base_stride)*size_t(p.base_stride);
+  if(p.estimated_full_valid==0&&base_valid)
+    p.estimated_full_valid=base_valid*size_t(p.base_stride)*size_t(p.base_stride);
   int next=p.base_stride;
   if(base_valid==0)next=std::max(min_stride,p.base_stride/2);
   else if(base_valid<target_points*3/4&&p.estimated_full_valid>0)
