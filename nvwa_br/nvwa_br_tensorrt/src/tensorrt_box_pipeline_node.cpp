@@ -2745,6 +2745,10 @@ private:
         if(shown_towers.size()==1){
           const auto& t=shown_towers.front();
           add(task.status[0],"tower_display_type",t.value.type);
+          add(task.status[0],"tower_display_id",std::to_string(t.value.id));
+          add(task.status[0],"tower_display_box_native",cv::format("%.3f,%.3f,%.3f,%.3f",t.value.box[0],t.value.box[1],t.value.box[2],t.value.box[3]));
+          add(task.status[0],"tower_display_common_model",t.value.common_model?"true":"false");
+          add(task.status[0],"tower_display_projection_reason",t.value.projection_reason);
           add(task.status[0],"tower_display_category",t.visual_category.empty()?nvwa::towerDisplayCategory(t.value.type,t.value.action,t.held,t.confirming):t.visual_category);
           add(task.status[0],"tower_display_action",t.value.action); // legacy/history diagnostic
           add(task.status[0],"tower_display_action_current",nvwa::towerCurrentAdvisory(t));

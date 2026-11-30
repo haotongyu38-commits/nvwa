@@ -5,6 +5,8 @@
 #include "b54_hatch.hpp"
 #include "b54_geometry.hpp"
 #include "preview_shm.hpp"
+#include "raw_preview_shm.hpp"
+#include "b54_tower_flow.hpp"
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/serialization.hpp>
 #include <rclcpp/serialized_message.hpp>
@@ -161,7 +163,8 @@ public:
   Image::ConstSharedPtr raw(){std::lock_guard<std::mutex> l(m_);return rgb_.empty()||Clock::now()-rgb_.back().second>250ms?nullptr:rgb_.back().first;}
   void traceGui(uint64_t shm_ns,bool oldfresh,bool lower_shm,int64_t task_ns,
                 const std::string& sequence,const std::string& state,const std::string& context,
-                const std::string& action,bool rebuilt){
+                const std::string& action,bool rebuilt,const std::string& segment,
+                bool flow_shown,int flow_inliers,double flow_rms,int64_t flow_stamp){
     if(!gui_trace_)return;
     Diag msg;msg.header.stamp=now();Status row;row.name="b54/trace/gui";
     const auto put=[&](const std::string& k,const std::string& v){
@@ -173,6 +176,9 @@ public:
     put("lower_shm",lower_shm?"true":"false");put("panel_task_stamp_ns",std::to_string(task_ns));
     put("panel_task_sequence",sequence);put("panel_state",state);put("panel_context",context);
     put("panel_action",action);put("panel_rebuilt",rebuilt?"true":"false");
+    put("motion_segment",segment);put("flow_shown",flow_shown?"true":"false");
+    put("flow_inliers",std::to_string(flow_inliers));put("flow_rms_px",std::to_string(flow_rms));
+    put("flow_target_stamp_ns",std::to_string(flow_shown?flow_stamp:0));
     msg.status.push_back(std::move(row));gui_trace_->publish(msg);
   }
   bool gravity()const{return gravity_;}
@@ -444,6 +450,9 @@ int main(int argc,char** argv){
   rclcpp::init(argc,argv);cv::setNumThreads(1);
   auto node=std::make_shared<Live>();auto path=node->declare_parameter<std::string>("preview_shm_path","");
   Mailbox mailbox(path);
+  std::unique_ptr<nvwa_trt::RawPreviewShm> raw_reader;
+  if(const char* raw_path=std::getenv("B54_RAW_PREVIEW_SHM");raw_path&&*raw_path)
+    raw_reader=std::make_unique<nvwa_trt::RawPreviewShm>(raw_path,false);
   std::unique_ptr<Text> chinese;
   try{chinese=std::make_unique<Text>();}
   catch(const std::exception& e){RCLCPP_ERROR(node->get_logger(),"%s",e.what());rclcpp::shutdown();return 1;}
@@ -458,6 +467,14 @@ int main(int argc,char** argv){
     const std::string win="MEIC_nvwa_vision_debug";cv::namedWindow(win,cv::WINDOW_NORMAL);cv::resizeWindow(win,1120,720);
     cv::Mat old,blank(360,640,CV_8UC3,cv::Scalar(12,18,24)),upper=blank.clone(),lower=blank.clone(),panel;
     Diag::ConstSharedPtr snapshot_task;
+    struct FlowFrame {int64_t stamp;std::string frame;uint32_t sw,sh;cv::Mat gray,bgr;};
+    std::deque<FlowFrame> flow_frames;
+    nvwa_trt::RawPreviewFrame raw_frame;
+    bool flow_enabled=true;
+    int64_t flow_source=0,flow_target=0;
+    std::optional<b54::TowerFlowResult> flow_result;
+    std::string motion_segment="UNLABELED";
+    // Upper-pane optical flow is explicitly a display estimate, never task evidence.
     uint64_t oldstamp=0,oldn=0,oldg=0;double fps=0,gfps=0;auto tick=Clock::now(),next=Clock::now();
     std::shared_ptr<Snapshot> last;Image::ConstSharedPtr rawlast;cv::Mat rawimg=blank.clone();
     bool depth=false,all=false,compare=!path.empty(),seen=false,was_fresh=false,was_task_fresh=false;
@@ -491,12 +508,58 @@ int main(int argc,char** argv){
       auto s=node->snapshot();bool fresh=s&&begin-s->arrival<=250ms;
       if(node->experimental()&&!compare&&fresh&&s!=last){lower=annotate(*s,depth,all);last=s;}
       const bool old_compare=compare&&oldfresh&&old.rows==720;
+      if(raw_reader&&raw_reader->read(raw_frame)){
+        const auto& h=raw_frame.header;
+        if(h.width==640&&h.height==360){
+          if(!flow_frames.empty()&&(flow_frames.back().frame!=h.frame||flow_frames.back().sw!=h.source_width||
+             flow_frames.back().sh!=h.source_height||flow_frames.back().stamp>=h.stamp_ns)){
+            flow_frames.clear();flow_source=flow_target=0;flow_result.reset();
+          }
+          FlowFrame f{h.stamp_ns,h.frame,h.source_width,h.source_height,{},{}};
+          f.bgr=cv::Mat(360,640,CV_8UC3,raw_frame.pixels.data()).clone();
+          cv::cvtColor(f.bgr,f.gray,cv::COLOR_BGR2GRAY);
+          flow_frames.push_back(std::move(f));while(flow_frames.size()>8)flow_frames.pop_front();
+        }
+      }
+      bool flow_shown=false;
+      int flow_inliers=0;double flow_rms=0.;
+      if(flow_enabled&&old_compare&&snapshot_task&&!flow_frames.empty()&&
+         field(snapshot_task,"tower_display_count")=="1"&&
+         field(snapshot_task,"tower_display_category")=="COMPLETE"){
+        const auto& dst=flow_frames.back();const int64_t origin=stamp(*snapshot_task);
+        const auto src=std::find_if(flow_frames.begin(),flow_frames.end(),[&](const auto& f){
+          return f.stamp==origin&&f.frame==snapshot_task->header.frame_id;});
+        const auto age=node->now().nanoseconds()-dst.stamp;
+        if(src!=flow_frames.end()&&src->frame==dst.frame&&dst.stamp>origin&&
+           dst.stamp-origin<=100000000LL&&age>=0&&age<=120000000LL){
+          if(origin!=flow_source||dst.stamp!=flow_target){
+            flow_source=origin;flow_target=dst.stamp;flow_result.reset();
+            try{
+              std::stringstream ss(field(snapshot_task,"tower_display_box_native"));
+              std::array<double,4> q{};char comma=0;
+              bool ok=bool(ss>>q[0]);
+              for(int i=1;i<4&&ok;++i)ok=bool(ss>>comma>>q[i])&&comma==',';
+              if(ok){
+                const double sx=640./src->sw,sy=360./src->sh;
+                flow_result=b54::followTowerBox(src->gray,dst.gray,
+                  {q[0]*sx,q[1]*sy,(q[2]-q[0])*sx,(q[3]-q[1])*sy});
+              }
+            }catch(const cv::Exception&){flow_result.reset();}
+          }
+          if(flow_result){
+            upper=dst.bgr.clone();const auto& b=flow_result->box;
+            dashedTowerBox(upper,{cvRound(b.x),cvRound(b.y)},
+              {cvRound(b.x+b.width),cvRound(b.y+b.height)},cv::Scalar(255,210,70));
+            flow_shown=true;flow_inliers=flow_result->inliers;flow_rms=flow_result->rms;
+          }
+        }
+      }
       const bool experimental_view=node->experimental()&&!compare;
       // The old image is already a same-acquisition geometry snapshot.
       // Never require the experimental worker to publish before showing it.
       cv::Mat bottom=old_compare?old(cv::Rect(0,360,640,360)).clone():
         experimental_view&&fresh?lower.clone():raw?rawimg.clone():blank.clone();
-      cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,oldfresh?"模型识别（独立帧）":"实时 RGB",oldfresh?"Model detections / independent frame":"LIVE RGB",{8,20},17,{230,240,245});
+      cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,flow_shown?"实时跟随 · 光流估计":oldfresh?"模型识别（独立帧）":"实时 RGB",flow_shown?"LIVE FLOW / ESTIMATE":oldfresh?"Model detections / independent frame":"LIVE RGB",{8,20},17,{230,240,245});
       cv::rectangle(bottom,{0,0,640,26},{18,24,32},-1);text.put(bottom,
         old_compare?"RGB-D 几何融合":experimental_view&&fresh?(all?"实验局部平面候选":"实验候选关闭 · A键查看"):raw?"RGB · 等待融合":"等待融合",
         old_compare?"B53 DEPTH FUSION / EDGES / CORNERS":experimental_view&&fresh?"EXPERIMENTAL GEOMETRY":raw?"LIVE RGB / NO GEOMETRY":"WAIT DEPTH PREVIEW",
@@ -618,12 +681,18 @@ int main(int argc,char** argv){
         p(633,hint.state,hint.state,23,hint.color);
         p(654,hint.next,hint.next,14,{230,240,245});
         if(node->experimental())p(676,"B 切换融合/实验  D 深度  A 平面  Q 退出","B fusion/exp D depth A planes Q quit",15);
-        else p(676,"Q 退出","Q quit",15);
+        else p(676,"F 跟随  1静止  2平稳  3快速  Q退出","F flow / 1 static / 2 smooth / 3 fast / Q",15);
         p(701,"仅供观察，不控制机器人","Preview only / no control",15);
       }
       cv::Mat left,out;cv::vconcat(upper,bottom,left);cv::hconcat(left,panel,out);cv::imshow(win,out);
-      node->traceGui(oldstamp,oldfresh,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt);
-      int key=cv::waitKey(1)&255;if(key==27||key=='q')break;if(node->experimental()){
+      node->traceGui(oldstamp,oldfresh,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_target);
+      int key=cv::waitKey(1)&255;if(key==27||key=='q')break;
+      if(key=='f'||key=='F')flow_enabled=!flow_enabled;
+      if(key=='1')motion_segment="STATIC";
+      if(key=='2')motion_segment="SMOOTH";
+      if(key=='3')motion_segment="FAST";
+      if(key=='0')motion_segment="UNLABELED";
+      if(node->experimental()){
         if(key=='d'){depth=!depth;last.reset();compare=false;next=Clock::now();}
         if(key=='a'){all=!all;last.reset();}
         if(key=='b'&&old.rows==720){compare=!compare;next=Clock::now();}
