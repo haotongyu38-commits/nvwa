@@ -16,7 +16,9 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
   if(cloud.size()>1600)return fail("POINTS_HIGH");
   if(std::abs(edge-.35)>.001&&std::abs(edge-.20)>.001)return fail("EDGE_UNSUPPORTED");
   const auto& plane=*m.single_face;
-  if(std::abs(plane.normal.z())<.65)return fail("PLANE_GRAZING");
+  // The independent mask boundary may be oblique; indexed Pose retains
+  // .65. All ray, size, plane residual and cloud support gates remain.
+  if(std::abs(plane.normal.z())<(mask_boundary?.45:.65))return fail("PLANE_GRAZING");
   if(plane.rmse>.006)return fail("PLANE_RMSE");
     std::vector<cv::Point2d> rays;
     cv::undistortPoints(pixels,rays,K,D);
@@ -126,12 +128,12 @@ inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double 
   cv::convexHull(*it,hull);
   const double ha=cv::contourArea(hull),perimeter=cv::arcLength(hull,true);
   if(ha<=0.||area/ha<.94)return fail("MASK_CONCAVITY");
-  for(double eps:{.01,.015,.02,.025,.03}){
+  for(double eps:{.01,.015,.02,.025,.03,.035,.04,.045}){
     cv::approxPolyDP(hull,quad,eps*perimeter,true);
     if(quad.size()==4)break;
-    if(quad.size()<4)return fail("MASK_QUAD");
+    if(quad.size()<4)return fail("MASK_QUAD_FAIL");
   }
-  if(quad.size()!=4||!cv::isContourConvex(quad))return fail("MASK_QUAD");
+  if(quad.size()!=4||!cv::isContourConvex(quad))return fail("MASK_QUAD_FAIL");
   const auto roi=cv::boundingRect(quad);
   if(roi.x<3||roi.y<3||roi.x+roi.width>mask.cols-3||roi.y+roi.height>mask.rows-3)return fail("MASK_CLIPPED");
   cv::Mat polygon=cv::Mat::zeros(roi.size(),CV_8UC1);
@@ -147,6 +149,51 @@ inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double 
   for(const auto& p:quad)out.emplace_back(p.x/sx,p.y/sy);
   if(reason)*reason="OK";
   return out;
+}
+
+// Recover a square in metric plane coordinates, never an image-space
+// bounding rectangle. Retain the independent mask IoU and depth gates.
+inline std::vector<cv::Point2d> previewRectifiedMaskQuad(const MeasuredCuboid& m,
+    const cv::Mat& mask,double sx,double sy,const cv::Mat& K,const cv::Mat& D){
+  if(!m.single_face||mask.empty()||mask.type()!=CV_8UC1||sx<=0||sy<=0)return {};
+  const auto& plane=*m.single_face;
+  if(std::abs(plane.normal.z())<.45||plane.rmse>.006)return {};
+  std::vector<std::vector<cv::Point>> contours;
+  cv::findContours(mask.clone(),contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
+  if(contours.empty())return {};
+  const auto& c=*std::max_element(contours.begin(),contours.end(),[](const auto& a,const auto& b){
+    return cv::contourArea(a)<cv::contourArea(b);});
+  if(c.size()<4||c.size()>2048||cv::contourArea(c)<400.)return {};
+  const auto roi=cv::boundingRect(c);
+  if(roi.x<3||roi.y<3||roi.br().x>mask.cols-3||roi.br().y>mask.rows-3)return {};
+  const Eigen::Vector3d n=plane.normal,u=n.unitOrthogonal(),v=n.cross(u).normalized(),origin=-plane.offset*n;
+  std::vector<cv::Point2d> px,rays;
+  for(const auto& p:c)px.emplace_back(p.x/sx,p.y/sy);
+  cv::undistortPoints(px,rays,K,D);
+  std::vector<cv::Point2f> xy;
+  for(const auto& p:rays){
+    Eigen::Vector3d ray(p.x,p.y,1.);const double d=n.dot(ray);
+    if(std::abs(d)<.30)return {};
+    const double z=-plane.offset/d;if(!std::isfinite(z)||z<.15||z>4.)return {};
+    const Eigen::Vector3d q=ray*z-origin;xy.emplace_back(float(u.dot(q)),float(v.dot(q)));
+  }
+  const auto rect=cv::minAreaRect(xy);
+  if(rect.size.width<.15||rect.size.height<.15||rect.size.width>.40||rect.size.height>.40)return {};
+  cv::Point2f corners[4];rect.points(corners);
+  std::vector<cv::Point3d> xyz;
+  for(auto p:corners){const Eigen::Vector3d q=origin+p.x*u+p.y*v;xyz.emplace_back(q.x(),q.y(),q.z());}
+  std::vector<cv::Point2d> out;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,out);
+  std::vector<cv::Point> poly;
+  for(auto p:out){
+    if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x*sx<3||p.y*sy<3||
+       p.x*sx>=mask.cols-3||p.y*sy>=mask.rows-3)return {};
+    poly.emplace_back(cvRound(p.x*sx),cvRound(p.y*sy));
+  }
+  cv::Mat predicted=cv::Mat::zeros(mask.size(),CV_8UC1),binary,inter;
+  cv::fillConvexPoly(predicted,poly,cv::Scalar(255));
+  cv::compare(mask,0,binary,cv::CMP_GT);cv::bitwise_and(predicted,binary,inter);
+  const int both=cv::countNonZero(inter),total=cv::countNonZero(predicted)+cv::countNonZero(binary)-both;
+  return total>0&&double(both)/total>=.91?out:std::vector<cv::Point2d>{};
 }
 
 // Refine a certified Seg boundary proposal in the ORIGINAL color grid.

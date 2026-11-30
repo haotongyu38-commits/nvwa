@@ -686,7 +686,9 @@ private:
       const auto uv=projectFull(p,inside);if(!uv)return std::nullopt;
       return cv::Point(int(std::lround(uv->x*sx)),int(std::lround(uv->y*sy)));
     };
-    size_t dense_small_roi_samples=0;
+    size_t dense_small_roi_samples=0,adaptive_depth_retries=0;
+    struct SampleAudit {int stride=0,mask=0,raw_valid=0,eroded_valid=0,used=0;};
+    std::map<std::array<int,4>,SampleAudit> sample_audit;
     const auto sample=[&](const nvwa::SegInstance& inst,int requested){
       std::vector<nvwa::PhysicalSample> result;
       const auto& b=inst.box;
@@ -700,16 +702,41 @@ private:
       const int stride=requested?requested:area<=1600.?1:std::max(2,int(std::ceil(std::sqrt(area/1000.))));
       if(!requested&&stride==1)++dense_small_roi_samples;
       std::vector<cv::Point2d> uv,norm;std::vector<double> z;
-      for(int y=y0;y<y1;y+=stride)for(int x=x0;x<x1;x+=stride){
-        const size_t q=size_t(y)*im.width+x;
-        if(!inst.mask[q]||(!requested&&(!inst.mask[q-1]||!inst.mask[q+1]||
-          !inst.mask[q-im.width]||!inst.mask[q+im.width])))continue;
-        const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
-        float v=0.;if(bytes==2){uint16_t raw;std::memcpy(&raw,ptr,2);v=float(raw)*.001f;}
-        else std::memcpy(&v,ptr,4);
-        if(!std::isfinite(v)||v<.15f||v>4.f)continue;
-        uv.emplace_back(x,y);z.push_back(v);
+      SampleAudit audit;
+      auto collect=[&](int step){
+        uv.clear();z.clear();audit={};audit.stride=step;
+        for(int y=y0;y<y1;y+=step)for(int x=x0;x<x1;x+=step){
+          const size_t q=size_t(y)*im.width+x;
+          if(!inst.mask[q])continue;
+          ++audit.mask;
+          const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+          float v=0.;if(bytes==2){uint16_t raw;std::memcpy(&raw,ptr,2);v=float(raw)*.001f;}
+          else std::memcpy(&v,ptr,4);
+          if(!std::isfinite(v)||v<.15f||v>4.f)continue;
+          ++audit.raw_valid;
+          const bool interior=inst.mask[q-1]&&inst.mask[q+1]&&inst.mask[q-im.width]&&inst.mask[q+im.width];
+          if(interior)++audit.eroded_valid;
+          if(!requested&&!interior)continue;
+          uv.emplace_back(x,y);z.push_back(v);
+        }
+      };
+      collect(stride);
+      // Retry only sparse ROIs, up to approximately 24000 grid probes.
+      // Keep the existing 1600-point cap and mask erosion.
+      if(!requested&&stride>1&&uv.size()<450&&fresh(job.stamp_ns)&&
+         steadyNs()-work_start<18000000LL){
+        const int floor_stride=std::max(1,int(std::ceil(std::sqrt(area/24000.))));
+        const int next=std::max(floor_stride,std::min(stride-1,int(std::floor(stride*std::sqrt(std::max(1.,double(uv.size()))/650.)))));
+        if(next<stride){collect(next);++adaptive_depth_retries;}
       }
+      if(!requested&&uv.size()>1600){
+        std::vector<cv::Point2d> sub;std::vector<double> zz;
+        sub.reserve(1600);zz.reserve(1600);
+        for(size_t i=0;i<1600;++i){const size_t j=i*uv.size()/1600;sub.push_back(uv[j]);zz.push_back(z[j]);}
+        uv.swap(sub);z.swap(zz);
+      }
+      audit.used=int(uv.size());
+      if(!requested)sample_audit[{x0,y0,x1,y1}]=audit;
       if(uv.empty())return result;
       cv::undistortPoints(uv,norm,K,D);result.reserve(uv.size());
       for(size_t i=0;i<uv.size();++i)if(std::isfinite(norm[i].x)&&std::isfinite(norm[i].y))
@@ -1224,7 +1251,11 @@ private:
          front_mask_attempts<2&&steadyNs()-work_start<21000000LL){
         ++front_mask_attempts;
         try{
-          const auto quad=nvwa::previewFrontMaskQuad(small_mask,sx,sy,&mask_quad);
+          auto quad=nvwa::previewFrontMaskQuad(small_mask,sx,sy,&mask_quad);
+          if(quad.empty()&&mask_quad!="MASK_CLIPPED"&&steadyNs()-work_start<20000000LL){
+            quad=nvwa::previewRectifiedMaskQuad(measured,small_mask,sx,sy,K,D);
+            if(!quad.empty())mask_quad="RECTIFIED_OK";
+          }
           if(!quad.empty()){
             auto a=nvwa::previewFrontQuadCube(measured,points,.35,quad,K,D,true,&mask350);
             if(size.rejects_top)mask200="SIZE_VETO";
@@ -1487,6 +1518,15 @@ private:
       add(evidence,"front_plane_rmse_mm",measured.single_face?cv::format("%.2f",1000.*measured.single_face->rmse):"--");
       add(evidence,"front_plane_abs_normal_z",measured.single_face?cv::format("%.4f",std::abs(measured.single_face->normal.z())):"--");
       add(evidence,"front_size_state",cube?"CAD_AVAILABLE":size.rejects_top?"SIZE_VETO":"SIZE_UNKNOWN");
+      const auto sampling=sample_audit.find({x0,y0,x1,y1});
+      if(sampling!=sample_audit.end()){
+        const auto& a=sampling->second;
+        add(evidence,"depth_sampling_stride",std::to_string(a.stride));
+        add(evidence,"depth_sampling_mask",std::to_string(a.mask));
+        add(evidence,"depth_sampling_raw_valid",std::to_string(a.raw_valid));
+        add(evidence,"depth_sampling_eroded_valid",std::to_string(a.eroded_valid));
+        add(evidence,"depth_sampling_used",std::to_string(a.used));
+      }
        add(evidence,"front_rgb_recovery",front_rgb_recovery?"true":"false");
       add(evidence,"inferred",inferred?"true":"false");
       add(evidence,"cad_edge_mm",cube?cv::format("%.0f",cube->edge*1000.):"--");
@@ -1770,6 +1810,7 @@ private:
     add(task.status[0],"front_face_recovered",std::to_string(front_recovered));
     add(task.status[0],"front_mask_attempts",std::to_string(front_mask_attempts));
     add(task.status[0],"front_mask_recovered",std::to_string(front_mask_recovered));
+    add(task.status[0],"adaptive_depth_retries",std::to_string(adaptive_depth_retries));
      add(task.status[0],"front_rgb_attempts",std::to_string(front_rgb_attempts));
      add(task.status[0],"front_rgb_recovered",std::to_string(front_rgb_recovered));
       add(task.status[0],"near_top_attempts",std::to_string(near_top_attempts));
