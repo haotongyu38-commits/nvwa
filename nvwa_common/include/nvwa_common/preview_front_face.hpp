@@ -8,29 +8,33 @@ namespace nvwa {
 inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     const std::vector<Eigen::Vector3d>& cloud,double edge,
     const std::vector<cv::Point2d>& pixels,const cv::Mat& K,const cv::Mat& D,
-    bool mask_boundary=false){
-  if(!m.single_face||pixels.size()!=4||cloud.size()<80||cloud.size()>1600||
-     (std::abs(edge-.35)>.001&&std::abs(edge-.20)>.001))return std::nullopt;
+    bool mask_boundary=false,std::string* reason=nullptr){
+  const auto fail=[&](const char* why)->std::optional<LocalCube>{if(reason)*reason=why;return std::nullopt;};
+  if(!m.single_face)return fail("NO_FACE");
+  if(pixels.size()!=4)return fail("QUAD_COUNT");
+  if(cloud.size()<80)return fail("POINTS_LOW");
+  if(cloud.size()>1600)return fail("POINTS_HIGH");
+  if(std::abs(edge-.35)>.001&&std::abs(edge-.20)>.001)return fail("EDGE_UNSUPPORTED");
   const auto& plane=*m.single_face;
-  if(std::abs(plane.normal.z())<.65||plane.rmse>.006)return std::nullopt;
+  if(std::abs(plane.normal.z())<.65)return fail("PLANE_GRAZING");
+  if(plane.rmse>.006)return fail("PLANE_RMSE");
     std::vector<cv::Point2d> rays;
     cv::undistortPoints(pixels,rays,K,D);
     FaceOutline f;bool valid=true;
     for(size_t i=0;i<4;++i){
       const Eigen::Vector3d ray(rays[i].x,rays[i].y,1.);
       const double denom=plane.normal.dot(ray);
-      if(std::abs(denom)<.30){valid=false;break;}
+      if(std::abs(denom)<.30)return fail("RAY_GRAZING");
       const double z=-plane.offset/denom;
-      if(!std::isfinite(z)||z<.15||z>4.){valid=false;break;}
+      if(!std::isfinite(z)||z<.15||z>4.)return fail("DEPTH_RANGE");
       f.corners[i]=ray*z;
     }
-    if(!valid)return std::nullopt;
     for(size_t i=0;i<4;++i)
       if(!nearSize((f.corners[(i+1)%4]-f.corners[i]).norm(),edge,.025))valid=false;
-    if(!valid)return std::nullopt;
+    if(!valid)return fail("EDGE_LENGTH");
     const Eigen::Vector3d u=f.corners[1]-f.corners[0],v=f.corners[3]-f.corners[0];
     if(std::abs(u.normalized().dot(v.normalized()))>.08||
-       (f.corners[2]-f.corners[1]-v).norm()>.020)return std::nullopt;
+       (f.corners[2]-f.corners[1]-v).norm()>.020)return fail("ORTHO");
     const Eigen::Vector3d x=u.normalized(),y=v.normalized();
     const Eigen::Vector3d fc=faceCenter(f);
     const double tol=mask_boundary?std::clamp(edge*.10,.020,.026):.020;
@@ -53,19 +57,21 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
         if(t>=0&&t<=1&&(q-t*s).norm()<=tol)bins[i][std::min(4,int(t*5))]=true;
       }
     }
-    if(good<.85*cloud.size()||std::count(interior.begin(),interior.end(),true)<14)return std::nullopt;
+    if(good<.85*cloud.size())return fail("CLOUD_COVERAGE");
+    if(std::count(interior.begin(),interior.end(),true)<14)return fail("INTERIOR_SUPPORT");
     for(size_t i=0;i<4;++i)f.side_supported[i]=std::count(bins[i].begin(),bins[i].end(),true)>=4;
-    if(!std::all_of(f.side_supported.begin(),f.side_supported.end(),[](bool b){return b;}))return std::nullopt;
+    if(!std::all_of(f.side_supported.begin(),f.side_supported.end(),[](bool b){return b;}))return fail("SIDE_SUPPORT");
     for(size_t i=0;i<4;++i)f.corner_supported[i]=std::count_if(cloud.begin(),cloud.end(),[&](const auto& pt){
       return (pt-f.corners[i]).norm()<=.035;
     })>=2;
-    if(std::count(f.corner_supported.begin(),f.corner_supported.end(),true)<2)return std::nullopt;
+    if(std::count(f.corner_supported.begin(),f.corner_supported.end(),true)<2)return fail("CORNER_SUPPORT");
     MeasuredCuboid supported;supported.plane_count=1;supported.outlines.push_back(f);
     auto cube=fitLocalCube(supported,cloud,edge,false,Eigen::Vector3d(0,-1,0));
-    if(!cube)return std::nullopt;
+    if(!cube)return fail("CAD_FIT");
     // Orthonormalize the axes after bounded measurement noise.
     cube->axes.col(1)=cube->axes.col(2).cross(cube->axes.col(0)).normalized();
 
+    if(reason)*reason="OK";
     return cube;
 }
 // Recover a square face using original indexed RGB points intersected with
@@ -74,13 +80,18 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
 inline std::optional<LocalCube> previewFrontFaceCube(const MeasuredCuboid& m,
     const std::vector<Eigen::Vector3d>& cloud,double edge,
     const std::array<TowerPoseKeypoint,8>& kp,const cv::Mat& K,const cv::Mat& D,
-    int width,int height){
-  if(!m.single_face||cloud.size()<80||cloud.size()>1600||
-     (std::abs(edge-.35)>.001&&std::abs(edge-.20)>.001))return std::nullopt;
+    int width,int height,std::string* reason=nullptr){
+  const auto fail=[&](const char* why)->std::optional<LocalCube>{if(reason)*reason=why;return std::nullopt;};
+  if(!m.single_face)return fail("NO_FACE");
+  if(cloud.size()<80)return fail("POINTS_LOW");
+  if(cloud.size()>1600)return fail("POINTS_HIGH");
+  if(std::abs(edge-.35)>.001&&std::abs(edge-.20)>.001)return fail("EDGE_UNSUPPORTED");
   const auto& plane=*m.single_face;
-  if(std::abs(plane.normal.z())<.65||plane.rmse>.006)return std::nullopt;
+  if(std::abs(plane.normal.z())<.65)return fail("PLANE_GRAZING");
+  if(plane.rmse>.006)return fail("PLANE_RMSE");
   constexpr int faces[6][4]={{0,1,2,3},{4,5,6,7},{0,1,5,4},{1,2,6,5},{2,3,7,6},{3,0,4,7}};
   std::optional<LocalCube> best;
+  std::string failures;
   for(const auto& ids:faces){
     std::vector<cv::Point2d> pixels;
     for(int i:ids){const auto& p=kp[i];
@@ -89,37 +100,40 @@ inline std::optional<LocalCube> previewFrontFaceCube(const MeasuredCuboid& m,
       pixels.emplace_back(p.x,p.y);
     }
     if(pixels.size()!=4)continue;
-    auto cube=previewFrontQuadCube(m,cloud,edge,pixels,K,D);
-    if(!cube)continue;
-    if(best&&(best->center-cube->center).norm()>.025)return std::nullopt;
+    std::string why;
+    auto cube=previewFrontQuadCube(m,cloud,edge,pixels,K,D,false,reason?&why:nullptr);
+    if(!cube){if(reason){if(!failures.empty())failures+="|";failures+=why;}continue;}
+    if(best&&(best->center-cube->center).norm()>.025)return fail("AMBIGUOUS_FACE");
     if(!best||cube->coverage>best->coverage)best=cube;
   }
+  if(reason)*reason=best?"OK":failures.empty()?"NO_VALID_INDEXED_FACE":failures;
   return best;
 }
 // Independent of YOLO Pose indices: a convex, nearly complete Seg silhouette
 // supplies four ordered boundary pixels. No synthetic keypoint is passed to PnP.
-inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double sx,double sy){
-  if(mask.empty()||mask.type()!=CV_8UC1||!(sx>0.)||!(sy>0.))return {};
+inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double sx,double sy,std::string* reason=nullptr){
+  const auto fail=[&](const char* why)->std::vector<cv::Point2d>{if(reason)*reason=why;return {};};
+  if(mask.empty()||mask.type()!=CV_8UC1||!(sx>0.)||!(sy>0.))return fail("MASK_INVALID");
   std::vector<std::vector<cv::Point>> contours;
   cv::findContours(mask.clone(),contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
-  if(contours.empty())return {};
+  if(contours.empty())return fail("MASK_EMPTY");
   const auto it=std::max_element(contours.begin(),contours.end(),[](const auto& a,const auto& b){
     return cv::contourArea(a)<cv::contourArea(b);
   });
   const double area=cv::contourArea(*it);
-  if(area<400.)return {};
+  if(area<400.)return fail("MASK_AREA");
   std::vector<cv::Point> hull,quad;
   cv::convexHull(*it,hull);
   const double ha=cv::contourArea(hull),perimeter=cv::arcLength(hull,true);
-  if(ha<=0.||area/ha<.94)return {};
+  if(ha<=0.||area/ha<.94)return fail("MASK_CONCAVITY");
   for(double eps:{.01,.015,.02,.025,.03}){
     cv::approxPolyDP(hull,quad,eps*perimeter,true);
     if(quad.size()==4)break;
-    if(quad.size()<4)return {};
+    if(quad.size()<4)return fail("MASK_QUAD");
   }
-  if(quad.size()!=4||!cv::isContourConvex(quad))return {};
+  if(quad.size()!=4||!cv::isContourConvex(quad))return fail("MASK_QUAD");
   const auto roi=cv::boundingRect(quad);
-  if(roi.x<3||roi.y<3||roi.x+roi.width>mask.cols-3||roi.y+roi.height>mask.rows-3)return {};
+  if(roi.x<3||roi.y<3||roi.x+roi.width>mask.cols-3||roi.y+roi.height>mask.rows-3)return fail("MASK_CLIPPED");
   cv::Mat polygon=cv::Mat::zeros(roi.size(),CV_8UC1);
   std::vector<cv::Point> local;
   for(const auto& p:quad)local.push_back(p-roi.tl());
@@ -128,9 +142,10 @@ inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double 
   cv::compare(mask(roi),0,binary,cv::CMP_GT);
   cv::bitwise_and(binary,polygon,overlap);
   const int inter=cv::countNonZero(overlap),uni=cv::countNonZero(mask)+cv::countNonZero(polygon)-inter;
-  if(uni<=0||double(inter)/uni<.91)return {};
+  if(uni<=0||double(inter)/uni<.91)return fail("MASK_IOU");
   std::vector<cv::Point2d> out;
   for(const auto& p:quad)out.emplace_back(p.x/sx,p.y/sy);
+  if(reason)*reason="OK";
   return out;
 }
 

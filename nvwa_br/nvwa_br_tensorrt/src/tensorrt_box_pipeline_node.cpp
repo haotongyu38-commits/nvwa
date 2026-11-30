@@ -742,6 +742,7 @@ private:
       if(!recoveryBudget()||recovery_count>=1)break;
       const auto& p=job.pose_boxes[i];
       if(merged_pose[i]||p.class_id!=2||p.score<pose_conf_||!nvwa::validMergeBox(p))continue;
+      const auto report=[&](const std::string& stage,const std::string& value){add(task.status[0],"pose_top_"+std::to_string(i)+"_"+stage,value);};
       if(std::any_of(weighted.begin(),weighted.end(),[&](const auto& w){
         if(!w.cube)return false;
         nvwa::PoseBox b;b.x1=w.observation.box[0];b.y1=w.observation.box[1];b.x2=w.observation.box[2];b.y2=w.observation.box[3];
@@ -765,7 +766,7 @@ private:
         for(int x=x0+(x1-x0)/4;x<x1-(x1-x0)/4;x+=4){
           const double z=zAt(x,y);if(coloredAt(x,y)&&std::isfinite(z)&&z>.15&&z<4.)seed.push_back(z);
         }
-      if(seed.size()<12){++top_rejected_samples;continue;}
+      if(seed.size()<12){report("result","SEED_LOW:"+std::to_string(seed.size()));++top_rejected_samples;continue;}
       std::nth_element(seed.begin(),seed.begin()+seed.size()/2,seed.end());const double center_z=seed[seed.size()/2];
       nvwa::SegInstance candidate;candidate.box=p;candidate.box.class_id=-1;candidate.box.score=0.;
       candidate.box.x1=x0;candidate.box.y1=y0;candidate.box.x2=x1;candidate.box.y2=y1;
@@ -776,14 +777,15 @@ private:
           candidate.mask[size_t(y)*im.width+x]=1;
       }
       auto samples=sample(candidate,0);
-      if(samples.size()<80||samples.size()>1600){++top_rejected_samples;continue;}
-      if(!recoveryBudget()){++top_rejected_budget;continue;}
+      report("points",std::to_string(samples.size()));
+      if(samples.size()<80||samples.size()>1600){report("result",samples.size()<80?"POINTS_LOW":"POINTS_HIGH");++top_rejected_samples;continue;}
+      if(!recoveryBudget()){report("result","TIME_BUDGET");++top_rejected_budget;continue;}
       const auto cloud=nvwa::physicalCloud(samples);
       auto measured=nvwa::measureVisibleEdges(cloud);
       const auto size=nvwa::previewSizeEvidence(measured);
       const Eigen::Vector3d up(0,-1,0);
       if(size.rejects_top||size.outline_m>.26||size.supported_span_m>.26||
-         nvwa::fitLocalCube(measured,cloud,.35,false,up)){++top_rejected_size;continue;}
+         nvwa::fitLocalCube(measured,cloud,.35,false,up)){report("result","SIZE_VETO");++top_rejected_size;continue;}
       auto fit=nvwa::fitLocalCube(measured,cloud,.20,false,up);
       // Same metric face validator used by the normal Seg path, but use
       // current ordered Pose points when Seg is absent. Never trust the
@@ -792,8 +794,10 @@ private:
         std::array<nvwa::TowerPoseKeypoint,8> kp{};
         for(size_t k=0;k<8;++k)kp[k]={p.keypoints[k].x,p.keypoints[k].y,p.keypoints[k].confidence};
         try{
-          auto t=nvwa::previewFrontFaceCube(measured,cloud,.20,kp,K,D,int(im.width),int(im.height));
-          auto b=nvwa::previewFrontFaceCube(measured,cloud,.35,kp,K,D,int(im.width),int(im.height));
+          std::string rt,rb;
+          auto t=nvwa::previewFrontFaceCube(measured,cloud,.20,kp,K,D,int(im.width),int(im.height),&rt);
+          auto b=nvwa::previewFrontFaceCube(measured,cloud,.35,kp,K,D,int(im.width),int(im.height),&rb);
+          report("face_200",rt);report("face_350",rb);
           if(t&&!b)fit=t;
         }catch(const cv::Exception&){}
       }
@@ -813,7 +817,9 @@ private:
           if(std::isfinite(z)&&std::abs(z-center_z)<.22&&coloredAt(x,y))
             roi_mask.at<uint8_t>(y-py0,x-px0)=1;
         }
-        auto quad=nvwa::previewFrontMaskQuad(roi_mask,1.,1.);
+        std::string qr;
+        auto quad=nvwa::previewFrontMaskQuad(roi_mask,1.,1.,&qr);
+        report("mask_quad",qr);
         if(quad.size()==4&&recoveryBudget()){
           for(auto& v:quad){v.x+=px0;v.y+=py0;}
           nvwa::SegInstance expanded;expanded.box=candidate.box;
@@ -824,6 +830,7 @@ private:
             std::memcpy(expanded.mask.data()+size_t(y)*im.width+px0,
                         roi_mask.ptr<uint8_t>(y-py0),size_t(px1-px0));
           auto ex_samples=sample(expanded,0);
+          report("mask_points",std::to_string(ex_samples.size()));
           if(ex_samples.size()>=80&&ex_samples.size()<=1600&&recoveryBudget()){
             const auto ex_cloud=nvwa::physicalCloud(ex_samples);
             auto ex_measured=nvwa::measureVisibleEdges(ex_cloud);
@@ -833,8 +840,10 @@ private:
               ++top_mask_veto;
             }else if(recoveryBudget()){
               try{
-                auto t=nvwa::previewFrontQuadCube(ex_measured,ex_cloud,.20,quad,K,D,true);
-                auto b=nvwa::previewFrontQuadCube(ex_measured,ex_cloud,.35,quad,K,D,true);
+                std::string rt,rb;
+                auto t=nvwa::previewFrontQuadCube(ex_measured,ex_cloud,.20,quad,K,D,true,&rt);
+                auto b=nvwa::previewFrontQuadCube(ex_measured,ex_cloud,.35,quad,K,D,true,&rb);
+                report("mask_200",rt);report("mask_350",rb);
                 if(b)++top_mask_veto;
                 if(t&&!b&&recoveryBudget()){
                   fit=std::move(t);candidate=std::move(expanded);
@@ -852,9 +861,10 @@ private:
         ++top_rejected_budget;continue;
       }
       if(!fit){
-        if(!recoveryBudget())++top_rejected_budget;else ++top_rejected_fit;
+        if(!recoveryBudget()){report("result","TIME_BUDGET");++top_rejected_budget;}else {report("result",measured.single_face?"SINGLE_FACE_SIZE_UNKNOWN":"NO_SIZE_FIT");++top_rejected_fit;}
         continue;
       }
+      report("result","RECOVERED");
       pose_recovered_cad.emplace(segs.size(),*fit);
       segs.push_back(std::move(candidate));merged_seg.push_back(false);
       hints.push_back({"POSE_TOP_RGBD_RECOVERY",false,std::move(samples),std::move(measured)});
@@ -1131,12 +1141,12 @@ private:
       // measured geometry, rather than running RANSAC twice per mask.
       const auto& hint=hints[si];
       const auto samples=hint.measured?hint.samples:sample(inst,0);
-      if(samples.size()<80||samples.size()>1600){++depth_insufficient;continue;}
+      if(samples.size()<80||samples.size()>1600){add(task.status[0],"geometry_seg_reject_"+std::to_string(si),std::string(samples.size()<80?"POINTS_LOW":"POINTS_HIGH")+":"+std::to_string(samples.size()));++depth_insufficient;continue;}
       const auto points=nvwa::physicalCloud(samples);
       std::vector<double> zs;zs.reserve(samples.size());
       for(const auto& q:samples)zs.push_back(q.point.z());
       const auto measured=hint.measured?*hint.measured:nvwa::measureVisibleEdges(points);
-      if(!measured.plane_count){++no_plane;continue;}
+      if(!measured.plane_count){add(task.status[0],"geometry_seg_reject_"+std::to_string(si),"NO_PLANE");++no_plane;continue;}
       measured_ok[si]=true;
       triples+=measured.orthogonal_triples;
       const auto size=nvwa::previewSizeEvidence(measured);
@@ -1152,6 +1162,22 @@ private:
       const auto recovered_cad=pose_recovered_cad.find(si);
       if(!base_cube&&!top_cube&&!size.rejects_top&&recovered_cad!=pose_recovered_cad.end())top_cube=recovered_cad->second;
       bool front_recovery=false,front_mask_recovery=false,front_rgb_recovery=false;
+      std::string face350="NOT_ATTEMPTED",face200="NOT_ATTEMPTED",mask_quad="NOT_ATTEMPTED";
+      std::string mask350="NOT_ATTEMPTED",mask200="NOT_ATTEMPTED",rgb350="NOT_ATTEMPTED",rgb200="NOT_ATTEMPTED",rgb_quad="NOT_ATTEMPTED";
+      const auto gate=[&](bool mask)->std::string{
+        if(base_cube||top_cube)return "CAD_AVAILABLE";
+        if(!measured.single_face)return "NO_FACE";
+        if(size.outline_m>.40||size.supported_span_m>.40)return "SPAN_GT_400";
+        if(mask&&hints[si].source!="RAW_MASK")return "NOT_RAW_MASK";
+        if(!mask&&(pi<0||!job.pose_ok))return "NO_MATCHED_POSE";
+        if(!mask&&(pose_class<0||pose_class>2))return "POSE_CLASS";
+        if(!mask&&size_t(pi)<merged_pose.size()&&merged_pose[size_t(pi)])return "MERGED_POSE";
+        if(!mask&&job.pose_boxes[size_t(pi)].keypoints.size()!=8)return "KEYPOINT_COUNT";
+        if((mask?front_mask_attempts:front_attempts)>=2)return "ATTEMPT_LIMIT";
+        if(steadyNs()-work_start>=21000000LL)return "TIME_BUDGET";
+        return "ELIGIBLE";
+      };
+      const std::string face_gate=gate(false);
       if(!base_cube&&!top_cube&&measured.single_face&&pi>=0&&job.pose_ok&&
          pose_class>=0&&pose_class<=2&&size.outline_m<=.40&&size.supported_span_m<=.40&&
          front_attempts<2&&steadyNs()-work_start<21000000LL&&
@@ -1163,37 +1189,42 @@ private:
         for(size_t j=0;j<8;++j)kp[j]={points2d[j].x,points2d[j].y,points2d[j].confidence};
         // Network label is not a metric size measurement.
         try{
-          auto a=nvwa::previewFrontFaceCube(measured,points,.35,kp,K,D,int(im.width),int(im.height));
+          auto a=nvwa::previewFrontFaceCube(measured,points,.35,kp,K,D,int(im.width),int(im.height),&face350);
+          if(size.rejects_top)face200="SIZE_VETO";
           auto t=size.rejects_top?std::optional<nvwa::LocalCube>{}:
-            nvwa::previewFrontFaceCube(measured,points,.20,kp,K,D,int(im.width),int(im.height));
+            nvwa::previewFrontFaceCube(measured,points,.20,kp,K,D,int(im.width),int(im.height),&face200);
           if(bool(a)!=bool(t)){
             base_cube=a;top_cube=t;front_recovery=true;++front_recovered;
           }
-        }catch(const cv::Exception&){/* Preserve the original geometry result. */}
+        }catch(const cv::Exception&){if(face350=="NOT_ATTEMPTED")face350="CV_EXCEPTION";else face200="CV_EXCEPTION";}
       }
       // A frontal mask can be a much better boundary than an unstable
       // indexed Pose prediction. Do not use synthetic/recovered masks
       // as independent evidence or touch an already valid CAD fit.
+      const std::string mask_gate=gate(true);
       if(!base_cube&&!top_cube&&measured.single_face&&hints[si].source=="RAW_MASK"&&
          size.outline_m<=.40&&size.supported_span_m<=.40&&
          front_mask_attempts<2&&steadyNs()-work_start<21000000LL){
         ++front_mask_attempts;
         try{
-          const auto quad=nvwa::previewFrontMaskQuad(small_mask,sx,sy);
+          const auto quad=nvwa::previewFrontMaskQuad(small_mask,sx,sy,&mask_quad);
           if(!quad.empty()){
-            auto a=nvwa::previewFrontQuadCube(measured,points,.35,quad,K,D,true);
+            auto a=nvwa::previewFrontQuadCube(measured,points,.35,quad,K,D,true,&mask350);
+            if(size.rejects_top)mask200="SIZE_VETO";
             auto t=size.rejects_top?std::optional<nvwa::LocalCube>{}:
-              nvwa::previewFrontQuadCube(measured,points,.20,quad,K,D,true);
+              nvwa::previewFrontQuadCube(measured,points,.20,quad,K,D,true,&mask200);
             // Refine only the raw frontal silhouette in the original RGB grid.
              // Keep the original certified result if refinement fails.
              if(!a&&!t&&front_rgb_attempts<2&&steadyNs()-work_start<20000000LL){
                ++front_rgb_attempts;
                try{
                  const auto refined=nvwa::previewRefineFrontRgbQuad(color_raw,quad);
+                 rgb_quad=refined.empty()?"RGB_REFINE_FAILED":"OK";
                  if(!refined.empty()){
-                   auto ra=nvwa::previewFrontQuadCube(measured,points,.35,refined,K,D,true);
+                   auto ra=nvwa::previewFrontQuadCube(measured,points,.35,refined,K,D,true,&rgb350);
+                   if(size.rejects_top)rgb200="SIZE_VETO";
                    auto rt=size.rejects_top?std::optional<nvwa::LocalCube>{}:
-                     nvwa::previewFrontQuadCube(measured,points,.20,refined,K,D,true);
+                     nvwa::previewFrontQuadCube(measured,points,.20,refined,K,D,true,&rgb200);
                    if(bool(ra)!=bool(rt)&&!(a&&t)){
                      const auto& proposed=ra?*ra:*rt;
                      const bool raw_valid=bool(a)!=bool(t);
@@ -1205,14 +1236,14 @@ private:
                      }
                    }
                  }
-               }catch(const cv::Exception&){/* retain unrefined result */}
+               }catch(const cv::Exception&){rgb_quad="CV_EXCEPTION";}
              }
              if(bool(a)!=bool(t)){
               base_cube=a;top_cube=t;front_mask_recovery=true;
               ++front_mask_recovered;
             }
           }
-        }catch(const cv::Exception&){/* no replacement without evidence */}
+        }catch(const cv::Exception&){mask_quad="CV_EXCEPTION";}
       }
       if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
       std::optional<nvwa::NearTopRefinement> near_top;
@@ -1428,6 +1459,14 @@ private:
       add(evidence,"physical_source",front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
       add(evidence,"front_face_recovery",front_recovery||front_mask_recovery?"true":"false");
       add(evidence,"front_mask_recovery",front_mask_recovery?"true":"false");
+      add(evidence,"front_face_gate",face_gate);add(evidence,"front_mask_gate",mask_gate);
+      add(evidence,"front_face_350",face350);add(evidence,"front_face_200",face200);
+      add(evidence,"front_mask_quad",mask_quad);add(evidence,"front_mask_350",mask350);add(evidence,"front_mask_200",mask200);
+      add(evidence,"front_rgb_quad",rgb_quad);add(evidence,"front_rgb_350",rgb350);add(evidence,"front_rgb_200",rgb200);
+      add(evidence,"front_cloud_points",std::to_string(points.size()));
+      add(evidence,"front_plane_rmse_mm",measured.single_face?cv::format("%.2f",1000.*measured.single_face->rmse):"--");
+      add(evidence,"front_plane_abs_normal_z",measured.single_face?cv::format("%.4f",std::abs(measured.single_face->normal.z())):"--");
+      add(evidence,"front_size_state",cube?"CAD_AVAILABLE":size.rejects_top?"SIZE_VETO":"SIZE_UNKNOWN");
        add(evidence,"front_rgb_recovery",front_rgb_recovery?"true":"false");
       add(evidence,"inferred",inferred?"true":"false");
       add(evidence,"cad_edge_mm",cube?cv::format("%.0f",cube->edge*1000.):"--");
