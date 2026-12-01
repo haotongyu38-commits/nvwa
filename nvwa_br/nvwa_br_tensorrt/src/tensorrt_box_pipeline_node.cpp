@@ -748,6 +748,8 @@ private:
     std::optional<nvwa::LocalCube> shown_cube;
     uint64_t rigid_display_id=0;
     bool rigid_display_rejected=false;
+    double span_quality=0.;
+    bool current_raw_mask=false;
   };
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
@@ -1879,6 +1881,11 @@ private:
         cad_box_valid=cad_box_valid&&cad_box[2]>cad_box[0]&&cad_box[3]>cad_box[1];
       }
       weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,use_display_pose?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0,display_cube&&display_cube->pose_rejected});
+      weighted.back().span_quality=span_quality;
+      weighted.back().current_raw_mask=hint.source=="RAW_MASK";
+      add(evidence,"observed_color",std::to_string(observation.observed_color));
+      add(evidence,"cad_display_valid",cad_box_valid?"true":"false");
+      add(evidence,"base_span_quality",cv::format("%.3f",span_quality));
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -2251,6 +2258,48 @@ private:
           association,rejected,measured_ok,weighted,track_pose,reference.world);
         geometry_display_kalman_.finish();
         add(task.status[0],"geometry",detail);
+        // Same-acquisition TOP duplicates must not create two physical
+        // tracks, two independent direction votes or two tower candidates.
+        // Preserve the rejected raw instance row for diagnosis.
+        size_t duplicate_cad_top=0;
+        if(observation_mode_=="r9_three_models"){
+          std::vector<bool> duplicate(weighted.size(),false);
+          const auto eligible=[](const WeightedRow& w){
+            return w.cube&&!w.inferred&&!w.cube->inferred&&w.metric_top;
+          };
+          const auto score=[](const WeightedRow& w){
+            return (w.pose_index>=0?4:0)+(w.direction>=0?2:0)+(w.current_raw_mask?1:0);
+          };
+          const auto set_value=[&](Status& row,const std::string& key,const std::string& value){
+            for(auto& kv:row.values)if(kv.key==key){kv.value=value;return;}
+            add(row,key,value);
+          };
+          for(size_t i=0;i<weighted.size();++i){
+            if(duplicate[i]||!eligible(weighted[i]))continue;
+            for(size_t j=i+1;j<weighted.size();++j){
+              if(duplicate[j]||!eligible(weighted[j])||
+                 !nvwa::duplicateMeasuredTop(weighted[i].observation,weighted[j].observation))continue;
+              const size_t keep=score(weighted[j])>score(weighted[i])?j:i;
+              const size_t drop=keep==i?j:i;
+              auto& a=weighted[keep];const auto& b=weighted[drop];
+              auto& row=task.status[b.row];
+              add(row,"duplicate_cad_top_of_seg",std::to_string(a.seg_index));
+              add(row,"duplicate_raw_top_candidate","true");
+              row.name="b54/duplicate_top/"+std::to_string(b.seg_index);
+              set_value(row,"top_candidate","false");set_value(row,"physical_top","false");
+              if(a.direction>=0&&b.direction>=0&&a.direction!=b.direction){
+                a.direction=-1;a.red_angle=-1.;a.red_axis.setZero();a.pure_front_color=-1;
+                set_value(task.status[a.row],"up","UNKNOWN");
+                set_value(task.status[a.row],"orientation_reason","DUPLICATE_DIRECTION_CONFLICT");
+              }
+              duplicate[drop]=true;++duplicate_cad_top;
+              if(drop==i)break;
+            }
+          }
+          size_t index=0;
+          weighted.erase(std::remove_if(weighted.begin(),weighted.end(),[&](const auto&){return duplicate[index++];}),weighted.end());
+        }
+        add(task.status[0],"duplicate_cad_top",std::to_string(duplicate_cad_top));
         // Never select one oriented candidate while other surviving top
         // candidates lack geometry. Count unaccounted Pose/Seg tops.
         size_t unresolved=0;
@@ -2435,6 +2484,7 @@ private:
         std::vector<size_t> candidates;
         std::vector<nvwa::LocalLayerMetric> layers;
         size_t no_cad=0,no_class=0,not_upright=0,provisional_layers=0;
+        size_t no_gravity_reference=0,axis_outside_level_gate=0;
         for(size_t i=0;i<weighted.size();++i){
           const auto& w=weighted[i];const auto& st=stable[i];
           int layer_class=nvwa::towerPreviewClass(w.observation,st);
@@ -2450,7 +2500,14 @@ private:
           if((layer_class==2)!=(q.edge<.25))continue;
           // Reject non-upright CAD hypotheses for stacked tower contact.
           double vertical=0.;for(int k=0;k<3;++k)vertical=std::max(vertical,std::abs(q.axes.col(k).y()));
-          if(!level_assumed_||vertical<.9659){++not_upright;continue;}
+          add(task.status[w.row],"tower_vertical_alignment",cv::format("%.6f",vertical));
+          if(!level_assumed_||vertical<.9659){
+            ++not_upright;
+            if(!level_assumed_)++no_gravity_reference;else ++axis_outside_level_gate;
+            add(task.status[w.row],"tower_layer_gate",!level_assumed_?"NO_GRAVITY_REFERENCE":"AXIS_OUTSIDE_LEVEL_GATE");
+            continue;
+          }
+          add(task.status[w.row],"tower_layer_gate","UPRIGHT_OK");
           if(st.id<0)++provisional_layers;
           candidates.push_back(i);
           layers.push_back({q.center.x(),q.center.z(),-q.center.y()-q.edge*.5,
@@ -3278,6 +3335,9 @@ private:
         add(task.status[0],"tower_no_cad",std::to_string(no_cad));
         add(task.status[0],"tower_no_class",std::to_string(no_class));
         add(task.status[0],"tower_not_upright",std::to_string(not_upright));
+        add(task.status[0],"tower_no_gravity_reference",std::to_string(no_gravity_reference));
+        add(task.status[0],"tower_axis_outside_level_gate",std::to_string(axis_outside_level_gate));
+        add(task.status[0],"tower_gravity_source",level_assumed_?"OPTICAL_LEVEL_ASSUMPTION":"NONE");
         add(task.status[0],"tower_provisional_layers",std::to_string(provisional_layers));
         add(task.status[0],"tower_nominal_contact_pairs",std::to_string(nominal_contact_pairs));
         add(task.status[0],"tower_contact_pairs",std::to_string(contact_pairs));
