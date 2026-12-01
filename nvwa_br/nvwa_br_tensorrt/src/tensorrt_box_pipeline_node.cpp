@@ -2724,6 +2724,12 @@ private:
           raw_veto(!bases_confirmed,"BASE_COLORS_UNCONFIRMED");
           raw_veto(!(stable[top_i].id==2||anchor.pure_front_color>=0||(anchor.metric_top&&anchor.direction>=0)),"TOP_EVIDENCE_MISSING");
           raw_veto(flip_target_!="RED_UP"&&flip_target_!="BLUE_UP","TARGET_INVALID");
+          // Independent current top color evidence may revoke historical
+          // advice even when strict full assembly or display pose is rejected.
+          if(layers[chain.front()].cls==2&&anchor.metric_top&&anchor.cube&&!anchor.inferred&&!anchor.cube->inferred&&
+             !anchor.observation.veto_top&&anchor.observation.mixed&&anchor.direction>=0&&
+             (flip_target_=="RED_UP"||flip_target_=="BLUE_UP"))
+            ui.measured_top_action=nvwa::towerDisplayActionFromFront(true,anchor.direction,anchor.pure_front_color,flip_target_=="RED_UP");
           if(identity.cube&&!identity.inferred&&!identity.cube->inferred){
             const auto& p=identity.cube->center;ui.anchor={p.x(),p.y(),p.z()};ui.anchor_valid=p.allFinite();
           }
@@ -3104,6 +3110,9 @@ private:
           // measured CAD slot IDs may only corroborate bounded history.
           for(size_t k=0;k<3;++k)sample.observed_slot_tracks[2-k]=stable[candidates[c[k]]].track;
           sample.raw_veto_sources="SOFT_CONTACT_ONLY";
+          if(!top.observation.veto_top&&top.observation.mixed&&top.direction>=0&&
+             (flip_target_=="RED_UP"||flip_target_=="BLUE_UP"))
+            sample.measured_top_action=nvwa::towerDisplayActionFromFront(true,top.direction,top.pure_front_color,flip_target_=="RED_UP");
           if(old==tower_display_input.end())tower_display_input.push_back(std::move(sample));else *old=std::move(sample);
           ++soft_full_towers;
         }
@@ -3690,6 +3699,7 @@ private:
               add(row,"anchor_valid",s.anchor_valid?"true":"false");
               add(row,"observed_slot_tracks",std::to_string(s.observed_slot_tracks[0])+","+std::to_string(s.observed_slot_tracks[1])+","+std::to_string(s.observed_slot_tracks[2]));
               add(row,"raw_veto_sources",s.raw_veto_sources);
+              add(row,"measured_top_action",s.measured_top_action);
               add(row,"anchor",cv::format("%.6f,%.6f,%.6f",s.anchor[0],s.anchor[1],s.anchor[2]));
               add(row,"partial_supported",s.partial_supported?"true":"false");
               add(row,"bottom_out_of_frame",s.bottom_out_of_frame?"true":"false");
