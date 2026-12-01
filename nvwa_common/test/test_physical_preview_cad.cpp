@@ -1,4 +1,5 @@
 #include <nvwa_common/physical_cad.hpp>
+#include <nvwa_common/preview_occluded_base.hpp>
 #include <nvwa_common/preview_tower_model.hpp>
 #include <nvwa_common/preview_geometry_kalman.hpp>
 #include <cassert>
@@ -117,6 +118,39 @@ int main(){
     wrong=seed;wrong.inferred=true;assert(!refineNearTopCube(wrong,pts));
     wrong=seed;wrong.center.z()=1.3;assert(!refineNearTopCube(wrong,pts));
     assert(!refineNearTopCube(seed,std::vector<Eigen::Vector3d>(80,pts.front())));
+  }
+  // Occluded lower base: two independently measured side patches and
+  // a supported upper edge. No hidden vertices are counted as measured.
+  {
+    LocalCube middle;middle.edge=.35;middle.coverage=1.;middle.center={.40,0.,1.40};
+    std::vector<Eigen::Vector3d> samples;MeasuredCuboid partial;
+    for(int k:{0,2}){
+      PlaneFit plane;plane.normal=Eigen::Vector3d::Zero();plane.normal[k]=-1.;plane.rmse=.002;
+      plane.offset=k==0?.225:1.225;
+      for(int i=0;i<12;++i)for(int j=0;j<12;++j){
+        const double y=.175+.14*i/11.,t=.02+.27*j/11.;
+        const Eigen::Vector3d p=k==0?Eigen::Vector3d(.225,y,1.225+t):Eigen::Vector3d(.225+t,y,1.225);
+        plane.inliers.push_back(samples.size());samples.push_back(p);
+      }
+      partial.planes.push_back(plane);
+    }
+    FaceOutline edge;edge.plane_index=1;
+    edge.corners={Eigen::Vector3d(.245,.175,1.225),Eigen::Vector3d(.515,.175,1.225),
+      Eigen::Vector3d(.515,.315,1.225),Eigen::Vector3d(.245,.315,1.225)};
+    edge.side_supported[0]=true;partial.outlines.push_back(edge);
+    const auto base=previewOccludedBase(middle,samples,partial,up);
+    assert(base.candidate&&base.candidate->inferred&&base.planes==2&&base.coverage>.99);
+    assert((base.candidate->center-Eigen::Vector3d(.40,.35,1.40)).norm()<1e-8);
+    assert(base.rms_mm<1e-6&&base.center_interval_mm>0.);
+    auto one=partial;one.planes.pop_back();assert(!previewOccludedBase(middle,samples,one,up).candidate);
+    auto weak=partial;weak.planes[0].rmse=.007;assert(!previewOccludedBase(middle,samples,weak,up).candidate);
+    auto hidden=partial;hidden.outlines.clear();assert(!previewOccludedBase(middle,samples,hidden,up).candidate);
+    auto shifted=samples;for(auto& p:shifted)p.x()+=.10;
+    assert(!previewOccludedBase(middle,shifted,partial,up).candidate);
+    auto dirty=samples;for(size_t i=0;i<80;++i)dirty.emplace_back(.40,.35,1.40);
+    assert(!previewOccludedBase(middle,dirty,partial,up).candidate);
+    auto invalid_middle=middle;invalid_middle.inferred=true;
+    assert(!previewOccludedBase(invalid_middle,samples,partial,up).candidate);
   }
   // Display-only geometry: equivalent 90-degree axis permutations must
   // not create a physical rotation or relocate a measured corner.
