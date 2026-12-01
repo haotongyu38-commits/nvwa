@@ -760,7 +760,11 @@ int main(int argc,char** argv){
         if(!experimental_view)p(173,"Pose "+shortNumber(field(stats,"pose_completed_fps"))+"  Seg "+shortNumber(field(stats,"seg_completed_fps"))+" FPS","Pose "+shortNumber(field(stats,"pose_completed_fps"))+" Seg "+shortNumber(field(stats,"seg_completed_fps"))+" FPS",15);
         else p(173,"覆盖/过期 "+std::to_string(node->dropped.load())+"  错误 "+std::to_string(node->errors.load()),"Dropped "+std::to_string(node->dropped.load())+" errors "+std::to_string(node->errors.load()),15);
         p(243,"深度 / 塔位姿","DEPTH / TOWER POSE",20,{220,210,100});
-        p(273,(field(evidence,"tower_pose_valid")=="true"||field(evidence,"tower_visible_anchor_valid")=="true")?"相机坐标 · 水平假设":node->gravity()?"姿态参考未校验":"无重力参考",node->gravity()?"Unverified up vector / level":"No gravity: quality only",15,{80,210,255});
+        const auto gravity_source=field(evidence,"tower_gravity_source");
+        const bool gravity_tf=field(evidence,"tower_gravity_valid")=="true"&&gravity_source=="CONFIGURED_GRAVITY_TF";
+        const std::string gravity_text=gravity_tf?"重力TF · XYZ相机坐标":gravity_source=="TF_UNAVAILABLE"?"重力TF缺失 · 方向未知":
+          gravity_source=="OPTICAL_LEVEL_ASSUMPTION"?"相机坐标 · 水平假设":node->gravity()?"姿态参考未校验":"无重力参考";
+        p(273,gravity_text,gravity_tf?"Gravity TF / optical XYZ":gravity_source,15,gravity_tf?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
         p(407,"物料 / 塔体","MATERIAL / TOWER",20,{220,210,100});
         if(!experimental_view){
           p(304,"深度计算 "+shortNumber(field(stats,"depth_preview_ms"))+" ms  同步 "+chineseSync(field(evidence,"rgbd_sync")),"Depth "+shortNumber(field(stats,"depth_preview_ms"))+" ms / "+field(evidence,"rgbd_sync"),15);
@@ -793,7 +797,7 @@ int main(int argc,char** argv){
               const auto type=field(evidence,"tower_display_type");
               p(438,b54::towerCategoryLabel(type,category),"Tower "+category+" "+type,15,b54::towerCategoryColor(category));
             }
-            p(461,"局部方向 "+field(evidence,"local_flip_max_frames","0")+"/5  未决 "+field(evidence,"unresolved_top"),"Flip consensus "+field(evidence,"flip_frames")+"/5 unresolved "+field(evidence,"unresolved_top"),15);
+            p(461,"局部方向 "+field(evidence,"local_flip_max_frames","0")+"/5  未决 "+field(evidence,"unresolved_top")+"  局部框 "+field(evidence,"b56_upper_partial_count","0"),"Flip consensus "+field(evidence,"flip_frames")+"/5 unresolved "+field(evidence,"unresolved_top")+" partial "+field(evidence,"b56_upper_partial_count","0"),15);
             int row=0;
             std::vector<size_t> order;
             for(size_t i=1;i<evidence->status.size();++i)order.push_back(i);
@@ -809,13 +813,14 @@ int main(int argc,char** argv){
               std::string extra=direction;
               if(extra.empty()&&(local=="RED_UP"||local=="BLUE_UP"||local=="MIXED"))extra=local=="RED_UP"?"局部红上":local=="BLUE_UP"?"局部蓝上":"局部双色";
               if(field(q,"physical_top")=="true"){
-                const auto a=field(q,"flip_preview_action");
-                extra="ID"+field(q,"track_id")+(a=="KEEP"?" 保持":a=="QUARTER_TURN"?" 90°":a=="HALF_TURN"?" 180°":" 待定");
+                const auto measured=field(q,"current_local_up","UNKNOWN");
+                extra=measured=="RED_UP"?"实测红上":measured=="BLUE_UP"?"实测蓝上":measured=="MIXED"?"实测双色":"方向待测";
+                extra+=" ID"+field(q,"track_id");
                 if(field(q,"flip_preview_selected")=="true")extra+=" *";
               }
               if(field(q,"pure_red_front")=="true")extra="红面朝前 · 90°候选";
               else if(field(q,"pure_blue_front")=="true")extra="蓝面朝前 · 90°候选";
-              if(field(q,"top_rejected")=="true")extra="尺寸否决塔顶";
+              if(field(q,"top_rejected")=="true"&&id=="2")extra="尺寸否决塔顶";
               p(486+row*24,name+" "+mm+" mm "+chineseSource(src)+" "+extra,
                 (id=="0"?"RED":id=="1"?"BLUE":id=="2"?"TOP":"UNKNOWN")+std::string(" ")+mm+" mm "+src+" "+(up!="UNKNOWN"?up:local),14);
               ++row;
