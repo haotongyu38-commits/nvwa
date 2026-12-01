@@ -17,12 +17,13 @@ struct TowerPosePreview {
   int points=0;
   double pnp_weight=0.;
   int aligned_base_layers=1;
+  Eigen::Vector3d gravity_up{0,-1,0};
 };
 // Optical coordinates x right, y down, z forward; assumed-level frame
 // x right, y forward, z up. Choose a square symmetry representative,
 // not a uniquely observable physical heading.
-inline Eigen::Matrix3d towerUprightAxes(const Eigen::Matrix3d& a,const Eigen::Vector3d& preferred){
-  const Eigen::Vector3d up(0,-1,0);
+inline Eigen::Matrix3d towerUprightAxes(const Eigen::Matrix3d& a,const Eigen::Vector3d& preferred,
+    const Eigen::Vector3d& up=Eigen::Vector3d(0,-1,0)){
   int k=0;for(int j=1;j<3;++j)if(std::abs(a.col(j).dot(up))>std::abs(a.col(k).dot(up)))k=j;
   Eigen::Vector3d z=a.col(k);if(z.dot(up)<0)z=-z;
   int i=(k+1)%3,j=(k+2)%3;
@@ -44,7 +45,7 @@ inline std::optional<Eigen::Matrix3d> towerMetricRotation(const Eigen::Matrix3d&
 }
 inline void towerPoseAngles(TowerPosePreview& out){
   Eigen::Matrix3d level;level<<1,0,0,0,0,1,0,-1,0;
-  const Eigen::Matrix3d A=level*out.rotation;
+  const Eigen::Matrix3d A=level*opticalGravityLevelRotation(out.gravity_up)*out.rotation;
   constexpr double deg=180./3.141592653589793;
   out.yaw=std::remainder(std::atan2(A(1,0),A(0,0))*deg,90.);
   out.pitch=std::asin(std::clamp(-A(2,0),-1.,1.))*deg;
@@ -55,15 +56,16 @@ inline double towerRotationDifference(const Eigen::Matrix3d& a,const Eigen::Matr
 }
 inline TowerPosePreview previewTowerPose(const Eigen::Vector3d& depth_center,
     const Eigen::Matrix3d& depth_axes,double edge,const std::array<TowerPoseKeypoint,8>& keypoints,
-    const cv::Mat& K,const cv::Mat& D,int width,int height,bool allow_pnp,double coverage=1.,size_t planes=2,bool shared_corners=false){
-  TowerPosePreview out;
+    const cv::Mat& K,const cv::Mat& D,int width,int height,bool allow_pnp,double coverage=1.,size_t planes=2,bool shared_corners=false,
+    const Eigen::Vector3d& gravity_up=Eigen::Vector3d(0,-1,0)){
+  TowerPosePreview out;out.gravity_up=gravity_up;
   (void)planes; // retained for source compatibility and external diagnostics
   if(!depth_center.allFinite()||depth_center.z()<=.15||!depth_axes.allFinite()||
      !std::isfinite(edge)||edge<.30||edge>.40)return out;
   const auto metric=towerMetricRotation(depth_axes);
   if(!metric)return out;
-  Eigen::Matrix3d R=towerUprightAxes(*metric,Eigen::Vector3d::UnitX());
-  if(R.col(2).dot(Eigen::Vector3d(0,-1,0))<.9659)return out;
+  Eigen::Matrix3d R=towerUprightAxes(*metric,Eigen::Vector3d::UnitX(),gravity_up);
+  if(R.col(2).dot(gravity_up)<.9659)return out;
   Eigen::Vector3d center=depth_center;
   out.valid=true;out.source="DEPTH";out.pnp_reason="NO_ASSOCIATED_POSE";
   if(allow_pnp){
@@ -125,7 +127,7 @@ inline TowerPosePreview previewTowerPose(const Eigen::Vector3d& depth_center,
           if(normal.dot(face.normalized())>-.30)continue; // no hidden back-face solution
         }
         const double rms=std::sqrt(sq/object.size()),delta=(pc-depth_center).norm();
-        const Eigen::Matrix3d aligned=towerUprightAxes(pR,R.col(0));
+        const Eigen::Matrix3d aligned=towerUprightAxes(pR,R.col(0),gravity_up);
         const double angle=std::acos(std::clamp(((R.transpose()*aligned).trace()-1.)*.5,-1.,1.))*180./3.141592653589793;
         const double score=rms/6.+delta/.045+angle/12.;
         if(!std::isfinite(score))continue;
@@ -193,7 +195,7 @@ inline bool refineTowerBaseOrientation(TowerPosePreview& pose,const Eigen::Vecto
      !std::isfinite(height)||height<=0.)return false;
   const auto metric=towerMetricRotation(upper_axes);
   if(!metric)return false;
-  const Eigen::Matrix3d R=towerUprightAxes(*metric,pose.rotation.col(0));
+  const Eigen::Matrix3d R=towerUprightAxes(*metric,pose.rotation.col(0),pose.gravity_up);
   const Eigen::Vector3d delta=upper_center-pose.bottom;
   const double vertical=delta.dot(pose.rotation.col(2));
   if(std::abs(vertical-height)>.025||
