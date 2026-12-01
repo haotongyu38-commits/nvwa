@@ -809,6 +809,7 @@ private:
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
     size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
+    size_t ordered_top_attempts=0,ordered_top_extra_attempts=0,ordered_top_refined=0;
     const bool joint_enabled=joint_top_enabled_;
     add(summary,"joint_top_enabled",joint_enabled?"true":"false");
     const auto work_start=steadyNs();
@@ -1508,20 +1509,37 @@ private:
         }catch(const cv::Exception&){joint_top.reset();}
       }
       std::optional<nvwa::OrderedCadRefinement> ordered_fit;
-      if((base_cube||top_cube)&&pi>=0&&job.pose_ok&&size_t(pi)<job.pose_boxes.size()&&
-         !hints[si].inferred&&hints[si].source=="RAW_MASK"&&
-         ordered_attempts<2&&fresh(job.stamp_ns)&&steadyNs()-work_start<18000000LL){
+      std::string ordered_gate="NO_CURRENT_CAD";
+      // Preserve the first two existing slots. A three-model frame with
+      // a measured TOP otherwise starved by the two base candidates may
+      // use one additional ordered refinement before the SAME deadlines.
+      // The existing independent RGB-D acceptance rules are unchanged.
+      const bool ordered_top=bool(top_cube)&&!base_cube;
+      const bool ordered_extra=observation_mode_=="r9_three_models"&&ordered_top&&
+        ordered_top_attempts==0&&ordered_attempts==2;
+      if(base_cube||top_cube){
         const auto& seed=base_cube?*base_cube:*top_cube;
-        // Never use a TOP-class partial pose to pull a physical base.
-        if((seed.edge<.25)==(pose_class==2)){
+        if(pi<0||!job.pose_ok||size_t(pi)>=job.pose_boxes.size())ordered_gate="NO_ASSOCIATED_POSE";
+        else if(hints[si].inferred||hints[si].source!="RAW_MASK")ordered_gate="NON_INDEPENDENT_MASK";
+        else if((seed.edge<.25)!=(pose_class==2))ordered_gate="CLASS_MISMATCH";
+        else if(ordered_attempts>=2&&!ordered_extra)ordered_gate="ATTEMPT_BUDGET";
+        else if(!fresh(job.stamp_ns)||steadyNs()-work_start>=18000000LL)ordered_gate="TIME_BUDGET";
+        else {
           ++ordered_attempts;
+          if(ordered_top)++ordered_top_attempts;
+          if(ordered_extra)++ordered_top_extra_attempts;
+          ordered_gate="REJECTED";
           try{
             ordered_fit=nvwa::refineOrderedCad(seed,job.pose_boxes[size_t(pi)],points,K,D,int(im.width),int(im.height));
             if(ordered_fit&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
               if(base_cube)base_cube=ordered_fit->cube;else top_cube=ordered_fit->cube;
-              ++ordered_refined;
-            }else ordered_fit.reset();
-          }catch(const cv::Exception&){ordered_fit.reset();}
+              ++ordered_refined;if(ordered_top)++ordered_top_refined;
+              ordered_gate="ACCEPTED";
+            }else{
+              if(ordered_fit)ordered_gate="RESULT_EXPIRED";
+              ordered_fit.reset();
+            }
+          }catch(const cv::Exception&){ordered_fit.reset();ordered_gate="CV_EXCEPTION";}
         }
       }
       auto cube=base_cube?base_cube:top_cube;
@@ -1725,6 +1743,7 @@ private:
         if(cube)add(evidence,"cad_orthogonality_error",std::to_string((cube->axes.transpose()*cube->axes-Eigen::Matrix3d::Identity()).norm()));
       }
       add(evidence,"ordered_pnp_refined",ordered_fit?"true":"false");
+      add(evidence,"ordered_pnp_gate",ordered_gate);
       if(ordered_fit){
         add(evidence,"ordered_pnp_before_px",cv::format("%.3f",ordered_fit->before_px));
         add(evidence,"ordered_pnp_after_px",cv::format("%.3f",ordered_fit->after_px));
@@ -2007,6 +2026,9 @@ private:
       add(task.status[0],"joint_top_refined",std::to_string(joint_top_refined));
       add(task.status[0],"ordered_pnp_attempts",std::to_string(ordered_attempts));
       add(task.status[0],"ordered_pnp_refined",std::to_string(ordered_refined));
+      add(task.status[0],"ordered_top_attempts",std::to_string(ordered_top_attempts));
+      add(task.status[0],"ordered_top_extra_attempts",std::to_string(ordered_top_extra_attempts));
+      add(task.status[0],"ordered_top_refined",std::to_string(ordered_top_refined));
     add(task.status[0],"orthogonal_triples",std::to_string(triples));
     add(task.status[0],"edge_corners",std::to_string(edge_corners));
     return "D "+std::to_string(processed)+"/"+std::to_string(job.seg_frame.instances.size())+
