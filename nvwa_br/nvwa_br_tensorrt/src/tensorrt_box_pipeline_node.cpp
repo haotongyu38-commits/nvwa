@@ -8,6 +8,7 @@
 #include "b54_hatch.hpp"
 #include <nvwa_common/preview_tower_semantics.hpp>
 #include <nvwa_common/preview_tower_model.hpp>
+#include <nvwa_common/preview_occluded_base.hpp>
 #include <nvwa_common/preview_ordered_corners.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
@@ -752,6 +753,8 @@ private:
     bool rigid_display_rejected=false;
     double span_quality=0.;
     bool current_raw_mask=false;
+    std::vector<Eigen::Vector3d> completion_cloud;
+    nvwa::MeasuredCuboid completion_planes;
   };
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
@@ -1889,6 +1892,39 @@ private:
       add(evidence,"observed_color",std::to_string(observation.observed_color));
       add(evidence,"cad_display_valid",cad_box_valid?"true":"false");
       add(evidence,"base_span_quality",cv::format("%.3f",span_quality));
+      // Only a current, pure, independently size-supported raw mask may
+      // supply evidence to the separate completion preview. Preserve the
+      // actual cloud/plane indices, not nominal CAD vertices.
+      if(observation_mode_=="r9_three_models"&&!cube&&!inferred&&
+         nvwa::upperPartialEvidence(observation,false,false,span_quality,hint.source=="RAW_MASK")==2){
+        auto& row=weighted.back();
+        row.completion_cloud=points;row.completion_planes=measured;
+        add(evidence,"completion_input_points",std::to_string(points.size()));
+        const char* audit_env=std::getenv("B56_COMPLETION_CLOUD_AUDIT");
+        const bool cloud_audit=audit_env&&std::string(audit_env)=="1";
+        for(size_t k=0;k<measured.planes.size();++k){
+          const auto& p=measured.planes[k];
+          add(evidence,"completion_plane_"+std::to_string(k),cv::format("n=%.8f,%.8f,%.8f d=%.8f rms_mm=%.3f inliers=%zu",p.normal.x(),p.normal.y(),p.normal.z(),p.offset,1000.*p.rmse,p.inliers.size()));
+          if(cloud_audit){
+            std::string ids;
+            for(size_t i:p.inliers){if(!ids.empty())ids+=",";ids+=std::to_string(i);}
+            add(evidence,"completion_plane_indices_"+std::to_string(k),ids);
+          }
+        }
+        for(size_t k=0;k<measured.outlines.size();++k){
+          const auto& face=measured.outlines[k];std::string corners;
+          for(size_t j=0;j<4;++j){
+            const auto& p=face.corners[j];
+            corners+=cv::format("%.6f,%.6f,%.6f,%d,%d;",p.x(),p.y(),p.z(),int(face.side_supported[j]),int(face.corner_supported[j]));
+          }
+          add(evidence,"completion_outline_"+std::to_string(k),std::to_string(face.plane_index)+":"+corners);
+        }
+        if(cloud_audit){
+          std::string xyz;xyz.reserve(points.size()*32);
+          for(const auto& p:points)xyz+=cv::format("%.6f,%.6f,%.6f;",p.x(),p.y(),p.z());
+          add(evidence,"completion_cloud_xyz_m",xyz);
+        }
+      }
       std::vector<cv::Point2d> pose_pixels;
       std::vector<double> pose_quality;
       if(pi>=0&&!(pose_class==2&&veto_top)){
@@ -2638,6 +2674,12 @@ private:
         for(size_t i=0;i<layers.size();++i)if(layers[i].cls<2)starts.push_back(i);
         size_t assembly_attempts=0,assembly_ambiguous=0,assembly_short=0;
         std::vector<nvwa::TowerDisplaySample> tower_display_input;
+        struct CompletedPreview {
+          uint64_t tower_id=0;size_t instance=0;std::array<double,4> box{};
+          std::string action="UNKNOWN";double rms=-1.,interval=-1.;
+        };
+        std::vector<CompletedPreview> completed_previews;
+        size_t completion_attempts=0,completion_budget_skips=0,completion_ambiguous=0,display_only_holds=0;
         for(size_t a:starts){
           if(used[a])continue;
           if(layers[a].cls<2){
@@ -3074,8 +3116,112 @@ private:
             }
           }
           const bool rejected_display=std::any_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].rigid_display_rejected;});
-          if(rejected_display)ui.action=full?"UNKNOWN":"NO_ACT";
-          raw_veto(rejected_display,"RIGID_DISPLAY_REJECTED");
+          // POSE_OUTLIER_HELD is a temporal DISPLAY innovation gate, not
+          // a rejection of the independent current CAD. Strict current
+          // physical/contact/color evidence remains mandatory. Preserve
+          // the old conservative behavior for incomplete chains.
+          if(rejected_display&&!(metric_full&&action_full))ui.action=full?"UNKNOWN":"NO_ACT";
+          if(rejected_display&&metric_full&&action_full)++display_only_holds;
+          raw_veto(rejected_display&&!(metric_full&&action_full),"RIGID_DISPLAY_REJECTED");
+          add(task.status[0],"tower_display_hold_"+std::to_string(tower_id),
+            rejected_display?(metric_full&&action_full?"DISPLAY_ONLY_CURRENT_METRIC":"INCOMPLETE_VETO"):"NONE");
+          // Experimental completion is never appended to weighted, layers,
+          // measured_slot_tracks, metric_full or tower_display_input. It
+          // is an acquisition-local, separately labelled visual hypothesis.
+          if(observation_mode_=="r9_three_models"&&two_with_top&&!partial_full&&!missing_bottom&&
+             !identity.inferred&&identity.cube&&!identity.cube->inferred&&
+             anchor.metric_top&&anchor.cube&&!anchor.inferred&&!anchor.cube->inferred&&
+             gravity_valid&&ui.missing_slot_state!="EMPTY_CANDIDATE"&&
+             ui.missing_slot_state!="OUT_OF_FRAME"&&r.job->rgbd.info&&r.job->rgbd.depth&&
+             (get(task.status[0],"rgbd_sync")=="EXACT"||get(task.status[0],"rgbd_sync")=="APPROX")){
+            const auto& mid=*identity.cube;const auto& info=*r.job->rgbd.info;const auto& d=*r.job->rgbd.depth;
+            const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
+            const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
+            const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
+            std::vector<size_t> local;
+            for(size_t i=0;i<weighted.size();++i){
+              const auto& w=weighted[i];if(w.completion_cloud.empty())continue;
+              const auto& b=w.observation.box;const auto& m=identity.observation.box;
+              const double overlap=std::min(b[2],m[2])-std::max(b[0],m[0]);
+              if(overlap<=0.||b[3]<=m[3]||std::abs(w.observation.depth-mid.center.z())>.45)continue;
+              local.push_back(i);
+            }
+            if(local.size()>1)++completion_ambiguous;
+            if(local.size()==1){
+              auto& row=task.status[weighted[local.front()].row];const auto& w=weighted[local.front()];
+              if(completion_attempts>=1||steadyNs()-begin>=24000000LL||!fresh(r.job->stamp_ns)){
+                ++completion_budget_skips;add(row,"completion_gate","BUDGET");
+              }else{
+                ++completion_attempts;
+                const auto result=nvwa::previewOccludedBase(mid,w.completion_cloud,w.completion_planes,gravity_up);
+                add(row,"completion_plane_count",std::to_string(result.planes));
+                add(row,"completion_plane_rms_mm",cv::format("%.3f",result.plane_rms_mm));
+                add(row,"completion_surface_rms_mm",cv::format("%.3f",result.rms_mm));
+                add(row,"completion_coverage",cv::format("%.4f",result.coverage));
+                add(row,"completion_center_interval_mm",cv::format("%.3f",result.center_interval_mm));
+                std::string gate=result.reason;
+                if(result.candidate&&bytes&&!d.is_bigendian&&d.width==im.width&&d.height==im.height&&
+                   d.step>=size_t(d.width)*bytes&&d.data.size()>=size_t(d.step)*d.height){
+                  const auto& q=*result.candidate;
+                  std::vector<cv::Point3d> probes,vertices;
+                  for(int k=0;k<3;++k)for(int sign:{-1,1}){
+                    const Eigen::Vector3d n=sign*q.axes.col(k);
+                    const Eigen::Vector3d face=q.center+n*q.edge*.5;
+                    if(n.dot(face)>=0.)continue;
+                    for(int a:{-1,0,1})for(int b:{-1,0,1}){
+                      const Eigen::Vector3d p=face+.28*q.edge*a*q.axes.col((k+1)%3)+.28*q.edge*b*q.axes.col((k+2)%3);
+                      probes.emplace_back(p.x(),p.y(),p.z());
+                    }
+                  }
+                  bool valid=true;
+                  for(const auto& p:q.vertices()){if(!p.allFinite()||p.z()<=.15){valid=false;break;}vertices.emplace_back(p.x(),p.y(),p.z());}
+                  std::vector<cv::Point2d> uv,pixels;
+                  if(valid&&!probes.empty())try{
+                    cv::projectPoints(probes,cv::Vec3d(),cv::Vec3d(),K,D,pixels);
+                    cv::projectPoints(vertices,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+                  }catch(const cv::Exception&){valid=false;}
+                  int material=0,near=0,free=0;std::vector<cv::Point> sampled;
+                  for(size_t k=0;k<pixels.size();++k){
+                    const auto& p=pixels[k];if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<2||p.y<2||p.x>=d.width-2||p.y>=d.height-2)continue;
+                    const cv::Point pixel(cvRound(p.x),cvRound(p.y));
+                    if(std::find(sampled.begin(),sampled.end(),pixel)!=sampled.end())continue;
+                    sampled.push_back(pixel);
+                    const auto* ptr=d.data.data()+size_t(pixel.y)*d.step+size_t(pixel.x)*bytes;
+                    double z=0.;if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}else{float n;std::memcpy(&n,ptr,4);z=n;}
+                    if(!std::isfinite(z)||z<.15||z>4.)continue;
+                    if(z<probes[k].z-.05)++near;
+                    else if(z>probes[k].z+.05)++free;
+                    else if(std::abs(z-probes[k].z)<=.035){
+                      const auto rgb=raw.at<cv::Vec3b>(pixel.y,pixel.x);
+                      const int red=im.encoding=="rgb8"?rgb[0]:rgb[2],blue=im.encoding=="rgb8"?rgb[2]:rgb[0],green=rgb[1];
+                      if(w.observation.observed_color==0?(red>65&&red>1.25*blue&&red>1.25*green):
+                         (blue>55&&blue>1.20*red&&blue>1.12*green))++material;
+                    }
+                  }
+                  add(row,"completion_depth_probes",cv::format("material=%d nearer=%d free=%d",material,near,free));
+                  std::array<double,4> box{{double(im.width),double(im.height),0.,0.}};
+                  valid=valid&&uv.size()==8;
+                  for(const auto& p:uv){
+                    if(!std::isfinite(p.x)||!std::isfinite(p.y)){valid=false;break;}
+                    box[0]=std::min(box[0],std::clamp(p.x,0.,double(im.width)));
+                    box[1]=std::min(box[1],std::clamp(p.y,0.,double(im.height)));
+                    box[2]=std::max(box[2],std::clamp(p.x,0.,double(im.width)));
+                    box[3]=std::max(box[3],std::clamp(p.y,0.,double(im.height)));
+                  }
+                  if(free)gate="FREE_SPACE_CONTRADICTION";
+                  else if(near<2||material<3)gate="INSUFFICIENT_OCCLUSION_OR_MATERIAL";
+                  else if(!valid||box[2]<=box[0]||box[3]<=box[1])gate="PROJECTION_INVALID";
+                  else if(steadyNs()-begin>=30000000LL||!fresh(r.job->stamp_ns))gate="RESULT_EXPIRED";
+                  else {
+                    gate="CONDITIONAL_DEPTH_SUPPORTED";
+                    completed_previews.push_back({tower_id,local.front(),box,ui.measured_top_action,result.rms_mm,result.center_interval_mm});
+                    add(row,"completion_center_xyz_mm",cv::format("%.2f,%.2f,%.2f",1000.*q.center.x(),1000.*q.center.y(),1000.*q.center.z()));
+                  }
+                }else if(result.candidate)gate="DEPTH_UNAVAILABLE";
+                add(row,"completion_gate",gate);
+              }
+            }
+          }
           raw_veto(ui.missing_slot_state=="EMPTY_CANDIDATE","EMPTY_SLOT_PROBE");
           tower_display_input.push_back(std::move(ui));
           // Pose origin is the bottom of the lowest visible base, not a
@@ -3328,6 +3474,25 @@ private:
             s.missing_slot_state=="CONFIRMED_EMPTY";
         });
         add(task.status[0],"tower_current_structure_contradiction",current_structure_contradiction?"true":"false");
+        const bool completed=completed_previews.size()==1&&tower_display_input.size()==1&&
+          completion_ambiguous==0&&!current_structure_contradiction;
+        add(task.status[0],"tower_metric_completed",completed?"true":"false");
+        add(task.status[0],"tower_completion_attempts",std::to_string(completion_attempts));
+        add(task.status[0],"tower_completion_budget_skips",std::to_string(completion_budget_skips));
+        add(task.status[0],"tower_completion_ambiguous",std::to_string(completion_ambiguous));
+        add(task.status[0],"tower_display_only_holds",std::to_string(display_only_holds));
+        add(task.status[0],"tower_completion_action",completed?completed_previews.front().action:"UNKNOWN");
+        if(completed){
+          const auto& p=completed_previews.front();const auto& box=p.box;
+          add(task.status[0],"tower_completion_id",std::to_string(p.tower_id));
+          add(task.status[0],"tower_completion_rms_mm",cv::format("%.3f",p.rms));
+          add(task.status[0],"tower_completion_interval_mm",cv::format("%.3f",p.interval));
+          const cv::Scalar orange(0,170,255);
+          const cv::Point a(std::clamp(int(box[0]*r.sx),0,r.base.cols-1),std::clamp(int(box[1]*r.sy),36,r.base.rows-1));
+          const cv::Point b(std::clamp(int(box[2]*r.sx),0,r.base.cols-1),std::clamp(int(box[3]*r.sy),36,r.base.rows-1));
+          b54::dashedTowerBox(r.base,a,b,orange);
+          overlayText(r.base,"底层补全参考 · 非完整实测","CONDITIONAL BASE / NOT MEASURED",a+cv::Point(0,14),.38,orange);
+        }
         add(task.status[0],"tower_single_slot_hypotheses",std::to_string(single_slots.size()));
         const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns,single_slots);
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
