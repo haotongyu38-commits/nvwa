@@ -181,8 +181,10 @@ inline std::optional<NearTopRefinement> refineNearTopCube(
   return NearTopRefinement{q,before*1000.,after*1000.,shift*1000.,angle*180./3.141592653589793,faces,hits.size()};
 }
 // Repository contact metric, in a level-assumed optical coordinate frame.
-inline Eigen::Isometry3d localCubeBottomPose(const LocalCube& q){
+inline Eigen::Isometry3d localCubeBottomPose(const LocalCube& q,
+    const Eigen::Vector3d& gravity_up=Eigen::Vector3d(0,-1,0)){
   Eigen::Matrix3d level;level<<1,0,0,0,0,1,0,-1,0;
+  level=(level*opticalGravityLevelRotation(gravity_up)).eval();
   const Eigen::Matrix3d a=level*q.axes;
   int k=0;for(int j=1;j<3;++j)if(std::abs(a(2,j))>std::abs(a(2,k)))k=j;
   Eigen::Vector3d z=a.col(k);if(z.z()<0)z=-z;
@@ -192,9 +194,10 @@ inline Eigen::Isometry3d localCubeBottomPose(const LocalCube& q){
   pose.translation()=level*q.center-z*q.edge*.5;
   return pose;
 }
-inline bool physicalLayerContact(const LocalCube& lower,const LocalCube& upper){
-  const auto contact=measureLayerContact(localCubeBottomPose(lower),lower.edge,
-    localCubeBottomPose(upper),upper.edge,.2618,.045,.65);
+inline bool physicalLayerContact(const LocalCube& lower,const LocalCube& upper,
+    const Eigen::Vector3d& gravity_up=Eigen::Vector3d(0,-1,0)){
+  const auto contact=measureLayerContact(localCubeBottomPose(lower,gravity_up),lower.edge,
+    localCubeBottomPose(upper,gravity_up),upper.edge,.2618,.045,.65);
   return contact&&contact->within_limits;
 }
 // B54 preview contact only: preserve shared task/placement contact semantics.
@@ -206,7 +209,8 @@ struct PreviewLayerContact {
   bool within_limits=false;
   const char* reason="INVALID_POSE";
 };
-inline PreviewLayerContact measurePreviewLayerContact(const LocalCube& lower,const LocalCube& upper){
+inline PreviewLayerContact measurePreviewLayerContact(const LocalCube& lower,const LocalCube& upper,
+    const Eigen::Vector3d& gravity_up=Eigen::Vector3d(0,-1,0)){
   PreviewLayerContact c;
   const auto valid=[](const LocalCube& q){
     return q.center.allFinite()&&q.axes.allFinite()&&std::isfinite(q.edge)&&q.edge>0.&&
@@ -214,7 +218,7 @@ inline PreviewLayerContact measurePreviewLayerContact(const LocalCube& lower,con
       std::abs(q.axes.determinant()-1.)<=1e-5;
   };
   if(!valid(lower)||!valid(upper))return c;
-  const Eigen::Isometry3d lo=localCubeBottomPose(lower),up=localCubeBottomPose(upper);
+  const Eigen::Isometry3d lo=localCubeBottomPose(lower,gravity_up),up=localCubeBottomPose(upper,gravity_up);
   const Eigen::Isometry3d rel=lo.inverse()*up;
   c.normal_gap_m=rel.translation().z()-lower.edge;
   c.tangential_m=rel.translation().head<2>().norm();
