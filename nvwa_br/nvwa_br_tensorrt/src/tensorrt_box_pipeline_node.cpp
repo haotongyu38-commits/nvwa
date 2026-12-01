@@ -9,6 +9,8 @@
 #include <nvwa_common/preview_tower_semantics.hpp>
 #include <nvwa_common/preview_tower_model.hpp>
 #include <nvwa_common/preview_occluded_base.hpp>
+#include <nvwa_common/preview_imu_gravity.hpp>
+#include <sensor_msgs/msg/imu.hpp>
 #include <nvwa_common/preview_ordered_corners.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
@@ -186,6 +188,8 @@ public:
     split_assumed_=declare_parameter<bool>("preview_assume_split_model",envFlag("B53_ASSUME_SPLIT_MODEL"));
     const char* gravity_env=std::getenv("B56_GRAVITY_FRAME");
     gravity_frame_=declare_parameter<std::string>("preview_gravity_frame",gravity_env?gravity_env:"");
+    use_imu_gravity_=declare_parameter<bool>("preview_use_imu_gravity",false);
+    const auto imu_topic=declare_parameter<std::string>("preview_imu_topic","/br/wrist/imu");
     if(!level_assumed_||!split_assumed_)RCLCPP_WARN(get_logger(),"B54 local color direction assumptions disabled: level=%d split=%d. Use b54_all_vision.sh or explicit ROS parameters.",int(level_assumed_),int(split_assumed_));
     const char* track_env=std::getenv("B54_TRACK_USE_ODOM");
     track_use_odom_=declare_parameter<bool>("preview_track_use_odom",!track_env||std::string(track_env)!="0");
@@ -196,6 +200,19 @@ public:
     declare_parameter<int64_t>("preview_flip_track_id",0);
     declare_parameter<int64_t>("preview_flip_rearm",0);
     if(depth_preview_){flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);}
+    if(use_imu_gravity_){
+      imu_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+      rclcpp::SubscriptionOptions imu_opts;imu_opts.callback_group=imu_group_;
+      imu_sub_=create_subscription<sensor_msgs::msg::Imu>(imu_topic,rclcpp::SensorDataQoS().keep_last(64),
+        [this](sensor_msgs::msg::Imu::ConstSharedPtr m){
+          const auto& a=m->linear_acceleration;const auto& w=m->angular_velocity;
+          const int64_t ns=int64_t(m->header.stamp.sec)*1000000000LL+m->header.stamp.nanosec;
+          std::lock_guard<std::mutex> lock(imu_mutex_);
+          imu_gravity_.update(ns,m->header.frame_id,{a.x,a.y,a.z},{w.x,w.y,w.z},
+            m->linear_acceleration_covariance[0]!=-1.&&m->angular_velocity_covariance[0]!=-1.);
+        },imu_opts);
+      RCLCPP_INFO(get_logger(),"B56 gravity: IMU required on %s; no optical fallback",imu_topic.c_str());
+    }
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
     rigid_depth_track_=declare_parameter<bool>("preview_rigid_depth_track",envFlag("B54_RIGID_DEPTH_TRACK"));
     joint_top_enabled_=declare_parameter<bool>("preview_experimental_joint_top",envFlag("B54_EXPERIMENTAL_JOINT_TOP"));
@@ -2274,9 +2291,33 @@ private:
         // Explicitly configured frame must be gravity aligned (+Z up).
         // Missing acquisition-time TF is UNKNOWN, never an optical fallback.
         Eigen::Vector3d gravity_up(0,-1,0);
-        bool gravity_valid=gravity_frame_.empty()&&level_assumed_;
+        bool gravity_valid=!use_imu_gravity_&&gravity_frame_.empty()&&level_assumed_;
         std::string gravity_source=gravity_valid?"OPTICAL_LEVEL_ASSUMPTION":"NONE";
-        if(!gravity_frame_.empty()){
+        nvwa::ImuGravitySample imu_sample;
+        int64_t gravity_age=-1,imu_age=-1;
+        if(use_imu_gravity_){
+          {std::lock_guard<std::mutex> lock(imu_mutex_);imu_sample=imu_gravity_.at(r.job->stamp_ns);}
+          gravity_source=imu_sample.source;
+          if(imu_sample.stamp>0)imu_age=r.job->stamp_ns-imu_sample.stamp;
+          if(imu_sample.anchor_stamp>0)gravity_age=r.job->stamp_ns-imu_sample.anchor_stamp;
+          if(imu_sample.valid&&flip_tf_){
+            gravity_source="IMU_TF_UNAVAILABLE";
+            try{
+              Eigen::Vector3d u(imu_sample.up[0],imu_sample.up[1],imu_sample.up[2]);
+              if(imu_sample.frame!=r.job->image->header.frame_id){
+                // Rotate a free vector, never apply the TF translation.
+                const auto tf=flip_tf_->lookupTransform(r.job->image->header.frame_id,imu_sample.frame,
+                  rclcpp::Time(imu_sample.stamp,get_clock()->get_clock_type()),rclcpp::Duration::from_seconds(0.));
+                const auto& q=tf.transform.rotation;Eigen::Quaterniond rot(q.w,q.x,q.y,q.z);
+                if(rot.coeffs().allFinite()&&std::abs(rot.norm()-1.)<.01)u=rot.normalized()*u;
+                else u.setZero();
+              }
+              if(u.allFinite()&&std::abs(u.norm()-1.)<1e-6){
+                gravity_up=u;gravity_valid=true;gravity_source=imu_sample.source;
+              }
+            }catch(const tf2::TransformException&){}
+          }
+        }else if(!gravity_frame_.empty()){
           gravity_source="TF_UNAVAILABLE";
           if(flip_tf_&&gravity_frame_!=r.job->image->header.frame_id&&r.job->stamp_ns>0){
             try{
@@ -2291,6 +2332,14 @@ private:
               }
             }catch(const tf2::TransformException&){}
           }
+        }
+        if(use_imu_gravity_&&!gravity_valid){
+          // Do not reset material IDs or display tracking on an IMU dropout.
+          // Revoke only the gravity-dependent physical evidence.
+          tower_semantic.invalidateGravityEvidence();cropped_base_verdict={};
+          local_flip_stabilizer_.reset();flip_stabilizer_.reset();flip_axes_.clear();
+          unique_top_color.reset();flip_color_display.reset();top_display_association.reset();
+          flip_preview_target.invalidate();tower_pose_display.reset();
         }
         const Eigen::Matrix3d level_from_optical=nvwa::opticalGravityLevelRotation(gravity_up);
         const Eigen::Matrix3d optical_from_level=level_from_optical.transpose();
@@ -2324,7 +2373,14 @@ private:
         add(summary,"seg_total",std::to_string(r.job->seg_frame.instances.size()));
         add(summary,"level_assumed",level_assumed_?"true":"false");
         add(summary,"tower_gravity_valid",gravity_valid?"true":"false");
-        add(summary,"tower_gravity_frame",gravity_frame_);
+        add(summary,"tower_gravity_frame",use_imu_gravity_?imu_sample.frame:gravity_frame_);
+        add(summary,"tower_gravity_age_ns",std::to_string(gravity_age));
+        add(summary,"imu_sample_age_ns",std::to_string(imu_age));
+        add(summary,"imu_static_ok",imu_sample.static_ok?"true":"false");
+        add(summary,"imu_static_count",std::to_string(imu_sample.quiet_count));
+        add(summary,"imu_accel_norm",cv::format("%.4f",imu_sample.accel_norm));
+        add(summary,"imu_gyro_norm",cv::format("%.4f",imu_sample.gyro_norm));
+        add(summary,"tower_gravity_tilt_deg",gravity_valid?cv::format("%.3f",57.295779513*std::acos(std::clamp(-gravity_up.y(),-1.,1.))):std::string("--"));
         add(summary,"tower_gravity_up_optical",gravity_valid?cv::format("%.6f,%.6f,%.6f",gravity_up.x(),gravity_up.y(),gravity_up.z()):std::string("UNKNOWN"));
         add(summary,"split_assumed",split_assumed_?"true":"false");
         task.status.push_back(std::move(summary));
@@ -2616,6 +2672,7 @@ private:
             ++not_upright;
             if(!gravity_valid)++no_gravity_reference;else ++axis_outside_level_gate;
             add(task.status[w.row],"tower_layer_gate",!gravity_valid?"NO_GRAVITY_REFERENCE":"AXIS_OUTSIDE_LEVEL_GATE");
+            add(task.status[w.row],"not_upright_reason",!gravity_valid?gravity_source:cv::format("AXIS_TILT_DEG=%.3f",57.295779513*std::acos(std::clamp(vertical,0.,1.))));
             continue;
           }
           add(task.status[w.row],"tower_layer_gate","UPRIGHT_OK");
@@ -2680,6 +2737,8 @@ private:
         };
         std::vector<CompletedPreview> completed_previews;
         size_t completion_attempts=0,completion_budget_skips=0,completion_ambiguous=0,display_only_holds=0;
+        size_t completion_partial_inputs=0,completion_eligible_chains=0,completion_no_local=0;
+        for(const auto& w:weighted)if(!w.completion_cloud.empty())++completion_partial_inputs;
         for(size_t a:starts){
           if(used[a])continue;
           if(layers[a].cls<2){
@@ -3128,12 +3187,15 @@ private:
           // Experimental completion is never appended to weighted, layers,
           // measured_slot_tracks, metric_full or tower_display_input. It
           // is an acquisition-local, separately labelled visual hypothesis.
+          const std::string completion_chain_gate=observation_mode_!="r9_three_models"?"MODE":full?"ALREADY_FULL":!two_with_top?"NO_TOP_MIDDLE_CHAIN":partial_full?"CROPPED_PARTIAL_PATH":missing_bottom?"MISSING_BOTTOM_CONTRADICTION":!gravity_valid?"NO_GRAVITY":!anchor.metric_top?"TOP_NOT_METRIC":ui.missing_slot_state=="EMPTY_CANDIDATE"?"EMPTY_SLOT":ui.missing_slot_state=="OUT_OF_FRAME"?"OUT_OF_FRAME":"CHECK_LOCAL_CANDIDATE";
+          add(task.status[0],"tower_completion_chain_gate_"+std::to_string(tower_id),completion_chain_gate);
           if(observation_mode_=="r9_three_models"&&two_with_top&&!partial_full&&!missing_bottom&&
              !identity.inferred&&identity.cube&&!identity.cube->inferred&&
              anchor.metric_top&&anchor.cube&&!anchor.inferred&&!anchor.cube->inferred&&
              gravity_valid&&ui.missing_slot_state!="EMPTY_CANDIDATE"&&
              ui.missing_slot_state!="OUT_OF_FRAME"&&r.job->rgbd.info&&r.job->rgbd.depth&&
              (get(task.status[0],"rgbd_sync")=="EXACT"||get(task.status[0],"rgbd_sync")=="APPROX")){
+            ++completion_eligible_chains;
             const auto& mid=*identity.cube;const auto& info=*r.job->rgbd.info;const auto& d=*r.job->rgbd.depth;
             const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
             const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
@@ -3146,6 +3208,7 @@ private:
               if(overlap<=0.||b[3]<=m[3]||std::abs(w.observation.depth-mid.center.z())>.45)continue;
               local.push_back(i);
             }
+            if(local.empty())++completion_no_local;
             if(local.size()>1)++completion_ambiguous;
             if(local.size()==1){
               auto& row=task.status[weighted[local.front()].row];const auto& w=weighted[local.front()];
@@ -3474,8 +3537,17 @@ private:
             s.missing_slot_state=="CONFIRMED_EMPTY";
         });
         add(task.status[0],"tower_current_structure_contradiction",current_structure_contradiction?"true":"false");
+        const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns,single_slots);
+        // The raw middle material track and the semantic display ID are
+        // different namespaces. Match through this frame's explicit source.
         const bool completed=completed_previews.size()==1&&tower_display_input.size()==1&&
-          completion_ambiguous==0&&!current_structure_contradiction;
+          shown_towers.size()==1&&!shown_towers.front().held&&
+          shown_towers.front().current_source_id==completed_previews.front().tower_id&&
+          completion_ambiguous==0&&!current_structure_contradiction&&gravity_valid;
+        add(task.status[0],"tower_completion_partial_inputs",std::to_string(completion_partial_inputs));
+        add(task.status[0],"tower_completion_eligible_chains",std::to_string(completion_eligible_chains));
+        add(task.status[0],"tower_completion_no_local",std::to_string(completion_no_local));
+        add(task.status[0],"tower_completion_frame_gate",completed?"ACCEPTED":!gravity_valid?"NO_GRAVITY":completion_partial_inputs==0?"NO_PARTIAL_INPUT":completion_eligible_chains==0?"NO_ELIGIBLE_CHAIN":completion_no_local?"NO_MATCHING_LOCAL":completion_ambiguous?"AMBIGUOUS_LOCAL":completion_budget_skips?"BUDGET":completed_previews.empty()?"GEOMETRY_REJECTED":"DISPLAY_ASSOCIATION_OR_CONTRADICTION");
         add(task.status[0],"tower_metric_completed",completed?"true":"false");
         add(task.status[0],"tower_completion_attempts",std::to_string(completion_attempts));
         add(task.status[0],"tower_completion_budget_skips",std::to_string(completion_budget_skips));
@@ -3484,7 +3556,8 @@ private:
         add(task.status[0],"tower_completion_action",completed?completed_previews.front().action:"UNKNOWN");
         if(completed){
           const auto& p=completed_previews.front();const auto& box=p.box;
-          add(task.status[0],"tower_completion_id",std::to_string(p.tower_id));
+          add(task.status[0],"tower_completion_source_id",std::to_string(p.tower_id));
+          add(task.status[0],"tower_completion_id",std::to_string(shown_towers.front().value.id));
           add(task.status[0],"tower_completion_rms_mm",cv::format("%.3f",p.rms));
           add(task.status[0],"tower_completion_interval_mm",cv::format("%.3f",p.interval));
           const cv::Scalar orange(0,170,255);
@@ -3494,7 +3567,6 @@ private:
           overlayText(r.base,"底层补全参考 · 非完整实测","CONDITIONAL BASE / NOT MEASURED",a+cv::Point(0,14),.38,orange);
         }
         add(task.status[0],"tower_single_slot_hypotheses",std::to_string(single_slots.size()));
-        const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns,single_slots);
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
         for(const auto& t:shown_towers){
           const auto& v=t.value;held_towers+=t.held;
@@ -3639,7 +3711,7 @@ private:
         std::vector<nvwa::FlipObservation> flip_observations(weighted.size());
         for(size_t i=0;i<weighted.size();++i){
           const auto& w=weighted[i];const auto& st=stable[i];
-          if(w.observation.cls.id==2&&w.observation.mixed&&!w.observation.veto_top&&
+          if(gravity_valid&&w.observation.cls.id==2&&w.observation.mixed&&!w.observation.veto_top&&
              w.direction>=0&&get(task.status[w.row],"top_candidate")=="true")
             flip_observations[i]={st.track,w.direction,w.red_angle};
         }
@@ -3756,7 +3828,7 @@ private:
           const bool valid=stable[i].id==2&&local_states[i].ready&&nvwa::FlipPreviewTarget::valid(action);
           flip_candidates.push_back({stable[i].track,valid?action:"UNKNOWN",get(row,"flip_plan_frame")});
           const auto& w=weighted[i];
-          unique_color_samples.push_back({stable[i].track,w.direction,w.observation.box});
+          unique_color_samples.push_back({stable[i].track,gravity_valid?w.direction:-1,w.observation.box});
           top_display_observations.push_back({unique_color_samples.back(),w.observation.depth,w.observation.edge});
           add(row,"flip_preview_action",valid?action:"UNKNOWN");
         }
@@ -4692,6 +4764,11 @@ private:
   std::string last_flip_plan_key_;
   std::map<uint64_t,FlipAxisHistory> flip_axes_;
   std::string gravity_frame_,flip_base_frame_,flip_target_="RED_UP";bool flip_preferred_y_=false,track_use_odom_=true;
+  bool use_imu_gravity_=false;
+  std::mutex imu_mutex_;
+  nvwa::PreviewImuGravity imu_gravity_;
+  rclcpp::CallbackGroup::SharedPtr imu_group_;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   std::shared_ptr<tf2_ros::Buffer> flip_tf_;
   std::shared_ptr<tf2_ros::TransformListener> flip_listener_;
   rclcpp::Publisher<Array>::SharedPtr task_pub_,jitter_pub_,trace_pub_;
