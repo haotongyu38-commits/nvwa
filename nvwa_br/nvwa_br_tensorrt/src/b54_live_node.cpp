@@ -762,9 +762,18 @@ int main(int argc,char** argv){
         p(243,"深度 / 塔位姿","DEPTH / TOWER POSE",20,{220,210,100});
         const auto gravity_source=field(evidence,"tower_gravity_source");
         const bool gravity_tf=field(evidence,"tower_gravity_valid")=="true"&&gravity_source=="CONFIGURED_GRAVITY_TF";
-        const std::string gravity_text=gravity_tf?"重力TF · XYZ相机坐标":gravity_source=="TF_UNAVAILABLE"?"重力TF缺失 · 方向未知":
-          gravity_source=="OPTICAL_LEVEL_ASSUMPTION"?"相机坐标 · 水平假设":node->gravity()?"姿态参考未校验":"无重力参考";
-        p(273,gravity_text,gravity_tf?"Gravity TF / optical XYZ":gravity_source,15,gravity_tf?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
+        const bool imu_measured=field(evidence,"tower_gravity_valid")=="true"&&gravity_source=="IMU_MEASURED";
+        const bool imu_propagated=field(evidence,"tower_gravity_valid")=="true"&&gravity_source=="IMU_GYRO_PROPAGATED";
+        const std::string tilt=field(evidence,"tower_gravity_tilt_deg","--");
+        const std::string gravity_text=imu_measured?"IMU实测重力 · 倾角 "+tilt+"°":
+          imu_propagated?"IMU短时陀螺外推 · "+tilt+"°":
+          gravity_tf?"重力TF · XYZ相机坐标":gravity_source=="TF_UNAVAILABLE"||gravity_source=="IMU_TF_UNAVAILABLE"?"重力TF缺失 · 方向未知":
+          gravity_source=="OPTICAL_LEVEL_ASSUMPTION"?"相机坐标 · 水平假设":
+          gravity_source=="STALE"?"IMU证据过期 · 方向未知":
+          gravity_source=="IMU_WARMUP"?"IMU静止初始化 · 方向未知":
+          gravity_source=="IMU_NO_CAUSAL_SAMPLE"?"等待同步IMU · 方向未知":
+          node->gravity()?"姿态参考未校验":"无重力参考";
+        p(273,gravity_text,gravity_source+" "+tilt,15,(gravity_tf||imu_measured)?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
         p(407,"物料 / 塔体","MATERIAL / TOWER",20,{220,210,100});
         if(!experimental_view){
           p(304,"深度计算 "+shortNumber(field(stats,"depth_preview_ms"))+" ms  同步 "+chineseSync(field(evidence,"rgbd_sync")),"Depth "+shortNumber(field(stats,"depth_preview_ms"))+" ms / "+field(evidence,"rgbd_sync"),15);
@@ -861,7 +870,8 @@ int main(int argc,char** argv){
         const bool synced=sync=="EXACT"||sync=="APPROX";
         const bool target_ok=(task_target=="RED_UP"||task_target=="BLUE_UP")&&
           (task_tower.empty()||task_tower=="0");
-        const bool contradiction=experimental_view||!synced||!target_ok||
+        const bool gravity_ok=field(evidence,"tower_gravity_valid")=="true";
+        const bool contradiction=experimental_view||!synced||!target_ok||!gravity_ok||
           (count!="0"&&count!="1")||category=="WRONG"||
           field(evidence,"tower_current_structure_contradiction")=="true"||
           field(evidence,"tower_display_type").find(" WRONG")!=std::string::npos||
@@ -870,7 +880,7 @@ int main(int argc,char** argv){
         panel_veto_sources.clear();
         const auto veto=[&](bool active,const char* why){if(active){if(!panel_veto_sources.empty())panel_veto_sources+=",";panel_veto_sources+=why;}};
         veto(!evidence,"NO_FRESH_EVIDENCE");veto(experimental_view,"EXPERIMENTAL_VIEW");
-        veto(!synced,"RGBD_UNSYNCED");veto(!target_ok,"TARGET_INVALID");
+        veto(!synced,"RGBD_UNSYNCED");veto(!target_ok,"TARGET_INVALID");veto(!gravity_ok,"NO_VALID_GRAVITY");
         veto(count!="1","NOT_SINGLE_TOWER");veto(id.empty(),"NO_ID");
         veto(category=="WRONG","WRONG_CATEGORY");
         veto(field(evidence,"tower_current_structure_contradiction")=="true","STRUCTURE_CONTRADICTION");
@@ -920,7 +930,7 @@ int main(int argc,char** argv){
         const std::string status=current_known?"当前完整实测 · 仅预览":
           completion_ok?"条件补全 · 非完整实测":
           history_ok?"当前未确认 · 历史 "+std::to_string((age+now_ns-evidence_stamp)/1000000LL)+"ms":
-          structure_confirmed?"三层尺寸已实测 · 翻转方向未定":hint.state;
+          structure_confirmed?"三层尺寸已实测 · 翻转方向未定":!gravity_ok?"重力参考无效 · 方向未知":hint.state;
         veto(semantic_state=="HELD"&&!age_valid,"SEMANTIC_EXPIRED");
         veto(completion_ok,"CONDITIONAL_COMPLETION_NOT_AUTHORIZED");
         panel_result_status=status;
