@@ -356,7 +356,7 @@ inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
   if(!out.mixed_material)return out;
   if(conflict){out.reason="COLOR_AXIS_CONFLICT";return out;}
   if(!level_assumed){out.reason="ASSUMPTIONS_NOT_ENABLED";return out;}
-  out.red_angle=std::acos(std::clamp(-red.normalized().y(),-1.,1.))*180./3.141592653589793;
+  out.red_angle=std::acos(std::clamp(red.normalized().dot(up),-1.,1.))*180./3.141592653589793;
   out.blue_angle=180.-out.red_angle;
   const int dir=colorAxisDirection(out.red_angle);
   if(dir<0){out.reason="UP_AXIS_UNCERTAIN";return out;}
@@ -422,7 +422,7 @@ PreviewTop previewSupportedCadRgbSplit(const LocalCube& cube,
   if(!out.mixed_material)return out;
   if(conflict){out.reason="COLOR_AXIS_CONFLICT";return out;}
   if(!level_assumed){out.reason="ASSUMPTIONS_NOT_ENABLED";return out;}
-  out.red_angle=std::acos(std::clamp(-red.normalized().y(),-1.,1.))*180./3.141592653589793;
+  out.red_angle=std::acos(std::clamp(red.normalized().dot(up),-1.,1.))*180./3.141592653589793;
   out.blue_angle=180.-out.red_angle;
   const int dir=colorAxisDirection(out.red_angle);
   if(dir<0){out.reason="UP_AXIS_UNCERTAIN";return out;}
