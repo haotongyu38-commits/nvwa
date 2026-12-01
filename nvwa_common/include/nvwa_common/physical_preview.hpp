@@ -37,10 +37,10 @@ inline cv::Mat smallPhysicalMask(const SegInstance& s,int w,int h,cv::Size size)
 template<class Sample,class Project,class Budget>
 void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     std::vector<PhysicalHint>& hints,int w,int h,const cv::Mat& rgb,const cv::Mat& hsv,
-    bool level,bool split_model,Sample sample,Project project,Budget budget){
+    bool level,bool split_model,Sample sample,Project project,Budget budget,
+    const Eigen::Vector3d& up=Eigen::Vector3d(0,-1,0)){
   const size_t n=seg.size();hints.resize(n);
   if(n>16||w<=0||h<=0||skip.size()!=n)return;
-  const Eigen::Vector3d up(0,-1,0);
   struct Part {int color=-1;};
   std::vector<Part> parts(n);
   for(size_t i=0;i<n&&budget();++i){
@@ -151,7 +151,7 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     auto ug=measureVisibleEdges(uc),lg=measureVisibleEdges(lc);
     const auto uq=fitLocalCube(ug,uc,v3_material::base_edge,false,up);
     const auto lq=fitLocalCube(lg,lc,v3_material::base_edge,clipped,up);
-    if(!uq||!lq||!physicalLayerContact(*lq,*uq)||!budget())continue;
+    if(!uq||!lq||!physicalLayerContact(*lq,*uq,up)||!budget())continue;
     skip[i]=true;
     seg.push_back(std::move(upper));skip.push_back(false);
     hints.push_back({"INFERRED_STACK_SPLIT",true,std::move(us),std::move(ug)});
