@@ -2754,6 +2754,9 @@ private:
         std::map<uint64_t,B121Extent> b121_extents;
         size_t b121_attempts=0,b121_accepted=0,b121_drawn=0,b121_budget_skips=0;
         int64_t b121_elapsed_ns=0;
+        std::string b121_accept_reason="NO_ATTEMPT",b121_accept_stage="NOT_RUN";
+        size_t b121_optimizer_accepted=0;
+        int64_t b121_solver_ns=0;
         struct CompletedPreview {
           uint64_t tower_id=0;size_t instance=0;std::array<double,4> box{};
           std::string action="UNKNOWN";double rms=-1.,interval=-1.;
@@ -3054,7 +3057,22 @@ private:
                   if(!weighted[i].b121_cloud.empty())clouds[k]=&weighted[i].b121_cloud;
                 }
                 const auto result=b121_tracker_.update(tower_id,r.job->stamp_ns,ui.observed_slot_tracks,*common,clouds);
+                b121_solver_ns=steadyNs()-start;
+                b121_optimizer_accepted+=result.accepted;
                 std::string reason=result.reason;
+                const auto attempt_suffix=std::to_string(tower_id);
+                add(task.status[0],"b121_optimizer_reason_"+attempt_suffix,result.reason);
+                add(task.status[0],"b121_attempt_type_"+attempt_suffix,ui.type);
+                add(task.status[0],"b121_attempt_metric_full_"+attempt_suffix,ui.metric_full_observed?"true":"false");
+                add(task.status[0],"b121_attempt_observed_slots_"+attempt_suffix,
+                  std::to_string(ui.observed_slot_tracks[0])+","+std::to_string(ui.observed_slot_tracks[1])+","+std::to_string(ui.observed_slot_tracks[2]));
+                add(task.status[0],"b121_attempt_cloud_sizes_"+attempt_suffix,
+                  std::to_string(clouds[0]?clouds[0]->size():0)+","+std::to_string(clouds[1]?clouds[1]->size():0)+","+std::to_string(clouds[2]?clouds[2]->size():0));
+                if(result.reason=="CURRENT_CAD_DISAGREEMENT"){
+                  add(task.status[0],"b121_cad_disagreement_"+attempt_suffix,
+                    std::string(result.shift_mm>12.?"SHIFT_GT_12MM":"SHIFT_OK")+"|"+
+                    (result.angle_deg>3.?"ANGLE_GT_3DEG":"ANGLE_OK"));
+                }
                 if(result.accepted){
                   const auto& info=*r.job->rgbd.info;const auto& d=*r.job->rgbd.depth;
                   const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
@@ -3116,6 +3134,10 @@ private:
                   else {b121_extents[tower_id]={box,ui.observed_slot_tracks};++b121_accepted;}
                   if(reason!="CURRENT_DEPTH_TRACKED")b121_tracker_.erase(tower_id);
                 }
+                b121_accept_reason=reason;
+                b121_accept_stage=result.accepted?
+                  (reason=="CURRENT_DEPTH_TRACKED"?"ACCEPTED":reason=="TIME_BUDGET"?"POST_SOLVE_BUDGET":"DEPTH_PROJECTION"):
+                  (reason=="INITIALIZED_CURRENT_CAD"||reason=="RELOCALIZED_CURRENT_CAD"?"SEED_ONLY":"OPTIMIZER");
                 add(task.status[0],"b121_track_"+std::to_string(tower_id),reason);
                 add(task.status[0],"b121_fit_"+std::to_string(tower_id),cv::format("prior=%d rank=%d iterations=%d support=%zu raw_rms_mm=%.3f rms_mm=%.3f shift_mm=%.3f angle_deg=%.3f",int(result.prior_used),result.rank,result.iterations,result.support,result.raw_rms_mm,result.rms_mm,result.shift_mm,result.angle_deg));
                 b121_elapsed_ns+=steadyNs()-start;
@@ -3778,6 +3800,12 @@ private:
         add(task.status[0],"b121_tracking_enabled",b121_tracking_?"true":"false");
         add(task.status[0],"b121_attempts",std::to_string(b121_attempts));
         add(task.status[0],"b121_accepted",std::to_string(b121_accepted));
+        add(task.status[0],"b121_optimizer_accepted",std::to_string(b121_optimizer_accepted));
+        if(!b121_tracking_){b121_accept_reason="DISABLED";b121_accept_stage="NOT_RUN";}
+        else if(!b121_attempts&&b121_budget_skips){b121_accept_reason="ADMISSION_SKIPPED";b121_accept_stage="NOT_RUN";}
+        add(task.status[0],"b121_accept_reject_reason",b121_accept_reason);
+        add(task.status[0],"b121_accept_stage",b121_accept_stage);
+        add(task.status[0],"b121_solver_ms",cv::format("%.3f",b121_solver_ns*1e-6));
         add(task.status[0],"b121_drawn",std::to_string(b121_drawn));
         std::string b121_frame_reason;
         size_t b121_accepted_sources_drawn=0,b121_accepted_sources_rejected=0;
@@ -4293,6 +4321,9 @@ private:
               const auto& s=t.value;Status row;row.name="b54/trace/tower_drawn";
               add(row,"id",std::to_string(s.id));add(row,"type",s.type);add(row,"action",s.action);
               add(row,"category",t.visual_category);add(row,"veto",t.current_veto?"true":"false");
+               add(row,"current_source_id",std::to_string(t.current_source_id));
+               add(row,"observed_slot_tracks",b121_slot_string(s.observed_slot_tracks));
+               add(row,"held",t.held?"true":"false");
               add(row,"veto_sources",t.veto_sources);add(row,"semantic_action",t.semantic_action);
               add(row,"semantic_state",t.semantic_state);add(row,"semantic_age_ns",std::to_string(t.semantic_age_ns));
               add(row,"remembered",s.remembered_full?"true":"false");
