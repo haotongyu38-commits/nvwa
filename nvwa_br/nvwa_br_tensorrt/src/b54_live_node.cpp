@@ -905,20 +905,27 @@ int main(int argc,char** argv){
           now_ns-evidence_stamp<=1000000000LL-age;
         const bool history_ok=!contradiction&&!current_known&&count=="1"&&!id.empty()&&
           semantic_state=="HELD"&&known(semantic)&&age_valid;
+        const auto completion_action=field(evidence,"tower_completion_action","UNKNOWN");
+        const bool completion_ok=!contradiction&&!current_known&&count=="1"&&!id.empty()&&
+          field(evidence,"tower_metric_completed")=="true"&&field(evidence,"tower_completion_id")==id&&
+          evidence_stamp>0&&now_ns>=evidence_stamp&&now_ns-evidence_stamp<=250000000LL;
         panel_result_current=current_known;
         const bool structure_confirmed=!contradiction&&count=="1"&&!id.empty()&&
           field(evidence,"tower_display_metric_full_current")=="true"&&
           field(evidence,"tower_display_type").rfind("STANDARD ",0)==0;
         panel_result_label=current_known?"当前确认："+label(current):
+          completion_ok?(known(completion_action)?"补全参考："+label(completion_action):"底层补全 · 方向待定"):
           history_ok?"历史保持："+label(semantic):
           structure_confirmed?"结构已确认 · 方向待定":"结果待确认";
         const std::string status=current_known?"当前完整实测 · 仅预览":
+          completion_ok?"条件补全 · 非完整实测":
           history_ok?"当前未确认 · 历史 "+std::to_string((age+now_ns-evidence_stamp)/1000000LL)+"ms":
           structure_confirmed?"三层尺寸已实测 · 翻转方向未定":hint.state;
         veto(semantic_state=="HELD"&&!age_valid,"SEMANTIC_EXPIRED");
+        veto(completion_ok,"CONDITIONAL_COMPLETION_NOT_AUTHORIZED");
         panel_result_status=status;
         p(609,hint.context,hint.context,14,{185,190,195});
-        p(633,panel_result_label,panel_result_label,23,(current_known||history_ok)?cv::Scalar(230,240,245):cv::Scalar(80,210,255));
+        p(633,panel_result_label,panel_result_label,23,(current_known||(!completion_ok&&history_ok))?cv::Scalar(230,240,245):cv::Scalar(80,210,255));
         p(654,status,status,14,panel_result_current?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
         if(node->experimental())p(676,"B 切换融合/实验  D 深度  A 平面  Q 退出","B fusion/exp D depth A planes Q quit",15);
         else p(676,"F 切换跟随  1静止  2平稳  3快速  Q退出","F flow mode / 1 static / 2 smooth / 3 fast / Q",15);
