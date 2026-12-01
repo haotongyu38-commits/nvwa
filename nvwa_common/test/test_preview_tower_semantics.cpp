@@ -92,6 +92,36 @@ int main(){
       1000000000LL+i*33333333LL,false);
    assert(pair[i%2].id==left_id&&pair[1-i%2].id==right_id);
  }
+ // The semantic result is independent from current-frame authorization.
+ f.reset();auto measured=green;measured.observed_slot_tracks={11,12,13};
+ measured.measured_slot_tracks=measured.observed_slot_tracks;
+ for(int i=0;i<3;++i)a=step(measured);
+ assert(a.semantic_action=="KEEP"&&a.semantic_state=="CURRENT"&&a.semantic_age_ns==0);
+ auto dropout=measured;dropout.type="RR PARTIAL";dropout.action="NO_ACT";
+ dropout.metric_full_observed=false;dropout.observed_slot_tracks={11,12,0};
+ dropout.measured_slot_tracks={};dropout.missing_slot=2;dropout.missing_slot_state="SIZE_UNKNOWN";
+ dropout.missing_extent_valid=true;dropout.missing_depth_support=true;
+ dropout.box={0,60,100,200};dropout.missing_extent={0,0,100,200};
+ a=step(dropout);
+ assert(a.semantic_state=="HELD"&&a.semantic_action=="KEEP"&&a.semantic_age_ns>0);
+ assert(a.current_veto&&!a.value.metric_full_observed&&towerCurrentAdvisory(a)=="UNKNOWN");
+ const auto held_age=a.semantic_age_ns;
+ a=step(dropout);assert(a.semantic_age_ns>held_age); // no refresh from history
+ auto contradicted=measured;contradicted.action="HALF_TURN";
+ a=step(contradicted);assert(a.semantic_state=="UNKNOWN"&&a.semantic_action=="UNKNOWN");
+ f.reset();for(int i=0;i<3;++i)a=step(measured);
+ auto swapped=dropout;swapped.observed_slot_tracks={99,12,0};
+ a=step(swapped);assert(a.semantic_state=="UNKNOWN");
+ a=step(dropout);assert(a.semantic_state=="UNKNOWN"); // do not resurrect revoked evidence
+ f.reset();for(int i=0;i<3;++i)a=step(measured);
+ auto empty=dropout;empty.missing_slot_state="EMPTY_CANDIDATE";empty.missing_depth_support=false;
+ a=step(empty);assert(a.semantic_state=="UNKNOWN"&&towerCurrentAdvisory(a)=="UNKNOWN");
+ f.reset();for(int i=0;i<3;++i)a=step(measured);
+ for(int i=0;i<31;++i)a=step(dropout);
+ assert(a.semantic_state=="UNKNOWN"&&a.semantic_action=="UNKNOWN"&&a.semantic_age_ns<0);
+ f.reset();for(int i=0;i<3;++i)a=step(measured);
+ auto no_anchor=dropout;no_anchor.anchor_valid=false;
+ a=step(no_anchor);assert(a.semantic_state=="UNKNOWN");
  // Source ID/namespace changes and a missing TOP are not new towers.
  f.reset();for(int i=0;i<3;++i)a=step(green);
  const auto stable_id=a.value.id;const auto stable_p=a.structure_p;
