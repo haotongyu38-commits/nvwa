@@ -35,52 +35,52 @@
 
 namespace meic_vision_servo
 {
-struct PosePnpConfig
-{
-  int min_points = 4;
-  int min_inliers = 4;
-  double max_rms_px = 3.0;
-  double min_coverage = 0.15;
-  double min_planarity = 0.05;
-  double max_jump_m = 0.30;
-  double max_jump_deg = 20.0;
-  double ambiguity_margin_px = 0.5;
-  double ambiguity_range_tolerance_m = 0.01;
-  double ambiguity_range_relative = 0.0;
-  double min_depth_m = 0.05;
-  int ransac_iterations = 100;
-  double ransac_reprojection_px = 3.0;
-  double ransac_confidence = 0.99;
-};
+  struct PosePnpConfig
+  {
+    int min_points = 4;
+    int min_inliers = 4;
+    double max_rms_px = 3.0;
+    double min_coverage = 0.15;
+    double min_planarity = 0.05;
+    double max_jump_m = 0.30;
+    double max_jump_deg = 20.0;
+    double ambiguity_margin_px = 0.5;
+    double ambiguity_range_tolerance_m = 0.01;
+    double ambiguity_range_relative = 0.0;
+    double min_depth_m = 0.05;
+    int ransac_iterations = 100;
+    double ransac_reprojection_px = 3.0;
+    double ransac_confidence = 0.99;
+  };
 
-struct PnpResult
-{
-  bool valid = false;
-  std::string reason;
+  struct PnpResult
+  {
+    bool valid = false;
+    std::string reason;
 
-  cv::Vec3d rvec{0.0, 0.0, 0.0};
-  cv::Vec3d tvec{0.0, 0.0, 0.0};
-  // rvec/tvec 只在求解器真的产出过候选时才有效。默认的 (0,0,0) 是有限值，
-  // 用它反投会得到一堆看似真实、其实毫无意义的残差 —— 必须靠这个标志区分。
-  bool has_candidate_pose = false;
+    cv::Vec3d rvec{0.0, 0.0, 0.0};
+    cv::Vec3d tvec{0.0, 0.0, 0.0};
+    // rvec/tvec 只在求解器真的产出过候选时才有效。默认的 (0,0,0) 是有限值，
+    // 用它反投会得到一堆看似真实、其实毫无意义的残差 —— 必须靠这个标志区分。
+    bool has_candidate_pose = false;
 
-  bool tilt_ambiguous = false;
-  double range_spread_m = std::numeric_limits<double>::quiet_NaN();
+    bool tilt_ambiguous = false;
+    double range_spread_m = std::numeric_limits<double>::quiet_NaN();
 
-  double rms_px = std::numeric_limits<double>::quiet_NaN();
-  double t_z_m = std::numeric_limits<double>::quiet_NaN();
-  double range_m = std::numeric_limits<double>::quiet_NaN();
-  double yaw_rad = std::numeric_limits<double>::quiet_NaN();
-  double coverage = std::numeric_limits<double>::quiet_NaN();
-  double planarity = std::numeric_limits<double>::quiet_NaN();
+    double rms_px = std::numeric_limits<double>::quiet_NaN();
+    double t_z_m = std::numeric_limits<double>::quiet_NaN();
+    double range_m = std::numeric_limits<double>::quiet_NaN();
+    double yaw_rad = std::numeric_limits<double>::quiet_NaN();
+    double coverage = std::numeric_limits<double>::quiet_NaN();
+    double planarity = std::numeric_limits<double>::quiet_NaN();
 
-  int used = 0;
-  int inliers = 0;
-  int solutions = 0;
-};
+    int used = 0;
+    int inliers = 0;
+    int solutions = 0;
+  };
 
-PnpResult solve_logo_pnp_planar(
-  const std::vector<Point2> & image_px, const std::vector<cv::Point3f> & object_m,
-  const cv::Point3f & reference, const Intrinsics & intrinsics, const cv::Mat & dist_coeffs,
-  const PosePnpConfig & config, const PnpResult * previous = nullptr);
-}  // namespace meic_vision_servo
+  PnpResult solve_logo_pnp_planar(
+      const std::vector<Point2> &image_px, const std::vector<cv::Point3f> &object_m,
+      const cv::Point3f &reference, const Intrinsics &intrinsics, const cv::Mat &dist_coeffs,
+      const PosePnpConfig &config, const PnpResult *previous = nullptr);
+} // namespace meic_vision_servo

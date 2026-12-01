@@ -1,13 +1,11 @@
-# B54 摄像头 bringup 配置。修改后重启，无需重新编译。
-# 己方颜色，不是塔基颜色。红方改 red；蓝方改 blue。
 team_color: red
-target_tower: 0   # 0 = 单目标实验；1..8 需要正式槽位绑定
-mode: dual       # dual / compare / geometry
+target_tower: 0
+mode: dual
 ros_domain_id: 21
-transport: ipc   # ipc / dds
+transport: ipc
 camera:
-  color_profile: "1280x720x30"
-  depth_profile: "848x480x30"
+  color_profile: 1280x720x30
+  depth_profile: 848x480x30
   fixed_fps: true
 models:
   pose_engine: models/b54/box_pose/best.engine
@@ -17,18 +15,16 @@ models:
   preprocess_threads: 4
   max_frame_age_s: 0.25
 geometry:
-  assume_level: true       # 实验室水平假设，非实测重力
+  assume_level: true
   assume_split_model: true
-  sync_tolerance_ms: 12.0   # 主融合；实验查看器仍固定12ms
+  sync_tolerance_ms: 12.0
   experimental_stride: 4
-  optical_up: []           # 实验性几何用；未标定留空
+  optical_up: []
 debug:
   show: true
   console_stats: false
-
-# 稳定性开关：修改 YAML 后重启即可，启动命令永远不变。
 stability:
-  display_kalman: true           # 同源 CAD 位姿及显示滤波
-  rigid_depth_track: false       # 实验性点云跟踪；需对照时改 true
-  experimental_joint_top: false # 实验性塔顶联合优化
-  jitter_audit: true             # 发布逐帧诊断，不刷终端
+  display_kalman: true
+  rigid_depth_track: false
+  experimental_joint_top: false
+  jitter_audit: true

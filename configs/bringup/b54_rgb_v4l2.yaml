@@ -2,7 +2,7 @@
 # Set camera_info_url to the calibration YAML for this exact lens and resolution.
 "/**":
   ros__parameters:
-    video_device: /dev/video0
+    video_device: /dev/video2
     pixel_format: YUYV
     output_encoding: rgb8
     image_size: [640, 480]

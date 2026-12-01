@@ -1912,9 +1912,17 @@ private:
     nvwa::PreviewFaceModeFilter tower_face_mode;
     nvwa::TowerSemanticDisplay tower_semantic;
     int64_t display_rearm=0;uint64_t inset_id=0;uint64_t display_reset_count=0,cert_reset_count=0;
+    // The cropped-base probe votes on a 45-point RGB-D grid under the current
+    // middle CAD. With few samples it flips on single-frame depth noise, and
+    // its verdict drives partial_full, which changes both the tower type and
+    // the displayed box extent. Hold a confirmed verdict across short probe
+    // dropouts with a hard expiry. This is a bounded structural verdict, not
+    // box history: the box still comes from the current frame.
+    struct CroppedBaseVerdict{int64_t track=0;int color=-1;int pending=-1;int pending_count=0;int64_t seen=0,last_ok=0;};
+    std::array<CroppedBaseVerdict,4> cropped_base_verdict{};
     const auto reset_consensus=[&](bool reset_display=true){
       ++cert_reset_count;
-      if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();tower_semantic.reset();inset_id=0;}
+      if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();tower_semantic.reset();inset_id=0;cropped_base_verdict={};}
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
@@ -2429,7 +2437,39 @@ private:
                       if(best>=0&&best!=c)conflict=true;best=c;
                     }
                   }
-                  if(!conflict)cropped_base_color=best;
+                  const int measured=conflict?-1:best;
+                  // Two agreeing probes open a verdict, three retire or flip
+                  // it, and an unconfirmed verdict expires after 300ms. The
+                  // raw vote is not used directly: while the camera moves it
+                  // alternates every 1-2 frames, which toggles the tower
+                  // between STANDARD and PARTIAL and resizes the drawn box.
+                  const int64_t key=stable[candidates[chain.back()]].track;
+                  const int64_t now_ns=r.job->stamp_ns;
+                  size_t slot=0;int64_t oldest=cropped_base_verdict[0].seen;
+                  for(size_t k=0;k<cropped_base_verdict.size();++k){
+                    const auto& c=cropped_base_verdict[k];
+                    if(c.seen>0&&c.track==key){slot=k;break;}
+                    if(c.seen<oldest){oldest=c.seen;slot=k;}
+                  }
+                  auto& v=cropped_base_verdict[slot];
+                  if(v.track!=key||(v.seen>0&&now_ns-v.seen>300000000LL))v=CroppedBaseVerdict{};
+                  v.track=key;v.seen=now_ns;
+                  if(measured>=0&&measured==v.color){
+                    v.last_ok=now_ns;v.pending=-1;v.pending_count=0;
+                  }else if(measured<0&&v.color<0){
+                    v.pending=-1;v.pending_count=0;
+                  }else{
+                    if(v.pending==measured)++v.pending_count;
+                    else{v.pending=measured;v.pending_count=1;}
+                    if(v.pending_count>=(v.color<0?2:3)){
+                      v.color=measured;v.pending=-1;v.pending_count=0;
+                      if(measured>=0)v.last_ok=now_ns;
+                    }
+                  }
+                  if(v.color>=0&&now_ns-v.last_ok>300000000LL){
+                    v.color=-1;v.pending=-1;v.pending_count=0;
+                  }
+                  if(v.color>=0)cropped_base_color=v.color;
                 }
               }
             }

@@ -55,6 +55,13 @@ class TowerSemanticDisplay {
    TowerDisplaySample stable,raw;
    int64_t seen=0,box_seen=0;
    std::array<DisplayKalmanAxis,4> filter;
+   // Constant-velocity anchor prediction used for association only. It never
+   // replaces a measurement and never creates evidence: it only lets a moving
+   // camera keep associating the current observation with the same tower
+   // instead of minting a new identity, which would reset every accumulated
+   // semantic verdict.
+   std::array<double,3> anchor_velocity{};
+   int64_t anchor_stamp=0;
  };
  std::vector<Entry> tracks_;int64_t last_=0;uint64_t serial_=0;
  static bool valid(const TowerDisplaySample& s){
@@ -72,6 +79,17 @@ class TowerSemanticDisplay {
      std::max(0.,std::min(a[3],b[3])-std::max(a[1],b[1]));
    const double den=(a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-inter;
    return den>0.?inter/den:0.;
+ }
+ // Fraction of the SMALLER box covered by the intersection. When a tower loses
+ // its bottom layer the drawn box keeps its top edge and only rises from
+ // below, so the surviving box sits almost entirely inside the previous one
+ // while IoU stays low because the areas differ a lot. Judging identity by IoU
+ // alone therefore rejects exactly the transition that is the same tower.
+ static double containment(const std::array<double,4>& a,const std::array<double,4>& b){
+   const double inter=std::max(0.,std::min(a[2],b[2])-std::max(a[0],b[0]))*
+     std::max(0.,std::min(a[3],b[3])-std::max(a[1],b[1]));
+   const double smaller=std::min((a[2]-a[0])*(a[3]-a[1]),(b[2]-b[0])*(b[3]-b[1]));
+   return smaller>0.?inter/smaller:0.;
  }
  static bool spatial(const TowerDisplaySample& a,const TowerDisplaySample& b){
    if(!a.anchor_valid||!b.anchor_valid||overlap(a.box,b.box)<.40)return false;
@@ -120,15 +138,62 @@ public:
      const bool same=s.id==t.id,metric=s.anchor_valid&&t.anchor_valid;
      double distance=0.;
      if(metric){
-       for(int k=0;k<3;++k){const double d=s.anchor[k]-t.anchor[k];distance+=d*d;}
+       // Predict the track anchor to the current acquisition. While the
+       // camera moves, the raw inter-frame displacement alone exceeds this
+       // gate and the tower is re-created under a new identity, which resets
+       // every accumulated semantic verdict. The step is bounded so a stale
+       // or implausible velocity cannot capture a different object.
+       std::array<double,3> predicted=t.anchor;
+       if(e.anchor_stamp>0&&now>e.anchor_stamp&&now-e.anchor_stamp<=200000000LL){
+         const double pdt=(now-e.anchor_stamp)*1e-9;
+         for(int k=0;k<3;++k){
+           const double step=std::clamp(e.anchor_velocity[k],-2.5,2.5)*pdt;
+           if(std::isfinite(step))predicted[k]+=std::clamp(step,-.12,.12);
+         }
+       }
+       for(int k=0;k<3;++k){const double d=s.anchor[k]-predicted[k];distance+=d*d;}
        distance=std::sqrt(distance);
+       // The identity anchor is the centre of the LOWEST visible block, so a
+       // chain that gains or loses a layer moves it by exactly that layer
+       // height (350 mm for a base or middle, 200 mm for the top). When the
+       // camera advances and the bottom block leaves the frame, the anchor
+       // therefore jumps one layer and the association used to fail, minting
+       // a new identity and discarding the measured-full history that bridges
+       // the partial view. Forgive only a displacement that matches a known
+       // layer step along the dominant axis; every other offset still counts
+       // as a different object.
+       if(std::isfinite(distance)&&distance>.040){
+         int axis=0;double mag=0.;
+         for(int k=0;k<3;++k){const double a=std::abs(s.anchor[k]-predicted[k]);if(a>mag){mag=a;axis=k;}}
+         for(int l=0;l<2;++l){
+           const double layer=l==0?.20:.35;
+           for(int sgn=-1;sgn<=1;sgn+=2){
+             std::array<double,3> q=predicted;q[size_t(axis)]+=sgn*layer;
+             double d2=0.;for(int k=0;k<3;++k){const double d=s.anchor[k]-q[k];d2+=d*d;}
+             d2=std::sqrt(d2);
+             if(std::isfinite(d2)&&d2<distance)distance=d2;
+           }
+         }
+       }
        if(!std::isfinite(distance)||distance>.18)continue;
      }
      // A high-overlap current observation can bridge an upstream ID or
      // namespace change. Weak-overlap candidates require metric support.
      // No association from class strings alone.
-     if(iou<.15||(!same&&iou<.45&&(!metric||distance>.065)))continue;
-     if(!metric&&!same&&iou<.60)continue;
+     // A near-identical 3D anchor is stronger identity evidence than a 2D box
+     // overlap: the drawn box legitimately changes shape when the same
+     // physical tower switches between a full and a partial chain. Without
+     // this, every full<->partial transition can mint a new identity and
+     // reset the accumulated verdict. Only evidence already present is used.
+     const bool anchor_match=metric&&distance<=.040;
+     // A tower that loses its bottom layer keeps its top edge and rises from
+     // below, so the smaller box is almost fully inside the larger one even
+     // when IoU is low. Accept that containment as identity evidence, also
+     // when no metric anchor exists because the cropped block has no CAD.
+     const bool nested=containment(s.box,t.box)>=.80;
+     if((!anchor_match&&iou<.15&&!nested)||
+        (!same&&iou<.45&&(!metric||distance>.065)&&!nested))continue;
+     if(!metric&&!same&&iou<.60&&!nested)continue;
      if(metric&&distance>.10&&iou<.60)continue;
      costs[i][j]=.75*(1.-iou)+.22*(metric?std::min(1.,distance/.18):.65)+
        .12*double(age)/1e9+(same?0.:.06);
@@ -141,6 +206,22 @@ public:
      const bool fresh=assoc[i]<0;
      if(!fresh)e=tracks_[size_t(assoc[i])];
      else {e.stable=s;e.stable.id=++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}
+     // Update the association-only anchor velocity from the PREVIOUS raw
+     // sample still carried in e.raw. Nothing here becomes a measurement.
+     if(s.anchor_valid){
+       if(!fresh&&e.raw.anchor_valid&&e.anchor_stamp>0&&now>e.anchor_stamp&&
+          now-e.anchor_stamp<=200000000LL){
+         const double vdt=(now-e.anchor_stamp)*1e-9;
+         if(vdt>0.)for(int k=0;k<3;++k){
+           const double v=(s.anchor[k]-e.raw.anchor[k])/vdt;
+           if(std::isfinite(v))e.anchor_velocity[k]=
+             .5*e.anchor_velocity[k]+.5*std::clamp(v,-2.5,2.5);
+         }
+       }else if(fresh){
+         e.anchor_velocity={};
+       }
+       e.anchor_stamp=now;
+     }
      // A projected nominal volume is not a measured cube. Require three
      // consecutive corroborating free-space samples before the display
      // promotes empty evidence. Veto historical green immediately.

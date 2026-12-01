@@ -95,7 +95,7 @@ public:
   }
 };
 struct Frame {Image::ConstSharedPtr rgb,depth;Info::ConstSharedPtr info;Clock::time_point arrival;};
-struct Snapshot {cv::Mat rgb,depth;Result result;Clock::time_point arrival;double ms=0,skew=0;};
+struct Snapshot {cv::Mat rgb,depth,K,D;Result result;std::array<double,3> up{};Clock::time_point arrival;double ms=0,skew=0;};
 class Live : public rclcpp::Node{
   std::mutex m_;std::condition_variable cv_;bool stop_=false;std::thread worker_;
   std::deque<std::pair<Image::ConstSharedPtr,Clock::time_point>> rgb_;
@@ -130,6 +130,7 @@ class Live : public rclcpp::Node{
           !(ci.d.empty()||ci.d.size()==4||ci.d.size()==5||ci.d.size()==8||ci.d.size()==12||ci.d.size()==14)||
           (ci.distortion_model.empty()&&std::any_of(ci.d.begin(),ci.d.end(),[](double x){return x!=0.;})))throw std::runtime_error("invalid CameraInfo");
         cv::Mat K(3,3,CV_64F,const_cast<double*>(ci.k.data())),D(ci.d,true);
+        s->K=K.clone();s->D=D.clone();s->up={up_.x(),up_.y(),up_.z()};
         if(gravity_)s->result=detect(s->depth,s->rgb,K,D,up_,stride_);
         else {int valid=0,usable=0;for(int y=0;y<s->depth.rows;++y)for(int x=0;x<s->depth.cols;++x){float z=s->depth.at<float>(y,x);valid+=std::isfinite(z)&&z>0;usable+=std::isfinite(z)&&z>=.35&&z<=4.;}s->result.valid=double(valid)/s->depth.total();s->result.usable=double(usable)/s->depth.total();}
         s->ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();s->skew=(stamp(*f->depth)-stamp(*f->rgb))*1e-6;
@@ -451,6 +452,75 @@ static cv::Mat annotate(const Snapshot& s,bool depth,bool all){
       for(auto v:{cv::Point(dx,0),cv::Point(0,dy)})for(int k=0;k<18;k+=t.inferred?6:18)cv::line(img,q+v*k,q+v*(k+(t.inferred?3:18)),col,2,cv::LINE_AA);}
     cv::putText(img,"T "+std::to_string(t.layers)+"/3"+(t.inferred?" INF":""),{a.x,std::min(350,b.y+14)},cv::FONT_HERSHEY_SIMPLEX,.5,col,2);
   }
+  // Fitted tower model projected with the same intrinsics the depth detector
+  // used, so the fit can be judged by eye instead of read as numbers. This is
+  // the detector's own proposal and never a verification: it is drawn for
+  // every assembled tower whether or not the fit is correct, and the label
+  // says so. Layer heights come from the known block sizes, not from a new
+  // measurement, so the rings show where the model BELIEVES the seams are.
+  if(!s.K.empty()&&s.K.cols==3&&s.K.rows==3){
+    const V up(s.up[0],s.up[1],s.up[2]);
+    if(up.allFinite()&&up.norm()>1e-6){
+      const V un=up.normalized();
+      auto proj=[&](const V& q,cv::Point2d& o)->bool{
+        std::vector<cv::Point3d> x{{q.x(),q.y(),q.z()}};std::vector<cv::Point2d> r;
+        cv::projectPoints(x,cv::Vec3d(0,0,0),cv::Vec3d(0,0,0),s.K,s.D,r);
+        if(r.size()!=1||!std::isfinite(r[0].x)||!std::isfinite(r[0].y))return false;
+        o=r[0];return true;
+      };
+      for(const auto& t:s.result.towers){
+        const Patch* top=nullptr;double best=1e9;
+        for(const auto& p:s.result.patches){
+          if(p.kind!=1||!p.horizontal||!p.center.allFinite())continue;
+          const double d=std::abs(p.box.x+p.box.width*.5-(t.box.x+t.box.width*.5))+
+            std::abs(p.box.y+p.box.height*.5-(t.box.y+t.box.height*.5));
+          if(d<best){best=d;top=&p;}
+        }
+        if(!top||best>320.)continue;
+        V a=top->axis;
+        if(!a.allFinite()||a.norm()<1e-6)continue;
+        a.normalize();
+        V b=un.cross(a);
+        if(b.norm()<1e-6)continue;
+        b.normalize();
+        const V c=top->center;
+        if(!c.allFinite())continue;
+        std::vector<std::pair<double,double>> ring;
+        double acc=0.;
+        for(int k=0;k<std::max(1,t.layers)&&k<3;++k){
+          const double e=k==0?.20:.35;
+          acc+=e;ring.push_back({acc,e*.5});
+        }
+        const cv::Scalar hi(60,230,255),lo(120,190,255);
+        cv::Point2d last;bool have=false;
+        for(size_t k=0;k<ring.size();++k){
+          const V base=c-un*ring[k].first;const double h=ring[k].second;
+          const V q[4]={base-a*h-b*h,base+a*h-b*h,base+a*h+b*h,base-a*h+b*h};
+          std::vector<cv::Point> po;bool ok=true;
+          for(int i=0;i<4;++i){
+            cv::Point2d o;
+            if(!proj(q[i],o)){ok=false;break;}
+            po.push_back(pt(cv::Point(int(o.x),int(o.y))));
+          }
+          if(!ok)continue;
+          cv::polylines(img,std::vector<std::vector<cv::Point>>{po},true,k==0?hi:lo,k==0?2:1,cv::LINE_AA);
+          cv::Point2d o;
+          if(proj(base,o)){
+            const auto g=pt(cv::Point(int(o.x),int(o.y)));
+            if(have)cv::line(img,last,g,lo,1,cv::LINE_AA);
+            last=g;have=true;
+          }
+        }
+        cv::Point2d tp;
+        if(proj(c,tp)){
+          const auto u=pt(cv::Point(int(tp.x),int(tp.y)));
+          cv::circle(img,u,4,{0,0,255},-1,cv::LINE_AA);
+          cv::putText(img,cv::format("FIT %dL top %.0f,%.0f,%.0f mm",t.layers,c.x()*1000,c.y()*1000,c.z()*1000),
+            {u.x+8,std::max(16,u.y-8)},cv::FONT_HERSHEY_SIMPLEX,.40,hi,1,cv::LINE_AA);
+        }
+      }
+    }
+  }
   return img;
 }
 // Optional, display-only LK worker. Input Mats are immutable shared views;
@@ -541,7 +611,7 @@ int main(int argc,char** argv){
     std::map<std::string,NumericText> numeric_text;
     int64_t panel_task_stamp=0;std::string panel_sequence,panel_state,panel_context,panel_action;
     std::string last_result_id,last_result_label,panel_result_label;
-    int64_t last_result_stamp=0,last_identity_stamp=0;
+    int64_t last_result_stamp=0,last_identity_stamp=0,panel_confirm_stamp=0;
     bool panel_result_current=false;
     // Numeric-only hysteresis; missing/invalid measurements are never held.
     const auto stableNumbers=[&](const std::string& key,const std::string& raw,double deadband,double step){
@@ -788,7 +858,7 @@ int main(int argc,char** argv){
           field(evidence,"tower_display_missing_slot_state")=="EMPTY_CANDIDATE"||
           field(evidence,"tower_display_missing_slot_state")=="CONFIRMED_EMPTY"||
           (count=="1"&&!last_result_id.empty()&&id!=last_result_id);
-        if(contradiction){last_result_id.clear();last_result_label.clear();last_result_stamp=last_identity_stamp=0;}
+        if(contradiction){last_result_id.clear();last_result_label.clear();last_result_stamp=last_identity_stamp=panel_confirm_stamp=0;}
         const bool current_known=!contradiction&&count=="1"&&!id.empty()&&
           field(evidence,"tower_display_metric_full_current")=="true"&&
           field(evidence,"tower_display_current_veto")=="false"&&
@@ -801,11 +871,33 @@ int main(int argc,char** argv){
         const bool history_ok=!last_result_label.empty()&&now_ns>=last_result_stamp&&
           now_ns-last_result_stamp<=1000000000LL&&now_ns>=last_identity_stamp&&
           now_ns-last_identity_stamp<=250000000LL;
-        if(!history_ok){last_result_id.clear();last_result_label.clear();last_result_stamp=last_identity_stamp=0;}
-        panel_result_current=current_known&&history_ok;
-        panel_result_label=history_ok?"最近确认："+last_result_label:"结果待确认";
-        const auto status=panel_result_current?"当前完整实测 · 仅预览":history_ok?
-          "当前未确认 · 历史非建议":hint.state;
+        if(!history_ok){last_result_id.clear();last_result_label.clear();last_result_stamp=last_identity_stamp=0;panel_confirm_stamp=0;}
+        // The verdict is rebuilt every frame from independently re-measured
+        // blocks, so it legitimately drops out for single frames while the
+        // tower itself has not changed. Repainting the status line at that
+        // rate is what reads as flicker on screen. Hold the confirmed status
+        // for a short dwell and state its age, so the panel never claims a
+        // confirmation that is not current.
+        if(current_known)panel_confirm_stamp=evidence_stamp;
+        const bool confirm_recent=panel_confirm_stamp>0&&evidence_stamp>=panel_confirm_stamp&&
+          evidence_stamp-panel_confirm_stamp<=400000000LL;
+        panel_result_current=confirm_recent&&history_ok;
+        // A measured three-layer structure and an undetermined flip direction
+        // are separate facts. Reporting the whole tower as unconfirmed when
+        // only the direction is missing over-states the uncertainty, so the
+        // structure result is named separately instead of being folded into
+        // "pending". No new evidence is implied: the same metric_full bit is
+        // read, and nothing here can turn an unmeasured tower into a
+        // confirmed one.
+        const bool structure_confirmed=!contradiction&&count=="1"&&!id.empty()&&
+          field(evidence,"tower_display_metric_full_current")=="true"&&
+          field(evidence,"tower_display_type").rfind("STANDARD ",0)==0;
+        panel_result_label=history_ok?"最近确认："+last_result_label:
+          structure_confirmed?"结构已确认 · 方向待定":"结果待确认";
+        const auto status=panel_result_current?(current_known?"当前完整实测 · 仅预览":
+            "近期完整实测（≤0.4s）· 仅预览"):
+          structure_confirmed?"三层尺寸已实测 · 翻转方向未定":
+          history_ok?"当前未确认 · 历史非建议":hint.state;
         p(609,hint.context,hint.context,14,{185,190,195});
         p(633,panel_result_label,panel_result_label,23,history_ok?cv::Scalar(230,240,245):cv::Scalar(80,210,255));
         p(654,status,status,14,panel_result_current?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
