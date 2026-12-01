@@ -92,6 +92,30 @@ int main(){
       1000000000LL+i*33333333LL,false);
    assert(pair[i%2].id==left_id&&pair[1-i%2].id==right_id);
  }
+ // Current slot identity must not be inherited from the first semantic
+ // sample, even when the display ID and stable category stay the same.
+ {
+   TowerSemanticDisplay slots_filter;
+   int64_t ts=1000000000LL;
+   auto seed=full;seed.observed_slot_tracks={11,12,13};
+   seed.measured_slot_tracks=seed.observed_slot_tracks;
+   const auto first=slots_filter.update({seed},ts).at(0);
+   assert(first.value.observed_slot_tracks==seed.observed_slot_tracks);
+   auto remap=seed;remap.id=123;remap.observed_slot_tracks={21,22,23};
+   remap.measured_slot_tracks=remap.observed_slot_tracks;
+   const auto updated=slots_filter.update({remap},ts+=33333333LL).at(0);
+   assert(updated.value.id==first.value.id&&updated.current_source_id==remap.id);
+   assert(updated.value.observed_slot_tracks==remap.observed_slot_tracks);
+   auto cut=remap;cut.type="RT PARTIAL";cut.action="NO_ACT";
+   cut.metric_full_observed=false;cut.measured_slot_tracks={};
+   cut.observed_slot_tracks={0,22,23};cut.box[3]=130.;
+   const auto current=slots_filter.update({cut},ts+=33333333LL).at(0);
+   assert(current.value.id==first.value.id&&current.current_source_id==cut.id);
+   assert(current.value.observed_slot_tracks==cut.observed_slot_tracks);
+   assert(!current.value.metric_full_observed&&towerCurrentAdvisory(current)=="UNKNOWN");
+   auto back=slots_filter.update({remap},ts+=33333333LL).at(0);
+   assert(back.value.observed_slot_tracks==remap.observed_slot_tracks);
+ }
  // The semantic result is independent from current-frame authorization.
  f.reset();auto measured=green;measured.observed_slot_tracks={11,12,13};
  measured.measured_slot_tracks=measured.observed_slot_tracks;
