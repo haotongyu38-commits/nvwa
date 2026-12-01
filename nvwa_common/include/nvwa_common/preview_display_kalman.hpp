@@ -107,6 +107,20 @@ public:
         if(overlap<.15||(d2>13.28&&overlap<.55))continue;
         cost[i][j]=.75*(1.-overlap)+.25*std::min(d2/13.28,1.)+.12*dt/.35;
       }
+    // Minimum-cost assignment alone breaks ties arbitrarily. When two old
+    // tracks are nearly equally plausible for one observation, do not inherit
+    // either display state (especially corner offsets from another cube).
+    // This only affects the display filter, not physical CAD or task evidence.
+    constexpr double ambiguity_margin=.05;
+    for(auto& row:cost){
+      double best=1.25,second=1.25;
+      for(const double c:row){
+        if(c<best){second=best;best=c;}
+        else if(c<second)second=c;
+      }
+      if(second<1.25&&second-best<ambiguity_margin)
+        std::fill(row.begin(),row.end(),1e6);
+    }
     const auto assigned=previewAssignment(cost);
     std::vector<Track> next;next.reserve(samples.size());
     for(size_t i=0;i<samples.size();++i){

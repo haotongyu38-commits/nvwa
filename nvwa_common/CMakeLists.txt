@@ -16,6 +16,9 @@ ament_export_targets(nvwa_common_targets HAS_LIBRARY_TARGET)
 ament_export_dependencies(Eigen3)
 if(BUILD_TESTING)
   enable_testing()
+  # Several fixtures perform state transitions inside assert(). RelWithDebInfo
+  # defines NDEBUG by default; keep ALL test assertions active, not production code.
+  add_compile_options(-UNDEBUG)
   find_package(Threads REQUIRED)
   foreach(name local_top_flip preview_size_evidence preview_class_stability weighted_preview_fusion physical_preview_rules physical_preview_cad b53_rgbd_sync rgbd_recovery_regions geometry_fair_order track_reference track_motion_filter preview_display_kalman preview_tower_semantics preview_rigid_tracking preview_color_roi flip_preview_target flip_color_display top_display_association)
     add_executable(nvwa_${name}_tests test/test_${name}.cpp)

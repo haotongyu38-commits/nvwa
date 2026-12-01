@@ -28,8 +28,13 @@ int main(){
   auto overlap=zones;overlap[1]=overlap[0];
   assert(projectTrPanelZones(tag,overlap,.12,640,480,true).reason=="LED_ZONES_OVERLAP");
   auto outside=zones;
-  for(auto& p:outside[0])p.x()=1.0;
+  // Translate the entire convex rectangle outside the image without
+  // collapsing it. A collapsed layout is a distinct earlier rejection.
+  for(auto& p:outside[0])p.x()+=1.0;
   assert(projectTrPanelZones(tag,outside,.12,640,480,true).reason=="ZONE_OUTSIDE_OR_DEGENERATE");
+  auto degenerate=zones;
+  for(auto& p:degenerate[0])p.x()=1.0;
+  assert(projectTrPanelZones(tag,degenerate,.12,640,480,true).reason=="INVALID_ZONE_LAYOUT");
   assert(!projectTrPanelZones(tag,zones,0,640,480,true).valid);
   std::cout<<"PASS fixed-tag homography, zone projection, overlap, crop and corner-order gates\n";
 }
