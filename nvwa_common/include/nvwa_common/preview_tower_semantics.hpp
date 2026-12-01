@@ -29,6 +29,7 @@ struct TowerDisplaySample {
  bool single_slot_history=false;
  bool projected_unconfirmed=false; // current nominal outline only; NOT structure evidence
  std::array<uint64_t,3> observed_slot_tracks{}; // current independent CADs only
+ std::string raw_veto_sources;
 };
 // Current independently measured base; only a prior complete measurement
 // with the same slot identity may select this hypothesis.
@@ -353,9 +354,22 @@ public:
        if(active){if(!result.veto_sources.empty())result.veto_sources+=",";result.veto_sources+=why;}
      };
      reason(new_kind!=3,"NOT_STANDARD_CURRENT");reason(!s.metric_full_observed,"NOT_FULL_MEASURED");
-     reason(action_held,"ACTION_STALE_OR_DISAGREES");reason(limited,"LIMITED_STRUCTURE");
+     reason(action_held,"ACTION_HELD");
+     reason(stale_action,"ACTION_EXPIRED");
+     reason(!current_structure,"STRUCTURE_NOT_CURRENT");
+     reason(s.action!=shown.action,"ACTION_DISAGREEMENT");
+     reason(s.type!=shown.type,"TYPE_DISAGREEMENT");
+     reason(limited,"LIMITED_STRUCTURE");
+     reason(slot_memory,"PROJECTED_SLOT_HISTORY");reason(crop_memory,"CROPPED_HISTORY");
+     reason(s.partial_supported,"PARTIAL_BOTTOM_SUPPORTED");
+     reason(new_kind==3&&!s.metric_full_observed,"STANDARD_NOT_FULL_METRIC");
+     reason(s.bottom_out_of_frame&&new_kind==1,"BOTTOM_OUT_OF_FRAME");
      reason(confirming,"TYPE_UNCONFIRMED");reason(empty_evidence,"EMPTY_SLOT");
      reason(!knownAction(s.action),"RAW_DIRECTION_UNKNOWN");
+     if(!s.raw_veto_sources.empty()){
+       if(!result.veto_sources.empty())result.veto_sources+=",";
+       result.veto_sources+=s.raw_veto_sources;
+     }
      // Separate time-consistent physical hypothesis from strict current
      // advisory. Never promote a missing measurement or extend its lifetime.
      const bool current_known=!result.current_veto&&!result.confirming&&!result.action_held&&
