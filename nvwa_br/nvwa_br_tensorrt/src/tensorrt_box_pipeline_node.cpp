@@ -11,6 +11,7 @@
 #include <nvwa_common/preview_occluded_base.hpp>
 #include <nvwa_common/preview_imu_gravity.hpp>
 #include <sensor_msgs/msg/imu.hpp>
+#include <fstream>
 #include <nvwa_common/preview_ordered_corners.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
@@ -201,6 +202,14 @@ public:
     declare_parameter<int64_t>("preview_flip_rearm",0);
     if(depth_preview_){flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);}
     if(use_imu_gravity_){
+      const char* cal=std::getenv("B56_IMU_ACCEL_CALIBRATION");
+      if(cal&&*cal){
+        std::ifstream input(cal);nvwa::ImuAccelCalibration c;
+        if(!nvwa::readImuAccelCalibration(input,c)||!imu_gravity_.setCalibration(c))
+          throw std::invalid_argument("Invalid B56_IMU_ACCEL_CALIBRATION file; refusing unverified gravity");
+        imu_accel_calibrated_=true;
+        RCLCPP_INFO(get_logger(),"B56 IMU explicit accelerometer calibration loaded: %s (frame %s)",cal,c.frame.c_str());
+      }
       imu_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
       rclcpp::SubscriptionOptions imu_opts;imu_opts.callback_group=imu_group_;
       imu_sub_=create_subscription<sensor_msgs::msg::Imu>(imu_topic,rclcpp::SensorDataQoS().keep_last(64),
@@ -2380,6 +2389,9 @@ private:
         add(summary,"imu_static_ok",imu_sample.static_ok?"true":"false");
         add(summary,"imu_static_count",std::to_string(imu_sample.quiet_count));
         add(summary,"imu_accel_norm",cv::format("%.4f",imu_sample.accel_norm));
+        add(summary,"imu_raw_accel_norm",cv::format("%.4f",imu_sample.raw_accel_norm));
+        add(summary,"imu_accel_calibration",imu_accel_calibrated_?"USER_DIAGONAL":"DRIVER_ONLY");
+        add(summary,"imu_static_reason",imu_sample.static_reason);
         add(summary,"imu_gyro_norm",cv::format("%.4f",imu_sample.gyro_norm));
         add(summary,"tower_gravity_tilt_deg",gravity_valid?cv::format("%.3f",57.295779513*std::acos(std::clamp(-gravity_up.y(),-1.,1.))):std::string("--"));
         add(summary,"tower_gravity_up_optical",gravity_valid?cv::format("%.6f,%.6f,%.6f",gravity_up.x(),gravity_up.y(),gravity_up.z()):std::string("UNKNOWN"));
@@ -4770,7 +4782,7 @@ private:
   std::string last_flip_plan_key_;
   std::map<uint64_t,FlipAxisHistory> flip_axes_;
   std::string gravity_frame_,flip_base_frame_,flip_target_="RED_UP";bool flip_preferred_y_=false,track_use_odom_=true;
-  bool use_imu_gravity_=false;
+  bool use_imu_gravity_=false,imu_accel_calibrated_=false;
   std::mutex imu_mutex_;
   nvwa::PreviewImuGravity imu_gravity_;
   rclcpp::CallbackGroup::SharedPtr imu_group_;
