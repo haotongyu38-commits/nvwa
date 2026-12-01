@@ -3,6 +3,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <sstream>
 using namespace nvwa;
 int main(){
   PreviewImuGravity f;int64_t t=1000000000LL;
@@ -46,5 +47,20 @@ int main(){
   t+=100000000LL;f.update(t,"imu",a,zero);assert(!f.at(t).valid);
   // Equal-norm alternating acceleration directions do not form a quiet window.
   f.reset();for(int i=0;i<30;++i)assert(!step(i%2?a:tilted,zero).valid);
+  // Uncalibrated 8.885 m/s^2 static samples fail the unchanged
+  // magnitude gate; a verified scale/bias calibration corrects them.
+  f.reset();
+  const GravityVec low{0.,-8.8851,0.};
+  for(int i=0;i<30;++i)s=step(low,zero);
+  assert(!s.valid&&s.static_reason=="ACCEL_MAGNITUDE");
+  ImuAccelCalibration c;std::istringstream profile("B56_IMU_ACCEL_V1 imu 0 0 0 1 1.1040956208 1");
+  assert(readImuAccelCalibration(profile,c)&&f.setCalibration(c));
+  for(int i=0;i<11;++i)s=step(low,zero);
+  assert(s.valid&&s.source=="IMU_MEASURED"&&s.static_ok);
+  assert(std::abs(s.accel_norm-9.81)<.002&&std::abs(s.raw_accel_norm-8.8851)<1e-9);
+  assert(!step(low,zero,"other_imu").valid);
+  c.scale[0]=2.;assert(!f.setCalibration(c));
+  std::istringstream invalid("B56_IMU_ACCEL_V1 imu 0 0 0 1 1 1 extra");
+  assert(!readImuAccelCalibration(invalid,c));
   std::cout<<"PASS IMU gravity warmup / signed gyro / expiry / causal samples / reacquisition\n";
 }
