@@ -3673,6 +3673,15 @@ private:
           overlayText(r.base,"底层补全参考 · 非完整实测","CONDITIONAL BASE / NOT MEASURED",a+cv::Point(0,14),.38,orange);
         }
         add(task.status[0],"tower_single_slot_hypotheses",std::to_string(single_slots.size()));
+        // Diagnostic only. Record the fate of every accepted candidate,
+        // including candidates with no current semantic display association.
+        std::map<uint64_t,std::string> b121_draw_outcomes;
+        const auto b121_slot_string=[](const nvwa::B121Slots& slots){
+          return std::to_string(slots[0])+","+std::to_string(slots[1])+","+std::to_string(slots[2]);
+        };
+        const auto b121_append_reason=[](std::string& dst,const std::string& reason){
+          if(!dst.empty())dst+="|";dst+=reason;
+        };
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
         for(const auto& t:shown_towers){
           const auto& v=t.value;held_towers+=t.held;
@@ -3682,10 +3691,44 @@ private:
           const bool history_structure=nvwa::towerStructureHistory(t);
           auto draw_box=v.box;
           const auto tracked=b121_extents.find(t.current_source_id);
-          if(tracked!=b121_extents.end()&&!t.held&&!history_structure&&!v.projected_unconfirmed&&
+          const bool b121_use_tracked=tracked!=b121_extents.end()&&!t.held&&!history_structure&&!v.projected_unconfirmed&&
              !v.partial_supported&&!v.remembered_full&&!v.projected_history&&
-             tracked->second.slots==v.observed_slot_tracks){
+             tracked->second.slots==v.observed_slot_tracks;
+          if(b121_use_tracked){
             draw_box=tracked->second.box;++b121_drawn;
+          }
+          if(!b121_extents.empty()){
+            const bool matched=tracked!=b121_extents.end();
+            const bool slots_match=matched&&tracked->second.slots==v.observed_slot_tracks;
+            std::string reasons;
+            if(!matched)b121_append_reason(reasons,"NO_MATCHING_SOURCE");
+            if(t.held)b121_append_reason(reasons,"HELD");
+            if(history_structure)b121_append_reason(reasons,"HISTORY_STRUCTURE");
+            if(v.projected_unconfirmed)b121_append_reason(reasons,"PROJECTED_UNCONFIRMED");
+            if(v.partial_supported)b121_append_reason(reasons,"PARTIAL_SUPPORTED");
+            if(v.remembered_full)b121_append_reason(reasons,"REMEMBERED_FULL");
+            if(v.projected_history)b121_append_reason(reasons,"PROJECTED_HISTORY");
+            if(matched&&!slots_match)b121_append_reason(reasons,"SLOT_ID_MISMATCH");
+            const auto suffix=std::to_string(v.id);
+            add(task.status[0],"b121_draw_gate_"+suffix,
+              "source_id="+std::to_string(t.current_source_id)+
+              " source_match="+std::to_string(int(matched))+
+              " held="+std::to_string(int(t.held))+
+              " history_structure="+std::to_string(int(history_structure))+
+              " projected_unconfirmed="+std::to_string(int(v.projected_unconfirmed))+
+              " partial_supported="+std::to_string(int(v.partial_supported))+
+              " remembered_full="+std::to_string(int(v.remembered_full))+
+              " projected_history="+std::to_string(int(v.projected_history))+
+              " slots_match="+(matched?std::to_string(int(slots_match)):std::string("NA"))+
+              " metric_full="+std::to_string(int(v.metric_full_observed))+
+              " shown_slots="+b121_slot_string(v.observed_slot_tracks)+
+              " accepted_slots="+(matched?b121_slot_string(tracked->second.slots):std::string("NA")));
+            add(task.status[0],"b121_draw_display_reason_"+suffix,b121_use_tracked?"DRAWN":reasons);
+            if(matched){
+              auto& outcome=b121_draw_outcomes[tracked->first];
+              if(b121_use_tracked)outcome="DRAWN";
+              else if(outcome!="DRAWN")b121_append_reason(outcome,reasons.empty()?"UNEXPLAINED":reasons);
+            }
           }
           const cv::Point a(std::clamp(int(draw_box[0]*r.sx)-5,0,r.base.cols-1),std::clamp(int(draw_box[1]*r.sy)-5,36,r.base.rows-1));
           const cv::Point b(std::clamp(int(draw_box[2]*r.sx)+5,0,r.base.cols-1),std::clamp(int(draw_box[3]*r.sy)+5,36,r.base.rows-1));
@@ -3736,6 +3779,22 @@ private:
         add(task.status[0],"b121_attempts",std::to_string(b121_attempts));
         add(task.status[0],"b121_accepted",std::to_string(b121_accepted));
         add(task.status[0],"b121_drawn",std::to_string(b121_drawn));
+        std::string b121_frame_reason;
+        size_t b121_accepted_sources_drawn=0,b121_accepted_sources_rejected=0;
+        for(const auto& entry:b121_extents){
+          const auto id=entry.first;const auto outcome=b121_draw_outcomes.find(id);
+          const auto reason=outcome!=b121_draw_outcomes.end()?outcome->second:
+            shown_towers.empty()?"NO_SHOWN_TOWER":"NO_MATCHING_SOURCE";
+          if(reason=="DRAWN")++b121_accepted_sources_drawn;
+          else ++b121_accepted_sources_rejected;
+          add(task.status[0],"b121_accepted_slots_"+std::to_string(id),b121_slot_string(entry.second.slots));
+          add(task.status[0],"b121_draw_source_reason_"+std::to_string(id),reason);
+          b121_append_reason(b121_frame_reason,reason);
+        }
+        if(b121_frame_reason.empty())b121_frame_reason=!b121_tracking_?"DISABLED":b121_accepted?"UNEXPLAINED_ACCEPTED_WITHOUT_EXTENT":"NO_ACCEPTED_CANDIDATE";
+        add(task.status[0],"b121_draw_reject_reason",b121_frame_reason);
+        add(task.status[0],"b121_accepted_sources_drawn",std::to_string(b121_accepted_sources_drawn));
+        add(task.status[0],"b121_accepted_sources_rejected",std::to_string(b121_accepted_sources_rejected));
         add(task.status[0],"b121_budget_skips",std::to_string(b121_budget_skips));
         add(task.status[0],"b121_track_ms",cv::format("%.3f",b121_elapsed_ns*1e-6));
         add(task.status[0],"tower_display_count",std::to_string(shown_towers.size()));
