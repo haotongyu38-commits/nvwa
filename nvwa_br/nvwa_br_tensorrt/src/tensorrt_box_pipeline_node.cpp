@@ -2716,6 +2716,14 @@ private:
           const uint64_t tower_id=stable[identity_i].track; // upstream hint, single namespace
           for(auto j:chain)layer_owner[j]=tower_id;
           nvwa::TowerDisplaySample ui{tower_id,{x0,y0,x1,y1},tower_type,advisory,true};
+          const auto raw_veto=[&](bool active,const char* reason){
+            if(active){if(!ui.raw_veto_sources.empty())ui.raw_veto_sources+=",";ui.raw_veto_sources+=reason;}
+          };
+          raw_veto(!full,"CHAIN_NOT_FULL");
+          raw_veto(!metric_full,"CHAIN_NOT_FULL_METRIC");
+          raw_veto(!bases_confirmed,"BASE_COLORS_UNCONFIRMED");
+          raw_veto(!(stable[top_i].id==2||anchor.pure_front_color>=0||(anchor.metric_top&&anchor.direction>=0)),"TOP_EVIDENCE_MISSING");
+          raw_veto(flip_target_!="RED_UP"&&flip_target_!="BLUE_UP","TARGET_INVALID");
           if(identity.cube&&!identity.inferred&&!identity.cube->inferred){
             const auto& p=identity.cube->center;ui.anchor={p.x(),p.y(),p.z()};ui.anchor_valid=p.allFinite();
           }
@@ -2898,7 +2906,10 @@ private:
               }
             }
           }
-          if(std::any_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].rigid_display_rejected;}))ui.action=full?"UNKNOWN":"NO_ACT";
+          const bool rejected_display=std::any_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].rigid_display_rejected;});
+          if(rejected_display)ui.action=full?"UNKNOWN":"NO_ACT";
+          raw_veto(rejected_display,"RIGID_DISPLAY_REJECTED");
+          raw_veto(ui.missing_slot_state=="EMPTY_CANDIDATE","EMPTY_SLOT_PROBE");
           tower_display_input.push_back(std::move(ui));
           // Pose origin is the bottom of the lowest visible base, not a
           // fabricated ground contact for an incomplete tower.
@@ -3089,6 +3100,10 @@ private:
           std::string type="STANDARD ";for(int k=2;k>=0;--k)type+=layers[c[k]].cls==0?"R":layers[c[k]].cls==1?"B":"T";
           const auto& p=mid.cube->center;
           nvwa::TowerDisplaySample sample{id,box,type,"UNKNOWN",true,{p.x(),p.y(),p.z()},p.allFinite(),true};
+          // Soft contact is never a strict full measurement. The actual
+          // measured CAD slot IDs may only corroborate bounded history.
+          for(size_t k=0;k<3;++k)sample.observed_slot_tracks[2-k]=stable[candidates[c[k]]].track;
+          sample.raw_veto_sources="SOFT_CONTACT_ONLY";
           if(old==tower_display_input.end())tower_display_input.push_back(std::move(sample));else *old=std::move(sample);
           ++soft_full_towers;
         }
@@ -3674,6 +3689,7 @@ private:
                add(row,"missing_depth_support",s.missing_depth_support?"true":"false");
               add(row,"anchor_valid",s.anchor_valid?"true":"false");
               add(row,"observed_slot_tracks",std::to_string(s.observed_slot_tracks[0])+","+std::to_string(s.observed_slot_tracks[1])+","+std::to_string(s.observed_slot_tracks[2]));
+              add(row,"raw_veto_sources",s.raw_veto_sources);
               add(row,"anchor",cv::format("%.6f,%.6f,%.6f",s.anchor[0],s.anchor[1],s.anchor[2]));
               add(row,"partial_supported",s.partial_supported?"true":"false");
               add(row,"bottom_out_of_frame",s.bottom_out_of_frame?"true":"false");
