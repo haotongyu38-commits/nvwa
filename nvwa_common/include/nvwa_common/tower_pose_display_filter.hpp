@@ -15,7 +15,7 @@ public:
     if(!raw.valid||!track||stamp<=0){reset();return raw;}
     TowerPosePreview out=raw;
     if(previous_.valid&&track_==track&&stamp>stamp_&&stamp-stamp_<=120000000LL){
-      const Eigen::Matrix3d aligned=towerUprightAxes(raw.rotation,previous_.rotation.col(0));
+      const Eigen::Matrix3d aligned=towerUprightAxes(raw.rotation,previous_.rotation.col(0),raw.gravity_up);
       const double distance=(raw.bottom-previous_.bottom).norm();
       const double angle=towerRotationDifference(previous_.rotation,aligned);
       // Only suppress small jitter. Real motion, association jumps and
