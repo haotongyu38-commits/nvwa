@@ -68,6 +68,22 @@ int main(){
     base.center.x()+=.12;
     assert(!fitPreviewTowerModel({&base,&*q,&*top}));
   }
+  // A camera pitch/roll beyond the optical 15-degree gate is not a
+  // tilted physical tower when an independent gravity vector is available.
+  for(double deg:{-25.,-19.,19.,25.}){
+    const Eigen::Matrix3d rot=Eigen::AngleAxisd(deg*3.141592653589793/180.,Eigen::Vector3d::UnitX()).toRotationMatrix();
+    const Eigen::Vector3d measured_up=rot*up;
+    auto bottom=*q,mid=*q,hi=*top;bottom.center.y()+=.35;
+    for(auto* c:{&bottom,&mid,&hi}){c->center=rot*c->center;c->axes=rot*c->axes;}
+    assert(!fitPreviewTowerModel({&bottom,&mid,&hi}));
+    const auto fit=fitPreviewTowerModel({&bottom,&mid,&hi},measured_up);
+    assert(fit&&fit->observed[0]&&fit->observed[1]&&fit->observed[2]);
+    const auto contact=measurePreviewLayerContact(mid,hi,measured_up);
+    assert(contact.within_limits&&contact.lower_tilt_rad<1e-7);
+    hi.center+=rot*Eigen::Vector3d(.10,0,0);
+    assert(!measurePreviewLayerContact(mid,hi,measured_up).within_limits);
+    assert(!fitPreviewTowerModel({&bottom,&mid,&hi},measured_up));
+  }
   top->center.x()+=.4;assert(!physicalLayerContact(*q,*top));
   m.outlines={face(.35,0,.70,1.)};
   assert(!fitLocalCube(m,cloud(m.outlines[0]),.35,false,up));
