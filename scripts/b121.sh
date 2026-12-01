@@ -48,8 +48,8 @@ run|run-all)
   prefix="$(ros2 pkg prefix nvwa_br_tensorrt)"
   [[ "$prefix" == "$root/install/"* || "$prefix" == "$root/install" ]] || { echo "Wrong package overlay: $prefix" >&2; exit 2; }
   case "${2:-three}" in
-    three) cfg=configs/bringup/b56_r9.yaml; export B56_ENABLE_IMU="${B56_ENABLE_IMU:-0}"; export B121_TRACKING="${B121_TRACKING:-1}";;
-    det-seg) cfg=configs/bringup/b56_r9_det_seg.yaml; export B56_ENABLE_IMU="${B56_ENABLE_IMU:-0}"; export B121_TRACKING="${B121_TRACKING:-1}";;
+    three) cfg=configs/bringup/b56_r9.yaml; export B56_ENABLE_IMU="${B56_ENABLE_IMU:-0}"; export B121_TRACKING="${B121_TRACKING:-0}";;
+    det-seg) cfg=configs/bringup/b56_r9_det_seg.yaml; export B56_ENABLE_IMU="${B56_ENABLE_IMU:-0}"; export B121_TRACKING="${B121_TRACKING:-0}";;
     legacy) cfg=configs/bringup/b54_camera.yaml; export B56_ENABLE_IMU=0 B121_TRACKING=0;;
     *) echo "Select three, det-seg, or legacy"; exit 2;;
   esac
