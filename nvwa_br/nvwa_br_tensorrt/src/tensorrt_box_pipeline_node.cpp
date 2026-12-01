@@ -2077,34 +2077,61 @@ private:
   // Only draw current independently measured CAD + current material evidence.
   // This is a display gate, NOT a change to the detector or task observations.
   size_t drawVerifiedUpper(const GeometryRequest& r,const std::vector<WeightedRow>& weighted,
-      cv::Mat& img,size_t& pose_supported){
+      const std::vector<WeightedRow>& inferred_only,Array& task,cv::Mat& img,
+      size_t& pose_supported,size_t& partial_count,size_t& inferred_count){
     if(img.empty())return 0;
     const auto& im=*r.job->image;
     std::vector<bool> supported(r.job->pose_boxes.size(),false);
     size_t count=0;
     auto px=[&](double x){return int(std::lround(std::clamp(x*r.sx,0.,double(img.cols-1))));};
     auto py=[&](double y){return int(std::lround(std::clamp(y*r.sy,0.,double(img.rows-1))));};
-    for(const auto& w:weighted){
+    const auto dashed=[&](cv::Point a,cv::Point b,const cv::Scalar& color){
+      for(int x=a.x;x<b.x;x+=12){cv::line(img,{x,a.y},{std::min(x+6,b.x),a.y},color,2,cv::LINE_AA);cv::line(img,{x,b.y},{std::min(x+6,b.x),b.y},color,2,cv::LINE_AA);}
+      for(int y=a.y;y<b.y;y+=12){cv::line(img,{a.x,y},{a.x,std::min(y+6,b.y)},color,2,cv::LINE_AA);cv::line(img,{b.x,y},{b.x,std::min(y+6,b.y)},color,2,cv::LINE_AA);}
+    };
+    const auto draw_one=[&](const WeightedRow& w,bool inference_only){
       const auto& o=w.observation;
-      if(!w.cube||w.inferred||w.cube->inferred||!w.cad_display_valid)continue;
-      const auto edge=w.cube->edge;
+      const bool inferred=w.inferred||(w.cube&&w.cube->inferred);
+      const bool full=w.cube&&!inferred&&w.cad_display_valid&&!inference_only;
+      const auto edge=w.cube?w.cube->edge:0.;
+      int tier=0;
+      const auto audit=[&](const char* level,const char* reason){add(task.status[w.row],"upper_evidence_level",level);add(task.status[w.row],"upper_evidence_reason",reason);};
       int cls=-1;
       std::string zh,en;
       cv::Scalar col(180,180,180);
-      if(edge>=.30&&edge<=.40&&!o.mixed&&(o.observed_color==0||o.observed_color==1)&&
+      if(full&&edge>=.30&&edge<=.40&&!o.mixed&&(o.observed_color==0||o.observed_color==1)&&
          o.cls.id==o.observed_color){
+        tier=3;
         cls=o.cls.id;col=cls==0?cv::Scalar(65,65,255):cv::Scalar(255,255,0);
         zh=cls==0?"红350":"蓝350";en=cls==0?"RED350":"BLUE350";
-      }else if(edge>=.175&&edge<=.225&&w.metric_top&&!o.veto_top&&
+      }else if(full&&edge>=.175&&edge<=.225&&w.metric_top&&!o.veto_top&&
                (o.mixed||w.pure_front_color>=0||o.observed_color>=0)){
+        tier=3;
         if(o.cls.id==2&&o.mixed){cls=2;col={0,240,255};zh="塔顶200";en="TOP200";}
         else {zh="200尺寸支持·方向未定";en="200 SIZE SUPPORT";}
-      }else continue;
+      }else{
+        tier=nvwa::upperPartialEvidence(o,bool(w.cube),inferred,w.span_quality,w.current_raw_mask);
+        if(tier==1&&!inference_only)tier=0;
+        if(tier==2&&inference_only)tier=0;
+        if(tier==2){col={0,170,255};zh="局部350 · 未测全";en="PARTIAL 350 / NOT FULL";}
+        else if(tier==1){col={180,180,180};zh="局部推断 · 仅显示";en="INFERRED / DISPLAY ONLY";}
+        else {audit("L0",inferred?"INFERENCE_NOT_SUPPORTED":!w.cube?"NO_SUPPORTED_SPAN":!w.cad_display_valid?"INVALID_CAD_PROJECTION":"MATERIAL_OR_SIZE_GATE");return;}
+      }
       const auto& b=o.box;
       if(!std::all_of(b.begin(),b.end(),[](double x){return std::isfinite(x);})||
-         b[2]<=b[0]||b[3]<=b[1])continue;
+         b[2]<=b[0]||b[3]<=b[1]){audit("L0","INVALID_OBSERVED_BOX");return;}
       const cv::Point a(px(b[0]),py(b[1])),z(px(b[2]),py(b[3]));
-      if(z.x<=a.x||z.y<=a.y)continue;
+      if(z.x<=a.x||z.y<=a.y){audit("L0","CLIPPED_OBSERVED_BOX");return;}
+      if(tier!=3){
+        // Only the current observed mask extent, never a predicted full CAD
+        // envelope, receives a partial/inference outline.
+        dashed(a,z,col);
+        overlayText(img,zh,en,{a.x,std::max(32,a.y-4)},.40,col);
+        if(tier==2){++partial_count;audit("L2","CURRENT_SIZE_COLOR_SPAN");}
+        else {++inferred_count;audit("L1","CURRENT_INFERRED_MASK_DISPLAY_ONLY");}
+        return;
+      }
+      audit("L3","CURRENT_METRIC_MATERIAL");
       b54::hatchBox(img,a,z,col,6);
       cv::rectangle(img,a,z,col,2,cv::LINE_AA);
       const int pi=w.pose_index;
@@ -2125,10 +2152,12 @@ private:
       }else {zh+=" · 分割";en+=" SEG";}
       overlayText(img,zh,en,{a.x,std::max(32,a.y-4)},.40,col);
       ++count;
-    }
+    };
+    for(const auto& w:weighted)draw_one(w,false);
+    for(const auto& w:inferred_only)draw_one(w,true);
     pose_supported=std::count(supported.begin(),supported.end(),true);
-    const std::string label="物理校验 "+std::to_string(count)+" · 同帧";
-    overlayText(img,label,"METRIC VERIFIED / SAME FRAME",{5,std::max(12,img.rows-7)},.38,{255,255,255});
+    const std::string label="实测 "+std::to_string(count)+" 局部 "+std::to_string(partial_count)+" 推断 "+std::to_string(inferred_count)+" · 同帧";
+    overlayText(img,label,"METRIC / PARTIAL / INFERRED "+std::to_string(count)+"/"+std::to_string(partial_count)+"/"+std::to_string(inferred_count),{5,std::max(12,img.rows-7)},.38,{255,255,255});
     return count;
   }
   // Geometry gets a bounded, rate-limited slot. It never waits on or blocks
@@ -2329,6 +2358,23 @@ private:
           weighted.erase(std::remove_if(weighted.begin(),weighted.end(),[&](const auto&){return duplicate[index++];}),weighted.end());
         }
         add(task.status[0],"duplicate_cad_top",std::to_string(duplicate_cad_top));
+        // R9 inferred CADs are physically separated before material tracking,
+        // contact assembly and flip votes. The renderer consumes them only.
+        std::vector<WeightedRow> inferred_only;
+        if(observation_mode_=="r9_three_models"){
+          std::vector<WeightedRow> measured_rows;measured_rows.reserve(weighted.size());
+          for(auto& w:weighted){
+            if(w.inferred||(w.cube&&w.cube->inferred)){
+              auto& row=task.status[w.row];
+              row.name="b54/inferred_display/"+std::to_string(w.seg_index);
+              for(auto& kv:row.values)if(kv.key=="top_candidate"||kv.key=="physical_top")kv.value="false";
+              add(row,"geometry_use","DISPLAY_ONLY");
+              inferred_only.push_back(std::move(w));
+            }else measured_rows.push_back(std::move(w));
+          }
+          weighted.swap(measured_rows);
+        }
+        add(task.status[0],"tower_inferred_draw_only",std::to_string(inferred_only.size()));
         // Never select one oriented candidate while other surviving top
         // candidates lack geometry. Count unaccounted Pose/Seg tops.
         size_t unresolved=0;
@@ -3634,8 +3680,10 @@ private:
         overlayText(r.base,"深度几何 | 塔顶否决 "+std::to_string(size_rejected_pose)+" | 未决 "+std::to_string(unresolved),
           "GEOMETRY | top reject "+std::to_string(size_rejected_pose)+" | unresolved "+std::to_string(unresolved),{5,13},.36,{255,255,255});
         if(!verified_upper.empty()){
-          size_t supported=0;
-          const auto drawn=drawVerifiedUpper(r,weighted,verified_upper,supported);
+          size_t supported=0,partial_count=0,inferred_count=0;
+          const auto drawn=drawVerifiedUpper(r,weighted,inferred_only,task,verified_upper,supported,partial_count,inferred_count);
+          add(task.status[0],"b56_upper_partial_count",std::to_string(partial_count));
+          add(task.status[0],"b56_upper_inferred_count",std::to_string(inferred_count));
           add(task.status[0],"b56_upper_verified_count",std::to_string(drawn));
           add(task.status[0],"b56_upper_verified_pose_count",std::to_string(supported));
           add(task.status[0],"b56_upper_unverified_pose_count",std::to_string(r.job->pose_boxes.size()-supported));
