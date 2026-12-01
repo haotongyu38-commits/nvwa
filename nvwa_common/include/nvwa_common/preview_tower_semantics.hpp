@@ -44,6 +44,7 @@ struct TowerSingleSlotCandidate {
 struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;std::array<double,3> direction_p{};std::array<double,2> structure_p{};
  std::string semantic_action="UNKNOWN",semantic_state="UNKNOWN",veto_sources;
  int64_t semantic_age_ns=-1;
+ uint64_t current_source_id=0; // current input namespace, not display ID
 };
 // Semantic state belongs to the associated object, not the current rectangle.
  // Evidence timestamps describe freshness; they never erase an associated model.
@@ -132,6 +133,14 @@ class TowerSemanticDisplay {
  }
 public:
  void reset(){tracks_.clear();last_=0;}
+ // Loss of reference revokes physical evidence without resetting identity.
+ void invalidateGravityEvidence(){for(auto& e:tracks_){
+   e.direction=PreviewCategoricalFilter<3>{};e.structure=PreviewCategoricalFilter<2>{};
+   e.types.clear();e.stable.action="UNKNOWN";e.action_seen=0;e.type_seen=0;
+   e.measured_full_at=0;e.measured_full_type.clear();e.full_slot_tracks={};
+   e.evidence_action="UNKNOWN";e.evidence_type.clear();e.evidence_slots={};e.evidence_at=0;
+   e.empty_slot=-1;e.empty_streak=0;
+ }}
  std::vector<TowerDisplayResult> update(const std::vector<TowerDisplaySample>& input,int64_t now,
      const std::vector<TowerSingleSlotCandidate>& single_slots={}){
    if(now<=0||input.size()>32){reset();return {};}
@@ -350,7 +359,7 @@ public:
      const bool limited=slot_memory||crop_memory||s.partial_supported||(new_kind==3&&!s.metric_full_observed)||(s.bottom_out_of_frame&&new_kind==1);
      out.push_back({shown,false,confirming||limited,action_held&&!limited,
        new_kind!=3||action_held||limited||!s.metric_full_observed,hue,e.direction.p,e.structure.p});
-     auto& result=out.back();
+     auto& result=out.back();result.current_source_id=s.id;
      auto reason=[&](bool active,const char* why){
        if(active){if(!result.veto_sources.empty())result.veto_sources+=",";result.veto_sources+=why;}
      };
