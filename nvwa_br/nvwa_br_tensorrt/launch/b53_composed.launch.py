@@ -10,6 +10,7 @@ def setup(context):
     def get(name):
         return LaunchConfiguration(name).perform(context)
     depth = get("enable_depth") == "1"
+    imu = depth and get("enable_imu") == "1"
     camera = ComposableNode(
         package="realsense2_camera",
         plugin="realsense2_camera::RealSenseNodeFactory",
@@ -23,8 +24,9 @@ def setup(context):
             "enable_infra": False,
             "enable_infra1": False,
             "enable_infra2": False,
-            "enable_gyro": False,
-            "enable_accel": False,
+            "enable_gyro": imu,
+            "enable_accel": imu,
+            "unite_imu_method": 2 if imu else 0,
             "enable_sync": depth,
             "align_depth.enable": depth,
         }],
@@ -48,6 +50,8 @@ def setup(context):
             "render_preview": get("render_preview") == "1",
             "depth_preview": depth and get("old_geometry") == "1",
             "preview_shm_path": get("preview_shm_path"),
+            "preview_use_imu_gravity": imu,
+            "preview_imu_topic": "/br/wrist/imu",
         }],
         extra_arguments=[{"use_intra_process_comms": True}],
     )
@@ -67,6 +71,7 @@ def generate_launch_description():
         DeclareLaunchArgument("pose_engine_path"),
         DeclareLaunchArgument("seg_engine_path"),
         DeclareLaunchArgument("enable_depth", default_value="0"),
+        DeclareLaunchArgument("enable_imu", default_value="0"),
         DeclareLaunchArgument("old_geometry", default_value="1"),
         DeclareLaunchArgument("preprocess_threads", default_value="4"),
         DeclareLaunchArgument("render_preview", default_value="1"),
