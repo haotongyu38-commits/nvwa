@@ -1,11 +1,18 @@
 #pragma once
 #include <Eigen/Dense>
+#include <Eigen/Geometry>
 #include <array>
 #include <cmath>
 #include <optional>
 #include <stdexcept>
 #include <vector>
 namespace nvwa {
+// A calibrated up vector is expressed in the original optical frame.
+// This rotation is for gravity-dependent geometry only; camera projection
+// must still use the original optical coordinates and camera intrinsics.
+inline Eigen::Matrix3d opticalGravityLevelRotation(const Eigen::Vector3d& up){
+  return Eigen::Quaterniond::FromTwoVectors(up,Eigen::Vector3d(0,-1,0)).toRotationMatrix();
+}
 using Plane=Eigen::Vector4d;
 using Corners=std::array<Eigen::Vector3d,8>;
 // R8: object origin at bottom face center, +Z up.
