@@ -20,7 +20,7 @@ if(BUILD_TESTING)
   # defines NDEBUG by default; keep ALL test assertions active, not production code.
   add_compile_options(-UNDEBUG)
   find_package(Threads REQUIRED)
-  foreach(name local_top_flip preview_size_evidence preview_class_stability weighted_preview_fusion physical_preview_rules physical_preview_cad b53_rgbd_sync rgbd_recovery_regions geometry_fair_order track_reference track_motion_filter preview_display_kalman preview_tower_semantics preview_rigid_tracking preview_color_roi flip_preview_target flip_color_display top_display_association)
+  foreach(name local_top_flip preview_size_evidence preview_class_stability weighted_preview_fusion physical_preview_rules physical_preview_cad b53_rgbd_sync rgbd_recovery_regions geometry_fair_order track_reference track_motion_filter preview_display_kalman preview_tower_semantics preview_imu_gravity preview_rigid_tracking preview_color_roi flip_preview_target flip_color_display top_display_association)
     add_executable(nvwa_${name}_tests test/test_${name}.cpp)
     target_link_libraries(nvwa_${name}_tests PRIVATE nvwa_common_core)
     target_compile_options(nvwa_${name}_tests PRIVATE -UNDEBUG)
