@@ -196,6 +196,17 @@ int main(){
   assert(refineTowerBaseOrientation(base,upper,turned,.95,.525));
   assert(base.aligned_base_layers==2&&(base.bottom-origin).norm()<1e-12);
   assert(!refineTowerBaseOrientation(base,upper+Eigen::Vector3d(.06,0,0),turned,.95,.525));
+  {
+    const Eigen::Matrix3d tilt=Eigen::AngleAxisd(19.*3.141592653589793/180.,Eigen::Vector3d::UnitX()).toRotationMatrix();
+    const Eigen::Vector3d tilted_up=tilt*Eigen::Vector3d(0,-1,0);
+    const Eigen::Vector3d tilted_center=tilt*center;
+    const Eigen::Matrix3d tilted_axes=tilt*R;
+    assert(!previewTowerPose(tilted_center,tilted_axes,edge,kp,K,D,1280,720,false).valid);
+    const auto corrected=previewTowerPose(tilted_center,tilted_axes,edge,kp,K,D,1280,720,false,1.,2,false,tilted_up);
+    assert(corrected.valid&&corrected.source=="DEPTH");
+    assert((corrected.bottom-(tilted_center-tilted_up*edge*.5)).norm()<1e-8);
+    assert(std::abs(corrected.roll)<1e-6&&std::abs(corrected.pitch)<1e-6);
+  }
   TowerPoseDisplayFilter filter;
   auto first=previewTowerPose(center,R,edge,kp,K,D,1280,720,false);
   auto jitter=first;jitter.bottom.x()+=.010;
