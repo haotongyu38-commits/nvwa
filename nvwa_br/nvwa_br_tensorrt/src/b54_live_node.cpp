@@ -167,7 +167,8 @@ public:
                 const std::string& action,bool rebuilt,const std::string& segment,
                 bool flow_shown,int flow_inliers,double flow_rms,int64_t flow_stamp,const std::string& flow_box,
                 const std::string& flow_sequence,const std::string& flow_state,double flow_ms,bool flow_mode,
-                const std::string& result_label,bool result_current){
+                const std::string& result_label,bool result_current,
+                const std::string& result_status,const std::string& veto_sources){
     if(!gui_trace_)return;
     Diag msg;msg.header.stamp=now();Status row;row.name="b54/trace/gui";
     const auto put=[&](const std::string& k,const std::string& v){
@@ -186,6 +187,7 @@ public:
     put("flow_source_sequence",flow_sequence);put("flow_state",flow_state);
     put("flow_worker_ms",std::to_string(flow_ms));put("flow_mode",flow_mode?"true":"false");
     put("panel_result_label",result_label);put("panel_result_current",result_current?"true":"false");
+    put("panel_result_status",result_status);put("panel_veto_sources",veto_sources);
     msg.status.push_back(std::move(row));gui_trace_->publish(msg);
   }
   bool gravity()const{return gravity_;}
@@ -610,7 +612,7 @@ int main(int argc,char** argv){
     struct NumericText{std::vector<double> values;std::string label;Clock::time_point stamp;};
     std::map<std::string,NumericText> numeric_text;
     int64_t panel_task_stamp=0;std::string panel_sequence,panel_state,panel_context,panel_action;
-    std::string last_result_id,last_result_label,panel_result_label;
+    std::string last_result_id,last_result_label,panel_result_label,panel_result_status,panel_veto_sources;
     int64_t last_result_stamp=0,last_identity_stamp=0,panel_confirm_stamp=0;
     bool panel_result_current=false;
     // Numeric-only hysteresis; missing/invalid measurements are never held.
@@ -862,6 +864,24 @@ int main(int argc,char** argv){
           field(evidence,"tower_display_missing_slot_state")=="EMPTY_CANDIDATE"||
           field(evidence,"tower_display_missing_slot_state")=="CONFIRMED_EMPTY"||
           (count=="1"&&!last_result_id.empty()&&id!=last_result_id);
+        panel_veto_sources.clear();
+        const auto veto=[&](bool active,const char* why){if(active){if(!panel_veto_sources.empty())panel_veto_sources+=",";panel_veto_sources+=why;}};
+        veto(!evidence,"NO_FRESH_EVIDENCE");veto(experimental_view,"EXPERIMENTAL_VIEW");
+        veto(!synced,"RGBD_UNSYNCED");veto(!target_ok,"TARGET_INVALID");
+        veto(count!="1","NOT_SINGLE_TOWER");veto(id.empty(),"NO_ID");
+        veto(category=="WRONG","WRONG_CATEGORY");
+        veto(field(evidence,"tower_current_structure_contradiction")=="true","STRUCTURE_CONTRADICTION");
+        veto(field(evidence,"tower_display_type").find(" WRONG")!=std::string::npos,"WRONG_TYPE");
+        veto(field(evidence,"tower_display_missing_slot_state")=="EMPTY_CANDIDATE","EMPTY_CANDIDATE");
+        veto(field(evidence,"tower_display_missing_slot_state")=="CONFIRMED_EMPTY","CONFIRMED_EMPTY");
+        veto(count=="1"&&!last_result_id.empty()&&id!=last_result_id,"IDENTITY_CHANGED");
+        veto(field(evidence,"tower_display_metric_full_current")!="true","NOT_FULL_CURRENT");
+        veto(field(evidence,"tower_display_current_veto")!="false","TOWER_CURRENT_VETO");
+        veto(current!="KEEP"&&current!="QUARTER_TURN"&&current!="HALF_TURN","DIRECTION_UNKNOWN");
+        for(const char* key:{"tower_display_state","tower_display_veto_sources","tower_display_missing_slot_state"}){
+          if(!panel_veto_sources.empty())panel_veto_sources+=",";
+          panel_veto_sources+=std::string(key)+"="+field(evidence,key,"UNAVAILABLE");
+        }
         if(contradiction){last_result_id.clear();last_result_label.clear();last_result_stamp=last_identity_stamp=panel_confirm_stamp=0;}
         const bool current_known=!contradiction&&count=="1"&&!id.empty()&&
           field(evidence,"tower_display_metric_full_current")=="true"&&
@@ -902,6 +922,7 @@ int main(int argc,char** argv){
             "近期完整实测（≤0.4s）· 仅预览"):
           structure_confirmed?"三层尺寸已实测 · 翻转方向未定":
           history_ok?"当前未确认 · 历史非建议":hint.state;
+        panel_result_status=status;
         p(609,hint.context,hint.context,14,{185,190,195});
         p(633,panel_result_label,panel_result_label,23,history_ok?cv::Scalar(230,240,245):cv::Scalar(80,210,255));
         p(654,status,status,14,panel_result_current?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
@@ -913,7 +934,7 @@ int main(int argc,char** argv){
           "READ ONLY / "+motion_segment,15);
       }
       cv::Mat left,out;cv::vconcat(upper,bottom,left);cv::hconcat(left,panel,out);cv::imshow(win,out);
-      node->traceGui(oldstamp,oldfresh&&!flow_enabled,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_shown_stamp,flow_box_native,flow_sequence,flow_state,flow_ms,flow_enabled,panel_result_label,panel_result_current);
+      node->traceGui(oldstamp,oldfresh&&!flow_enabled,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_shown_stamp,flow_box_native,flow_sequence,flow_state,flow_ms,flow_enabled,panel_result_label,panel_result_current,panel_result_status,panel_veto_sources);
       int key=cv::waitKey(1)&255;if(key==27||key=='q')break;
       if(key=='f'||key=='F'){
         flow_enabled=!flow_enabled;++flow_generation;flow_frames.clear();flow_output.reset();
