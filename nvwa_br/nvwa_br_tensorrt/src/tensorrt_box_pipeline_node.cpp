@@ -8,6 +8,7 @@
 #include "b54_hatch.hpp"
 #include <nvwa_common/preview_tower_semantics.hpp>
 #include <nvwa_common/preview_tower_model.hpp>
+#include <nvwa_common/b121_tower_tracker.hpp>
 #include <nvwa_common/preview_occluded_base.hpp>
 #include <nvwa_common/preview_imu_gravity.hpp>
 #include <sensor_msgs/msg/imu.hpp>
@@ -224,6 +225,8 @@ public:
     }
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
     rigid_depth_track_=declare_parameter<bool>("preview_rigid_depth_track",envFlag("B54_RIGID_DEPTH_TRACK"));
+    b121_tracking_=declare_parameter<bool>("preview_b121_tracking",envFlag("B121_TRACKING"));
+    RCLCPP_INFO(get_logger(),"B121 model tracking: %s",b121_tracking_?"ON (display only)":"OFF");
     joint_top_enabled_=declare_parameter<bool>("preview_experimental_joint_top",envFlag("B54_EXPERIMENTAL_JOINT_TOP"));
     display_kalman_enabled_=declare_parameter<bool>("preview_display_kalman",displayKalmanDefault());
     jitter_audit_enabled_=declare_parameter<bool>("preview_jitter_audit",envFlag("B54_JITTER_AUDIT"));
@@ -779,6 +782,7 @@ private:
     bool rigid_display_rejected=false;
     double span_quality=0.;
     bool current_raw_mask=false;
+    std::vector<Eigen::Vector3d> b121_cloud;
     std::vector<Eigen::Vector3d> completion_cloud;
     nvwa::MeasuredCuboid completion_planes;
   };
@@ -1915,6 +1919,7 @@ private:
       weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,use_display_pose?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0,display_cube&&display_cube->pose_rejected});
       weighted.back().span_quality=span_quality;
       weighted.back().current_raw_mask=hint.source=="RAW_MASK";
+      if(b121_tracking_&&cube&&!inferred&&hint.source=="RAW_MASK")weighted.back().b121_cloud=points;
       add(evidence,"observed_color",std::to_string(observation.observed_color));
       add(evidence,"cad_display_valid",cad_box_valid?"true":"false");
       add(evidence,"base_span_quality",cv::format("%.3f",span_quality));
@@ -2246,6 +2251,7 @@ private:
     std::array<CroppedBaseVerdict,4> cropped_base_verdict{};
     const auto reset_consensus=[&](bool reset_display=true){
       ++cert_reset_count;
+      b121_tracker_.reset();
       if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();tower_semantic.reset();inset_id=0;cropped_base_verdict={};}
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
@@ -2744,6 +2750,10 @@ private:
         for(size_t i=0;i<layers.size();++i)if(layers[i].cls<2)starts.push_back(i);
         size_t assembly_attempts=0,assembly_ambiguous=0,assembly_short=0;
         std::vector<nvwa::TowerDisplaySample> tower_display_input;
+        struct B121Extent{std::array<double,4> box{};nvwa::B121Slots slots{};};
+        std::map<uint64_t,B121Extent> b121_extents;
+        size_t b121_attempts=0,b121_accepted=0,b121_drawn=0,b121_budget_skips=0;
+        int64_t b121_elapsed_ns=0;
         struct CompletedPreview {
           uint64_t tower_id=0;size_t instance=0;std::array<double,4> box{};
           std::string action="UNKNOWN";double rms=-1.,interval=-1.;
@@ -3033,6 +3043,84 @@ private:
               if(w.cube&&!w.inferred&&!w.cube->inferred)observed[slot_index]=&*w.cube;
             }
             common=nvwa::fitPreviewTowerModel(observed,gravity_up);
+            if(b121_tracking_&&common&&r.job->rgbd.depth&&tower_id){
+              const auto start=steadyNs();
+              if(b121_attempts>=1||start-begin>=22000000LL||!fresh(r.job->stamp_ns))++b121_budget_skips;
+              else{
+                ++b121_attempts;
+                std::array<const std::vector<Eigen::Vector3d>*,3> clouds{};
+                for(size_t j:chain){
+                  const auto i=candidates[j];const int k=layers[j].cls==2?2:i==identity_i?1:0;
+                  if(!weighted[i].b121_cloud.empty())clouds[k]=&weighted[i].b121_cloud;
+                }
+                const auto result=b121_tracker_.update(tower_id,r.job->stamp_ns,ui.observed_slot_tracks,*common,clouds);
+                std::string reason=result.reason;
+                if(result.accepted){
+                  const auto& info=*r.job->rgbd.info;const auto& d=*r.job->rgbd.depth;
+                  const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
+                  bool ok=bytes&&!d.is_bigendian&&d.width==im.width&&d.height==im.height&&
+                    d.step>=size_t(d.width)*bytes&&d.data.size()>=size_t(d.step)*d.height;
+                  const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
+                  const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
+                  std::vector<cv::Point3d> xyz,probes;std::vector<int> probe_slots;
+                  for(int k=0;k<3;++k)if(result.model.observed[k]){
+                    const auto& q=result.model.slots[k];
+                    for(const auto& v:q.vertices()){
+                      if(!v.allFinite()||v.z()<=.15){ok=false;break;}
+                      xyz.emplace_back(v.x(),v.y(),v.z());
+                    }
+                    for(int a=0;a<3;++a)for(int sign:{-1,1}){
+                      const Eigen::Vector3d n=sign*q.axes.col(a),face=q.center+n*q.edge*.5;
+                      if(face.norm()<.15||n.dot(face.normalized())>-.25)continue;
+                      for(int u:{-1,0,1})for(int v:{-1,0,1}){
+                        const Eigen::Vector3d p=face+.26*q.edge*(u*q.axes.col((a+1)%3)+v*q.axes.col((a+2)%3));
+                        probes.emplace_back(p.x(),p.y(),p.z());probe_slots.push_back(k);
+                      }
+                    }
+                  }
+                  std::vector<cv::Point2d> uv,pixels;
+                  if(ok&&!xyz.empty()&&!probes.empty())try{
+                    cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+                    cv::projectPoints(probes,cv::Vec3d(),cv::Vec3d(),K,D,pixels);
+                  }catch(const cv::Exception&){ok=false;}
+                  std::array<int,3> supported{};int free=0,occluded=0;
+                  std::vector<cv::Point> sampled;
+                  for(size_t j=0;ok&&j<pixels.size();++j){
+                    const auto& p=pixels[j];
+                    if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<2||p.y<2||p.x>=d.width-2||p.y>=d.height-2)continue;
+                    const cv::Point pix(cvRound(p.x),cvRound(p.y));
+                    if(std::find(sampled.begin(),sampled.end(),pix)!=sampled.end())continue;
+                    sampled.push_back(pix);
+                    const auto* ptr=d.data.data()+size_t(pix.y)*d.step+size_t(pix.x)*bytes;
+                    double z=0.;if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}else{float n;std::memcpy(&n,ptr,4);z=n;}
+                    if(!std::isfinite(z)||z<.15||z>4.)continue;
+                    const double err=z-probes[j].z;
+                    if(err>.05)++free;else if(err<-.05)++occluded;
+                    else if(std::abs(err)<=.025)++supported[probe_slots[j]];
+                  }
+                  add(task.status[0],"b121_depth_probe_"+std::to_string(tower_id),cv::format("support=%d/%d/%d occluded=%d free=%d",supported[0],supported[1],supported[2],occluded,free));
+                  std::array<double,4> box{{double(im.width),double(im.height),0.,0.}};
+                  ok=ok&&uv.size()==xyz.size()&&!uv.empty();
+                  for(const auto& p:uv){
+                    if(!std::isfinite(p.x)||!std::isfinite(p.y)){ok=false;break;}
+                    box[0]=std::min(box[0],std::clamp(p.x,0.,double(im.width)));
+                    box[1]=std::min(box[1],std::clamp(p.y,0.,double(im.height)));
+                    box[2]=std::max(box[2],std::clamp(p.x,0.,double(im.width)));
+                    box[3]=std::max(box[3],std::clamp(p.y,0.,double(im.height)));
+                  }
+                  bool support_ok=true;for(int k=0;k<3;++k)if(result.model.observed[k]&&supported[k]<3)support_ok=false;
+                  if(free)reason="FREE_SPACE_CONTRADICTION";
+                  else if(!ok||box[2]<=box[0]||box[3]<=box[1])reason="PROJECTION_INVALID";
+                  else if(!support_ok)reason="INSUFFICIENT_VISIBLE_DEPTH";
+                  else if(steadyNs()-start>5000000LL||steadyNs()-begin>=28000000LL||!fresh(r.job->stamp_ns))reason="TIME_BUDGET";
+                  else {b121_extents[tower_id]={box,ui.observed_slot_tracks};++b121_accepted;}
+                  if(reason!="CURRENT_DEPTH_TRACKED")b121_tracker_.erase(tower_id);
+                }
+                add(task.status[0],"b121_track_"+std::to_string(tower_id),reason);
+                add(task.status[0],"b121_fit_"+std::to_string(tower_id),cv::format("prior=%d rank=%d iterations=%d support=%zu raw_rms_mm=%.3f rms_mm=%.3f shift_mm=%.3f angle_deg=%.3f",int(result.prior_used),result.rank,result.iterations,result.support,result.raw_rms_mm,result.rms_mm,result.shift_mm,result.angle_deg));
+                b121_elapsed_ns+=steadyNs()-start;
+              }
+            }
             if(common){
               const auto& info=*r.job->rgbd.info;
               const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
@@ -3591,9 +3679,17 @@ private:
           const auto category=t.visual_category.empty()?nvwa::towerDisplayCategory(v.type,v.action,t.held,t.confirming):t.visual_category;
           const auto col=b54::towerCategoryColor(category);
           complete_towers+=category=="COMPLETE";three_layer_towers+=category=="THREE_LAYER";wrong_towers+=category=="WRONG";
-          const cv::Point a(std::clamp(int(v.box[0]*r.sx)-5,0,r.base.cols-1),std::clamp(int(v.box[1]*r.sy)-5,36,r.base.rows-1));
-          const cv::Point b(std::clamp(int(v.box[2]*r.sx)+5,0,r.base.cols-1),std::clamp(int(v.box[3]*r.sy)+5,36,r.base.rows-1));
           const bool history_structure=nvwa::towerStructureHistory(t);
+          auto draw_box=v.box;
+          const auto tracked=b121_extents.find(t.current_source_id);
+          if(tracked!=b121_extents.end()&&!t.held&&!history_structure&&!v.projected_unconfirmed&&
+             !v.partial_supported&&!v.remembered_full&&!v.projected_history&&
+             tracked->second.slots==v.observed_slot_tracks){
+            draw_box=tracked->second.box;++b121_drawn;
+          }
+          const cv::Point a(std::clamp(int(draw_box[0]*r.sx)-5,0,r.base.cols-1),std::clamp(int(draw_box[1]*r.sy)-5,36,r.base.rows-1));
+          const cv::Point b(std::clamp(int(draw_box[2]*r.sx)+5,0,r.base.cols-1),std::clamp(int(draw_box[3]*r.sy)+5,36,r.base.rows-1));
+          add(task.status[0],"b121_rendered_box_"+std::to_string(v.id),cv::format("%.3f,%.3f,%.3f,%.3f",draw_box[0],draw_box[1],draw_box[2],draw_box[3]));
           if(history_structure||v.projected_unconfirmed)b54::dashedTowerBox(r.base,a,b,col);
           else b54::hatchBox(r.base,a,b,col,8);
           const std::string zh=(history_structure?"历史结构 · ":"")+b54::towerCategoryLabel(v.type,category);
@@ -3636,6 +3732,12 @@ private:
           overlayText(r.base,cv::format("Z %.0f mm",pose.center.z()*1000.),cv::format("Z %.0f mm",pose.center.z()*1000.),{x+5,y+72},.32,colors[2]);
           overlayText(r.base,"相机坐标 · 显示位姿","Optical / display pose",{x+5,y+98},.30,{180,180,180});
         }
+        add(task.status[0],"b121_tracking_enabled",b121_tracking_?"true":"false");
+        add(task.status[0],"b121_attempts",std::to_string(b121_attempts));
+        add(task.status[0],"b121_accepted",std::to_string(b121_accepted));
+        add(task.status[0],"b121_drawn",std::to_string(b121_drawn));
+        add(task.status[0],"b121_budget_skips",std::to_string(b121_budget_skips));
+        add(task.status[0],"b121_track_ms",cv::format("%.3f",b121_elapsed_ns*1e-6));
         add(task.status[0],"tower_display_count",std::to_string(shown_towers.size()));
         add(task.status[0],"tower_display_held",std::to_string(held_towers));
         add(task.status[0],"tower_display_complete",std::to_string(complete_towers));
@@ -4729,6 +4831,8 @@ private:
   // Each filter has exactly one worker owner; never share mutable state.
   nvwa::PreviewDisplayKalman upper_pose_kalman_,lower_pose_kalman_,geometry_box_kalman_;
   nvwa::PreviewGeometryKalman geometry_display_kalman_;
+  nvwa::B121TowerTracker b121_tracker_;
+  bool b121_tracking_=false;
   nvwa::WeightedMaterialTracker weighted_tracker_;
   nvwa::GeometryFairOrder geometry_fair_;
   nvwa::FlipStabilizer flip_stabilizer_;
