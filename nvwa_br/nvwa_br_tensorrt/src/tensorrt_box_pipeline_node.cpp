@@ -2373,6 +2373,7 @@ private:
         add(summary,"seg_total",std::to_string(r.job->seg_frame.instances.size()));
         add(summary,"level_assumed",level_assumed_?"true":"false");
         add(summary,"tower_gravity_valid",gravity_valid?"true":"false");
+        add(summary,"imu_gravity_enabled",use_imu_gravity_?"true":"false");
         add(summary,"tower_gravity_frame",use_imu_gravity_?imu_sample.frame:gravity_frame_);
         add(summary,"tower_gravity_age_ns",std::to_string(gravity_age));
         add(summary,"imu_sample_age_ns",std::to_string(imu_age));
@@ -3187,14 +3188,19 @@ private:
           // Experimental completion is never appended to weighted, layers,
           // measured_slot_tracks, metric_full or tower_display_input. It
           // is an acquisition-local, separately labelled visual hypothesis.
-          const std::string completion_chain_gate=observation_mode_!="r9_three_models"?"MODE":full?"ALREADY_FULL":!two_with_top?"NO_TOP_MIDDLE_CHAIN":partial_full?"CROPPED_PARTIAL_PATH":missing_bottom?"MISSING_BOTTOM_CONTRADICTION":!gravity_valid?"NO_GRAVITY":!anchor.metric_top?"TOP_NOT_METRIC":ui.missing_slot_state=="EMPTY_CANDIDATE"?"EMPTY_SLOT":ui.missing_slot_state=="OUT_OF_FRAME"?"OUT_OF_FRAME":"CHECK_LOCAL_CANDIDATE";
+          const std::string completion_chain_gate=observation_mode_!="r9_three_models"?"MODE":
+            full?"ALREADY_FULL":!two_with_top?"NO_TOP_MIDDLE_CHAIN":
+            partial_full?"CROPPED_PARTIAL_PATH":missing_bottom?"MISSING_BOTTOM_CONTRADICTION":
+            !gravity_valid?"NO_GRAVITY":
+            identity.inferred||!identity.cube||identity.cube->inferred?"MIDDLE_NOT_METRIC":
+            !anchor.metric_top||!anchor.cube||anchor.inferred||anchor.cube->inferred?"TOP_NOT_METRIC":
+            ui.missing_slot_state=="EMPTY_CANDIDATE"?"EMPTY_SLOT":
+            ui.missing_slot_state=="OUT_OF_FRAME"?"OUT_OF_FRAME":
+            !r.job->rgbd.info||!r.job->rgbd.depth?"NO_RGBD":
+            get(task.status[0],"rgbd_sync")!="EXACT"&&get(task.status[0],"rgbd_sync")!="APPROX"?"RGBD_UNSYNCED":
+            "CHECK_LOCAL_CANDIDATE";
           add(task.status[0],"tower_completion_chain_gate_"+std::to_string(tower_id),completion_chain_gate);
-          if(observation_mode_=="r9_three_models"&&two_with_top&&!partial_full&&!missing_bottom&&
-             !identity.inferred&&identity.cube&&!identity.cube->inferred&&
-             anchor.metric_top&&anchor.cube&&!anchor.inferred&&!anchor.cube->inferred&&
-             gravity_valid&&ui.missing_slot_state!="EMPTY_CANDIDATE"&&
-             ui.missing_slot_state!="OUT_OF_FRAME"&&r.job->rgbd.info&&r.job->rgbd.depth&&
-             (get(task.status[0],"rgbd_sync")=="EXACT"||get(task.status[0],"rgbd_sync")=="APPROX")){
+          if(completion_chain_gate=="CHECK_LOCAL_CANDIDATE"){
             ++completion_eligible_chains;
             const auto& mid=*identity.cube;const auto& info=*r.job->rgbd.info;const auto& d=*r.job->rgbd.depth;
             const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
