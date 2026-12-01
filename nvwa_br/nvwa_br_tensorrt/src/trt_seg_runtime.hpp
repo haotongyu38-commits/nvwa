@@ -29,6 +29,7 @@ class SegEngine {
   int pw_=0,ph_=0;
 public:
   int width=0,height=0;
+  bool isR9Layout() const {return width==640&&height==640&&anchors_==8400&&channels_first_&&channels_==39&&pw_==160&&ph_==160;}
   SegEngine(const std::string& path,const std::string& input_name,
       const std::string& detection_name,const std::string& prototype_name,
       size_t classes,size_t masks):classes_(classes),masks_(masks){

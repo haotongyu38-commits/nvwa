@@ -41,7 +41,7 @@ inline std::vector<PoseBox> decodeYolo11Pose(
     LetterboxTransform lb,
     float confidence_threshold=0.5f,
     float nms_iou_threshold=0.5f,
-    size_t max_detections=100) {
+    size_t max_detections=100,bool decode_keypoints=true) {
   if(!output.values || output.channels!=31||output.anchors==0||
      !(lb.scale>0) || confidence_threshold<0 || confidence_threshold>1 ||
      nms_iou_threshold<0 || nms_iou_threshold>1)
@@ -63,7 +63,7 @@ inline std::vector<PoseBox> decodeYolo11Pose(
     box.x1=undo(cx-w/2,lb.pad_x);box.y1=undo(cy-h/2,lb.pad_y);
     box.x2=undo(cx+w/2,lb.pad_x);box.y2=undo(cy+h/2,lb.pad_y);
     box.score=score;box.class_id=cls;
-    for(int k=0;k<8;++k){
+    if(decode_keypoints)for(int k=0;k<8;++k){
       const float x=output.at(i,7+3*k),y=output.at(i,8+3*k);
       const float c=output.at(i,9+3*k);
       box.keypoints[k]={undo(x,lb.pad_x),undo(y,lb.pad_y),c};

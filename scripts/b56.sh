@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Independent B56 worktree entry; never sources B53/B54 installs as underlays.
+set -eo pipefail
+cd "$(dirname "$0")/.."
+root="$PWD"
+if [[ "$(git branch --show-current)" != b56-r9-three-models ]]; then
+  echo "Run from the dedicated b56-r9-three-models checkout." >&2; exit 2
+fi
+# Reject known conflicting underlays rather than silently mixing ABI types.
+for name in AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH LD_LIBRARY_PATH; do
+  value="${!name:-}"
+  if [[ "$value" =~ /data/workspace/nvwa_b(53|54|55|_test)(/|:|$) ]]; then
+    echo "Conflicting old overlay in $name. Open a clean shell and source only ROS Humble and external driver overlays." >&2; exit 2
+  fi
+done
+source /opt/ros/humble/setup.bash
+# Optional external driver/Isaac workspace, NOT a previous NVWA workspace.
+if [[ -n "${B56_DRIVER_SETUP:-}" ]]; then
+  setup="$(realpath "$B56_DRIVER_SETUP")"
+  [[ -r "$setup" && ! "$setup" =~ /data/workspace/nvwa_b(53|54|55|_test)/ ]] || { echo "Invalid driver overlay" >&2; exit 2; }
+  source "$setup"
+fi
+for pkg in nvwa_interfaces nvwa_common nvwa_br_tensorrt; do
+  prefix="$(ros2 pkg prefix "$pkg" 2>/dev/null || true)"
+  if [[ -n "$prefix" && "$prefix" != "$root/install/"* && "$prefix" != "$root/install" ]]; then
+    echo "Conflicting NVWA package: $pkg at $prefix" >&2; exit 2
+  fi
+done
+case "${1:-}" in
+build|build-all)
+  colcon build --symlink-install --packages-select nvwa_interfaces nvwa_common nvwa_br_tensorrt \
+    --cmake-args -DNVWA_BUILD_TENSORRT=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+  source install/local_setup.bash
+  if [[ "$1" == build-all ]]; then
+    ros2 pkg prefix isaac_ros_apriltag_interfaces >/dev/null || { echo "Missing external Isaac ROS interfaces overlay" >&2; exit 1; }
+    opencv_dir="$(python3 -c 'import yaml; print(yaml.safe_load(open("nvwa_optical_tag/config/csv_demo.yaml"))["b54_optical_build"]["ros__parameters"]["opencv_dir"])')"
+    [[ -f "$opencv_dir/OpenCVConfig.cmake" ]] || { echo "OpenCV path missing: $opencv_dir" >&2; exit 1; }
+    colcon build --symlink-install --packages-select nvwa_optical_tag --cmake-args "-DOpenCV_DIR=$opencv_dir" -DCMAKE_BUILD_TYPE=RelWithDebInfo
+  fi
+  ;;
+test)
+  source install/local_setup.bash
+  colcon test --packages-select nvwa_common nvwa_br_tensorrt --event-handlers console_direct+
+  colcon test-result --verbose
+  ;;
+run|run-all)
+  source install/local_setup.bash
+  prefix="$(ros2 pkg prefix nvwa_br_tensorrt)"
+  [[ "$prefix" == "$root/install/"* || "$prefix" == "$root/install" ]] || { echo "Wrong package overlay: $prefix" >&2; exit 2; }
+  case "${2:-three}" in
+    three) cfg=configs/bringup/b56_r9.yaml;;
+    det-seg) cfg=configs/bringup/b56_r9_det_seg.yaml;;
+    legacy) cfg=configs/bringup/b54_camera.yaml;;
+    *) echo "Select three, det-seg, or legacy"; exit 2;;
+  esac
+  if [[ "$1" == run ]]; then
+    # Box only first; don't require Stone/Logo/Isaac for model A/B testing.
+    unset B54_STONE_ENGINE B54_LOGO_ENGINE B54_AUX_SESSION
+    exec bash scripts/b54_camera.sh --box-only "$cfg"
+  fi
+  exec bash scripts/b54_all_vision.sh run "$cfg"
+  ;;
+*) echo "Usage: bash scripts/b56.sh build|build-all|test|run|run-all [three|det-seg|legacy]";exit 2;;
+esac

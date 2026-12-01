@@ -19,3 +19,6 @@ Run R9 no KPT: bash scripts/b54_all_vision.sh run configs/bringup/b56_r9_det_seg
 Use mode: compare in a separate local config for experimental overlay.
 Runtime stats: r9_ready_fps, r9_dropped_total, r9_expired_total, r9_errors_total, r9_matched_total, r9_processed_total, r9_valid_total, r9_batches_total, r9_wall_ms, r9_infer_wall_ms, r9_gpu_wait_ms; per-frame b56/trace/roi when trace enabled.
 No hardware benchmark or PT/engine parity claimed. Run ctest -R r9_roi_observation --output-on-failure in build/nvwa_br_tensorrt; inspect actual logs and compare the same acquisition recordings. Static P95 <3 px, smooth P95 <=10 px, fast motion relative error rather than raw box-height gate.
+
+## Independent worktree
+Use `bash scripts/b56.sh build`, `test`, and `run three` for the first box-only experiment. `run det-seg` and `run legacy` select matched A/B profiles. For the full Stone/Logo/AprilTag stack use `build-all` and `run-all three` after sourcing the external Isaac/driver overlay; do not use B53/B54 as an underlay. `python3 scripts/b56_import_models.py EXPORT_DIR` checks SHA256 against the source manifest and copies three engines and JSON files without overwriting distinct weights. The legacy model directory is copied separately. CUDA admission is best-effort; no claim of hard real-time or verified GPU throughput.

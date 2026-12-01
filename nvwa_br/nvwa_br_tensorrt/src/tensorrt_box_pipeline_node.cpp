@@ -105,6 +105,7 @@ class BoxPipeline final:public rclcpp::Node {
     bool pose_ok=false,seg_ok=false;
     int roi_matched=0,roi_processed=0,roi_valid=0,roi_batches=0;
     double roi_ms=0.,roi_infer_ms=0.,roi_wait_ms=0.;
+    int64_t roi_begin_ns=0,roi_done_ns=0;
     std::string roi_reason="LEGACY";
     std::chrono::steady_clock::time_point dispatched;
     int64_t rx_steady_ns=0,rx_ros_ns=0,dispatch_begin_ns=0,preprocess_end_ns=0,pair_done_ns=0;
@@ -145,6 +146,10 @@ public:
       seg_path,"images","output0","output1",3,32);
     if(pose_engine_->width!=seg_engine_->width||pose_engine_->height!=seg_engine_->height)
       throw std::runtime_error("Pose and Seg engine input sizes must match for shared preprocessing");
+    if(observation_mode_!="legacy"&&
+       (pose_engine_->width!=640||pose_engine_->height!=640||pose_engine_->anchors!=8400||
+        !pose_engine_->channels_first||!seg_engine_->isR9Layout()))
+      throw std::runtime_error("B56 requires R9 640 Detect [1,31,8400] and Seg [1,39,8400]+[1,32,160,160]");
 
     pose_pub_=create_publisher<Keypoints>("/br/vision/cuboid_keypoints",10);
     pose_status_pub_=create_publisher<Array>("/br/diagnostics/cuboid_frame_status",10);
@@ -604,7 +609,7 @@ private:
         job=std::move(roi_pending_);
       }
       if(!fresh(job->stamp_ns)){++roi_expired_;continue;}
-      const auto begin=steadyNs();
+      const auto begin=steadyNs();job->roi_begin_ns=begin;
       try{
         job->roi_reason=roi_engine_?"NO_MATCH":"DETECT_SEG_ONLY";
         if(roi_engine_&&job->pose_ok&&job->seg_ok){
@@ -617,6 +622,14 @@ private:
           if(im.encoding=="bgr8")cv::cvtColor(raw,rgb,cv::COLOR_BGR2RGB);else rgb=raw;
           std::vector<size_t> matched;
           for(size_t i=0;i<assoc.pose_to_seg.size();++i)if(assoc.pose_to_seg[i]>=0)matched.push_back(i);
+          // Higher-confidence associated observations first when the frame budget
+          // is tight; keep every accepted detector/segmentation regardless.
+          std::stable_sort(matched.begin(),matched.end(),[&](size_t a,size_t b){
+            const auto score=[&](size_t i){
+              const auto& p=job->pose_boxes[i];const auto& s=job->seg_frame.instances[size_t(assoc.pose_to_seg[i])].box;
+              return std::min(p.score,s.score);
+            };return score(a)>score(b);
+          });
           job->roi_matched=int(matched.size());
           // A bounded current-frame worker; no waiting for previous jobs.
           // If an overloaded frame runs out of budget, keep its real detections
@@ -648,11 +661,13 @@ private:
             job->roi_processed<job->roi_matched?"PARTIAL_BUDGET_OR_CROP":
             job->roi_valid?"ROI_READY":"NO_VALID_CORNERS";
         }else if(roi_engine_)job->roi_reason="MISSING_DETECT_OR_SEG";
+      }catch(const nvwa::GpuAdmissionTimeout&){
+        job->roi_reason="ROI_GPU_ADMISSION_TIMEOUT";++roi_admission_timeout_;
       }catch(const std::exception& e){
         ++roi_errors_;job->roi_reason="ROI_INFERENCE_OR_DECODE_ERROR";
         RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"R9 ROI: %s",e.what());
       }
-      job->roi_ms=double(steadyNs()-begin)*1e-6;
+      job->roi_done_ns=steadyNs();job->roi_ms=double(job->roi_done_ns-begin)*1e-6;
       roi_ms_=job->roi_ms;roi_infer_ms_=job->roi_infer_ms;roi_wait_ms_=job->roi_wait_ms;
       roi_matched_+=job->roi_matched;roi_processed_+=job->roi_processed;roi_valid_+=job->roi_valid;roi_batches_+=job->roi_batches;
       if(!fresh(job->stamp_ns)){++roi_expired_;continue;}
@@ -683,6 +698,8 @@ private:
         add(row,"processed",std::to_string(job->roi_processed));add(row,"valid",std::to_string(job->roi_valid));
         add(row,"batches",std::to_string(job->roi_batches));add(row,"wall_ms",std::to_string(job->roi_ms));
         add(row,"infer_wall_ms",std::to_string(job->roi_infer_ms));add(row,"gpu_wait_ms",std::to_string(job->roi_wait_ms));
+        add(row,"queue_ms",std::to_string(double(begin-job->pair_done_ns)*1e-6));
+        add(row,"acquisition_to_ready_ms",std::to_string(double(now().nanoseconds()-job->stamp_ns)*1e-6));
         trace.status.push_back(std::move(row));trace_pub_->publish(trace);
       }
       {std::lock_guard<std::mutex> lock(mutex_);if(!stopping_)finishReady(job);}
@@ -2112,6 +2129,9 @@ private:
         stage("dispatch_preprocess_ms",r.job->dispatch_begin_ns,r.job->preprocess_end_ns);
         stage("preprocess_to_pair_done_ms",r.job->preprocess_end_ns,r.job->pair_done_ns);
         stage("pair_done_to_geometry_ms",r.job->pair_done_ns,begin);
+        stage("pair_done_to_roi_ms",r.job->pair_done_ns,r.job->roi_begin_ns);
+        stage("roi_stage_ms",r.job->roi_begin_ns,r.job->roi_done_ns);
+        stage("roi_done_to_geometry_ms",r.job->roi_done_ns,begin);
         add(summary,"track_reference",reference.world?"ODOM":"OPTICAL_LOCAL");
         add(summary,"track_reference_epoch",std::to_string(reference.epoch));
         add(summary,"track_reference_reason",reference.reason);
@@ -3909,7 +3929,7 @@ private:
       const auto decode_begin=std::chrono::steady_clock::now();
       const nvwa::PoseTensorView view{raw.data(),pose_engine_->anchors,31,pose_engine_->channels_first};
       auto boxes=nvwa::decodeYolo11Pose(view,job.input->info,
-        float(pose_conf_),float(iou_),100);
+        float(pose_conf_),float(iou_),100,observation_mode_=="legacy");
       pose_decode_ms_=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-decode_begin).count();
       if(!fresh(job.stamp_ns)) {
@@ -4030,7 +4050,10 @@ private:
     const auto paired_rate=elapsed>0?double(paired-last_paired_)/elapsed:0.;
     const auto pose_rate=elapsed>0?double(pose_done-last_pose_completed_)/elapsed:0.;
     const auto seg_rate=elapsed>0?double(seg_done-last_seg_completed_)/elapsed:0.;
-    if(aux_&&elapsed>0)aux_->boxRate(std::min({input_rate,pose_rate,seg_rate}));
+    const auto ready=roi_completed_.load();
+    const auto ready_rate=elapsed>0?double(ready-last_roi_completed_)/elapsed:0.;
+    if(aux_&&elapsed>0)aux_->boxRate(observation_mode_=="legacy"?
+      std::min({input_rate,pose_rate,seg_rate}):std::min({input_rate,pose_rate,seg_rate,ready_rate}));
     last_stats_ns_=now_steady;last_received_=received;last_paired_=paired;
     last_pose_completed_=pose_done;last_seg_completed_=seg_done;
     Array out;out.header.stamp=now();
@@ -4046,6 +4069,7 @@ private:
     last_roi_completed_=roi_done;
     put("r9_ready_total",roi_done);put("r9_dropped_total",roi_dropped_.load());
     put("r9_expired_total",roi_expired_.load());put("r9_errors_total",roi_errors_.load());
+    put("r9_admission_timeout_total",roi_admission_timeout_.load());
     put("r9_matched_total",roi_matched_.load());put("r9_processed_total",roi_processed_.load());
     put("r9_valid_total",roi_valid_.load());put("r9_batches_total",roi_batches_.load());
     put("r9_wall_ms",roi_ms_.load());put("r9_infer_wall_ms",roi_infer_ms_.load());put("r9_gpu_wait_ms",roi_wait_ms_.load());
@@ -4121,7 +4145,7 @@ private:
   std::shared_ptr<Job> roi_pending_; // latest-only; protected by mutex_
   std::thread roi_worker_;
   std::atomic<uint64_t> roi_completed_{0},roi_dropped_{0},roi_expired_{0},roi_errors_{0},
-    roi_matched_{0},roi_processed_{0},roi_valid_{0},roi_batches_{0};
+    roi_matched_{0},roi_processed_{0},roi_valid_{0},roi_batches_{0},roi_admission_timeout_{0};
   std::atomic<double> roi_ms_{0},roi_infer_ms_{0},roi_wait_ms_{0};
   uint64_t last_roi_completed_=0;
   std::unique_ptr<nvwa_trt::SegEngine> seg_engine_;
