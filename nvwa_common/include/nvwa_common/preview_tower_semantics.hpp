@@ -30,6 +30,7 @@ struct TowerDisplaySample {
  bool projected_unconfirmed=false; // current nominal outline only; NOT structure evidence
  std::array<uint64_t,3> observed_slot_tracks{}; // current independent CADs only
  std::string raw_veto_sources;
+ std::string measured_top_action="UNKNOWN"; // current independent top observation; never a whole-tower advisory
 };
 // Current independently measured base; only a prior complete measurement
 // with the same slot identity may select this hypothesis.
@@ -383,11 +384,15 @@ public:
      const bool contradiction=new_kind==2||empty_evidence||
        (new_kind==3&&s.type!=e.evidence_type)||
        (knownAction(s.action)&&s.action!=e.evidence_action)||
+       (knownAction(s.measured_top_action)&&s.measured_top_action!=e.evidence_action)||
        (observed>0&&!same_slots);
+     reason(knownAction(s.measured_top_action)&&knownAction(e.evidence_action)&&
+       s.measured_top_action!=e.evidence_action,"CURRENT_TOP_CONTRADICTS_HISTORY");
      if(contradiction||!s.anchor_valid){
        e.evidence_action="UNKNOWN";e.evidence_type.clear();e.evidence_slots={};e.evidence_at=0;
      }
-     if(current_known&&s.anchor_valid&&observed==3){
+     if(current_known&&s.anchor_valid&&observed==3&&
+        (!knownAction(s.measured_top_action)||s.measured_top_action==shown.action)){
        e.evidence_action=shown.action;e.evidence_type=s.type;
        e.evidence_slots=s.observed_slot_tracks;e.evidence_at=now;
        result.semantic_action=shown.action;result.semantic_state="CURRENT";result.semantic_age_ns=0;
