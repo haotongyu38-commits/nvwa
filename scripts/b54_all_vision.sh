@@ -164,4 +164,4 @@ if [[ "$mode" == rgb ]]; then
   rc=0; wait -n "${pids[@]}" || rc=$?; exit "$rc"
 fi
 unset B54_AUX_STANDALONE
-exec bash scripts/b54_camera.sh
+exec bash scripts/b54_camera.sh "${2:-configs/bringup/b54_camera.yaml}"

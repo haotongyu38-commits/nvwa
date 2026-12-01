@@ -46,7 +46,17 @@ def read(path):
         ("experimental_joint_top","B54_EXPERIMENTAL_JOINT_TOP"),
         ("jitter_audit","B54_JITTER_AUDIT"))}
     c=obj(cfg["camera"],["color_profile","depth_profile","fixed_fps"])
-    m=obj(cfg["models"],["pose_engine","seg_engine","pose_confidence","seg_confidence","preprocess_threads","max_frame_age_s"])
+    m=cfg["models"]
+    model_keys={"pose_engine","seg_engine","pose_confidence","seg_confidence","preprocess_threads","max_frame_age_s"}
+    if not isinstance(m,dict) or not model_keys<=set(m) or not set(m)<=model_keys|{"observation_mode","roi_pose_engine"}:
+        raise ValueError("unexpected or missing model keys")
+    observation_mode=choice(m.get("observation_mode","legacy"),["legacy","r9_det_seg","r9_three_models"])
+    roi_engine=""
+    if observation_mode=="r9_three_models":
+        roi_engine=str((ROOT / string(m.get("roi_pose_engine",""))).resolve())
+        if not Path(roi_engine).is_file(): raise ValueError("missing ROI TensorRT engine: "+roi_engine)
+    elif "roi_pose_engine" in m:
+        raise ValueError("roi_pose_engine requires r9_three_models")
     g=cfg["geometry"]
     required={"assume_level","assume_split_model","sync_tolerance_ms","experimental_stride","optical_up"}
     if not isinstance(g,dict) or not required<=set(g) or not set(g)<=required|{"flip_base_frame","flip_preferred_axis"}:
@@ -65,6 +75,7 @@ def read(path):
       B53_TRANSPORT=choice(cfg["transport"],["ipc","dds"]),B53_COLOR_PROFILE=profile(c["color_profile"]),
       B53_DEPTH_PROFILE=profile(c["depth_profile"]),B53_FIXED_CAMERA_FPS=flag(c["fixed_fps"]),
       POSE_ENGINE=str((ROOT / string(m["pose_engine"])).resolve()),SEG_ENGINE=str((ROOT / string(m["seg_engine"])).resolve()),
+      B56_OBSERVATION_MODE=observation_mode,B56_ROI_ENGINE=roi_engine,
       B53_POSE_CONFIDENCE=number(m["pose_confidence"],.01,1.),B53_SEG_CONFIDENCE=number(m["seg_confidence"],.01,1.),
       B53_PREPROCESS_THREADS=number(m["preprocess_threads"],1,16,True),B53_MAX_FRAME_AGE=number(m["max_frame_age_s"],.05,1.),
       B53_ASSUME_LEVEL=flag(g["assume_level"]),B53_ASSUME_SPLIT_MODEL=flag(g["assume_split_model"]),

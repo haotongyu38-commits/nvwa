@@ -1,0 +1,31 @@
+team_color: red
+target_tower: 0
+mode: dual
+ros_domain_id: 21
+transport: ipc
+camera:
+  color_profile: 1280x720x30
+  depth_profile: 848x480x30
+  fixed_fps: true
+models:
+  observation_mode: r9_det_seg
+  pose_engine: models/b56/r9/r9_box_detect_cls_fp16.engine
+  seg_engine: models/b56/r9/r9_box_instance_seg_fp16.engine
+  pose_confidence: 0.5
+  seg_confidence: 0.5
+  preprocess_threads: 4
+  max_frame_age_s: 0.25
+geometry:
+  assume_level: true
+  assume_split_model: true
+  sync_tolerance_ms: 12.0
+  experimental_stride: 4
+  optical_up: []
+debug:
+  show: true
+  console_stats: false
+stability:
+  display_kalman: true
+  rigid_depth_track: false
+  experimental_joint_top: false
+  jitter_audit: true

@@ -1,0 +1,36 @@
+#include "r9_roi_observation.hpp"
+#include <cassert>
+#include <iostream>
+int main(){
+  using namespace nvwa_trt;
+  cv::Mat rgb(100,160,CV_8UC3,cv::Scalar(70,100,130));
+  nvwa::SegInstance s;s.mask.assign(16000,0);
+  for(int y=20;y<80;++y)for(int x=50;x<110;++x)s.mask[size_t(y)*160+x]=1;
+  std::vector<float> in(r9_input_elements);
+  auto roi=prepareR9Roi(rgb,s,in.data());assert(roi);
+  const auto p=roi->back(192,192);assert(cv::norm(p-cv::Point2d(80,50))<1e-8);
+  assert(std::abs(in[0]-114.f/255)<1e-6);
+  assert(std::abs(in[192*384+192]-70.f/255)<1e-6);
+  assert(std::abs(in[384*384+192*384+192]-100.f/255)<1e-6);
+  // Compare optimized source crop against exact Python-style full-frame
+  // masking and pixel-center affine, including clipped and odd-size ROIs.
+  cv::Mat mask(100,160,CV_8UC1,s.mask.data()),dilated,full(100,160,CV_8UC3,cv::Scalar(114,114,114)),patch;
+  cv::dilate(mask,dilated,cv::getStructuringElement(cv::MORPH_ELLIPSE,{5,5}));
+  rgb.copyTo(full,dilated);
+  cv::warpAffine(full,patch,cv::Matx23d(roi->scale,0,roi->tx+(roi->scale-1)*.5,0,roi->scale,roi->ty+(roi->scale-1)*.5),
+    {384,384},cv::INTER_LINEAR,cv::BORDER_CONSTANT,cv::Scalar(114,114,114));
+  for(int y=0;y<384;++y)for(int x=0;x<384;++x)for(int c=0;c<3;++c)
+    assert(std::abs(in[size_t(c)*384*384+y*384+x]-patch.at<cv::Vec3b>(y,x)[c]/255.f)<=2.f/255);
+  std::vector<float> raw(r9_output_elements,0.f);
+  auto set=[&](int ch,float value){raw[size_t(ch)*r9_anchors]=value;};
+  set(0,192);set(1,192);set(2,roi->expected.x2-roi->expected.x1);set(3,roi->expected.y2-roi->expected.y1);set(4,.9f);
+  for(int k=0;k<8;++k){set(5+3*k,90+20*k);set(6+3*k,100+10*k);set(7+3*k,.9f);}
+  set(7+3*7,.1f);
+  const auto result=decodeR9Roi(raw.data(),*roi,160,100);
+  assert(result.count==7&&result.points[7].confidence==0);
+  assert(cv::norm(roi->back(90,100)-cv::Point2d(result.points[0].x,result.points[0].y))<1e-4);
+  set(5+3,90);set(6+3,100);
+  assert(decodeR9Roi(raw.data(),*roi,160,100).count==6);
+  set(0,0);set(1,0);assert(decodeR9Roi(raw.data(),*roi,160,100).count==0);
+  std::cout<<"PASS R9 mask crop / inverse / RGB CHW / keypoint layout\n";
+}
