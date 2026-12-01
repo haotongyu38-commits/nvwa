@@ -73,3 +73,28 @@ Latest provided B56 IMU-off live sample: camera and geometry ~30 Hz, preprocess 
 Stationary camera jitter RMS can be measured around a fixed mean without absolute truth; absolute translation/rotation accuracy requires calibrated camera-to-reference ground truth, e.g. known board pose and surveyed tower position in the same frame. A tape measure alone is a rough reference, not a certified 3 mm benchmark. Moving-camera comparisons require independent pose reference or a repeatable known motion.
 
 Next phases: establish verified replay, per-slot CAD/contour tracking, model-visibility rasterization, multi-keyframe fusion with current-vs-history contract, separate FoundationPose/ICG benchmark. Do not implement all at once.
+
+## M1/M2 audit update (after 8bc0ce81)
+
+The reported live-run numbers (60% current+historical direction reference, 56.4% full, 30 Hz, 6.11 mm median correction norm) are operator-supplied, not a verified golden replay baseline. A nonzero median of a vector norm does not establish signed bias; common tower CAD and independent CAD are different references. Rank five leaves a weak/null direction. Averaging independent, zero-mean, aligned repeated measurements reduces the standard deviation of their mean, not necessarily fixed-set single-frame surface RMS.
+
+New fields record optical XYZ corrections, per-slot common-minus-independent and candidate-minus-independent centers, per-slot signed and RMS residuals, information eigenvalues, and depth probe coverage. Missing slots are NOT evaluated by the existing observed-layer probe. No physical or acceptance thresholds have changed.
+
+For static M1: camera and tower both fixed, first collect 10–15 s with all three visible, then separately with a static foreground occluder, then repeat from another fixed view. Avoid mixing moving intervals; take a fresh session for each. Use the complete available trace segments from the same session (recorder retains only the current and immediately previous rotated segment).
+
+```bash
+python3 scripts/b121_m1_audit.py /path/to/session.jsonl.gz --static --out m1_static.json
+# If rotated, add the corresponding previous.jsonl.gz from that same session.
+```
+
+Audit signed means and standard deviations by source, slot, and outcome. Repeated signed relative correction is evidence of model disagreement, not proof of which estimator is physically wrong. Use independent board/target reference in the same camera frame for absolute accuracy. Optical axes: +X right, +Y down, +Z away. Candidate pose corrections are available even for some rejected candidates; do not interpret as accepted pose. Raw and final residuals use the same reference points; pose disagreement may reject before final residual calculation.
+
+M2 experimental camera-free replay entry (not yet executed on local bag):
+```bash
+ros2 bag info /data/workspace/nvwa_test_data/tower_test_01/bag
+B121_TRACKING=0 bash scripts/b121_replay.sh /data/workspace/nvwa_test_data/tower_test_01/bag /tmp/b121_replay_a 0.5
+B121_TRACKING=1 bash scripts/b121_replay.sh /data/workspace/nvwa_test_data/tower_test_01/bag /tmp/b121_replay_b 0.5
+```
+The script requires the actual RGB/aligned-depth/color-camera-info topics and message types in metadata. No guessed remaps. DDS, domain 121, bag clock, sim time, same configuration and original freshness gates. Headless; GUI panel measures unavailable; playback rate 0.5 is not a live 30 Hz performance test. Check pipeline/capture/player logs and source timestamp coverage before using baseline. If bag clock and acquisition stamps are inconsistent, diagnose rather than bypassing freshness. Compare complete retained segments with same bag ID and identical ordered source stamps, and check config/engine hashes in run output. For display-only A/B use baseline --require-raw-unchanged. If the real task is constantly QUARTER_TURN, use --expected-action QUARTER_TURN for GUI traces; current, historical and conditional completion errors are separate. No claim of zero errors on untested orientations.
+
+M3/M4 remain pending: no averaging until alignment and error model are verified; missing-layer projection may use a separate tracked geometric hypothesis with matching current slots, explicit missing-slot visibility/free-space checks, unchanged history lifetime and dashed/hypothesis rendering. It must never replace raw CAD, change metric_full or create current action authority. M5 targets >=90% current+valid historical direction references, zero wrong references on the labeled test set, >=29 Hz live, no false full measurement; report current and history separately.
