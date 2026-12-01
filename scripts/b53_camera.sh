@@ -144,12 +144,16 @@ if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
   echo "[B53] Transport: intra-process, shared C++ container"
   start composed ros2 launch nvwa_br_tensorrt b53_composed.launch.py \
     pose_engine_path:="$pose" seg_engine_path:="$seg" \
-    enable_depth:="${B53_ENABLE_DEPTH:-0}" old_geometry:="$old_geometry" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}" render_preview:="$render_preview" preview_shm_path:="$preview_path" \
+    enable_depth:="${B53_ENABLE_DEPTH:-0}" enable_imu:="${B56_ENABLE_IMU:-0}" old_geometry:="$old_geometry" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}" render_preview:="$render_preview" preview_shm_path:="$preview_path" \
     color_profile:="${B53_COLOR_PROFILE:-1280x720x30}" depth_profile:="${B53_DEPTH_PROFILE:-848x480x30}" \
     pose_confidence:="${B53_POSE_CONFIDENCE:-0.5}" seg_confidence:="${B53_SEG_CONFIDENCE:-0.5}" \
     max_frame_age_s:="${B53_MAX_FRAME_AGE:-0.25}" rgbd_sync_tolerance_ms:="${B53_SYNC_MS:-12.0}"
 else
   echo "[B53] Transport: separate ROS processes"
+  if [[ "${B56_ENABLE_IMU:-0}" == 1 ]]; then
+    echo "B56 IMU gravity currently requires IPC composed launch; refusing silent optical fallback." >&2
+    exit 2
+  fi
   start camera ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
 fi
 # Keep automatic exposure, but request constant frame rate where supported.
