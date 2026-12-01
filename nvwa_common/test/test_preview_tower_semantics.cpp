@@ -128,6 +128,16 @@ int main(){
  f.reset();for(int i=0;i<3;++i)a=step(measured);
  auto no_anchor=dropout;no_anchor.anchor_valid=false;
  a=step(no_anchor);assert(a.semantic_state=="UNKNOWN");
+ // Completion uses current acquisition source ID, never the display serial.
+ f.reset();auto source=measured;source.id=785;
+ for(int i=0;i<3;++i)a=step(source);
+ const auto display_id=a.value.id;
+ assert(a.current_source_id==785&&display_id!=785&&a.semantic_state=="CURRENT");
+ f.invalidateGravityEvidence();
+ assert(f.update({},t+=33333333LL).empty());
+ source.action="UNKNOWN";a=step(source);
+ assert(a.value.id==display_id&&a.current_source_id==785&&a.semantic_state=="UNKNOWN");
+ assert(towerCurrentAdvisory(a)=="UNKNOWN");
  // Source ID/namespace changes and a missing TOP are not new towers.
  f.reset();for(int i=0;i<3;++i)a=step(green);
  const auto stable_id=a.value.id;const auto stable_p=a.structure_p;
