@@ -110,6 +110,12 @@ int main(){
  auto contradicted=measured;contradicted.action="HALF_TURN";
  a=step(contradicted);assert(a.semantic_state=="UNKNOWN"&&a.semantic_action=="UNKNOWN");
  f.reset();for(int i=0;i<3;++i)a=step(measured);
+ auto current_top_conflict=measured;current_top_conflict.action="UNKNOWN";
+ current_top_conflict.measured_top_action="HALF_TURN";
+ a=step(current_top_conflict);
+ assert(a.semantic_state=="UNKNOWN"&&towerCurrentAdvisory(a)=="UNKNOWN");
+ assert(a.veto_sources.find("CURRENT_TOP_CONTRADICTS_HISTORY")!=std::string::npos);
+ f.reset();for(int i=0;i<3;++i)a=step(measured);
  auto swapped=dropout;swapped.observed_slot_tracks={99,12,0};
  a=step(swapped);assert(a.semantic_state=="UNKNOWN");
  a=step(dropout);assert(a.semantic_state=="UNKNOWN"); // do not resurrect revoked evidence
