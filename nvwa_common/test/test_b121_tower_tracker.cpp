@@ -1,0 +1,53 @@
+#include <nvwa_common/b121_tower_tracker.hpp>
+#include <cassert>
+#include <iostream>
+using namespace nvwa;
+static PreviewTowerModel makeModel(double dx=0.,double dz=0.){
+  PreviewTowerModel m;m.middle.center={.45+dx,0.,1.30+dz};m.middle.edge=.35;m.middle.coverage=1.;
+  m.observed={true,true,true};
+  const double offsets[3]={.35,0.,-.275};
+  for(int k=0;k<3;++k){m.slots[k]=m.middle;m.slots[k].edge=k==2?.20:.35;m.slots[k].center.y()+=offsets[k];}
+  return m;
+}
+static std::array<std::vector<Eigen::Vector3d>,3> cloud(const PreviewTowerModel& m){
+  std::array<std::vector<Eigen::Vector3d>,3> out;
+  for(int k=0;k<3;++k){const auto& q=m.slots[k];const double h=q.edge*.5;
+    for(int a:{0,2})for(int u=0;u<12;++u)for(int v=0;v<12;++v){
+      Eigen::Vector3d p=Eigen::Vector3d::Zero();p[a]=-h;
+      p[(a+1)%3]=h*(-.8+1.6*u/11.);p[(a+2)%3]=h*(-.8+1.6*v/11.);
+      out[k].push_back(q.center+q.axes*p);
+    }
+  }return out;
+}
+int main(){
+  const B121Slots ids{1,2,3};B121TowerTracker tracker;
+  auto real=makeModel();auto points=cloud(real);
+  std::array<const std::vector<Eigen::Vector3d>*,3> ptr{&points[0],&points[1],&points[2]};
+  int64_t t=1000000000LL;
+  auto init=tracker.update(2,t,ids,real,ptr);assert(!init.accepted&&init.reason=="INITIALIZED_CURRENT_CAD");
+  auto noisy=makeModel(.003,.005);
+  auto fit=tracker.update(2,t+=33333333LL,ids,noisy,ptr);
+  assert(fit.accepted&&fit.prior_used&&fit.support>=60);
+  assert(fit.rms_mm<=fit.raw_rms_mm+.001);
+  assert((fit.model.middle.center-real.middle.center).norm()<(noisy.middle.center-real.middle.center).norm());
+  for(int k=0;k<3;++k)assert(fit.model.observed[k]&&!fit.model.slots[k].inferred);
+  // Same square under a proper 90-degree representative.
+  const Eigen::Matrix3d rot=Eigen::AngleAxisd(1.5707963267948966,Eigen::Vector3d::UnitY()).toRotationMatrix();
+  const auto aligned=b121AlignCube(rot,Eigen::Matrix3d::Identity());assert(aligned.isApprox(Eigen::Matrix3d::Identity(),1e-8));
+  // Missing measurements never become observed. A matched two-slot suffix
+  // can be tracked but has no independently measured bottom slot.
+  auto partial=real;partial.observed[0]=false;partial.slots[0].inferred=true;
+  auto partial_fit=tracker.update(2,t+=33333333LL,{0,2,3},partial,ptr);
+  assert(partial_fit.accepted&&!partial_fit.model.observed[0]&&partial_fit.model.slots[0].inferred);
+  // Identity conflict and expired histories reinitialize, not reuse.
+  assert(!tracker.update(2,t+=33333333LL,{4,2,5},real,ptr).accepted);
+  assert(!tracker.update(2,t+=200000000LL,{4,2,5},real,ptr).accepted);
+  // Current evidence is mandatory for every claimed observed slot.
+  auto missing=ptr;missing[0]=nullptr;
+  assert(!tracker.update(2,t+=33333333LL,{4,2,5},real,missing).accepted);
+  // Large actual movement must bypass stale prediction.
+  tracker.reset();tracker.update(2,t,ids,real,ptr);
+  auto moved=makeModel(.10,0.);
+  assert(tracker.update(2,t+=33333333LL,ids,moved,ptr).reason=="RELOCALIZED_CURRENT_CAD");
+  std::cout<<"PASS B121 multi-slot model tracking, symmetry, missing evidence, identity and relocalization\n";
+}
