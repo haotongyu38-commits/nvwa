@@ -102,7 +102,8 @@ inline TopFaceState previewMixedFace(const cv::Mat& bgr,const cv::Mat& mask,
 // No TF/map or manipulation authority is implied.
 template<class Project>
 PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& bgr,
-    Project project,bool level_assumed,bool split_assumed,const cv::Mat& mask=cv::Mat()){
+    Project project,bool level_assumed,bool split_assumed,const cv::Mat& mask=cv::Mat(),
+    const Eigen::Vector3d& up=Eigen::Vector3d(0,-1,0)){
   PreviewTop out;
   if(!split_assumed){out.reason="ASSUMPTIONS_NOT_ENABLED";return out;}
   if(measured.exceeds_top||measured.longest_m>.24){out.reason="SIZE_CONFLICT";return out;}
@@ -163,7 +164,7 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
     // require a convex projection with area >=100 pixels squared.
     const bool valid_mask=!mask.empty()&&mask.type()==CV_8UC1&&mask.size()==bgr.size();
     const bool grazing_top=level_assumed&&complete&&valid_mask&&
-      outward.y()<=-std::cos(5.*3.141592653589793/180.)&&std::abs(incidence)>1e-6;
+      outward.dot(up)>=std::cos(5.*3.141592653589793/180.)&&std::abs(incidence)>1e-6;
     if(std::abs(incidence)<.25&&!grazing_top){++out.grazing_faces;continue;}
     Eigen::Vector3d axis=Eigen::Vector3d::Zero();
     bool is_mixed=false;
@@ -179,7 +180,7 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
     // An actual upward-facing, complete near-200 mm face supplies separate
     // local evidence. Require the instance mask to cover the rectified face
     // interior, so a neighboring surface cannot supply its color.
-    if(level_assumed&&complete&&outward.y()<=-std::cos(5.*3.141592653589793/180.)&&valid_mask){
+    if(level_assumed&&complete&&outward.dot(up)>=std::cos(5.*3.141592653589793/180.)&&valid_mask){
       const std::array<cv::Point2f,4> dest{{{0,0},{63,0},{63,63},{0,63}}};
       cv::Mat warped;
       cv::warpPerspective(mask,warped,cv::getPerspectiveTransform(uv.data(),dest.data()),{64,64},cv::INTER_NEAREST);
@@ -213,7 +214,6 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
   if(!level_assumed){out.reason="ASSUMPTIONS_NOT_ENABLED";return out;}
   // Direct measured red-axis angle; no arbitrary face-index ordering.
   // Optical -Y remains an explicit uncalibrated level assumption.
-  const Eigen::Vector3d up(0,-1,0);
   out.red_angle=std::acos(std::clamp(red.normalized().dot(up),-1.,1.))*180./3.141592653589793;
   out.blue_angle=180.-out.red_angle;
   const int dir=colorAxisDirection(out.red_angle);
@@ -232,13 +232,14 @@ PreviewTop previewTopOrientation(const MeasuredCuboid& measured,const cv::Mat& b
 struct ColoredDepthPoint {Eigen::Vector3d point;int color=-1;};
 // Pure camera-facing SIDE, symmetric red/blue evidence. A metric
 // TOP must already exist; this never certifies mixed material or an axis.
-inline int previewPureFrontColor(const LocalCube& cube,const std::vector<ColoredDepthPoint>& samples){
+inline int previewPureFrontColor(const LocalCube& cube,const std::vector<ColoredDepthPoint>& samples,
+    const Eigen::Vector3d& up=Eigen::Vector3d(0,-1,0)){
  if(cube.inferred||std::abs(cube.edge-.20)>.001||cube.coverage<.78||
     !cube.center.allFinite()||!cube.axes.allFinite())return -1;
  int result=-1;
  for(int k=0;k<3;++k)for(int sign:{-1,1}){
    const Eigen::Vector3d n=sign*cube.axes.col(k),fc=cube.center+.10*n;
-   if(std::abs(n.y())>.32||fc.norm()<.1||n.dot(fc.normalized())>-.55)continue;
+   if(std::abs(n.dot(up))>.32||fc.norm()<.1||n.dot(fc.normalized())>-.55)continue;
    PreviewColorCount count;unsigned bins[2]{};
    for(const auto& s:samples){
      if(!s.point.allFinite())continue;
@@ -269,7 +270,8 @@ inline bool previewPureBlueFront(const LocalCube& cube,const std::vector<Colored
  return previewPureFrontColor(cube,samples)==1;
 }
 inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
-    const std::vector<ColoredDepthPoint>& samples,bool level_assumed,bool split_assumed,bool allow_partial=false){
+    const std::vector<ColoredDepthPoint>& samples,bool level_assumed,bool split_assumed,bool allow_partial=false,
+    const Eigen::Vector3d& up=Eigen::Vector3d(0,-1,0)){
   PreviewTop out;out.reason="CAD_SPLIT_NOT_SUPPORTED";
   if(!split_assumed||cube.inferred||!nearSize(cube.edge,v3_material::top_edge,.001)||
      cube.coverage<.78||!cube.center.allFinite()||!cube.axes.allFinite())return out;
@@ -367,7 +369,8 @@ inline PreviewTop previewCadSplitOrientation(const LocalCube& cube,
 template<class Project>
 PreviewTop previewSupportedCadRgbSplit(const LocalCube& cube,
     const std::vector<ColoredDepthPoint>& samples,const cv::Mat& bgr,
-    const cv::Mat& mask,Project project,bool level_assumed,bool split_assumed){
+    const cv::Mat& mask,Project project,bool level_assumed,bool split_assumed,
+    const Eigen::Vector3d& up=Eigen::Vector3d(0,-1,0)){
   PreviewTop out;out.reason="CAD_RGB_SPLIT_NOT_SUPPORTED";
   if(!split_assumed||cube.inferred||!nearSize(cube.edge,.20,.001)||
      cube.coverage<.78||!cube.center.allFinite()||!cube.axes.allFinite()||
