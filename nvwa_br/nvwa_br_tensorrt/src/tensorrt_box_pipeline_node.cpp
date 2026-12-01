@@ -183,6 +183,8 @@ public:
     const auto envFlag=[](const char* key){const char* v=std::getenv(key);return v&&std::string(v)=="1";};
     level_assumed_=declare_parameter<bool>("preview_assume_level",envFlag("B53_ASSUME_LEVEL"));
     split_assumed_=declare_parameter<bool>("preview_assume_split_model",envFlag("B53_ASSUME_SPLIT_MODEL"));
+    const char* gravity_env=std::getenv("B56_GRAVITY_FRAME");
+    gravity_frame_=declare_parameter<std::string>("preview_gravity_frame",gravity_env?gravity_env:"");
     if(!level_assumed_||!split_assumed_)RCLCPP_WARN(get_logger(),"B54 local color direction assumptions disabled: level=%d split=%d. Use b54_all_vision.sh or explicit ROS parameters.",int(level_assumed_),int(split_assumed_));
     const char* track_env=std::getenv("B54_TRACK_USE_ODOM");
     track_use_odom_=declare_parameter<bool>("preview_track_use_odom",!track_env||std::string(track_env)!="0");
@@ -754,7 +756,8 @@ private:
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
       std::vector<int>& association,std::vector<bool>& rejected,std::vector<bool>& measured_ok,
-      std::vector<WeightedRow>& weighted,const nvwa::TrackReferencePose& track_pose,bool world) {
+      std::vector<WeightedRow>& weighted,const nvwa::TrackReferencePose& track_pose,bool world,
+      bool gravity_valid,const Eigen::Vector3d& gravity_up) {
     const auto& im=*job.image;
     // Consume the pinned job acquisition; only incomplete jobs receive a
     // final bounded lookup at geometry start. All existing validation remains.
@@ -890,7 +893,7 @@ private:
     std::vector<nvwa::PhysicalHint> hints;
     const auto budget=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<18000000LL;};
     nvwa::rebuildPhysicalMasks(job.seg_frame.instances,merged_seg,hints,int(im.width),int(im.height),
-      color_clean,hsv,level_assumed_,split_assumed_,sample,project,budget);
+      color_clean,hsv,gravity_valid,split_assumed_,sample,project,budget,gravity_up);
     auto& segs=job.seg_frame.instances;
     const size_t primary_count=segs.size();
     const bool display_kf=display_kalman_enabled_;
@@ -971,7 +974,7 @@ private:
       const auto cloud=nvwa::physicalCloud(samples);
       auto measured=nvwa::measureVisibleEdges(cloud);
       const auto size=nvwa::previewSizeEvidence(measured);
-      const Eigen::Vector3d up(0,-1,0);
+      const auto& up=gravity_up;
       if(size.rejects_top||size.outline_m>.26||size.supported_span_m>.26||
          nvwa::fitLocalCube(measured,cloud,.35,false,up)){report("result","SIZE_VETO");++top_rejected_size;continue;}
       auto fit=nvwa::fitLocalCube(measured,cloud,.20,false,up);
@@ -1238,7 +1241,7 @@ private:
           if(samples.size()<80||samples.size()>1600||!recoveryBudget())continue;
           const auto cloud=nvwa::physicalCloud(samples);
           auto measured=nvwa::measureVisibleEdges(cloud);
-          const Eigen::Vector3d up(0,-1,0);
+          const auto& up=gravity_up;
           // Recovery is deliberately stricter than ordinary partial
           // proposals: require a full supported square, no cropped fit.
           const auto base=nvwa::fitLocalCube(measured,cloud,nvwa::v3_material::base_edge,false,up);
@@ -1362,8 +1365,8 @@ private:
       const bool recovery=hints[si].source=="POSE_RGBD_RECOVERY"||hints[si].source=="RGBD_RECOVERY"||hints[si].source=="POSE_TOP_RGBD_RECOVERY";
       const int original_material=nvwa::materialColor(hsv,small_mask);
       int material=original_material;
-      const Eigen::Vector3d up(0,-1,0);
-      const bool partial=level_assumed_&&b.y2>=im.height-10&&b.y1>5;
+      const auto& up=gravity_up;
+      const bool partial=gravity_valid&&b.y2>=im.height-10&&b.y1>5;
       auto base_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::base_edge,partial,up);
       auto top_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::top_edge,false,up);
       const auto recovered_cad=pose_recovered_cad.find(si);
@@ -1675,8 +1678,8 @@ private:
         const int color=nvwa::previewPhysicalColor(h[0],h[1],h[2],v[0],v[1],v[2],true);
         local_color.add(color);colored.push_back({q.point,color});
       }
-      const int pure_front_color=level_assumed_&&split_assumed_&&top_cube&&!veto_top&&!inferred&&top_quality>=.78&&
-        (hints[si].source=="RAW_MASK"||hints[si].source=="POSE_TOP_RGBD_RECOVERY")?nvwa::previewPureFrontColor(*top_cube,colored):-1;
+      const int pure_front_color=gravity_valid&&split_assumed_&&top_cube&&!veto_top&&!inferred&&top_quality>=.78&&
+        (hints[si].source=="RAW_MASK"||hints[si].source=="POSE_TOP_RGBD_RECOVERY")?nvwa::previewPureFrontColor(*top_cube,colored,gravity_up):-1;
       const bool metric_top=top_cube&&!veto_top&&!inferred&&top_quality>=.78&&
         (hints[si].source=="RAW_MASK"||hints[si].source=="MERGED_COLOR_HALVES"||recovery||front_recovery||front_mask_recovery);
       const int local_pure=local_color.pure();
@@ -1788,7 +1791,7 @@ private:
         if(original_bgr.empty()){
           if(im.encoding=="rgb8")cv::cvtColor(color_raw,original_bgr,cv::COLOR_RGB2BGR);else original_bgr=color_raw;
         }
-        auto state=nvwa::previewTopOrientation(measured,original_bgr,projectFull,level_assumed_,split_assumed_,full_mask);
+        auto state=nvwa::previewTopOrientation(measured,original_bgr,projectFull,gravity_valid,split_assumed_,full_mask,gravity_up);
         const auto rectified=state;
         // A fragmented/eroded outline can miss the split although the same
         // current depth samples already support a valid top CAD. Recover
@@ -1796,13 +1799,13 @@ private:
         if(top_cube&&!state.mixed_material&&
            (state.reason=="MIXED_FACE_REQUIRED"||state.reason=="NO_SUPPORTED_COLOR_FACE"||
             state.reason=="NO_COMPLETE_COLOR_FACE")){
-          const auto fallback=nvwa::previewCadSplitOrientation(*top_cube,colored,level_assumed_,split_assumed_,
-            !inferred&&hints[si].source=="RAW_MASK");
+          const auto fallback=nvwa::previewCadSplitOrientation(*top_cube,colored,gravity_valid,split_assumed_,
+            !inferred&&hints[si].source=="RAW_MASK",gravity_up);
           if(fallback.mixed_material)state=fallback;
           if(!state.mixed_material&&!inferred&&hints[si].source=="RAW_MASK"&&
              steadyNs()-work_start<22000000LL){
             const auto rgb_split=nvwa::previewSupportedCadRgbSplit(*top_cube,colored,color_clean,
-              small_mask,project,level_assumed_,split_assumed_);
+              small_mask,project,gravity_valid,split_assumed_,gravity_up);
             if(rgb_split.mixed_material)state=rgb_split;
           }
         }
@@ -2203,6 +2206,29 @@ private:
         }
         const auto reference=track_reference.update(r.job->stamp_ns,r.job->image->header.frame_id,"odom",track_pose);
         if(reference.changed)reset_consensus(false); // optical display is independent of odom reference
+        // Explicitly configured frame must be gravity aligned (+Z up).
+        // Missing acquisition-time TF is UNKNOWN, never an optical fallback.
+        Eigen::Vector3d gravity_up(0,-1,0);
+        bool gravity_valid=gravity_frame_.empty()&&level_assumed_;
+        std::string gravity_source=gravity_valid?"OPTICAL_LEVEL_ASSUMPTION":"NONE";
+        if(!gravity_frame_.empty()){
+          gravity_source="TF_UNAVAILABLE";
+          if(flip_tf_&&gravity_frame_!=r.job->image->header.frame_id&&r.job->stamp_ns>0){
+            try{
+              const auto tf=flip_tf_->lookupTransform(gravity_frame_,r.job->image->header.frame_id,
+                rclcpp::Time(r.job->image->header.stamp,get_clock()->get_clock_type()),rclcpp::Duration::from_seconds(0.));
+              const auto& q=tf.transform.rotation;Eigen::Quaterniond rot(q.w,q.x,q.y,q.z);
+              if(rot.coeffs().allFinite()&&std::abs(rot.norm()-1.)<.01){
+                gravity_up=rot.normalized().inverse()*Eigen::Vector3d::UnitZ();
+                gravity_valid=gravity_up.allFinite()&&std::abs(gravity_up.norm()-1.)<1e-6;
+                if(gravity_valid)gravity_source="CONFIGURED_GRAVITY_TF";
+                else gravity_up=Eigen::Vector3d(0,-1,0);
+              }
+            }catch(const tf2::TransformException&){}
+          }
+        }
+        const Eigen::Matrix3d level_from_optical=nvwa::opticalGravityLevelRotation(gravity_up);
+        const Eigen::Matrix3d optical_from_level=level_from_optical.transpose();
         Array task;task.header=r.job->image->header;
         Status summary;summary.name="b53/frame";summary.hardware_id=task.header.frame_id;
         summary.level=Status::OK;summary.message="DIAGNOSTIC_ONLY";
@@ -2232,6 +2258,9 @@ private:
         add(summary,"merged_seg",std::to_string(std::count(r.merged_seg.begin(),r.merged_seg.end(),true)));
         add(summary,"seg_total",std::to_string(r.job->seg_frame.instances.size()));
         add(summary,"level_assumed",level_assumed_?"true":"false");
+        add(summary,"tower_gravity_valid",gravity_valid?"true":"false");
+        add(summary,"tower_gravity_frame",gravity_frame_);
+        add(summary,"tower_gravity_up_optical",gravity_valid?cv::format("%.6f,%.6f,%.6f",gravity_up.x(),gravity_up.y(),gravity_up.z()):std::string("UNKNOWN"));
         add(summary,"split_assumed",split_assumed_?"true":"false");
         task.status.push_back(std::move(summary));
         // Start the lower panel from clean RGB. Raw top boxes and masks are
@@ -2255,7 +2284,7 @@ private:
         add(task.status[0],"display_kalman_enabled",display_kf?"true":"false");
         geometry_display_kalman_.begin(r.job->stamp_ns);
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
-          association,rejected,measured_ok,weighted,track_pose,reference.world);
+          association,rejected,measured_ok,weighted,track_pose,reference.world,gravity_valid,gravity_up);
         geometry_display_kalman_.finish();
         add(task.status[0],"geometry",detail);
         // Same-acquisition TOP duplicates must not create two physical
@@ -2499,19 +2528,20 @@ private:
           const auto& q=*w.cube;
           if((layer_class==2)!=(q.edge<.25))continue;
           // Reject non-upright CAD hypotheses for stacked tower contact.
-          double vertical=0.;for(int k=0;k<3;++k)vertical=std::max(vertical,std::abs(q.axes.col(k).y()));
+          double vertical=0.;for(int k=0;k<3;++k)vertical=std::max(vertical,std::abs(q.axes.col(k).dot(gravity_up)));
           add(task.status[w.row],"tower_vertical_alignment",cv::format("%.6f",vertical));
-          if(!level_assumed_||vertical<.9659){
+          if(!gravity_valid||vertical<.9659){
             ++not_upright;
-            if(!level_assumed_)++no_gravity_reference;else ++axis_outside_level_gate;
-            add(task.status[w.row],"tower_layer_gate",!level_assumed_?"NO_GRAVITY_REFERENCE":"AXIS_OUTSIDE_LEVEL_GATE");
+            if(!gravity_valid)++no_gravity_reference;else ++axis_outside_level_gate;
+            add(task.status[w.row],"tower_layer_gate",!gravity_valid?"NO_GRAVITY_REFERENCE":"AXIS_OUTSIDE_LEVEL_GATE");
             continue;
           }
           add(task.status[w.row],"tower_layer_gate","UPRIGHT_OK");
           if(st.id<0)++provisional_layers;
           candidates.push_back(i);
-          layers.push_back({q.center.x(),q.center.z(),-q.center.y()-q.edge*.5,
-            -q.center.y()+q.edge*.5,q.edge,layer_class,w.inferred||q.inferred||(!w.metric_top&&st.id<0)});
+          const Eigen::Vector3d c=level_from_optical*q.center;
+          layers.push_back({c.x(),c.z(),-c.y()-q.edge*.5,
+            -c.y()+q.edge*.5,q.edge,layer_class,w.inferred||q.inferred||(!w.metric_top&&st.id<0)});
         }
         std::vector<bool> used(layers.size(),false);
         std::vector<uint64_t> layer_owner(layers.size(),0);
@@ -2540,7 +2570,7 @@ private:
           // face-center offsets plus both allowed gap components.
           if((up.center-lo.center).norm()>(lo.edge+up.edge)*.5+.100)continue;
           ++contact_tested;
-          const auto m=nvwa::measurePreviewLayerContact(lo,up);
+          const auto m=nvwa::measurePreviewLayerContact(lo,up,gravity_up);
           contact_ok[i][j]=m.within_limits;
           if(m.within_limits){++contact_pairs;if(!nominal)++contact_local_recovered;}
           if(contact_logged<32){
@@ -2617,16 +2647,19 @@ private:
               const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
               const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
               std::vector<cv::Point3d> points;
-              for(int u:{-1,0,1})for(int v:{-1,0,1})
-                points.emplace_back(q.center.x()+.10*u,q.center.y()+.35+.10*v,q.center.z());
+              for(int u:{-1,0,1})for(int v:{-1,0,1}){
+                const Eigen::Vector3d p=q.center+optical_from_level*Eigen::Vector3d(.10*u,.35+.10*v,0.);
+                points.emplace_back(p.x(),p.y(),p.z());
+              }
               std::vector<cv::Point2d> uv;
               try{cv::projectPoints(points,cv::Vec3d(),cv::Vec3d(),K,D,uv);}catch(const cv::Exception&){uv.clear();}
               int free=0,inside=0;
-              for(const auto& p:uv){
-                if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<2||p.y<2||p.x>=d.width-2||p.y>=d.height-2)continue;
+              for(size_t k=0;k<uv.size();++k){
+                const auto& p=uv[k];
+                if(!std::isfinite(p.x)||!std::isfinite(p.y)||points[k].z<=.20||p.x<2||p.y<2||p.x>=d.width-2||p.y>=d.height-2)continue;
                 ++inside;const auto* ptr=d.data.data()+size_t(cvRound(p.y))*d.step+size_t(cvRound(p.x))*bytes;
                 double z=0.;if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}else{float n;std::memcpy(&n,ptr,4);z=n;}
-                if(std::isfinite(z)&&z>q.center.z()+.27)++free;
+                if(std::isfinite(z)&&z>points[k].z+.27)++free;
               }
               missing_bottom=inside==9&&free>=8;
               if(missing_bottom)missing_bottom_source="FREE_SPACE";
@@ -2637,8 +2670,11 @@ private:
               // missing depth pixel or the top of another cube.
               if(!missing_bottom){
                 std::vector<cv::Point3d> floor;
-                for(double dx:{-.36,-.29,.29,.36})for(double dz:{-.28,-.36,-.44})
-                  if(q.center.z()+dz>.20)floor.emplace_back(q.center.x()+dx,q.center.y()+.175,q.center.z()+dz);
+                std::vector<int> floor_sides,floor_rows;
+                for(double dx:{-.36,-.29,.29,.36})for(double dz:{-.28,-.36,-.44}){
+                  const Eigen::Vector3d p=q.center+optical_from_level*Eigen::Vector3d(dx,.175,dz);
+                  if(p.z()>.20){floor.emplace_back(p.x(),p.y(),p.z());floor_sides.push_back(dx<0?-1:1);floor_rows.push_back(std::clamp(int(std::lround((-dz-.28)/.08)),0,2));}
+                }
                 std::vector<cv::Point2d> fuv;
                 try{cv::projectPoints(floor,cv::Vec3d(),cv::Vec3d(),K,D,fuv);}catch(const cv::Exception&){fuv.clear();}
                 int left=0,right=0,visible=0;unsigned rows=0;
@@ -2648,8 +2684,8 @@ private:
                   ++visible;const auto* ptr=d.data.data()+size_t(cvRound(p.y))*d.step+size_t(cvRound(p.x))*bytes;
                   double z=0.;if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}else{float n;std::memcpy(&n,ptr,4);z=n;}
                   if(!std::isfinite(z)||z<.20||std::abs(z-floor[k].z)>.025)continue;
-                  if(floor[k].x<q.center.x())++left;else ++right;
-                  rows|=1u<<std::clamp(int(std::lround((q.center.z()-floor[k].z-.28)/.08)),0,2);
+                  if(floor_sides[k]<0)++left;else ++right;
+                  rows|=1u<<floor_rows[k];
                 }
                 missing_bottom=visible>=8&&left>=3&&right>=3&&left+right>=8&&(rows&(rows-1u));
                 if(missing_bottom)missing_bottom_source="SUPPORT_SURFACE";
@@ -2662,7 +2698,7 @@ private:
           // support may establish its color; no missing pixel votes.
           int cropped_base_color=-1;
           std::array<double,4> cropped_box{{double(im.width),double(im.height),0.,0.}};
-          if(two_with_top&&!missing_bottom&&anchor.metric_top&&level_assumed_&&
+          if(two_with_top&&!missing_bottom&&anchor.metric_top&&gravity_valid&&
              r.job->rgbd.depth&&r.job->rgbd.info&&
              (get(task.status[0],"rgbd_sync")=="EXACT"||get(task.status[0],"rgbd_sync")=="APPROX")){
             const auto& mid=weighted[candidates[chain.back()]];
@@ -2673,8 +2709,8 @@ private:
                  d.step>=size_t(d.width)*bytes&&d.data.size()>=size_t(d.step)*d.height){
                 const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
                 const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
-                int vertical=0;for(int k=1;k<3;++k)if(std::abs(q.axes(1,k))>std::abs(q.axes(1,vertical)))vertical=k;
-                Eigen::Vector3d down=q.axes.col(vertical);if(down.y()<0.)down=-down;
+                int vertical=0;for(int k=1;k<3;++k)if(std::abs(q.axes.col(k).dot(gravity_up))>std::abs(q.axes.col(vertical).dot(gravity_up)))vertical=k;
+                Eigen::Vector3d down=q.axes.col(vertical);if(down.dot(gravity_up)>0.)down=-down;
                 nvwa::LocalCube lower=q;lower.center+=down*.35;lower.inferred=true;
                 std::vector<cv::Point3d> corners;
                 for(const auto& v:lower.vertices())corners.emplace_back(v.x(),v.y(),v.z());
@@ -2836,7 +2872,7 @@ private:
                 candidates[chain[k]]==identity_i?1:0;
               if(w.cube&&!w.inferred&&!w.cube->inferred)observed[slot_index]=&*w.cube;
             }
-            common=nvwa::fitPreviewTowerModel(observed);
+            common=nvwa::fitPreviewTowerModel(observed,gravity_up);
             if(common){
               const auto& info=*r.job->rgbd.info;
               const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
@@ -2878,8 +2914,8 @@ private:
              (get(task.status[0],"rgbd_sync")=="EXACT"||get(task.status[0],"rgbd_sync")=="APPROX")){
             auto lower=common?common->slots[0]:*lowest.cube;
             if(!common){
-              int vertical=0;for(int k=1;k<3;++k)if(std::abs(lower.axes(1,k))>std::abs(lower.axes(1,vertical)))vertical=k;
-              Eigen::Vector3d down=lower.axes.col(vertical);if(down.y()<0.)down=-down;
+              int vertical=0;for(int k=1;k<3;++k)if(std::abs(lower.axes.col(k).dot(gravity_up))>std::abs(lower.axes.col(vertical).dot(gravity_up)))vertical=k;
+              Eigen::Vector3d down=lower.axes.col(vertical);if(down.dot(gravity_up)>0.)down=-down;
               lower.center+=down*.35;
             }
             const auto& info=*r.job->rgbd.info;
@@ -2911,8 +2947,8 @@ private:
             ui.missing_slot=two_with_top?0:2;ui.missing_slot_state="SIZE_UNKNOWN";
             const auto& mid=*identity.cube;auto slot=mid;
             int vertical=0;for(int k=1;k<3;++k)
-              if(std::abs(mid.axes(1,k))>std::abs(mid.axes(1,vertical)))vertical=k;
-            Eigen::Vector3d down=mid.axes.col(vertical);if(down.y()<0.)down=-down;
+              if(std::abs(mid.axes.col(k).dot(gravity_up))>std::abs(mid.axes.col(vertical).dot(gravity_up)))vertical=k;
+            Eigen::Vector3d down=mid.axes.col(vertical);if(down.dot(gravity_up)>0.)down=-down;
             slot.edge=two_with_top?.35:.20;
             slot.center=mid.center+(two_with_top?1.:-1.)*down*((mid.edge+slot.edge)*.5);
             if(common)slot=common->slots[ui.missing_slot];
@@ -3041,7 +3077,7 @@ private:
               const bool shared=get(task.status[bottom.row],"front_face_recovery")=="true";
               const auto pose_begin=steadyNs();
               pose=nvwa::previewTowerPose(q.center,q.axes,q.edge,kp,K,D,int(im.width),int(im.height),
-                pnp,q.coverage,bottom.plane_count,shared);
+                pnp,q.coverage,bottom.plane_count,shared,gravity_up);
               if(pnp){pose_pnp_ns=steadyNs()-pose_begin;pnp_elapsed_ns+=pose_pnp_ns;}
               if(!pose.valid&&pnp_gate=="RUN")pnp_gate="DEPTH_POSE_REJECTED";
               // The upper base may be offset or independently rotated.
@@ -3070,7 +3106,7 @@ private:
               if(layers[j].cls>=2||stable[i].id<0||!w.cube||w.inferred||w.cube->inferred)continue;
               const auto& q=*w.cube;
               visible_anchor=nvwa::previewTowerPose(q.center,q.axes,q.edge,no_kp,K,D,
-                int(im.width),int(im.height),false,q.coverage,w.plane_count);
+                int(im.width),int(im.height),false,q.coverage,w.plane_count,false,gravity_up);
               if(visible_anchor.valid){visible_anchor_track=stable[i].track;break;}
             }
           }
@@ -3149,10 +3185,11 @@ private:
           const auto& a=weighted[candidates[lower]];const auto& b=weighted[candidates[upper]];
           if(!a.cube||!b.cube||a.inferred||b.inferred||a.cube->inferred||b.cube->inferred)return false;
           const auto& x=*a.cube;const auto& y=*b.cube;
-          const double gap=(x.center.y()-x.edge*.5)-(y.center.y()+y.edge*.5);
-          return std::abs(gap)<=.060&&std::hypot(x.center.x()-y.center.x(),x.center.z()-y.center.z())<=.085;
+          const Eigen::Vector3d delta=level_from_optical*(x.center-y.center);
+          const double gap=delta.y()-(x.edge+y.edge)*.5;
+          return std::abs(gap)<=.060&&std::hypot(delta.x(),delta.z())<=.085;
         };
-        if(level_assumed_)for(size_t top=0;top<layers.size();++top)if(layers[top].cls==2){
+        if(gravity_valid)for(size_t top=0;top<layers.size();++top)if(layers[top].cls==2){
           std::vector<size_t> middle;
           for(size_t m=0;m<layers.size();++m)if(nearContact(m,top))middle.push_back(m);
           if(middle.size()!=1)continue;
@@ -3200,7 +3237,7 @@ private:
         // projection. No assembly, class, or task evidence is manufactured.
         std::vector<nvwa::TowerSingleSlotCandidate> single_slots;
         if(tower_display_input.empty()&&assembly_ambiguous==0&&layers.size()==1&&
-           r.job->rgbd.info&&layers[0].cls<2&&level_assumed_&&
+           r.job->rgbd.info&&layers[0].cls<2&&gravity_valid&&
            (get(task.status[0],"rgbd_sync")=="EXACT"||get(task.status[0],"rgbd_sync")=="APPROX")){
           const auto idx=candidates[0];const auto& w=weighted[idx];
           if(w.cube&&!w.inferred&&!w.cube->inferred&&w.cube->coverage>=.78&&
@@ -3209,8 +3246,8 @@ private:
             const auto& info=*r.job->rgbd.info;
             const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
             const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
-            int vertical=0;for(int k=1;k<3;++k)if(std::abs(q.axes(1,k))>std::abs(q.axes(1,vertical)))vertical=k;
-            Eigen::Vector3d down=q.axes.col(vertical);if(down.y()<0.)down=-down;
+            int vertical=0;for(int k=1;k<3;++k)if(std::abs(q.axes.col(k).dot(gravity_up))>std::abs(q.axes.col(vertical).dot(gravity_up)))vertical=k;
+            Eigen::Vector3d down=q.axes.col(vertical);if(down.dot(gravity_up)>0.)down=-down;
             for(int slot:{0,1}){
               const Eigen::Vector3d mid=q.center-(slot==0?.35:0.)*down;
               std::vector<cv::Point3d> xyz;bool valid=true;
@@ -3337,7 +3374,7 @@ private:
         add(task.status[0],"tower_not_upright",std::to_string(not_upright));
         add(task.status[0],"tower_no_gravity_reference",std::to_string(no_gravity_reference));
         add(task.status[0],"tower_axis_outside_level_gate",std::to_string(axis_outside_level_gate));
-        add(task.status[0],"tower_gravity_source",level_assumed_?"OPTICAL_LEVEL_ASSUMPTION":"NONE");
+        add(task.status[0],"tower_gravity_source",gravity_source);
         add(task.status[0],"tower_provisional_layers",std::to_string(provisional_layers));
         add(task.status[0],"tower_nominal_contact_pairs",std::to_string(nominal_contact_pairs));
         add(task.status[0],"tower_contact_pairs",std::to_string(contact_pairs));
@@ -3398,7 +3435,7 @@ private:
         const auto local_states=local_flip_stabilizer_.update(flip_observations,now);
         // Resolve acquisition-time TF once per geometry frame, without waiting.
         Eigen::Matrix3d basis=Eigen::Matrix3d::Identity();bool base_valid=false;
-        const Eigen::Vector3d optical_up(0,-1,0);
+        const Eigen::Vector3d optical_up=gravity_up;
         if(flip_tf_&&!flip_base_frame_.empty()&&std::any_of(flip_observations.begin(),flip_observations.end(),[](const auto& x){return x.track!=0;})){
           try{const auto tf=flip_tf_->lookupTransform(flip_base_frame_,r.job->image->header.frame_id,
              rclcpp::Time(r.job->image->header.stamp,get_clock()->get_clock_type()),rclcpp::Duration::from_seconds(0.));
@@ -4441,7 +4478,7 @@ private:
   struct FlipAxisHistory {Eigen::Vector3d axis;std::string frame;int hits;int64_t stamp;Eigen::Vector3d selected=Eigen::Vector3d::Zero();};
   std::string last_flip_plan_key_;
   std::map<uint64_t,FlipAxisHistory> flip_axes_;
-  std::string flip_base_frame_,flip_target_="RED_UP";bool flip_preferred_y_=false,track_use_odom_=true;
+  std::string gravity_frame_,flip_base_frame_,flip_target_="RED_UP";bool flip_preferred_y_=false,track_use_odom_=true;
   std::shared_ptr<tf2_ros::Buffer> flip_tf_;
   std::shared_ptr<tf2_ros::TransformListener> flip_listener_;
   rclcpp::Publisher<Array>::SharedPtr task_pub_,jitter_pub_,trace_pub_;
