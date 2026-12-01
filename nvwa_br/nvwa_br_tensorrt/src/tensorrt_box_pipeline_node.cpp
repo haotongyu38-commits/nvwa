@@ -2073,6 +2073,7 @@ private:
          b[2]<=b[0]||b[3]<=b[1])continue;
       const cv::Point a(px(b[0]),py(b[1])),z(px(b[2]),py(b[3]));
       if(z.x<=a.x||z.y<=a.y)continue;
+      b54::hatchBox(img,a,z,col,6);
       cv::rectangle(img,a,z,col,2,cv::LINE_AA);
       const int pi=w.pose_index;
       if(pi>=0&&size_t(pi)<r.job->pose_boxes.size()&&
@@ -2721,6 +2722,11 @@ private:
           ui.rigid_box=partial_full||std::all_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].cad_display_valid;});
           ui.partial_supported=partial_full;
           ui.metric_full_observed=metric_full;
+          for(size_t j:chain){
+            const auto i=candidates[j];const auto& w=weighted[i];
+            const int slot=layers[j].cls==2?2:i==identity_i?1:0;
+            if(w.cube&&!w.inferred&&!w.cube->inferred)ui.observed_slot_tracks[slot]=stable[i].track;
+          }
           if(metric_full){
             ui.measured_slot_tracks={stable[candidates[chain[2]]].track,
               stable[candidates[chain[1]]].track,stable[candidates[chain[0]]].track};
@@ -3020,6 +3026,7 @@ private:
             add(pose_row,"yaw_symmetry_deg","90");
           }
           add(pose_row,"visible_anchor_valid",visible_anchor.valid?"true":"false");
+          add(pose_row,"visible_anchor_role","FALLBACK_ONLY_WHEN_BOTTOM_POSE_INVALID");
           if(visible_anchor.valid){
             add(pose_row,"visible_anchor_origin","OBSERVED_BASE_LAYER_BOTTOM");
             add(pose_row,"visible_anchor_track_id",std::to_string(visible_anchor_track));
@@ -3205,6 +3212,10 @@ private:
           add(task.status[0],"tower_display_action",t.value.action); // legacy/history diagnostic
           add(task.status[0],"tower_display_action_current",nvwa::towerCurrentAdvisory(t));
           add(task.status[0],"tower_display_current_veto",t.current_veto?"true":"false");
+          add(task.status[0],"tower_display_veto_sources",t.veto_sources);
+          add(task.status[0],"tower_semantic_action",t.semantic_action);
+          add(task.status[0],"tower_semantic_state",t.semantic_state);
+          add(task.status[0],"tower_semantic_age_ns",std::to_string(t.semantic_age_ns));
           add(task.status[0],"tower_display_rigid_box",t.value.rigid_box?"true":"false");
           add(task.status[0],"tower_display_partial_bottom",t.value.partial_supported?"true":"false");
           add(task.status[0],"tower_display_remembered_full",t.value.remembered_full?"true":"false");
@@ -3258,6 +3269,7 @@ private:
           add(task.status[0],"tower_pose_pnp_rms_px",cv::format("%.1f",best_pose.pnp_rms));
         }
         add(task.status[0],"tower_visible_anchor_valid",best_visible_anchor.valid?"true":"false");
+        add(task.status[0],"tower_visible_anchor_role","FALLBACK_ONLY_WHEN_BOTTOM_POSE_INVALID");
         if(best_visible_anchor.valid){
           add(task.status[0],"tower_visible_anchor_track_id",std::to_string(best_visible_anchor_track));
           add(task.status[0],"tower_visible_anchor_xyz_mm",cv::format("%.0f,%.0f,%.0f",best_visible_anchor.bottom.x()*1000.,best_visible_anchor.bottom.y()*1000.,best_visible_anchor.bottom.z()*1000.));
@@ -3661,6 +3673,7 @@ private:
                add(row,"common_model",s.common_model?"true":"false");
                add(row,"missing_depth_support",s.missing_depth_support?"true":"false");
               add(row,"anchor_valid",s.anchor_valid?"true":"false");
+              add(row,"observed_slot_tracks",std::to_string(s.observed_slot_tracks[0])+","+std::to_string(s.observed_slot_tracks[1])+","+std::to_string(s.observed_slot_tracks[2]));
               add(row,"anchor",cv::format("%.6f,%.6f,%.6f",s.anchor[0],s.anchor[1],s.anchor[2]));
               add(row,"partial_supported",s.partial_supported?"true":"false");
               add(row,"bottom_out_of_frame",s.bottom_out_of_frame?"true":"false");
@@ -3671,6 +3684,8 @@ private:
               const auto& s=t.value;Status row;row.name="b54/trace/tower_drawn";
               add(row,"id",std::to_string(s.id));add(row,"type",s.type);add(row,"action",s.action);
               add(row,"category",t.visual_category);add(row,"veto",t.current_veto?"true":"false");
+              add(row,"veto_sources",t.veto_sources);add(row,"semantic_action",t.semantic_action);
+              add(row,"semantic_state",t.semantic_state);add(row,"semantic_age_ns",std::to_string(t.semantic_age_ns));
               add(row,"remembered",s.remembered_full?"true":"false");
               add(row,"structure_history",nvwa::towerStructureHistory(t)?"true":"false");
                add(row,"projected_history",s.projected_history?"true":"false");
