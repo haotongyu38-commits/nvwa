@@ -28,6 +28,7 @@ struct TowerDisplaySample {
  std::array<uint64_t,3> measured_slot_tracks{};
  bool single_slot_history=false;
  bool projected_unconfirmed=false; // current nominal outline only; NOT structure evidence
+ std::array<uint64_t,3> observed_slot_tracks{}; // current independent CADs only
 };
 // Current independently measured base; only a prior complete measurement
 // with the same slot identity may select this hypothesis.
@@ -38,7 +39,10 @@ struct TowerSingleSlotCandidate {
  std::array<double,4> box{};
  std::array<double,3> middle{};
 };
-struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;std::array<double,3> direction_p{};std::array<double,2> structure_p{};};
+struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=false,action_held=false,current_veto=false;std::string visual_category;std::array<double,3> direction_p{};std::array<double,2> structure_p{};
+ std::string semantic_action="UNKNOWN",semantic_state="UNKNOWN",veto_sources;
+ int64_t semantic_age_ns=-1;
+};
 // Semantic state belongs to the associated object, not the current rectangle.
  // Evidence timestamps describe freshness; they never erase an associated model.
  struct TowerModel {
@@ -50,6 +54,9 @@ struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=f
    int64_t type_seen=0,action_seen=0,visual_seen=0,measured_full_at=0;
    int empty_slot=-1,empty_streak=0;
    std::array<uint64_t,3> full_slot_tracks{};
+    std::string evidence_action="UNKNOWN",evidence_type;
+    std::array<uint64_t,3> evidence_slots{};
+    int64_t evidence_at=0;
  };
 class TowerSemanticDisplay {
  struct Entry : TowerModel {
@@ -341,6 +348,44 @@ public:
      const bool limited=slot_memory||crop_memory||s.partial_supported||(new_kind==3&&!s.metric_full_observed)||(s.bottom_out_of_frame&&new_kind==1);
      out.push_back({shown,false,confirming||limited,action_held&&!limited,
        new_kind!=3||action_held||limited||!s.metric_full_observed,hue,e.direction.p,e.structure.p});
+     auto& result=out.back();
+     auto reason=[&](bool active,const char* why){
+       if(active){if(!result.veto_sources.empty())result.veto_sources+=",";result.veto_sources+=why;}
+     };
+     reason(new_kind!=3,"NOT_STANDARD_CURRENT");reason(!s.metric_full_observed,"NOT_FULL_MEASURED");
+     reason(action_held,"ACTION_STALE_OR_DISAGREES");reason(limited,"LIMITED_STRUCTURE");
+     reason(confirming,"TYPE_UNCONFIRMED");reason(empty_evidence,"EMPTY_SLOT");
+     reason(!knownAction(s.action),"RAW_DIRECTION_UNKNOWN");
+     // Separate time-consistent physical hypothesis from strict current
+     // advisory. Never promote a missing measurement or extend its lifetime.
+     const bool current_known=!result.current_veto&&!result.confirming&&!result.action_held&&
+       shown.metric_full_observed&&knownAction(shown.action)&&s.action==shown.action;
+     int observed=0;bool same_slots=true;
+     for(size_t k=0;k<3;++k)if(s.observed_slot_tracks[k]){
+       ++observed;if(s.observed_slot_tracks[k]!=e.evidence_slots[k])same_slots=false;
+     }
+     const bool same_structure=(new_kind==3&&s.type==e.evidence_type)||
+       (new_kind==1&&e.evidence_type==e.measured_full_type&&matching&&extent_ok&&supported);
+     const bool contradiction=new_kind==2||empty_evidence||
+       (new_kind==3&&s.type!=e.evidence_type)||
+       (knownAction(s.action)&&s.action!=e.evidence_action)||
+       (observed>0&&!same_slots);
+     if(contradiction||!s.anchor_valid){
+       e.evidence_action="UNKNOWN";e.evidence_type.clear();e.evidence_slots={};e.evidence_at=0;
+     }
+     if(current_known&&s.anchor_valid&&observed==3){
+       e.evidence_action=shown.action;e.evidence_type=s.type;
+       e.evidence_slots=s.observed_slot_tracks;e.evidence_at=now;
+       result.semantic_action=shown.action;result.semantic_state="CURRENT";result.semantic_age_ns=0;
+     }else if(e.evidence_at>0&&now>=e.evidence_at&&now-e.evidence_at<=1000000000LL&&
+              s.anchor_valid&&observed>=2&&same_slots&&same_structure&&!contradiction){
+       result.semantic_action=e.evidence_action;result.semantic_state="HELD";
+       result.semantic_age_ns=now-e.evidence_at;
+     }else{
+       // A lost or expired evidence chain must be re-established by a
+       // current confirmed observation, not resurrected by later probes.
+       e.evidence_action="UNKNOWN";e.evidence_type.clear();e.evidence_slots={};e.evidence_at=0;
+     }
      e.raw=s;e.seen=now;next.push_back(std::move(e));
    }
    for(size_t j=0;j<tracks_.size();++j){
@@ -372,8 +417,11 @@ public:
          shown.single_slot_history=true;shown.common_model=false;shown.missing_slot=-1;
          shown.missing_slot_state="SINGLE_BASE_ANCHOR";shown.projection_reason="SINGLE_SLOT_HISTORY";
          out.push_back({shown,true,true,false,true,"COMPLETE",e.direction.p,e.structure.p});
+         out.back().veto_sources="SINGLE_SLOT_HISTORY,NOT_FULL_MEASURED";
+         e.evidence_action="UNKNOWN";e.evidence_type.clear();e.evidence_slots={};e.evidence_at=0;
        }
      }
+     e.evidence_action="UNKNOWN";e.evidence_type.clear();e.evidence_slots={};e.evidence_at=0;
      next.push_back(std::move(e));
    }
    tracks_=std::move(next);return out;
