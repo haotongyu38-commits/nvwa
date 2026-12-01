@@ -31,7 +31,7 @@ def ratio(a, b):
     return a / b if b else None
 
 
-def audit(paths, input_id):
+def audit(paths, input_id, expected_action=None):
     frames, gui, stats, sessions = {}, {}, {}, set()
     for path in paths:
         with (gzip.open(path, "rt") if str(path).endswith(".gz") else open(path)) as f:
@@ -68,11 +68,14 @@ def audit(paths, input_id):
     slot_den = [0]*3
     geom_ms, tracker_ms, roi_ms = [], [], []
     previous = None
+    strict_frames = []
+    label_actions = {"无需翻转":"KEEP", "翻转90°":"QUARTER_TURN", "翻转180°":"HALF_TURN"}
     for seq in seqs:
         stamp,trace,rows = frames[seq]
         d = next((d for n,d in rows if n == "b53/frame"), {})
         geom_ms.append(number(trace.get("geometry_ms")))
-        tracker_ms.append(number(d.get("b121_track_ms")))
+        if d.get("b121_attempts") == "1":
+            tracker_ms.append(number(d.get("b121_track_ms")))
         single = d.get("tower_display_count") == "1"
         counts["single_tower"] += single
         counts["full_current"] += d.get("tower_display_metric_full_current") == "true"
@@ -82,7 +85,21 @@ def audit(paths, input_id):
         if single:
             actions[d.get("tower_display_action_current","MISSING")] += 1
             states[d.get("tower_semantic_state","MISSING")] += 1
-        tower = next((x for n,x in rows if n == "b54/trace/tower_input"), None)
+        raw_towers = [x for n,x in rows if n == "b54/trace/tower_input"]
+        # Independent input signature: not the debounced display bit. A
+        # changed track number alone is not a measured-slot change.
+        signature = []
+        for x in raw_towers:
+            ids=x.get("observed_slot_tracks","").split(",")
+            mask="".join("1" if v.isdigit() and int(v)>0 else "0" for v in ids) if len(ids)==3 else None
+            full=x.get("metric_full")
+            signature.append([x.get("type","MISSING"),full,mask])
+            if full=="true":
+                counts["raw_full_towers"]+=1
+                if mask is None:counts["raw_full_missing_slot_diagnostics"]+=1
+                elif mask!="111":counts["raw_full_with_missing_slot"]+=1
+        strict_frames.append(sorted(signature,key=lambda x:json.dumps(x)))
+        tower = next(iter(raw_towers), None)
         # This is slot CAD availability conditional on one current chain,
         # not ground-truth recall over absent objects.
         if tower and sum(n=="b54/trace/tower_input" for n,_ in rows)==1:
@@ -94,7 +111,17 @@ def audit(paths, input_id):
         g = gui.get(seq,{})
         label = g.get("panel_result_label")
         if label: counts["gui_observed"]+=1
-        if label and label.startswith("当前确认"):counts["gui_current"]+=1
+        if label:
+            prefix, sep, value = label.partition("：")
+            phase={"当前确认":"current","历史保持":"history","补全参考":"completion"}.get(prefix)
+            action=label_actions.get(value) if sep else None
+            if phase and action:
+                counts["gui_"+phase]+=1
+                if expected_action:
+                    counts["gui_"+phase+"_scored"]+=1
+                    counts["gui_"+phase+"_wrong"]+=action!=expected_action
+            else:
+                counts["gui_pending"]+=1
         if single:
             now = (seq,d.get("tower_display_id"),d.get("tower_display_action_current"),label)
             if previous and now[0]==previous[0]+1 and now[1] and previous[1]:
@@ -117,6 +144,11 @@ def audit(paths, input_id):
         "same_id_action_change_rate":ratio(counts["action_changes"],counts["same_id_pairs"]),
         "same_id_gui_change_rate":ratio(counts["gui_changes"],counts["gui_pairs"]),
         "gui_current_rate":ratio(counts["gui_current"],counts["gui_observed"]),
+        "gui_history_rate":ratio(counts["gui_history"],counts["gui_observed"]),
+        "gui_completion_rate":ratio(counts["gui_completion"],counts["gui_observed"]),
+        "gui_direction_reference_rate":ratio(counts["gui_current"]+counts["gui_history"],counts["gui_observed"]),
+        "gui_coverage_of_geometry":ratio(counts["gui_observed"],n),
+        "raw_full_with_missing_slot":counts["raw_full_with_missing_slot"] if counts["raw_full_towers"] and not counts["raw_full_missing_slot_diagnostics"] else None,
         "geometry_p50_ms":quantile(geom_ms,.50),"geometry_p95_ms":quantile(geom_ms,.95),
         "b121_track_p95_ms":quantile(tracker_ms,.95),
         "geometry_fps_median":statistics.median(v) if (v:=[x for d in stats.values() if (x:=number(d.get("geometry_fps"))) is not None]) else None,
@@ -128,7 +160,11 @@ def audit(paths, input_id):
             # Median of reported rolling-window quantiles, not global quantile.
             values=[x for d in stats.values() if (x:=number(d.get(name+"_"+p+"_ms"))) is not None]
             metrics[name+"_rolling_"+p+"_median_ms"]=statistics.median(values) if values else None
-    return {"schema":1,"input_id":input_id,"sessions":[list(x) for x in sessions],
+    if expected_action:
+        for phase in ("current","history","completion"):
+            metrics["gui_"+phase+"_wrong_rate"]=ratio(counts["gui_"+phase+"_wrong"],counts["gui_"+phase+"_scored"])
+    return {"schema":2,"input_id":input_id,"expected_action":expected_action,
+            "strict_raw_input_signatures":strict_frames,"sessions":[list(x) for x in sessions],
             "frames":n,"sequence_first":seqs[0],"sequence_last":seqs[-1],
             "sequence_gaps":seqs[-1]-seqs[0]+1-n,
             "source_stamp_ns":[frames[s][0] for s in seqs],
@@ -142,22 +178,32 @@ def main():
     p.add_argument("--input-id",required=True,help="recorded bag SHA or descriptive live run identifier")
     p.add_argument("--out",required=True,type=pathlib.Path)
     p.add_argument("--baseline",type=pathlib.Path)
+    p.add_argument("--expected-action",choices=("KEEP","QUARTER_TURN","HALF_TURN"),help="only for a run whose true required direction never changes")
+    p.add_argument("--require-raw-unchanged",action="store_true",help="display-only A/B: compare raw current input signatures per source stamp")
     args=p.parse_args()
-    result=audit(args.logs,args.input_id)
+    result=audit(args.logs,args.input_id,args.expected_action)
     args.out.parent.mkdir(parents=True,exist_ok=True)
     with args.out.open("x") as f:json.dump(result,f,indent=2,ensure_ascii=False)
-    print(json.dumps({k:v for k,v in result.items() if k!="source_stamp_ns"},indent=2,ensure_ascii=False))
+    print(json.dumps({k:v for k,v in result.items() if k not in ("source_stamp_ns","strict_raw_input_signatures")},indent=2,ensure_ascii=False))
     if not args.baseline:return
     base=json.loads(args.baseline.read_text())
     if base["input_id"]!=result["input_id"] or base["source_stamp_ns"]!=result["source_stamp_ns"]:
         raise SystemExit("INCOMPARABLE: input ID or ordered source stamps differ. No regression verdict.")
+    if base.get("expected_action")!=result.get("expected_action"):
+        raise SystemExit("INCOMPARABLE: expected action differs.")
     warnings=[]
+    if args.require_raw_unchanged:
+        if "strict_raw_input_signatures" not in base:
+            raise SystemExit("INCOMPARABLE: baseline lacks per-frame raw signatures.")
+        n_changed=sum(a!=b for a,b in zip(base["strict_raw_input_signatures"],result["strict_raw_input_signatures"]))
+        if n_changed:
+            warnings.append(("strict_raw_input_changed_frames",0,n_changed))
     for key,old in base["metrics"].items():
         new=result["metrics"].get(key)
         if old is None or new is None:
             print("UNAVAILABLE",key);continue
-        if key.startswith("b121_"):continue
-        lower_is_better="change_rate" in key or key.endswith("_ms")
+        if key.startswith("b121_") or key in ("gui_history_rate","gui_completion_rate"):continue
+        lower_is_better="change_rate" in key or "wrong_rate" in key or key.endswith("_ms") or key=="raw_full_with_missing_slot"
         if (new>old if lower_is_better else new<old):
             warnings.append((key,old,new))
     for key,old,new in warnings:print("REGRESSION",key,old,"->",new)
