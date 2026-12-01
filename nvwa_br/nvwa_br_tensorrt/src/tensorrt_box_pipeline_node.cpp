@@ -3061,6 +3061,9 @@ private:
                 b121_optimizer_accepted+=result.accepted;
                 std::string reason=result.reason;
                 const auto attempt_suffix=std::to_string(tower_id);
+                int probe_total=0,probe_outside=0,probe_duplicate=0,probe_invalid=0,probe_borderline=0,probe_valid=0;
+                bool probe_evaluated=false;
+                std::array<int,3> probe_valid_slots{};
                 add(task.status[0],"b121_optimizer_reason_"+attempt_suffix,result.reason);
                 add(task.status[0],"b121_attempt_type_"+attempt_suffix,ui.type);
                 add(task.status[0],"b121_attempt_metric_full_"+attempt_suffix,ui.metric_full_observed?"true":"false");
@@ -3102,19 +3105,23 @@ private:
                     cv::projectPoints(probes,cv::Vec3d(),cv::Vec3d(),K,D,pixels);
                   }catch(const cv::Exception&){ok=false;}
                   std::array<int,3> supported{};int free=0,occluded=0;
+                  probe_total=int(probes.size());
+                  probe_evaluated=ok&&!pixels.empty()&&pixels.size()==probes.size();
                   std::vector<cv::Point> sampled;
                   for(size_t j=0;ok&&j<pixels.size();++j){
                     const auto& p=pixels[j];
-                    if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<2||p.y<2||p.x>=d.width-2||p.y>=d.height-2)continue;
+                    if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<2||p.y<2||p.x>=d.width-2||p.y>=d.height-2){++probe_outside;continue;}
                     const cv::Point pix(cvRound(p.x),cvRound(p.y));
-                    if(std::find(sampled.begin(),sampled.end(),pix)!=sampled.end())continue;
+                    if(std::find(sampled.begin(),sampled.end(),pix)!=sampled.end()){++probe_duplicate;continue;}
                     sampled.push_back(pix);
                     const auto* ptr=d.data.data()+size_t(pix.y)*d.step+size_t(pix.x)*bytes;
                     double z=0.;if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}else{float n;std::memcpy(&n,ptr,4);z=n;}
-                    if(!std::isfinite(z)||z<.15||z>4.)continue;
+                    if(!std::isfinite(z)||z<.15||z>4.){++probe_invalid;continue;}
+                    ++probe_valid;++probe_valid_slots[probe_slots[j]];
                     const double err=z-probes[j].z;
                     if(err>.05)++free;else if(err<-.05)++occluded;
                     else if(std::abs(err)<=.025)++supported[probe_slots[j]];
+                    else ++probe_borderline;
                   }
                   add(task.status[0],"b121_depth_probe_"+std::to_string(tower_id),cv::format("support=%d/%d/%d occluded=%d free=%d",supported[0],supported[1],supported[2],occluded,free));
                   std::array<double,4> box{{double(im.width),double(im.height),0.,0.}};
@@ -3133,6 +3140,44 @@ private:
                   else if(steadyNs()-start>5000000LL||steadyNs()-begin>=28000000LL||!fresh(r.job->stamp_ns))reason="TIME_BUDGET";
                   else {b121_extents[tower_id]={box,ui.observed_slot_tracks};++b121_accepted;}
                   if(reason!="CURRENT_DEPTH_TRACKED")b121_tracker_.erase(tower_id);
+                }
+                // Audit the existing gates only. Missing slots are deliberately
+                // NOT probed by this tracker; no claim of hidden-layer validation.
+                const auto vec3=[](const Eigen::Vector3d& v){
+                  return cv::format("%.6f,%.6f,%.6f",v.x(),v.y(),v.z());
+                };
+                add(task.status[0],"b121_candidate_pose_valid_"+attempt_suffix,result.candidate_pose_valid?"true":"false");
+                add(task.status[0],"b121_common_center_m_"+attempt_suffix,vec3(common->middle.center));
+                if(result.candidate_pose_valid){
+                  add(task.status[0],"b121_shift_optical_mm_"+attempt_suffix,vec3(result.shift_optical_mm));
+                  add(task.status[0],"b121_rotation_optical_deg_"+attempt_suffix,vec3(result.rotation_optical_deg));
+                }
+                for(int k=0;k<3;++k)if(observed[k]){
+                  const auto suffix=attempt_suffix+"_"+std::to_string(k);
+                  add(task.status[0],"b121_independent_center_m_"+suffix,vec3(observed[k]->center));
+                  const Eigen::Vector3d common_shift=1000.*(common->slots[k].center-observed[k]->center);
+                  add(task.status[0],"b121_common_minus_independent_mm_"+suffix,vec3(common_shift));
+                  if(result.candidate_pose_valid){
+                    add(task.status[0],"b121_slot_shift_optical_mm_"+suffix,vec3(result.slot_shift_mm[k]));
+                    add(task.status[0],"b121_candidate_minus_independent_mm_"+suffix,
+                      vec3(common_shift+result.slot_shift_mm[k]));
+                  }
+                  add(task.status[0],"b121_slot_residual_"+suffix,cv::format(
+                    "n=%d raw_rms_mm=%.4f candidate_rms_mm=%.4f raw_signed_mm=%.4f candidate_signed_mm=%.4f",
+                    result.reference_counts[k],result.raw_slot_rms_mm[k],result.candidate_slot_rms_mm[k],
+                    result.raw_slot_signed_mm[k],result.candidate_slot_signed_mm[k]));
+                }
+                if(result.rank>0){
+                  std::string eig;
+                  for(double value:result.eigenvalues){if(!eig.empty())eig+=",";eig+=cv::format("%.9g",value);}
+                  add(task.status[0],"b121_information_eigenvalues_"+attempt_suffix,eig);
+                }
+                if(result.accepted){
+                  add(task.status[0],"b121_probe_audit_"+attempt_suffix,cv::format(
+                    "evaluated=%d planned=%d valid=%d outside=%d duplicate=%d invalid=%d borderline=%d valid_slots=%d/%d/%d observed=%d/%d/%d",
+                    int(probe_evaluated),probe_total,probe_valid,probe_outside,probe_duplicate,probe_invalid,probe_borderline,
+                    probe_valid_slots[0],probe_valid_slots[1],probe_valid_slots[2],
+                    int(result.model.observed[0]),int(result.model.observed[1]),int(result.model.observed[2])));
                 }
                 b121_accept_reason=reason;
                 b121_accept_stage=result.accepted?
