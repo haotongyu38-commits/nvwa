@@ -41,6 +41,26 @@ int main(){
   assert(weightedMaterial(1,.99,1,.99,0.,.78,-1,true,false).id==2);
   assert(weightedMaterial(1,.99,1,.99,0.,.78,1,false,false).id==-1);
   assert(weightedMaterial(1,.99,1,.99,0.,.78,-1,true,true).id==-1);
+  // Same-acquisition duplicate from the 894-frame fixture. Nearby
+  // independent objects and conflicting/partial material must stay separate.
+  FusionObservation a{{492,107,681,276},.942854,top,false};
+  a.has_center=true;a.center={-.061875,-.277627,.942854};a.edge=.20;a.mixed=true;
+  auto b=a;b.box[3]=277;
+  assert(duplicateMeasuredTop(a,b));
+  b.center[0]+=.002;assert(!duplicateMeasuredTop(a,b));
+  b=a;b.box={680,107,869,276};assert(!duplicateMeasuredTop(a,b));
+  b=a;b.mixed=false;assert(!duplicateMeasuredTop(a,b));
+  b=a;b.veto_top=true;assert(!duplicateMeasuredTop(a,b));
+  b=a;b.has_center=false;assert(!duplicateMeasuredTop(a,b));
+  FusionObservation partial_base{{0,0,100,50},1.,base,true};
+  partial_base.observed_color=0;
+  assert(upperPartialEvidence(partial_base,false,false,.75,true)==2);
+  assert(upperPartialEvidence(partial_base,false,false,0.,true)==0);
+  assert(upperPartialEvidence(partial_base,false,false,.75,false)==0);
+  partial_base.has_center=true;partial_base.edge=.35;
+  assert(upperPartialEvidence(partial_base,true,true,.75,true)==1);
+  assert(upperPartialEvidence(partial_base,true,false,.75,true)==0);
+  partial_base.mixed=true;assert(upperPartialEvidence(partial_base,true,true,.75,true)==0);
   PreviewFaceModeFilter mode;
   assert(mode.update(1,1,1000000000LL)==1);
   assert(mode.update(1,2,1030000000LL)==1);
