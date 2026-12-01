@@ -612,8 +612,7 @@ int main(int argc,char** argv){
     struct NumericText{std::vector<double> values;std::string label;Clock::time_point stamp;};
     std::map<std::string,NumericText> numeric_text;
     int64_t panel_task_stamp=0;std::string panel_sequence,panel_state,panel_context,panel_action;
-    std::string last_result_id,last_result_label,panel_result_label,panel_result_status,panel_veto_sources;
-    int64_t last_result_stamp=0,last_identity_stamp=0,panel_confirm_stamp=0;
+    std::string panel_result_label,panel_result_status,panel_veto_sources;
     bool panel_result_current=false;
     // Numeric-only hysteresis; missing/invalid measurements are never held.
     const auto stableNumbers=[&](const std::string& key,const std::string& raw,double deadband,double step){
@@ -862,8 +861,7 @@ int main(int argc,char** argv){
           field(evidence,"tower_current_structure_contradiction")=="true"||
           field(evidence,"tower_display_type").find(" WRONG")!=std::string::npos||
           field(evidence,"tower_display_missing_slot_state")=="EMPTY_CANDIDATE"||
-          field(evidence,"tower_display_missing_slot_state")=="CONFIRMED_EMPTY"||
-          (count=="1"&&!last_result_id.empty()&&id!=last_result_id);
+          field(evidence,"tower_display_missing_slot_state")=="CONFIRMED_EMPTY";
         panel_veto_sources.clear();
         const auto veto=[&](bool active,const char* why){if(active){if(!panel_veto_sources.empty())panel_veto_sources+=",";panel_veto_sources+=why;}};
         veto(!evidence,"NO_FRESH_EVIDENCE");veto(experimental_view,"EXPERIMENTAL_VIEW");
@@ -874,7 +872,6 @@ int main(int argc,char** argv){
         veto(field(evidence,"tower_display_type").find(" WRONG")!=std::string::npos,"WRONG_TYPE");
         veto(field(evidence,"tower_display_missing_slot_state")=="EMPTY_CANDIDATE","EMPTY_CANDIDATE");
         veto(field(evidence,"tower_display_missing_slot_state")=="CONFIRMED_EMPTY","CONFIRMED_EMPTY");
-        veto(count=="1"&&!last_result_id.empty()&&id!=last_result_id,"IDENTITY_CHANGED");
         veto(field(evidence,"tower_display_metric_full_current")!="true","NOT_FULL_CURRENT");
         veto(field(evidence,"tower_display_current_veto")!="false","TOWER_CURRENT_VETO");
         veto(current!="KEEP"&&current!="QUARTER_TURN"&&current!="HALF_TURN","DIRECTION_UNKNOWN");
@@ -882,49 +879,41 @@ int main(int argc,char** argv){
           if(!panel_veto_sources.empty())panel_veto_sources+=",";
           panel_veto_sources+=std::string(key)+"="+field(evidence,key,"UNAVAILABLE");
         }
-        if(contradiction){last_result_id.clear();last_result_label.clear();last_result_stamp=last_identity_stamp=panel_confirm_stamp=0;}
+        const auto known=[](const std::string& x){return x=="KEEP"||x=="QUARTER_TURN"||x=="HALF_TURN";};
+        const auto label=[](const std::string& x)->std::string{
+          if(x=="KEEP")return "无需翻转";
+          if(x=="QUARTER_TURN")return "翻转90°";
+          if(x=="HALF_TURN")return "翻转180°";
+          return "UNKNOWN";
+        };
         const bool current_known=!contradiction&&count=="1"&&!id.empty()&&
           field(evidence,"tower_display_metric_full_current")=="true"&&
-          field(evidence,"tower_display_current_veto")=="false"&&
-          (current=="KEEP"||current=="QUARTER_TURN"||current=="HALF_TURN");
-        if(current_known){
-          last_result_id=id;last_result_stamp=evidence_stamp;
-          last_result_label=current=="KEEP"?"无需翻转":current=="QUARTER_TURN"?"翻转90°":"翻转180°";
-        }
-        if(count=="1"&&!id.empty()&&id==last_result_id)last_identity_stamp=evidence_stamp;
-        const bool history_ok=!last_result_label.empty()&&now_ns>=last_result_stamp&&
-          now_ns-last_result_stamp<=1000000000LL&&now_ns>=last_identity_stamp&&
-          now_ns-last_identity_stamp<=250000000LL;
-        if(!history_ok){last_result_id.clear();last_result_label.clear();last_result_stamp=last_identity_stamp=0;panel_confirm_stamp=0;}
-        // The verdict is rebuilt every frame from independently re-measured
-        // blocks, so it legitimately drops out for single frames while the
-        // tower itself has not changed. Repainting the status line at that
-        // rate is what reads as flicker on screen. Hold the confirmed status
-        // for a short dwell and state its age, so the panel never claims a
-        // confirmation that is not current.
-        if(current_known)panel_confirm_stamp=evidence_stamp;
-        const bool confirm_recent=panel_confirm_stamp>0&&evidence_stamp>=panel_confirm_stamp&&
-          evidence_stamp-panel_confirm_stamp<=400000000LL;
-        panel_result_current=confirm_recent&&history_ok;
-        // A measured three-layer structure and an undetermined flip direction
-        // are separate facts. Reporting the whole tower as unconfirmed when
-        // only the direction is missing over-states the uncertainty, so the
-        // structure result is named separately instead of being folded into
-        // "pending". No new evidence is implied: the same metric_full bit is
-        // read, and nothing here can turn an unmeasured tower into a
-        // confirmed one.
+          field(evidence,"tower_display_current_veto")=="false"&&known(current);
+        // Consume semantic evidence from this acquisition, never cache a
+        // previous GUI label or claim a dwell interval is a measurement.
+        const auto semantic=field(evidence,"tower_semantic_action");
+        const auto semantic_state=field(evidence,"tower_semantic_state");
+        int64_t age=-1;
+        try{age=std::stoll(field(evidence,"tower_semantic_age_ns","-1"));}catch(...){}
+        const bool age_valid=evidence_stamp>0&&now_ns>=evidence_stamp&&
+          now_ns-evidence_stamp<=250000000LL&&age>=0&&age<=1000000000LL&&
+          now_ns-evidence_stamp<=1000000000LL-age;
+        const bool history_ok=!contradiction&&!current_known&&count=="1"&&!id.empty()&&
+          semantic_state=="HELD"&&known(semantic)&&age_valid;
+        panel_result_current=current_known;
         const bool structure_confirmed=!contradiction&&count=="1"&&!id.empty()&&
           field(evidence,"tower_display_metric_full_current")=="true"&&
           field(evidence,"tower_display_type").rfind("STANDARD ",0)==0;
-        panel_result_label=history_ok?"最近确认："+last_result_label:
+        panel_result_label=current_known?"当前确认："+label(current):
+          history_ok?"历史保持："+label(semantic):
           structure_confirmed?"结构已确认 · 方向待定":"结果待确认";
-        const auto status=panel_result_current?(current_known?"当前完整实测 · 仅预览":
-            "近期完整实测（≤0.4s）· 仅预览"):
-          structure_confirmed?"三层尺寸已实测 · 翻转方向未定":
-          history_ok?"当前未确认 · 历史非建议":hint.state;
+        const std::string status=current_known?"当前完整实测 · 仅预览":
+          history_ok?"当前未确认 · 历史 "+std::to_string((age+now_ns-evidence_stamp)/1000000LL)+"ms":
+          structure_confirmed?"三层尺寸已实测 · 翻转方向未定":hint.state;
+        veto(semantic_state=="HELD"&&!age_valid,"SEMANTIC_EXPIRED");
         panel_result_status=status;
         p(609,hint.context,hint.context,14,{185,190,195});
-        p(633,panel_result_label,panel_result_label,23,history_ok?cv::Scalar(230,240,245):cv::Scalar(80,210,255));
+        p(633,panel_result_label,panel_result_label,23,(current_known||history_ok)?cv::Scalar(230,240,245):cv::Scalar(80,210,255));
         p(654,status,status,14,panel_result_current?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
         if(node->experimental())p(676,"B 切换融合/实验  D 深度  A 平面  Q 退出","B fusion/exp D depth A planes Q quit",15);
         else p(676,"F 切换跟随  1静止  2平稳  3快速  Q退出","F flow mode / 1 static / 2 smooth / 3 fast / Q",15);
