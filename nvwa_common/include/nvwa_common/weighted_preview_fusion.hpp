@@ -113,6 +113,38 @@ struct FusionObservation {
   std::array<std::array<double,3>,8> recovery_vertices{};
   bool recovery_vertices_valid=false;
 };
+// B56: two independently fitted TOP candidates occupying the same
+// metric volume and almost identical current image extent are duplicates,
+// not two touching cubes. This deliberately does not match partial masks
+// or merely nearby centers. No existing classification gate is changed.
+inline bool duplicateMeasuredTop(const FusionObservation& a,const FusionObservation& b){
+  const auto top=[](const FusionObservation& o){
+    return o.has_center&&o.cls.id==2&&o.mixed&&!o.veto_top&&
+      std::isfinite(o.edge)&&std::abs(o.edge-.20)<=.001&&
+      std::all_of(o.center.begin(),o.center.end(),[](double v){return std::isfinite(v);})&&
+      std::all_of(o.box.begin(),o.box.end(),[](double v){return std::isfinite(v);})&&
+      o.box[2]>o.box[0]&&o.box[3]>o.box[1];
+  };
+  if(!top(a)||!top(b))return false;
+  double d2=0.;for(int k=0;k<3;++k){const double d=a.center[k]-b.center[k];d2+=d*d;}
+  if(d2>.001*.001)return false;
+  const auto& x=a.box;const auto& y=b.box;
+  const double inter=std::max(0.,std::min(x[2],y[2])-std::max(x[0],y[0]))*
+    std::max(0.,std::min(x[3],y[3])-std::max(x[1],y[1]));
+  const double uni=(x[2]-x[0])*(x[3]-x[1])+(y[2]-y[0])*(y[3]-y[1])-inter;
+  return uni>0.&&inter/uni>=.90;
+}
+// New upper-preview tiers never enter the material or tower algorithms.
+// Partial candidates need the existing independently supported span or
+// inferred CAD plus current pure material; a raw network box cannot pass.
+inline int upperPartialEvidence(const FusionObservation& o,bool has_cube,bool inferred,
+    double span_quality,bool current_mask){
+  if(!current_mask||o.mixed||(o.observed_color!=0&&o.observed_color!=1)||
+     o.cls.id!=o.observed_color||!o.veto_top)return 0;
+  if(has_cube&&inferred&&o.edge>=.30&&o.edge<=.40)return 1;
+  if(!has_cube&&span_quality>=.60)return 2;
+  return 0;
+}
 struct StableMaterial {int id=-1;uint64_t track=0;int count=0;int display_id=-1;};
 class WeightedMaterialTracker {
   struct Track {FusionObservation obs;FusionScores ema{};int id=-1,count=0;uint64_t track=0;int display_id=-1,miss=0,absent=0;int64_t seen=0;};
