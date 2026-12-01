@@ -12,19 +12,20 @@ struct PreviewTowerModel {
   double max_center_residual=0.,max_axis_error=0.;
 };
 inline std::optional<PreviewTowerModel> fitPreviewTowerModel(
-    const std::array<const LocalCube*,3>& measured){
+    const std::array<const LocalCube*,3>& measured,
+    const Eigen::Vector3d& up=Eigen::Vector3d(0,-1,0)){
   if(!measured[1]||(!measured[0]&&!measured[2]))return std::nullopt;
   const std::array<double,3> edge{{.35,.35,.20}},offset{{.35,0.,-.275}};
-  const auto downAxis=[](const LocalCube& q){
-    int k=0;for(int j=1;j<3;++j)if(std::abs(q.axes(1,j))>std::abs(q.axes(1,k)))k=j;
-    Eigen::Vector3d v=q.axes.col(k);if(v.y()<0.)v=-v;return v;
+  const auto downAxis=[&](const LocalCube& q){
+    int k=0;for(int j=1;j<3;++j)if(std::abs(q.axes.col(j).dot(up))>std::abs(q.axes.col(k).dot(up)))k=j;
+    Eigen::Vector3d v=q.axes.col(k);if(v.dot(up)>0.)v=-v;return v;
   };
   for(int i=0;i<3;++i)if(measured[i]){
     const auto& q=*measured[i];
     if(q.inferred||q.coverage<.78||!q.center.allFinite()||!q.axes.allFinite()||
        !std::isfinite(q.coverage)||!std::isfinite(q.edge)||std::abs(q.edge-edge[i])>.001||
        !(q.axes.transpose()*q.axes).isApprox(Eigen::Matrix3d::Identity(),1e-5)||
-       std::abs(q.axes.determinant()-1.)>1e-5||downAxis(q).y()<.9659)return std::nullopt;
+       std::abs(q.axes.determinant()-1.)>1e-5||downAxis(q).dot(-up)<.9659)return std::nullopt;
   }
   const auto& mid=*measured[1];const Eigen::Vector3d md=downAxis(mid);
   // Middle orientation has greater weight: the same anchor survives either
