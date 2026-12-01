@@ -2440,6 +2440,9 @@ private:
         nvwa::TowerPosePreview best_pose,best_visible_anchor;
         uint64_t best_visible_anchor_track=0;
         size_t best_pose_number=0,best_pose_planes=0,pose_attempts=0;
+        size_t pose_valid_count=0,pose_fused_count=0,pose_budget_skips=0;
+        int64_t pnp_elapsed_ns=0;
+        std::string best_pose_gate="NO_STRICT_TOWER";
         uint64_t best_pose_track=0;
         const auto tower_pose_start=steadyNs();
         // Cache each ordered candidate pair once. The legacy optical-XY
@@ -2768,14 +2771,18 @@ private:
             lowest.cube&&!lowest.inferred&&!lowest.cube->inferred&&
             (lowest.observation.box[3]>=double(im.height)-6.||
              (cropped_box[2]>cropped_box[0]&&cropped_box[3]>=double(im.height)-2.));
-          // Reproject the remembered lower layer from the CURRENT filtered
-          // middle pose. The result is used only after identity/history match.
-          if(ui.bottom_out_of_frame&&lowest.shown_cube&&
-             r.job->rgbd.info&&lowest.cad_display_valid&&anchor.cad_display_valid){
-            auto lower=*lowest.shown_cube;
-            int vertical=0;for(int k=1;k<3;++k)if(std::abs(lower.axes(1,k))>std::abs(lower.axes(1,vertical)))vertical=k;
-            Eigen::Vector3d down=lower.axes.col(vertical);if(down.y()<0.)down=-down;
-            lower.center+=down*.35;
+          // Reproject from independently measured CURRENT geometry, not a
+          // held display-filter pose. The semantic tracker still requires
+          // compatible identity/history; this is not measured slot evidence.
+          if(ui.bottom_out_of_frame&&lowest.cube&&!lowest.inferred&&!lowest.cube->inferred&&
+             r.job->rgbd.info&&r.job->rgbd.depth&&
+             (get(task.status[0],"rgbd_sync")=="EXACT"||get(task.status[0],"rgbd_sync")=="APPROX")){
+            auto lower=common?common->slots[0]:*lowest.cube;
+            if(!common){
+              int vertical=0;for(int k=1;k<3;++k)if(std::abs(lower.axes(1,k))>std::abs(lower.axes(1,vertical)))vertical=k;
+              Eigen::Vector3d down=lower.axes.col(vertical);if(down.y()<0.)down=-down;
+              lower.center+=down*.35;
+            }
             const auto& info=*r.job->rgbd.info;
             const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
             const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
@@ -2890,28 +2897,51 @@ private:
           // Pose origin is the bottom of the lowest visible base, not a
           // fabricated ground contact for an incomplete tower.
           nvwa::TowerPosePreview pose;
+          std::string pnp_gate="NO_MEASURED_BOTTOM";
+          int pnp_input_points=0;
+          int64_t pose_pnp_ns=0;
           const auto& bottom=weighted[candidates[chain.back()]];
           if(layers[chain.back()].cls<2&&bottom.cube&&!bottom.inferred&&!bottom.cube->inferred){
             const auto& q=*bottom.cube;
             std::array<nvwa::TowerPoseKeypoint,8> kp{};
             bool pnp=false;
             const int pi=bottom.pose_index;
-            if(r.job->pose_ok&&pi>=0&&size_t(pi)<r.job->pose_boxes.size()&&
-               (size_t(pi)>=r.merged_pose.size()||!r.merged_pose[size_t(pi)])&&
-               r.job->pose_boxes[size_t(pi)].class_id==layers[chain.back()].cls&&
-               r.job->pose_boxes[size_t(pi)].keypoints.size()==8&&
-               pose_attempts<4&&steadyNs()-tower_pose_start<3000000LL){
+            // The original timer started before O(N^2) contact tests,
+            // chain construction and slot probes. Those are not PnP work.
+            // Bound actual solver work and attempts separately; do not
+            // spend either budget on missing/invalid correspondences.
+            if(!r.job->rgbd.info)pnp_gate="NO_CALIBRATION";
+            else if(!r.job->pose_ok)pnp_gate="POSE_INPUT_INVALID";
+            else if(pi<0||size_t(pi)>=r.job->pose_boxes.size())pnp_gate="NO_ASSOCIATED_POSE";
+            else if(size_t(pi)<r.merged_pose.size()&&r.merged_pose[size_t(pi)])pnp_gate="MERGED_POSE";
+            else if(r.job->pose_boxes[size_t(pi)].class_id!=layers[chain.back()].cls)pnp_gate="CLASS_MISMATCH";
+            else if(r.job->pose_boxes[size_t(pi)].keypoints.size()!=8)pnp_gate="KEYPOINT_LAYOUT";
+            else {
               const auto& points=r.job->pose_boxes[size_t(pi)].keypoints;
-              for(size_t j=0;j<8;++j)kp[j]={points[j].x,points[j].y,points[j].confidence};
-              pnp=true;++pose_attempts;
+              for(size_t j=0;j<8;++j){
+                kp[j]={points[j].x,points[j].y,points[j].confidence};
+                const auto& v=kp[j];
+                if(std::isfinite(v.x)&&std::isfinite(v.y)&&std::isfinite(v.confidence)&&
+                   v.confidence>=.5&&v.x>=0&&v.y>=0&&v.x<im.width&&v.y<im.height)++pnp_input_points;
+              }
+              if(pnp_input_points<4)pnp_gate="INSUFFICIENT_POINTS";
+              else if(!fresh(r.job->stamp_ns))pnp_gate="STALE_FRAME";
+              else if(pose_attempts>=4||pnp_elapsed_ns>=3000000LL){
+                pnp_gate="SOLVER_BUDGET";++pose_budget_skips;
+              }else{
+                pnp=true;++pose_attempts;pnp_gate="RUN";
+              }
             }
             if(r.job->rgbd.info){
               const auto& info=*r.job->rgbd.info;
               const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
               const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
               const bool shared=get(task.status[bottom.row],"front_face_recovery")=="true";
+              const auto pose_begin=steadyNs();
               pose=nvwa::previewTowerPose(q.center,q.axes,q.edge,kp,K,D,int(im.width),int(im.height),
                 pnp,q.coverage,bottom.plane_count,shared);
+              if(pnp){pose_pnp_ns=steadyNs()-pose_begin;pnp_elapsed_ns+=pose_pnp_ns;}
+              if(!pose.valid&&pnp_gate=="RUN")pnp_gate="DEPTH_POSE_REJECTED";
               // The upper base may be offset or independently rotated.
               // Only close, currently measured and aligned bases corroborate
               // orientation; the lowest base position remains unchanged.
@@ -2942,6 +2972,8 @@ private:
               if(visible_anchor.valid){visible_anchor_track=stable[i].track;break;}
             }
           }
+          if(pose.valid)++pose_valid_count;
+          if(pose.valid&&pose.source=="DEPTH_PNP")++pose_fused_count;
           Status pose_row;pose_row.name="b54/tower_pose/"+std::to_string(towers);
           pose_row.level=pose.valid?Status::OK:Status::WARN;
           pose_row.message=pose.source;
@@ -2959,6 +2991,9 @@ private:
           add(pose_row,"valid",pose.valid?"true":"false");
           add(pose_row,"source",pose.source);
           add(pose_row,"pnp_reason",pose.pnp_reason);
+          add(pose_row,"pnp_gate",pnp_gate);
+          add(pose_row,"pnp_input_points",std::to_string(pnp_input_points));
+          add(pose_row,"pnp_solver_ms",cv::format("%.3f",pose_pnp_ns*1e-6));
           add(pose_row,"pnp_method",pose.pnp_method);
           add(pose_row,"depth_planes",std::to_string(bottom.plane_count));
           add(pose_row,"pnp_points",std::to_string(pose.points));
@@ -2996,6 +3031,7 @@ private:
           if(chain.size()>best_layers||(chain.size()==best_layers&&pose.valid&&!best_pose.valid)){
             best_layers=chain.size();best_inferred=inferred;best_sequence=sequence;
             best_pose=pose;best_pose_number=towers;best_pose_planes=bottom.plane_count;
+            best_pose_gate=pnp_gate;
             best_pose_track=stable[candidates[chain.back()]].track;
             best_visible_anchor=visible_anchor;best_visible_anchor_track=visible_anchor_track;
           }
@@ -3199,6 +3235,13 @@ private:
         add(task.status[0],"tower_pose_number",std::to_string(best_pose_number));
         add(task.status[0],"tower_pose_source",best_pose.source);
         add(task.status[0],"tower_pose_pnp_reason",best_pose.pnp_reason);
+        add(task.status[0],"tower_pose_pnp_gate",best_pose_gate);
+        // Counts are per geometry acquisition, not cumulative task messages.
+        add(task.status[0],"tower_pose_attempts",std::to_string(pose_attempts));
+        add(task.status[0],"tower_pose_valid_count",std::to_string(pose_valid_count));
+        add(task.status[0],"tower_pose_fused_count",std::to_string(pose_fused_count));
+        add(task.status[0],"tower_pose_budget_skips",std::to_string(pose_budget_skips));
+        add(task.status[0],"tower_pose_solver_ms",cv::format("%.3f",pnp_elapsed_ns*1e-6));
         add(task.status[0],"tower_pose_pnp_method",best_pose.pnp_method);
         add(task.status[0],"tower_pose_depth_planes_raw",std::to_string(best_pose_planes));
         const auto shown_faces=tower_face_mode.update(best_pose.valid?best_pose_track:0,best_pose_planes,r.job->stamp_ns);
