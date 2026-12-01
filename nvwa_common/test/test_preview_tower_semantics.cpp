@@ -115,9 +115,18 @@ int main(){
    assert(a.value.projected_history&&a.value.box==projected.missing_extent);
    assert(towerStructureHistory(a)&&!a.value.metric_full_observed&&towerCurrentAdvisory(a)=="UNKNOWN");
  }
+ // Probe dropout after the full measurement expires must not make the
+ // current projected extent jump, but it MUST revoke green and action.
+ auto unsupported=projected;unsupported.missing_depth_support=false;
+ a=step(unsupported);
+ assert(a.value.projected_unconfirmed&&!a.value.projected_history);
+ assert(a.value.box==unsupported.missing_extent&&a.visual_category=="PENDING");
+ assert(!a.value.metric_full_observed&&towerCurrentAdvisory(a)=="UNKNOWN");
+ a=step(projected);
+ assert(a.value.projected_history&&!a.value.projected_unconfirmed&&a.value.box==projected.missing_extent);
  auto empty_slot_fixture=projected;empty_slot_fixture.missing_slot_state="EMPTY_CANDIDATE";
  empty_slot_fixture.missing_depth_support=false;
- a=step(empty_slot_fixture);assert(!a.value.projected_history&&a.visual_category!="COMPLETE"&&towerCurrentAdvisory(a)=="UNKNOWN");
+ a=step(empty_slot_fixture);assert(!a.value.projected_history&&!a.value.projected_unconfirmed&&a.visual_category!="COMPLETE"&&towerCurrentAdvisory(a)=="UNKNOWN");
  assert(a.value.missing_slot_state=="EMPTY_CANDIDATE");
  a=step(empty_slot_fixture);assert(a.value.missing_slot_state=="EMPTY_CANDIDATE");
  a=step(empty_slot_fixture);assert(a.value.missing_slot_state=="CONFIRMED_EMPTY");

@@ -722,7 +722,11 @@ int main(int argc,char** argv){
       // Never require the experimental worker to publish before showing it.
       cv::Mat bottom=old_compare?old(cv::Rect(0,360,640,360)).clone():
         experimental_view&&fresh?lower.clone():raw?rawimg.clone():blank.clone();
-      cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,flow_enabled?(flow_shown?"实时跟随 · 光流估计":"实时跟随 · 暂无可靠框"):oldfresh?"模型识别（独立帧）":"实时 RGB",flow_enabled?(flow_shown?"LIVE FLOW / ESTIMATE":"LIVE FLOW / NO MATCH"):oldfresh?"Model detections / independent frame":"LIVE RGB",{8,20},17,{230,240,245});
+      const char* obs_mode=std::getenv("B56_OBSERVATION_MODE");
+      const char* raw_candidates=std::getenv("B56_RAW_CANDIDATES");
+      const bool metric_upper=old_compare&&obs_mode&&std::string(obs_mode)!="legacy"&&
+        !(raw_candidates&&std::string(raw_candidates)=="1");
+      cv::rectangle(upper,{0,0,640,26},{18,24,32},-1);text.put(upper,flow_enabled?(flow_shown?"实时跟随 · 光流估计":"实时跟随 · 暂无可靠框"):oldfresh?(metric_upper?"物理校验 · 同帧":"模型识别（独立帧）"):"实时 RGB",flow_enabled?(flow_shown?"LIVE FLOW / ESTIMATE":"LIVE FLOW / NO MATCH"):oldfresh?(metric_upper?"METRIC VERIFIED / SAME FRAME":"Model detections / independent frame"):"LIVE RGB",{8,20},17,{230,240,245});
       cv::rectangle(bottom,{0,0,640,26},{18,24,32},-1);text.put(bottom,
         old_compare?"RGB-D 几何融合":experimental_view&&fresh?(all?"实验局部平面候选":"实验候选关闭 · A键查看"):raw?"RGB · 等待融合":"等待融合",
         old_compare?"B53 DEPTH FUSION / EDGES / CORNERS":experimental_view&&fresh?"EXPERIMENTAL GEOMETRY":raw?"LIVE RGB / NO GEOMETRY":"WAIT DEPTH PREVIEW",

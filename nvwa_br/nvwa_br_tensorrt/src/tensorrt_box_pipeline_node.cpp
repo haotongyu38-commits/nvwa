@@ -2036,7 +2036,68 @@ private:
     int64_t stamp=0;
     uint64_t sequence=0,calibration_epoch=0;
     std::shared_ptr<const std::vector<uint8_t>> task_bytes;
+    cv::Mat verified_upper; // same acquisition as image, never overlaid on later RGB
   };
+  bool verifiedUpperPreview() const {
+    const char* raw=std::getenv("B56_RAW_CANDIDATES");
+    return observation_mode_!="legacy"&&depth_preview_&&!(raw&&std::string(raw)=="1");
+  }
+  // Only draw current independently measured CAD + current material evidence.
+  // This is a display gate, NOT a change to the detector or task observations.
+  size_t drawVerifiedUpper(const GeometryRequest& r,const std::vector<WeightedRow>& weighted,
+      cv::Mat& img,size_t& pose_supported){
+    if(img.empty())return 0;
+    const auto& im=*r.job->image;
+    std::vector<bool> supported(r.job->pose_boxes.size(),false);
+    size_t count=0;
+    auto px=[&](double x){return int(std::lround(std::clamp(x*r.sx,0.,double(img.cols-1))));};
+    auto py=[&](double y){return int(std::lround(std::clamp(y*r.sy,0.,double(img.rows-1))));};
+    for(const auto& w:weighted){
+      const auto& o=w.observation;
+      if(!w.cube||w.inferred||w.cube->inferred||!w.cad_display_valid)continue;
+      const auto edge=w.cube->edge;
+      int cls=-1;
+      std::string zh,en;
+      cv::Scalar col(180,180,180);
+      if(edge>=.30&&edge<=.40&&!o.mixed&&(o.observed_color==0||o.observed_color==1)&&
+         o.cls.id==o.observed_color){
+        cls=o.cls.id;col=cls==0?cv::Scalar(65,65,255):cv::Scalar(255,255,0);
+        zh=cls==0?"红350":"蓝350";en=cls==0?"RED350":"BLUE350";
+      }else if(edge>=.175&&edge<=.225&&w.metric_top&&!o.veto_top&&
+               (o.mixed||w.pure_front_color>=0||o.observed_color>=0)){
+        if(o.cls.id==2&&o.mixed){cls=2;col={0,240,255};zh="塔顶200";en="TOP200";}
+        else {zh="200尺寸支持·方向未定";en="200 SIZE SUPPORT";}
+      }else continue;
+      const auto& b=o.box;
+      if(!std::all_of(b.begin(),b.end(),[](double x){return std::isfinite(x);})||
+         b[2]<=b[0]||b[3]<=b[1])continue;
+      const cv::Point a(px(b[0]),py(b[1])),z(px(b[2]),py(b[3]));
+      if(z.x<=a.x||z.y<=a.y)continue;
+      cv::rectangle(img,a,z,col,2,cv::LINE_AA);
+      const int pi=w.pose_index;
+      if(pi>=0&&size_t(pi)<r.job->pose_boxes.size()&&
+         (size_t(pi)>=r.merged_pose.size()||!r.merged_pose[size_t(pi)])){
+        supported[size_t(pi)]=true;
+        const auto& points=r.job->pose_boxes[size_t(pi)].keypoints;
+        for(size_t k=0;k<points.size();++k){
+          const auto& v=points[k];
+          if(!std::isfinite(v.x)||!std::isfinite(v.y)||!std::isfinite(v.confidence)||
+             v.confidence<.5f||v.x<0||v.y<0||v.x>=im.width||v.y>=im.height)continue;
+          const cv::Point q(px(v.x),py(v.y));
+          cv::circle(img,q,4,{15,15,15},-1,cv::LINE_AA);
+          cv::circle(img,q,3,col,-1,cv::LINE_AA);
+          cv::putText(img,std::to_string(k),q+cv::Point(3,-3),cv::FONT_HERSHEY_SIMPLEX,.32,col,1,cv::LINE_AA);
+        }
+        zh+=" · ROI";en+=" ROI";
+      }else {zh+=" · 分割";en+=" SEG";}
+      overlayText(img,zh,en,{a.x,std::max(32,a.y-4)},.40,col);
+      ++count;
+    }
+    pose_supported=std::count(supported.begin(),supported.end(),true);
+    const std::string label="物理校验 "+std::to_string(count)+" · 同帧";
+    overlayText(img,label,"METRIC VERIFIED / SAME FRAME",{5,std::max(12,img.rows-7)},.38,{255,255,255});
+    return count;
+  }
   // Geometry gets a bounded, rate-limited slot. It never waits on or blocks
   // inference or the live renderer. Snapshot retains its own matching RGB.
   void geometryLoop(){
@@ -2150,6 +2211,8 @@ private:
           const_cast<uint8_t*>(im.data.data()),im.step);
         cv::resize(raw,r.base,r.base.size(),0,0,cv::INTER_AREA);
         if(im.encoding=="rgb8")cv::cvtColor(r.base,r.base,cv::COLOR_RGB2BGR);
+        cv::Mat verified_upper;
+        if(render_enabled_&&verifiedUpperPreview())verified_upper=r.base.clone();
         const auto duplicates=nvwa::duplicatePreviewMasks(r.job->seg_frame.instances,r.merged_seg,
           int(im.width),int(im.height));
         add(task.status[0],"duplicate_seg",std::to_string(std::count(duplicates.begin(),duplicates.end(),true)));
@@ -3047,11 +3110,11 @@ private:
           const cv::Point a(std::clamp(int(v.box[0]*r.sx)-5,0,r.base.cols-1),std::clamp(int(v.box[1]*r.sy)-5,36,r.base.rows-1));
           const cv::Point b(std::clamp(int(v.box[2]*r.sx)+5,0,r.base.cols-1),std::clamp(int(v.box[3]*r.sy)+5,36,r.base.rows-1));
           const bool history_structure=nvwa::towerStructureHistory(t);
-          if(history_structure)b54::dashedTowerBox(r.base,a,b,col);
+          if(history_structure||v.projected_unconfirmed)b54::dashedTowerBox(r.base,a,b,col);
           else b54::hatchBox(r.base,a,b,col,8);
           const std::string zh=(history_structure?"历史结构 · ":"")+b54::towerCategoryLabel(v.type,category);
           const auto current_action=nvwa::towerCurrentAdvisory(t);
-          const std::string action=v.single_slot_history?"单层锚定·待复核":t.held?"历史复核":v.projected_history?"缺测槽位·待复核":v.remembered_full?"底层出画·待复核":
+          const std::string action=v.projected_unconfirmed?"缺槽外形假设·未确认":v.single_slot_history?"单层锚定·待复核":t.held?"历史复核":v.projected_history?"缺测槽位·待复核":v.remembered_full?"底层出画·待复核":
             v.partial_supported?"底层局部·待复核":current_action=="NO_ACT"?"暂无翻转建议":
             current_action=="QUARTER_TURN"?"翻转90°":current_action=="HALF_TURN"?"翻转180°":
             current_action=="KEEP"?"无需翻转":"证据不足·待复核";
@@ -3112,6 +3175,7 @@ private:
           add(task.status[0],"tower_display_structure_history",nvwa::towerStructureHistory(t)?"true":"false");
           add(task.status[0],"tower_display_metric_full_current",t.value.metric_full_observed?"true":"false");
           add(task.status[0],"tower_display_projected_history",t.value.projected_history?"true":"false");
+          add(task.status[0],"tower_display_projected_unconfirmed",t.value.projected_unconfirmed?"true":"false");
           add(task.status[0],"tower_display_missing_slot",std::to_string(t.value.missing_slot));
           add(task.status[0],"tower_display_missing_slot_state",t.value.missing_slot_state);
           add(task.status[0],"tower_structure_p",cv::format("%.4f,%.4f",t.structure_p[0],t.structure_p[1]));
@@ -3371,6 +3435,13 @@ private:
         cv::rectangle(r.base,cv::Point(0,0),cv::Point(r.base.cols-1,18),cv::Scalar(15,15,15),-1);
         overlayText(r.base,"深度几何 | 塔顶否决 "+std::to_string(size_rejected_pose)+" | 未决 "+std::to_string(unresolved),
           "GEOMETRY | top reject "+std::to_string(size_rejected_pose)+" | unresolved "+std::to_string(unresolved),{5,13},.36,{255,255,255});
+        if(!verified_upper.empty()){
+          size_t supported=0;
+          const auto drawn=drawVerifiedUpper(r,weighted,verified_upper,supported);
+          add(task.status[0],"b56_upper_verified_count",std::to_string(drawn));
+          add(task.status[0],"b56_upper_verified_pose_count",std::to_string(supported));
+          add(task.status[0],"b56_upper_unverified_pose_count",std::to_string(r.job->pose_boxes.size()-supported));
+        }
         const double ms=double(steadyNs()-begin)*1e-6;
         depth_preview_ms_=ms;
         if(r.job->rgbd.calibration_epoch!=calibration_epoch_->load()){reset_consensus();++geometry_calibration_changed_;continue;}
@@ -3396,7 +3467,7 @@ private:
         {
           std::lock_guard<std::mutex> lock(geometry_mutex_);
           if(geometry_stop_)return;
-          if(render_enabled_)geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence,r.job->rgbd.calibration_epoch,std::move(task_bytes)};
+          if(render_enabled_)geometry_snapshot_=GeometrySnapshot{std::move(r.base),r.job->stamp_ns,r.job->sequence,r.job->rgbd.calibration_epoch,std::move(task_bytes),std::move(verified_upper)};
         }
         ++geometry_completed_;
         // Wake the single mailbox writer after releasing geometry_mutex_.
@@ -3560,6 +3631,7 @@ private:
               add(row,"remembered",s.remembered_full?"true":"false");
               add(row,"structure_history",nvwa::towerStructureHistory(t)?"true":"false");
                add(row,"projected_history",s.projected_history?"true":"false");
+              add(row,"projected_unconfirmed",s.projected_unconfirmed?"true":"false");
                add(row,"single_slot_history",s.single_slot_history?"true":"false");
                add(row,"common_model",s.common_model?"true":"false");
                add(row,"projection_reason",s.projection_reason);
@@ -3591,6 +3663,7 @@ private:
   }
   void renderLoop() {
     cv::Mat cached_upper;
+    const bool verified_upper=verifiedUpperPreview();
     Image::ConstSharedPtr cached_image;
     uint64_t cached_sequence=0,cached_epoch=0,last_lower_sequence=0;
     int64_t cached_stamp=0;
@@ -3623,7 +3696,8 @@ private:
           const auto zh=cv::format("深度 %.1f FPS 序号=%llu 帧龄=%.0fms",geometry_fps_.load(),
             static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6);
           overlayText(panel,zh,banner,{5,std::max(12,h-27)},.38,{255,255,255});
-          cv::Mat combined;cv::vconcat(cached_upper,panel,combined);
+          if(verified_upper&&(snap.verified_upper.empty()||snap.verified_upper.size()!=panel.size()))continue;
+          cv::Mat combined;cv::vconcat(verified_upper?snap.verified_upper:cached_upper,panel,combined);
           if(!combined.isContinuous())combined=combined.clone();
           if(!fresh(snap.stamp)||snap.calibration_epoch!=calibration_epoch_->load())continue;
           if(!preview_shm_->write(combined.data,combined.cols,combined.rows,combined.cols*3,snap.stamp,
@@ -3634,6 +3708,8 @@ private:
           if(trace_pub_){
             Array trace;trace.header=cached_image->header;Status meta;meta.name="b54/trace/render_refresh";
             add(meta,"sequence",std::to_string(cached_sequence));
+            add(meta,"upper_view",verified_upper?"METRIC_VERIFIED":"RAW_NETWORK");
+            add(meta,"upper_sequence",std::to_string(verified_upper?snap.sequence:cached_sequence));
             add(meta,"lower_sequence",std::to_string(snap.sequence));
             add(meta,"lower_stamp_ns",std::to_string(snap.stamp));
             add(meta,"lower_usable","true");
@@ -3681,7 +3757,11 @@ private:
           display_width=im.width;display_height=im.height;
         }
         const bool display_kf=display_kalman_enabled_;
-        const auto upper_pose=displayPose(upper_pose_kalman_,*job,merged_pose,valid&&display_kf);
+        // R9 network audit uses exact current coordinates. Old independent
+        // per-axis KF can freeze a moving bbox hundreds of pixels behind RGB.
+        // Keep legacy behavior and lower CAD filtering unchanged.
+        const bool upper_kf=display_kf&&observation_mode_=="legacy";
+        const auto upper_pose=displayPose(upper_pose_kalman_,*job,merged_pose,valid&&upper_kf);
         cv::Mat preview_hsv;
         if(valid&&job->pose_ok)cv::cvtColor(display,preview_hsv,cv::COLOR_BGR2HSV);
         nvwa::PreviewFusion preview_fusion;
@@ -3698,7 +3778,7 @@ private:
           }
           stable_classes=preview_class_stabilizer_.update(job->pose_boxes,paired_classes,steadyNs());
         }else preview_class_stabilizer_.reset();
-        if(valid&&job->seg_ok&&!job->seg_frame.instances.empty()) {
+        if(!verified_upper&&valid&&job->seg_ok&&!job->seg_frame.instances.empty()) {
           // Decode returns score-ordered masks. Paint low scores first so
           // the highest score owns overlapping preview pixels. Blend once.
           cv::Mat tint=display.clone(),mask;
@@ -3720,7 +3800,7 @@ private:
           cv::addWeighted(display,.76,tint,.24,0.,display);
         }
         size_t conflict_pairs=0,edge_boxes=0;
-        if(valid&&job->pose_ok) {
+        if(!verified_upper&&valid&&job->pose_ok) {
           static const char* names[]={"RED350","BLUE350","TOP200"};
           const bool verbose_kp=std::getenv("B53_KEYPOINT_SCORES")&&
             std::string(std::getenv("B53_KEYPOINT_SCORES"))=="1";
@@ -3803,7 +3883,8 @@ private:
             for(size_t i=0;i<box.keypoints.size();++i) {
               const auto& k=box.keypoints[i];
               if(!std::isfinite(k.x)||!std::isfinite(k.y)||!std::isfinite(k.confidence)||
-                 k.x<0||k.y<0||k.x>=im.width||k.y>=im.height)continue;
+                 k.x<0||k.y<0||k.x>=im.width||k.y>=im.height||
+                 (observation_mode_!="legacy"&&k.confidence<=0.f))continue;
               // Keep confidence visible: solid = high, hollow = low.
               const bool high=k.confidence>=.5f;
               const auto& shown_kp=upper_pose[bi].sample.points[i];
@@ -3849,7 +3930,14 @@ private:
             std::string("DEPTH SNAPSHOT WAITING / EXPIRED");
           const auto zh_banner=usable?cv::format("深度 %.1f FPS 序号=%llu 帧龄=%.0fms",geometry_fps_.load(),static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):std::string("等待深度结果 / 已过期");
           overlayText(panel,zh_banner,banner,{5,std::max(12,h-27)},.38,{255,255,255});
-          overlayText(display,display_kf?"实时 RGB · KF":"实时 RGB",display_kf?"LIVE RGB / KF":"LIVE RGB",{5,std::max(12,h-7)},.38,{255,255,255});
+          if(verified_upper){
+            if(usable&&!snap.verified_upper.empty()&&snap.verified_upper.size()==display.size())
+              display=snap.verified_upper.clone();
+            else{
+              display=clean.clone();
+              overlayText(display,"等待同帧物理校验","WAIT METRIC VERIFICATION",{5,std::max(12,h-7)},.38,{255,255,255});
+            }
+          }else overlayText(display,upper_kf?"实时 RGB · KF":"实时 RGB",upper_kf?"LIVE RGB / KF":"LIVE RGB",{5,std::max(12,h-7)},.38,{255,255,255});
           if(preview_shm_){
             cached_upper=display.clone();cached_image=job->image;cached_sequence=job->sequence;
             cached_stamp=job->stamp_ns;cached_epoch=epoch;
@@ -3876,6 +3964,8 @@ private:
         if(trace_pub_){
           Array trace;trace.header=im.header;Status meta;meta.name="b54/trace/render";
           add(meta,"sequence",std::to_string(job->sequence));
+          add(meta,"upper_view",verified_upper?"METRIC_VERIFIED":"RAW_NETWORK");
+          add(meta,"upper_sequence",std::to_string(verified_upper&&lower_usable?lower_sequence:job->sequence));
           add(meta,"lower_sequence",std::to_string(lower_sequence));
           add(meta,"lower_stamp_ns",std::to_string(lower_stamp));
           add(meta,"lower_usable",lower_usable?"true":"false");

@@ -27,6 +27,7 @@ struct TowerDisplaySample {
  std::string projection_reason;
  std::array<uint64_t,3> measured_slot_tracks{};
  bool single_slot_history=false;
+ bool projected_unconfirmed=false; // current nominal outline only; NOT structure evidence
 };
 // Current independently measured base; only a prior complete measurement
 // with the same slot identity may select this hypothesis.
@@ -276,7 +277,7 @@ public:
      const bool stale_action=knownAction(e.stable.action)&&now-e.action_seen>1000000000LL;
      auto shown=e.stable;shown.current=true;
      shown.missing_slot=s.missing_slot;shown.missing_slot_state=s.missing_slot_state;
-     shown.projected_history=false;shown.common_model=s.common_model;
+     shown.projected_history=false;shown.projected_unconfirmed=false;shown.common_model=s.common_model;
      shown.projection_reason="NOT_PARTIAL";
      // A current confirmed missing layer always vetoes the suggestion,
      // regardless of the smoothed category. A mere partial view is history.
@@ -323,6 +324,13 @@ public:
      if(slot_memory){
        shown.type=e.measured_full_type;shown.projected_history=true;
        shown.box=ext;shown.rigid_box=true;shown.action="NO_ACT";hue="COMPLETE";
+     }else if(new_kind==1&&matching&&extent_ok&&s.anchor_valid&&e.measured_full_at>0&&
+              !empty_evidence&&!fresh_history){
+       // Keep the CURRENT nominal geometry outline when the slot probe
+       // flickers after full evidence expires. Never keep its green certainty
+       // or recommend an action. The observed per-layer boxes remain visible.
+       shown.type=s.type;shown.box=ext;shown.rigid_box=true;
+       shown.projected_unconfirmed=true;shown.action="NO_ACT";hue="PENDING";
      }else if(crop_memory&&!empty_evidence){
        shown.type=e.measured_full_type;shown.remembered_full=true;
        if(s.cropped_extent_valid){shown.box=s.cropped_extent;shown.rigid_box=true;}
@@ -376,7 +384,7 @@ public:
 // diagnostics; every user-visible current decision uses this gate.
 inline std::string towerCurrentAdvisory(const TowerDisplayResult& t){
  if(t.held||t.confirming||t.action_held||t.current_veto||
-    t.value.remembered_full||t.value.projected_history||t.value.partial_supported)return "UNKNOWN";
+    t.value.remembered_full||t.value.projected_history||t.value.projected_unconfirmed||t.value.partial_supported)return "UNKNOWN";
  return t.value.action;
 }
 // A green history rectangle must be visibly distinct from a measured full chain.
