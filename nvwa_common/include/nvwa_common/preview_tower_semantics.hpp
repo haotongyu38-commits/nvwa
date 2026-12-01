@@ -294,6 +294,9 @@ public:
      }
      const bool stale_action=knownAction(e.stable.action)&&now-e.action_seen>1000000000LL;
      auto shown=e.stable;shown.current=true;
+     // Slot IDs are acquisition-local evidence, not debounced semantic state.
+     // Copy the actual current observations (including zero for missing slots).
+     shown.observed_slot_tracks=s.observed_slot_tracks;
      shown.missing_slot=s.missing_slot;shown.missing_slot_state=s.missing_slot_state;
      shown.projected_history=false;shown.projected_unconfirmed=false;shown.common_model=s.common_model;
      shown.projection_reason="NOT_PARTIAL";
