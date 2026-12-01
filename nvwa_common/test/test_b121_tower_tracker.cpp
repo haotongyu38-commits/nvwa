@@ -29,6 +29,13 @@ int main(){
   auto fit=tracker.update(2,t+=33333333LL,ids,noisy,ptr);
   assert(fit.accepted&&fit.prior_used&&fit.support>=60);
   assert(fit.rms_mm<=fit.raw_rms_mm+.001);
+  assert(fit.candidate_pose_valid);
+  assert(fit.shift_optical_mm.isApprox(1000.*(fit.model.middle.center-noisy.middle.center),1e-8));
+  assert(std::abs(fit.shift_optical_mm.norm()-fit.shift_mm)<1e-8);
+  for(int k=0;k<3;++k){
+    assert(fit.reference_counts[k]>=20&&fit.raw_slot_rms_mm[k]>=0.&&fit.candidate_slot_rms_mm[k]>=0.);
+    assert(fit.slot_shift_mm[k].isApprox(1000.*(fit.model.slots[k].center-noisy.slots[k].center),1e-8));
+  }
   assert((fit.model.middle.center-real.middle.center).norm()<(noisy.middle.center-real.middle.center).norm());
   for(int k=0;k<3;++k)assert(fit.model.observed[k]&&!fit.model.slots[k].inferred);
   // Same square under a proper 90-degree representative.
