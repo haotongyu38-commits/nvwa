@@ -20,6 +20,17 @@ struct B121TrackResult {
   int rank=0,iterations=0;
   size_t support=0;
   double rms_mm=-1.,raw_rms_mm=-1.,shift_mm=-1.,angle_deg=-1.;
+  // Diagnostic only: signed camera-optical corrections, including failed
+  // candidates that reached the final pose. Never used as measurement.
+  bool candidate_pose_valid=false;
+  Eigen::Vector3d shift_optical_mm=Eigen::Vector3d::Zero();
+  Eigen::Vector3d rotation_optical_deg=Eigen::Vector3d::Zero();
+  std::array<Eigen::Vector3d,3> slot_shift_mm{
+    Eigen::Vector3d::Zero(),Eigen::Vector3d::Zero(),Eigen::Vector3d::Zero()};
+  std::array<int,3> reference_counts{};
+  std::array<double,3> raw_slot_rms_mm{{-1.,-1.,-1.}},candidate_slot_rms_mm{{-1.,-1.,-1.}};
+  std::array<double,3> raw_slot_signed_mm{{-1.,-1.,-1.}},candidate_slot_signed_mm{{-1.,-1.,-1.}};
+  std::array<double,6> eigenvalues{};
 };
 inline Eigen::Matrix3d b121AlignCube(const Eigen::Matrix3d& r,const Eigen::Matrix3d& ref){
   Eigen::Matrix3d best=r;double score=-1e9;
@@ -100,6 +111,7 @@ public:
     const auto reference=hitsFor(raw.middle.center,raw.middle.axes);
     std::array<int,3> ref_counts{};double raw_sq=0.;
     for(const auto& h:reference){++ref_counts[h.slot];const double e=h.n.dot(h.p-h.origin)-h.half;raw_sq+=e*e;}
+    out.reference_counts=ref_counts;
     for(int k=0;k<3;++k)if(raw.observed[k]&&ref_counts[k]<20)return reject("INSUFFICIENT_CURRENT_SLOT_SUPPORT");
     if(reference.size()<60)return reject("INSUFFICIENT_CURRENT_POINTS");
     out.raw_rms_mm=1000.*std::sqrt(raw_sq/reference.size());out.support=reference.size();
@@ -119,6 +131,7 @@ public:
       }
       Eigen::SelfAdjointEigenSolver<M> eig(H);
       if(eig.info()!=Eigen::Success||eig.eigenvalues()[5]<=1e-9)return reject("DEGENERATE");
+      for(int j=0;j<6;++j)out.eigenvalues[j]=eig.eigenvalues()[j];
       const double threshold=.015*eig.eigenvalues()[5];out.rank=0;
       V step=V::Zero();
       for(int j=0;j<6;++j)if(eig.eigenvalues()[j]>threshold){
@@ -146,14 +159,27 @@ public:
     const Eigen::Matrix3d delta=R*raw.middle.axes.transpose();
     out.shift_mm=1000.*(c-raw.middle.center).norm();
     out.angle_deg=57.295779513*Eigen::AngleAxisd(delta).angle();
+    out.candidate_pose_valid=c.allFinite()&&delta.allFinite();
+    out.shift_optical_mm=1000.*(c-raw.middle.center);
+    const Eigen::AngleAxisd rotation(delta);
+    out.rotation_optical_deg=57.295779513*rotation.angle()*rotation.axis();
+    for(int k=0;k<3;++k)if(raw.observed[k])
+      out.slot_shift_mm[k]=1000.*(c+delta*(raw.slots[k].center-raw.middle.center)-raw.slots[k].center);
     if(out.shift_mm>12.||out.angle_deg>3.)return reject("CURRENT_CAD_DISAGREEMENT");
-    double sq=0.;std::array<double,3> old_sq{},new_sq{};
+    double sq=0.;std::array<double,3> old_sq{},new_sq{},old_sum{},new_sum{};
     for(const auto& h:reference){
       const Eigen::Vector3d n=delta*h.n,origin=c+delta*(h.origin-raw.middle.center);
       const double e=n.dot(h.p-origin)-h.half,old_e=h.n.dot(h.p-h.origin)-h.half;
       sq+=e*e;new_sq[h.slot]+=e*e;old_sq[h.slot]+=old_e*old_e;
+      old_sum[h.slot]+=old_e;new_sum[h.slot]+=e;
     }
     out.rms_mm=1000.*std::sqrt(sq/reference.size());
+    for(int k=0;k<3;++k)if(ref_counts[k]){
+      out.raw_slot_rms_mm[k]=1000.*std::sqrt(old_sq[k]/ref_counts[k]);
+      out.candidate_slot_rms_mm[k]=1000.*std::sqrt(new_sq[k]/ref_counts[k]);
+      out.raw_slot_signed_mm[k]=1000.*old_sum[k]/ref_counts[k];
+      out.candidate_slot_signed_mm[k]=1000.*new_sum[k]/ref_counts[k];
+    }
     if(!std::isfinite(out.rms_mm)||out.rms_mm>6.||out.rms_mm>out.raw_rms_mm+1.)
       return reject("CURRENT_SURFACE_RMS");
     for(int k=0;k<3;++k)if(raw.observed[k]&&
