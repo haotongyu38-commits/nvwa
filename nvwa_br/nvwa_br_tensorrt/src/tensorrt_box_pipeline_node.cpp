@@ -834,6 +834,16 @@ private:
        (!info->d.empty()&&info->d.size()!=(info->distortion_model=="plumb_bob"?5u:8u)))
       {add(summary,"rgbd_sync","CALIB_INVALID");return "D CALIB_INVALID";}
     add(summary,"rgbd_sync",depth_delta==0&&info_delta==0&&!job.rgbd.cached_calibration?"EXACT":"APPROX");
+    add(summary,"size_audit_intrinsics",cv::format("fx=%.6f fy=%.6f cx=%.6f cy=%.6f",k[0],k[4],k[2],k[5]));
+    add(summary,"size_audit_grid",cv::format("rgb=%ux%u depth=%ux%u info=%ux%u",im.width,im.height,d.width,d.height,info->width,info->height));
+    add(summary,"size_audit_depth_encoding",d.encoding);
+    add(summary,"size_audit_depth_unit_m",bytes==2?"0.001":"1.0");
+    add(summary,"size_audit_rgb_frame",im.header.frame_id);
+    add(summary,"size_audit_depth_frame",d.header.frame_id);
+    add(summary,"size_audit_info_frame",info->header.frame_id);
+    add(summary,"size_audit_distortion_model",info->distortion_model);
+    std::string size_audit_distortion;for(double v:info->d){if(!size_audit_distortion.empty())size_audit_distortion+=",";size_audit_distortion+=cv::format("%.9g",v);}
+    add(summary,"size_audit_distortion",size_audit_distortion);
     cv::Mat K(3,3,CV_64F,const_cast<double*>(k.data()));
     cv::Mat D=info->d.empty()?cv::Mat():cv::Mat(info->d,true);
     if(!job.seg_ok){job.seg_frame.instances.clear();merged_seg.clear();}
@@ -1011,8 +1021,12 @@ private:
       auto measured=nvwa::measureVisibleEdges(cloud);
       const auto size=nvwa::previewSizeEvidence(measured);
       const auto& up=gravity_up;
+      report("outline_mm",cv::format("%.3f",1000.*size.outline_m));
+      report("supported_span_mm",cv::format("%.3f",1000.*size.supported_span_m));
       if(size.rejects_top||size.outline_m>.26||size.supported_span_m>.26||
-         nvwa::fitLocalCube(measured,cloud,.35,false,up)){report("result","SIZE_VETO");++top_rejected_size;continue;}
+         nvwa::fitLocalCube(measured,cloud,.35,false,up)){
+        report("size_veto_reason",size.rejects_top?size.reason:size.outline_m>.26?"OUTLINE_GT_260MM":size.supported_span_m>.26?"SUPPORTED_SPAN_GT_260MM":"BASE_350_FIT");
+        report("result","SIZE_VETO");++top_rejected_size;continue;}
       auto fit=nvwa::fitLocalCube(measured,cloud,.20,false,up);
       if(!fit&&measured.plane_count>=2&&recoveryBudget()){
         // Current RGB material silhouette inside Pose ROI; not the holey
@@ -1749,6 +1763,29 @@ private:
       add(evidence,"outline_mm",cv::format("%.0f",size.outline_m*1000.));
       add(evidence,"supported_span_mm",cv::format("%.0f",size.supported_span_m*1000.));
       add(evidence,"size_reject_reason",oversized?"OVERSIZE_REGION":size.reason);
+      add(evidence,"size_audit_base_fit",base_cube?(base_cube->inferred?"INFERRED":"MEASURED"):"NONE");
+      add(evidence,"size_audit_top_fit",top_cube?(top_cube->inferred?"INFERRED":"MEASURED"):"NONE");
+      add(evidence,"size_audit_top_veto",veto_top?"true":"false");
+      add(evidence,"size_audit_top_requested",top?"true":"false");
+      add(evidence,"size_audit_clipped",b.x1<5||b.y1<5||b.x2>im.width-5||b.y2>im.height-5?"true":"false");
+      add(evidence,"size_audit_mask_source",hint.source);
+      // Observed geometric extents are distinct from the nominal CAD edge.
+      // All candidates (including rejected ones) retain actual support masks.
+      for(size_t j=0;j<measured.outlines.size();++j){
+        const auto& face=measured.outlines[j];
+        std::string sides,corners;
+        std::array<double,4> lengths{};
+        for(size_t a=0;a<4;++a){
+          sides+=face.side_supported[a]?'1':'0';corners+=face.corner_supported[a]?'1':'0';
+          lengths[a]=1000.*(face.corners[(a+1)%4]-face.corners[a]).norm();
+        }
+        add(evidence,"size_audit_face_"+std::to_string(j),cv::format(
+          "plane=%zu edges_mm=%.3f,%.3f,%.3f,%.3f untrimmed_mm=%.3f,%.3f sides=%s corners=%s",
+          face.plane_index,lengths[0],lengths[1],lengths[2],lengths[3],
+          1000.*face.untrimmed_width_m,1000.*face.untrimmed_height_m,sides.c_str(),corners.c_str()));
+      }
+      for(size_t j=0;j<measured.edges.size();++j)
+        add(evidence,"size_audit_seam_mm_"+std::to_string(j),cv::format("%.3f",1000.*measured.edges[j].length()));
       add(evidence,"physical_source",dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
       add(evidence,"dual_face_recovery",dual_recovery?"true":"false");
       add(evidence,"dual_face_350",dual350);add(evidence,"dual_face_200",dual200);
@@ -1905,6 +1942,7 @@ private:
         cls.id!=2?"CLASS_CONFLICT":"NONE");
       add(evidence,"physical_top",cls.id==2&&mixed_material&&!veto_top?"true":"false");
       std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
+      add(evidence,"size_audit_median_z_m",cv::format("%.6f",zs[zs.size()/2]));
       nvwa::FusionObservation observation{{b.x1,b.y1,b.x2,b.y2},zs[zs.size()/2],cls,veto_top};
       observation.observed_color=material;observation.mixed=mixed_material;
       if(cube){observation.center={cube->center.x(),cube->center.y(),cube->center.z()};observation.has_center=true;observation.edge=cube->edge;}
@@ -2519,16 +2557,16 @@ private:
             explained_pose[i]=nvwa::topExplainedByBaseMasks(r.job->pose_boxes[i],segs,positive_bases,positive_tops,int(im.width),int(im.height));
         add(task.status[0],"pose_top_explained_by_base",std::to_string(std::count(explained_pose.begin(),explained_pose.end(),true)));
         const auto lower_pose=displayPose(lower_pose_kalman_,*r.job,r.merged_pose,display_kf);
-        size_t size_rejected_pose=0;
+        size_t size_rejected_pose=0,top_pose_explained_count=0,top_pose_associated_veto_count=0;
         for(size_t i=0;i<r.job->pose_boxes.size();++i){
           const auto& p=r.job->pose_boxes[i];
           if(r.merged_pose[i])continue;
-          if(explained_pose[i]){++size_rejected_pose;continue;}
+          if(explained_pose[i]){++size_rejected_pose;++top_pose_explained_count;continue;}
           const int match=association[i];
           const bool has=match>=0&&accounted(size_t(match));
           if(p.class_id==2){
             if(!has){++unresolved;continue;}
-            if(rejected[size_t(match)]){++size_rejected_pose;continue;}
+            if(rejected[size_t(match)]){++size_rejected_pose;++top_pose_associated_veto_count;continue;}
           }
           // Show associated, non-size-rejected top points even when direction
           // is unknown; hollow markers indicate unconfirmed top direction.
@@ -4302,7 +4340,10 @@ private:
         add(task.status[0],"seg_only",std::to_string(seg_only));
         add(task.status[0],"pose_only",std::to_string(pose_only));
         add(task.status[0],"unresolved_top",std::to_string(unresolved));
+        // Legacy counters describe TOP hypotheses excluded, NOT failed BASE CADs.
         add(task.status[0],"size_rejected_pose",std::to_string(size_rejected_pose));
+        add(task.status[0],"size_audit_pose_explained_by_base",std::to_string(top_pose_explained_count));
+        add(task.status[0],"size_audit_pose_associated_top_veto",std::to_string(top_pose_associated_veto_count));
         add(task.status[0],"size_rejected_seg",std::to_string(std::count_if(
           task.status.begin()+1,task.status.end(),[](const Status& s){
             return std::any_of(s.values.begin(),s.values.end(),[](const auto& v){
