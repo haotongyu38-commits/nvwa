@@ -3061,6 +3061,10 @@ private:
               const cv::Point z(std::clamp(int(b[2]*r.sx),0,r.base.cols-1),std::clamp(int(b[3]*r.sy),0,r.base.rows-1));
               b54::dashedTowerBox(r.base,a,z,{110,195,110});
               add(row,"size_unknown_preview_drawn",z.x>a.x&&z.y>a.y?"true":"false");
+            }else if(w.cube->size_status==nvwa::CadSizeStatus::MEASURED&&!w.inferred&&!w.cube->inferred){
+              const cv::Point a(std::clamp(int(b[0]*r.sx),0,r.base.cols-1),std::clamp(int(b[1]*r.sy),0,r.base.rows-1));
+              const cv::Point z(std::clamp(int(b[2]*r.sx),0,r.base.cols-1),std::clamp(int(b[3]*r.sy),0,r.base.rows-1));
+              if(z.x>a.x&&z.y>a.y)cv::rectangle(r.base,a,z,{80,220,90},2,cv::LINE_AA);
             }else b54::hatchBox(r.base,{int(b[0]*r.sx),int(b[1]*r.sy)},{int(b[2]*r.sx),int(b[3]*r.sy)},hatch,6);
             const auto ts=overlayExtent(zh,label,.36);
             cv::rectangle(r.base,at+cv::Point(0,-ts.height-1),at+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
@@ -4331,7 +4335,8 @@ private:
               add(task.status[0],"b121_missing_draw_box_"+std::to_string(v.id),cv::format("%.3f,%.3f,%.3f,%.3f",mb[0],mb[1],mb[2],mb[3]));
             }
           }
-          if(history_structure||v.projected_unconfirmed)b54::dashedTowerBox(r.base,a,b,col);
+          if(history_structure||v.projected_unconfirmed||(b121_use_tracked&&!v.metric_full_observed))
+            b54::dashedTowerBox(r.base,a,b,col);
           else b54::hatchBox(r.base,a,b,col,8);
           const std::string zh=(history_structure?"历史结构 · ":"")+b54::towerCategoryLabel(v.type,category);
           const auto current_action=nvwa::towerCurrentAdvisory(t);
