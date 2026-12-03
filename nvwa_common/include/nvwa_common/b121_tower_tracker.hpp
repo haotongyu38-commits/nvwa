@@ -48,9 +48,41 @@ inline bool b121CompatibleSlots(const B121Slots& a,const B121Slots& b){
 class B121TowerTracker {
   struct State {PreviewTowerModel model; B121Slots slots{}; int64_t stamp=0; Eigen::Vector3d velocity=Eigen::Vector3d::Zero();};
   std::map<uint64_t,State> tracks_;
+  // Full current depth-validated snapshots only. A partial projection never
+  // refreshes this timestamp, and a reset invalidates both caches.
+  std::map<uint64_t,State> full_;
 public:
-  void reset(){tracks_.clear();}
+  void reset(){tracks_.clear();full_.clear();}
   void erase(uint64_t id){tracks_.erase(id);}
+  void revokeFull(uint64_t id){full_.erase(id);}
+  void confirmFull(uint64_t id,int64_t stamp,const B121Slots& ids,const PreviewTowerModel& model){
+    if(id&&stamp>0&&ids[0]&&ids[1]==id&&ids[2]&&model.observed[0]&&model.observed[1]&&model.observed[2]){
+      State s;s.model=model;s.slots=ids;s.stamp=stamp;full_[id]=s;
+    }
+  }
+  std::optional<LocalCube> missingFromFull(uint64_t id,int64_t stamp,const B121Slots& ids,
+      const PreviewTowerModel& current,int missing){
+    auto it=full_.find(id);if(it==full_.end())return std::nullopt;
+    const auto& old=it->second;
+    if(stamp<=old.stamp||stamp-old.stamp>1000000000LL||!b121CompatibleSlots(ids,old.slots)){
+      full_.erase(it);return std::nullopt;
+    }
+    if((missing!=0&&missing!=2)||ids[missing]||current.observed[missing]||
+       !current.observed[1]||!current.observed[2-missing])return std::nullopt;
+    const Eigen::Matrix3d aligned=b121AlignCube(old.model.middle.axes,current.middle.axes);
+    const Eigen::Matrix3d motion=current.middle.axes*aligned.transpose();
+    if(Eigen::AngleAxisd(motion).angle()>.12)return std::nullopt;
+    const int other=2-missing;
+    const auto transported=[&](const LocalCube& q)->Eigen::Vector3d{
+      return current.middle.center+motion*(q.center-old.model.middle.center);
+    };
+    if((transported(old.model.slots[other])-current.slots[other].center).norm()>.012)return std::nullopt;
+    const auto other_axes=motion*old.model.slots[other].axes;
+    if(Eigen::AngleAxisd(b121AlignCube(other_axes,current.slots[other].axes).transpose()*current.slots[other].axes).angle()>.0523598776)return std::nullopt;
+    LocalCube q=old.model.slots[missing];q.center=transported(q);q.axes=motion*q.axes;q.inferred=true;
+    if(!q.center.allFinite()||!q.axes.allFinite())return std::nullopt;
+    return q;
+  }
   B121TrackResult update(uint64_t id,int64_t stamp,const B121Slots& ids,
       const PreviewTowerModel& raw,const std::array<const std::vector<Eigen::Vector3d>*,3>& clouds){
     B121TrackResult out;out.model=raw;
@@ -60,6 +92,11 @@ public:
     for(auto it=tracks_.begin();it!=tracks_.end();){
       if(stamp<=it->second.stamp||stamp-it->second.stamp>120000000LL)it=tracks_.erase(it);else ++it;
     }
+    for(auto it=full_.begin();it!=full_.end();){
+      if(stamp<it->second.stamp||stamp-it->second.stamp>1000000000LL)it=full_.erase(it);else ++it;
+    }
+    auto saved=full_.find(id);
+    if(saved!=full_.end()&&!b121CompatibleSlots(ids,saved->second.slots))full_.erase(saved);
     auto old=tracks_.find(id);
     const bool compatible=old!=tracks_.end()&&b121CompatibleSlots(ids,old->second.slots);
     const auto remember=[&](const PreviewTowerModel& model){
