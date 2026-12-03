@@ -57,4 +57,20 @@ inline std::optional<PreviewTowerModel> fitPreviewTowerModel(
   }
   return out;
 }
+// Tracking-only articulated snapshot: keep measured transverse offsets and
+// independent axes, but enforce nominal spacing along the validated stack axis.
+// The legacy common model remains the admission gate and baseline display.
+inline PreviewTowerModel b121ArticulatedModel(const PreviewTowerModel& common,
+    const std::array<const LocalCube*,3>& measured){
+  if(!measured[0]||!measured[1]||!measured[2])return common;
+  PreviewTowerModel out=common;
+  const Eigen::Vector3d down=(common.slots[0].center-common.middle.center).normalized();
+  for(int k=0;k<3;++k){
+    const Eigen::Vector3d diff=measured[k]->center-common.slots[k].center;
+    out.slots[k].center=common.slots[k].center+diff-down*down.dot(diff);
+    out.slots[k].axes=measured[k]->axes;
+  }
+  out.middle=out.slots[1];
+  return out;
+}
 } // namespace nvwa
