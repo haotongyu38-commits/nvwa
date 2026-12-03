@@ -4271,6 +4271,41 @@ private:
           const bool b121_use_tracked=tracked!=b121_extents.end()&&!t.held&&!history_structure&&!v.projected_unconfirmed&&
              !v.partial_supported&&!v.remembered_full&&!v.projected_history&&
              tracked->second.slots==v.observed_slot_tracks;
+          // Diagnostic only: preserve the exact existing strict predicate.
+          // Only current metric-full display samples are audited. In the
+          // usual single-tower case emit unsuffixed keys; for multiple
+          // metric-full towers use their semantic display IDs.
+          if(v.metric_full_observed){
+            const bool g_tracked_found=tracked!=b121_extents.end();
+            const bool g_not_held=!t.held;
+            const bool g_not_history=!history_structure;
+            const bool g_not_proj_unconf=!v.projected_unconfirmed;
+            const bool g_not_partial=!v.partial_supported;
+            const bool g_not_remembered=!v.remembered_full;
+            const bool g_not_proj_history=!v.projected_history;
+            const bool g_slot_match=g_tracked_found&&tracked->second.slots==v.observed_slot_tracks;
+            const char* first_fail=!g_tracked_found?"NO_TRACKED_EXTENT":
+              !g_not_held?"HELD":!g_not_history?"HISTORY_STRUCTURE":
+              !g_not_proj_unconf?"PROJECTED_UNCONFIRMED":!g_not_partial?"PARTIAL_SUPPORTED":
+              !g_not_remembered?"REMEMBERED_FULL":!g_not_proj_history?"PROJECTED_HISTORY":
+              !g_slot_match?"SLOT_ID_MISMATCH":"PASS";
+            const bool multi=std::count_if(shown_towers.begin(),shown_towers.end(),
+              [](const auto& item){return item.value.metric_full_observed;})>1;
+            const std::string suffix=multi?"_"+std::to_string(v.id):std::string{};
+            const auto log_gate=[&](const char* name,bool pass){
+              add(task.status[0],std::string("b121_strict_gate_")+name+suffix,pass?"true":"false");
+            };
+            log_gate("tracked_found",g_tracked_found);
+            log_gate("held",g_not_held);
+            log_gate("history_structure",g_not_history);
+            log_gate("projected_unconf",g_not_proj_unconf);
+            log_gate("partial",g_not_partial);
+            log_gate("remembered_full",g_not_remembered);
+            log_gate("projected_history",g_not_proj_history);
+            log_gate("slot_match",g_slot_match);
+            log_gate("metric_full",true);
+            add(task.status[0],"b121_strict_gate_first_fail"+suffix,first_fail);
+          }
           if(b121_use_tracked){
             draw_box=b121_full_box_debug_?tracked->second.box:nvwa::b121HorizontalPreviewBox(v.box,tracked->second.box);
             ++b121_drawn;++b121_any_drawn;
