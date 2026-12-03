@@ -45,6 +45,13 @@ inline bool b121CompatibleSlots(const B121Slots& a,const B121Slots& b){
   for(int k=0;k<3;++k)if(a[k]&&b[k]){if(a[k]!=b[k])return false;++matches;}
   return matches>=2&&a[1]&&a[1]==b[1];
 }
+// Conservative rendering ablation: preserve the legacy current-frame
+// vertical envelope exactly. Not a new 3-D pose or measurement.
+inline std::array<double,4> b121HorizontalPreviewBox(
+    const std::array<double,4>& baseline,const std::array<double,4>& tracked){
+  if(!std::isfinite(tracked[0])||!std::isfinite(tracked[2])||tracked[2]<=tracked[0])return baseline;
+  return {tracked[0],baseline[1],tracked[2],baseline[3]};
+}
 class B121TowerTracker {
   struct State {PreviewTowerModel model; B121Slots slots{}; int64_t stamp=0; Eigen::Vector3d velocity=Eigen::Vector3d::Zero();};
   std::map<uint64_t,State> tracks_;
@@ -61,26 +68,28 @@ public:
     }
   }
   std::optional<LocalCube> missingFromFull(uint64_t id,int64_t stamp,const B121Slots& ids,
-      const PreviewTowerModel& current,int missing){
-    auto it=full_.find(id);if(it==full_.end())return std::nullopt;
+      const PreviewTowerModel& current,int missing,std::string* reason=nullptr){
+    const auto fail=[&](const char* why)->std::optional<LocalCube>{if(reason)*reason=why;return std::nullopt;};
+    auto it=full_.find(id);if(it==full_.end())return fail("NO_FULL_SNAPSHOT");
     const auto& old=it->second;
-    if(stamp<=old.stamp||stamp-old.stamp>1000000000LL||!b121CompatibleSlots(ids,old.slots)){
-      full_.erase(it);return std::nullopt;
-    }
+    if(stamp<=old.stamp){full_.erase(it);return fail("FULL_SNAPSHOT_NONCAUSAL");}
+    if(stamp-old.stamp>1000000000LL){full_.erase(it);return fail("FULL_SNAPSHOT_EXPIRED");}
+    if(!b121CompatibleSlots(ids,old.slots)){full_.erase(it);return fail("FULL_SNAPSHOT_ID_MISMATCH");}
     if((missing!=0&&missing!=2)||ids[missing]||current.observed[missing]||
-       !current.observed[1]||!current.observed[2-missing])return std::nullopt;
+       !current.observed[1]||!current.observed[2-missing])return fail("INVALID_MISSING_SLOT");
     const Eigen::Matrix3d aligned=b121AlignCube(old.model.middle.axes,current.middle.axes);
     const Eigen::Matrix3d motion=current.middle.axes*aligned.transpose();
-    if(Eigen::AngleAxisd(motion).angle()>.12)return std::nullopt;
+    if(Eigen::AngleAxisd(motion).angle()>.12)return fail("FULL_SNAPSHOT_ROTATION_MISMATCH");
     const int other=2-missing;
     const auto transported=[&](const LocalCube& q)->Eigen::Vector3d{
       return current.middle.center+motion*(q.center-old.model.middle.center);
     };
-    if((transported(old.model.slots[other])-current.slots[other].center).norm()>.012)return std::nullopt;
+    if((transported(old.model.slots[other])-current.slots[other].center).norm()>.012)return fail("FULL_SNAPSHOT_RELATIVE_CENTER_MISMATCH");
     const auto other_axes=motion*old.model.slots[other].axes;
-    if(Eigen::AngleAxisd(b121AlignCube(other_axes,current.slots[other].axes).transpose()*current.slots[other].axes).angle()>.0523598776)return std::nullopt;
+    if(Eigen::AngleAxisd(b121AlignCube(other_axes,current.slots[other].axes).transpose()*current.slots[other].axes).angle()>.0523598776)return fail("FULL_SNAPSHOT_RELATIVE_AXIS_MISMATCH");
     LocalCube q=old.model.slots[missing];q.center=transported(q);q.axes=motion*q.axes;q.inferred=true;
-    if(!q.center.allFinite()||!q.axes.allFinite())return std::nullopt;
+    if(!q.center.allFinite()||!q.axes.allFinite())return fail("FULL_SNAPSHOT_INVALID_POSE");
+    if(reason)*reason="COMPATIBLE_FULL_SNAPSHOT";
     return q;
   }
   B121TrackResult update(uint64_t id,int64_t stamp,const B121Slots& ids,
