@@ -79,6 +79,10 @@ def audit(paths, first=None, last=None, static=False):
     counts, reasons, stages, draw, optimizer = (C.Counter() for _ in range(5))
     rank, probes, pairs = C.Counter(), C.Counter(), C.Counter()
     metric, shifts, group_shifts = C.defaultdict(list), C.defaultdict(list), C.defaultdict(list)
+    type_counts = C.defaultdict(C.Counter)
+    slot_rms = C.defaultdict(list)
+    slot_signed = C.defaultdict(list)
+    slot_pairs = C.defaultdict(C.Counter)
     for seq, (_, d) in sorted(frames.items()):
         def count(key):
             return int(d.get(key, "0"))
@@ -120,6 +124,46 @@ def audit(paths, first=None, last=None, static=False):
                 metric[stage+"/"+k].append(v)
         typ = d.get("b121_attempt_type_"+ident,"MISSING")
         pairs[typ+" / "+stage+" / "+d.get("b121_draw_reject_reason","MISSING")] += 1
+        t=type_counts[typ]
+        t["attempts"]+=1
+        t["stage/"+stage]+=1
+        t["reason/"+reason]+=1
+        t["accepted"]+=accepted
+        t["drawn"]+=drawn
+        if stage not in ("SEED_ONLY","MISSING"):
+            t["non_seed_attempts"]+=1
+        for k in range(3):
+            suffix=ident+"_"+str(k)
+            row=nums(d.get("b121_slot_residual_"+suffix,""))
+            if not row:
+                continue
+            n=scalar(row.get("n"))
+            raw=scalar(row.get("raw_rms_mm"))
+            cand=scalar(row.get("candidate_rms_mm"))
+            for group in (typ+"/slot"+str(k),typ+"/slot"+str(k)+"/"+reason):
+                counter=slot_pairs[group]
+                counter["diagnostic_frames"]+=1
+                if n is not None:
+                    slot_rms[group+"/reference_points"].append(n)
+                if raw is None or cand is None:
+                    counter["residual_not_evaluated"]+=1
+                    continue
+                counter["paired_residual_frames"]+=1
+                counter["candidate_gt_6mm"]+=cand>6.
+                counter["candidate_gt_8mm"]+=cand>8.
+                counter["candidate_gt_raw_plus_1_5mm"]+=cand>raw+1.5
+                counter["candidate_improved"]+=cand<raw
+                slot_rms[group+"/raw_rms_mm"].append(raw)
+                slot_rms[group+"/candidate_rms_mm"].append(cand)
+                slot_signed[group+"/candidate_minus_raw_rms_mm"].append(cand-raw)
+                # Signed surface residual is valid only when paired RMS is present.
+                for key in ("raw_signed_mm","candidate_signed_mm"):
+                    try:
+                        value=float(row[key])
+                    except (KeyError,ValueError):
+                        continue
+                    if math.isfinite(value):
+                        slot_signed[group+"/"+key].append(value)
         for name in ("b121_shift_optical_mm_","b121_common_minus_independent_mm_",
                      "b121_candidate_minus_independent_mm_","b121_slot_shift_optical_mm_"):
             suffixes = [ident] if name=="b121_shift_optical_mm_" else [ident+"_"+str(k) for k in range(3)]
@@ -153,6 +197,10 @@ def audit(paths, first=None, last=None, static=False):
             "rank_on_attempts":dict(rank),"stage_type_draw_cross_tab":dict(pairs),
             "distributions":{k:dist(v) for k,v in sorted(metric.items())},
             "probe_totals":dict(probes),
+            "per_type_funnel":{k:{**dict(v),"non_seed_accept_rate":v["accepted"]/v["non_seed_attempts"] if v["non_seed_attempts"] else None} for k,v in sorted(type_counts.items())},
+            "per_type_slot_residual_counts":{k:dict(v) for k,v in sorted(slot_pairs.items())},
+            "per_type_slot_rms_distributions":{k:dist(v) for k,v in sorted(slot_rms.items())},
+            "per_type_slot_signed_residuals":{k:dist(v) for k,v in sorted(slot_signed.items())},
             "signed_corrections":{k:signed(v) for k,v in sorted(shifts.items())},
             "signed_by_source_at_least_10_samples":{k:signed(v) for k,v in sorted(group_shifts.items()) if len(v)>=10},
             "static_declared":static,
