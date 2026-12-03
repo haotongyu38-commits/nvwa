@@ -16,6 +16,9 @@ struct FaceOutline {
   std::array<bool,4> side_supported{};
   std::array<bool,4> corner_supported{};
   size_t plane_index=0;
+  // Diagnostic only: extent of the same projected inlier set before 1% trim.
+  // Not a certified physical edge; may include outliers or occlusion.
+  double untrimmed_width_m=0.,untrimmed_height_m=0.;
 };
 struct MeasuredCuboid {
   std::vector<MeasuredEdge> edges;
@@ -77,6 +80,8 @@ inline std::optional<FaceOutline> fitVisibleOutline(
   const double tol=std::clamp(std::min(w,h)*.09,.008,.022);
   const std::array<Eigen::Vector2d,4> q{{{x0,y0},{x1,y0},{x1,y1},{x0,y1}}};
   FaceOutline result;result.plane_index=index;
+  result.untrimmed_width_m=xs.back()-xs.front();
+  result.untrimmed_height_m=ys.back()-ys.front();
   for(size_t i=0;i<4;++i){
     result.corners[i]=origin+q[i].x()*ax+q[i].y()*ay;
     const Eigen::Vector2d a=q[i],d=q[(i+1)%4]-a;
