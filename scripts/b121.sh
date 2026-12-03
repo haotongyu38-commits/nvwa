@@ -53,8 +53,6 @@ run|run-all)
     legacy) cfg=configs/bringup/b54_camera.yaml; export B56_ENABLE_IMU=0 B121_TRACKING=0;;
     *) echo "Select three, det-seg, or legacy"; exit 2;;
   esac
-  # B121 metric RGB-D boundary path is on by default; explicit 0 restores old behavior.
-  export B121_NOMINAL_FACE="${B121_NOMINAL_FACE:-1}"
   if [[ "$1" == run ]]; then
     # Box only first; don't require Stone/Logo/Isaac for model A/B testing.
     unset B54_STONE_ENGINE B54_LOGO_ENGINE B54_AUX_SESSION
