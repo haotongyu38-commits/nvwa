@@ -811,6 +811,8 @@ private:
   void auditRawMasks(const Job& job,Array& task,size_t raw_count){
     if(!job.image)return;
     const auto start=steadyNs();const auto& im=*job.image;
+    if((im.encoding!="rgb8"&&im.encoding!="bgr8")||!im.width||!im.height||
+       im.step<size_t(im.width)*3||im.data.size()<size_t(im.step)*im.height)return;
     const cv::Mat rgb(int(im.height),int(im.width),CV_8UC3,const_cast<uint8_t*>(im.data.data()),im.step);
     const size_t count=std::min(raw_count,job.seg_frame.instances.size());
     if(!count)return;
@@ -1819,7 +1821,8 @@ private:
           }
         }catch(const cv::Exception&){mask_quad="CV_EXCEPTION";}
       }
-      if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
+      const bool legacy_size_ambiguous=base_cube&&top_cube;
+      if(legacy_size_ambiguous){base_cube.reset();top_cube.reset();}
       std::optional<nvwa::NearTopRefinement> near_top;
       // Tight local correction, not a recovery or classification path.
       // Existing BASE and invalid / far TOP hypotheses are untouched.
@@ -1884,11 +1887,15 @@ private:
           }catch(const cv::Exception&){ordered_fit.reset();ordered_gate="CV_EXCEPTION";}
         }
       }
-      std::string nominal350="NOT_ATTEMPTED",nominal200="NOT_ATTEMPTED";
+      const char* nominal_gate=!b121_nominal_face_?"DISABLED":legacy_size_ambiguous?"LEGACY_AMBIGUOUS":
+        base_cube||top_cube?"LEGACY_CAD_AVAILABLE":hint.source!="RAW_MASK"||hint.inferred?"NON_RAW_MASK":
+        !measured.single_face?"NO_DOMINANT_FACE":size.outline_m>.40||size.supported_span_m>.40?"OVERSIZE":
+        nominal_face_attempts>=1?"ATTEMPT_LIMIT":!fresh(job.stamp_ns)||steadyNs()-work_start>=19000000LL?"TIME_BUDGET":"ELIGIBLE";
+      std::string nominal350=nominal_gate,nominal200=nominal_gate;
       std::optional<nvwa::NominalFaceFit> nominal_fit;
       // New evidence path only after all old CAD proposals fail. Preserve
       // independent TOP-size veto and reject oversized or non-raw masks.
-      if(b121_nominal_face_&&!base_cube&&!top_cube&&hint.source=="RAW_MASK"&&!hint.inferred&&
+      if(b121_nominal_face_&&!legacy_size_ambiguous&&!base_cube&&!top_cube&&hint.source=="RAW_MASK"&&!hint.inferred&&
          measured.single_face&&size.outline_m<=.40&&size.supported_span_m<=.40&&
          nominal_face_attempts<1&&fresh(job.stamp_ns)&&steadyNs()-work_start<19000000LL){
         ++nominal_face_attempts;
