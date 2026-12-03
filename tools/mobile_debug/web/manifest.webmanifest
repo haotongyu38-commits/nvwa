@@ -1,0 +1,17 @@
+{
+  "name": "NVWA 手机调试台",
+  "short_name": "NVWA",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#111a1e",
+  "theme_color": "#111a1e",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
