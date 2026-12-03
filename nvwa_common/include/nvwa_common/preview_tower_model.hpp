@@ -68,7 +68,14 @@ inline PreviewTowerModel b121ArticulatedModel(const PreviewTowerModel& common,
   for(int k=0;k<3;++k){
     const Eigen::Vector3d diff=measured[k]->center-common.slots[k].center;
     out.slots[k].center=common.slots[k].center+diff-down*down.dot(diff);
-    out.slots[k].axes=measured[k]->axes;
+    // Keep the individual yaw, but make support planes perpendicular to
+    // the common stack axis. Otherwise exact axial center spacing is not
+    // an exact face-to-face height constraint.
+    int axis=0;for(int j=1;j<3;++j)
+      if(std::abs(measured[k]->axes.col(j).dot(down))>std::abs(measured[k]->axes.col(axis).dot(down)))axis=j;
+    Eigen::Vector3d local_down=measured[k]->axes.col(axis);
+    if(local_down.dot(down)<0.)local_down=-local_down;
+    out.slots[k].axes=Eigen::Quaterniond::FromTwoVectors(local_down,down).toRotationMatrix()*measured[k]->axes;
   }
   out.middle=out.slots[1];
   return out;
