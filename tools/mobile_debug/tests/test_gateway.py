@@ -154,6 +154,14 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan(self.root)
         self.assertFalse((self.root / ".nvwa-mobile-backups").exists())
+    def test_apply_refuses_edit_after_plan(self):
+        changes = plan(self.root)
+        path = self.root / next(iter(ANCHORS))
+        path.write_text(path.read_text() + "// edit made after planning\n")
+        with self.assertRaises(ValueError):
+            apply(self.root, changes)
+        self.assertIn("edit made after planning", path.read_text())
+        self.assertFalse((self.root / ".nvwa-mobile-backups").exists())
     def test_restore_never_overwrites_later_changes(self):
         backup = apply(self.root, plan(self.root))
         path = self.root / next(iter(ANCHORS))

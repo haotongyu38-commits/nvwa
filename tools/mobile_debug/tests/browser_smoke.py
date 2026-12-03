@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 from urllib.request import urlopen
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as directory:
@@ -36,13 +36,13 @@ with tempfile.TemporaryDirectory() as directory:
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(url)
-            page.wait_for_function("document.querySelector('#bannerText').textContent.includes('尚未登录')")
+            expect(page.locator("#bannerText")).to_contain_text("尚未登录")
             assert page.locator("#frame").is_hidden()
             assert page.locator("#topicMetric").inner_text() == "—"
             page.locator("#connectButton").click()
             page.locator("#token").fill("browser-test-only-token")
             page.locator("#submitConnect").click()
-            page.wait_for_function("document.querySelector('#connection').textContent === '已连接'")
+            expect(page.locator("#connection")).to_have_text("已连接")
             assert page.locator("#ros").inner_text() == "未加载"
             page.locator('.mobile-nav [data-page="control"]').click()
             assert page.locator("#startVision").is_disabled()
@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as directory:
             page.locator('[data-channel="aux"]').click()
             assert "AUX" in page.locator("#cameraCaption").inner_text()
             page.locator("#expand").click()
-            assert page.locator("#cameraPanel").evaluate("(e)=>e.classList.contains('expanded')")
+            expect(page.locator("#cameraPanel")).to_have_class("panel camera expanded")
             page.locator("#expand").click()
             page.locator('.mobile-nav [data-page="control"]').click()
             page.locator("#startVision").click()
@@ -71,11 +71,15 @@ with tempfile.TemporaryDirectory() as directory:
             assert page.locator(".topic-row").count() == 1
             page.get_by_role("button", name="查看消息", exact=True).click()
             assert "演示消息" in page.locator("#messageBody").inner_text()
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+            for panel in page.locator(".page.active .panel").all():
+                box = panel.bounding_box()
+                assert box["x"] >= -1 and box["x"] + box["width"] <= page.viewport_size["width"] + 1
             page.set_viewport_size({"width": 1440, "height": 1000})
             page.locator('.sidebar [data-page="vision"]').click()
             assert page.locator(".sidebar").is_visible()
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+            for panel in page.locator(".page.active .panel").all():
+                box = panel.bounding_box()
+                assert box["x"] >= -1 and box["x"] + box["width"] <= page.viewport_size["width"] + 1
             assert not errors, errors
             browser.close()
         print("PASS mobile/desktop layout, auth, demo separation, viewer controls, topics and parameters")

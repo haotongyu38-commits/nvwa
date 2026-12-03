@@ -23,14 +23,22 @@ ANCHORS = {
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
+class ChangePlan(dict):
+    """Carry the exact original bytes so concurrent edits cannot be overwritten."""
+    def __init__(self):
+        super().__init__()
+        self.originals = {}
+
 def plan(repo):
-    changes = {}
+    changes = ChangePlan()
     header = Path(__file__).with_name(HEADER).read_bytes()
     for relative, (old, new) in ANCHORS.items():
         path = repo / relative
         if not path.is_file():
             raise ValueError("缺少 " + relative + "，尚未修改文件")
-        content = path.read_text()
+        original = path.read_bytes()
+        changes.originals[relative] = original
+        content = original.decode("utf-8")
         include = '#include "' + HEADER + '"'
         if content.count(new) == 1 and content.count(include) == 1:
             continue
@@ -42,9 +50,12 @@ def plan(repo):
         if path.exists() and path.read_bytes() != header:
             raise ValueError(relative + " 已有不同版本，拒绝覆盖")
         if not path.exists():
+            changes.originals[relative] = None
             changes[relative] = header
     for relative in (BASE + "/CMakeLists.txt", "nvwa_optical_tag/CMakeLists.txt"):
-        content = (repo / relative).read_text()
+        original = (repo / relative).read_bytes()
+        changes.originals[relative] = original
+        content = original.decode("utf-8")
         def add(match):
             value = match.group(0)
             if "COMPONENTS" not in value:
@@ -58,8 +69,12 @@ def plan(repo):
     return changes
 
 def apply(repo, changes):
-    originals = {relative: (repo / relative).read_bytes() if (repo / relative).exists() else None
-                 for relative in changes}
+    originals = {relative: changes.originals[relative] for relative in changes}
+    for relative, original in originals.items():
+        target = repo / relative
+        actual = target.read_bytes() if target.exists() else None
+        if actual != original:
+            raise ValueError(relative + " 在检查后被修改，拒绝覆盖")
     backup = repo / ".nvwa-mobile-backups" / (time.strftime("%Y%m%d_%H%M%S") + "_" + secrets.token_hex(3))
     backup.mkdir(parents=True, exist_ok=False)
     manifest = {}
