@@ -7,11 +7,15 @@
 #include <nvwa_common/geometry.hpp>
 #include <nvwa_common/layer_geometry.hpp>
 namespace nvwa {
+enum class CadSizeStatus { INDEPENDENT, MEASURED, NOT_MEASURED };
 struct LocalCube {
   Eigen::Vector3d center=Eigen::Vector3d::Zero();
   Eigen::Matrix3d axes=Eigen::Matrix3d::Identity();
   double edge=0.,coverage=0.;
   bool inferred=false;
+  CadSizeStatus size_status=CadSizeStatus::INDEPENDENT;
+  int size_corner_support=-1,size_side_support=-1;
+  double size_raw_width_m=0.,size_raw_height_m=0.;
   std::array<Eigen::Vector3d,8> vertices()const {
     auto v=cuboidCorners(edge);
     for(auto& q:v)q=center+axes*(q-Eigen::Vector3d(0,0,edge*.5));
@@ -62,6 +66,11 @@ inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
       fc-=vup*((edge-height)*.5);inferred=true;
     }
     LocalCube q;q.edge=edge;q.inferred=inferred;
+    q.size_corner_support=std::count(f.corner_supported.begin(),f.corner_supported.end(),true);
+    q.size_side_support=std::count(f.side_supported.begin(),f.side_supported.end(),true);
+    q.size_raw_width_m=f.untrimmed_width_m;q.size_raw_height_m=f.untrimmed_height_m;
+    q.size_status=!inferred&&q.size_corner_support==4&&q.size_side_support==4?
+      CadSizeStatus::MEASURED:CadSizeStatus::NOT_MEASURED;
     q.center=fc-n*(edge*.5);
     q.axes.col(0)=x;q.axes.col(1)=y;q.axes.col(2)=x.cross(y).normalized();
     size_t good=0;
@@ -73,6 +82,62 @@ inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
     q.coverage=double(good)/cloud.size();
     if(q.coverage<.78)continue;
     if(best&&(q.center-best->center).norm()>.055)return std::nullopt;
+    if(!best||q.coverage>best->coverage)best=q;
+  }
+  return best;
+}
+// P0: a nominal-size CAD hypothesis from a partially supported current
+// face. Never substitute a nominal dimension for a measured outline.
+// Only the main raw-instance fallback calls this function; no other
+// fitLocalCube consumer changes its acceptance logic.
+inline std::optional<LocalCube> fitSizeUnknownCube(const MeasuredCuboid& m,
+    const std::vector<Eigen::Vector3d>& cloud,double edge){
+  if(cloud.size()<80||cloud.size()>1600||
+     (!nearSize(edge,.35,.000001)&&!nearSize(edge,.20,.000001)))return {};
+  // A complete conflicting face cannot be ignored to obtain a hypothesis.
+  for(const auto& f:m.outlines){
+    const int nc=std::count(f.corner_supported.begin(),f.corner_supported.end(),true);
+    const int ns=std::count(f.side_supported.begin(),f.side_supported.end(),true);
+    if(nc==4&&ns==4&&
+       (!nearSize((f.corners[1]-f.corners[0]).norm(),edge)||
+        !nearSize((f.corners[3]-f.corners[0]).norm(),edge)))return {};
+  }
+  std::optional<LocalCube> best;
+  for(const auto& f:m.outlines){
+    const int nc=std::count(f.corner_supported.begin(),f.corner_supported.end(),true);
+    const int ns=std::count(f.side_supported.begin(),f.side_supported.end(),true);
+    // At least one supported corner and its two incident edges are
+    // necessary to avoid arbitrary position from an interior depth patch.
+    if(nc<1||nc==4||ns<2||f.plane_index>=m.planes.size())continue;
+    const auto& plane=m.planes[f.plane_index];
+    if(plane.inliers.size()<80||plane.rmse>.006||!plane.normal.allFinite())continue;
+    Eigen::Vector3d a=f.corners[1]-f.corners[0],b=f.corners[3]-f.corners[0];
+    const double an=a.norm(),bn=b.norm();
+    if(!std::isfinite(an)||!std::isfinite(bn)||an<.60*edge||bn<.60*edge||
+       an>edge+.035||bn>edge+.035||std::abs(a.normalized().dot(b.normalized()))>.10)continue;
+    Eigen::Vector3d x=a.normalized(),y=b.normalized();
+    y=(y-x*x.dot(y)).normalized();
+    Eigen::Vector3d n=x.cross(y).normalized();
+    const Eigen::Vector3d fc=faceCenter(f);
+    if(!fc.allFinite()||!n.allFinite()||fc.norm()<.15||
+       std::abs(n.dot(plane.normal))<.98)continue;
+    if(n.dot(fc)>0)n=-n;
+    if(std::abs(n.dot(fc.normalized()))<.22)continue;
+    LocalCube q;q.edge=edge;q.inferred=true;
+    q.size_status=CadSizeStatus::NOT_MEASURED;
+    q.size_corner_support=nc;q.size_side_support=ns;
+    q.size_raw_width_m=f.untrimmed_width_m;q.size_raw_height_m=f.untrimmed_height_m;
+    q.center=fc-n*(edge*.5);
+    q.axes.col(0)=x;q.axes.col(1)=y;q.axes.col(2)=x.cross(y).normalized();
+    size_t good=0;
+    for(const auto& pt:cloud){
+      if(!pt.allFinite())return {};
+      const Eigen::Vector3d d=(q.axes.transpose()*(pt-q.center)).cwiseAbs();
+      if(d.maxCoeff()<=edge*.5+.025&&std::abs(d.maxCoeff()-edge*.5)<=.018)++good;
+    }
+    q.coverage=double(good)/cloud.size();
+    if(q.coverage<.78)continue;
+    if(best&&(q.center-best->center).norm()>.055)return {};
     if(!best||q.coverage>best->coverage)best=q;
   }
   return best;

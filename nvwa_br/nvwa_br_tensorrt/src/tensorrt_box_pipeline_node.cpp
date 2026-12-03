@@ -1808,6 +1808,35 @@ private:
           }catch(const cv::Exception&){ordered_fit.reset();ordered_gate="CV_EXCEPTION";}
         }
       }
+      // P0 missing-corner path is strictly secondary to the existing
+      // measured and independent RGB-D CAD paths. No R search or filter.
+      std::string size_unknown_gate="LEGACY_CAD_AVAILABLE";
+      if(!base_cube&&!top_cube){
+        size_unknown_gate="INELIGIBLE";
+        if(hint.source=="RAW_MASK"&&!hint.inferred&&
+           size.outline_m<=.40&&size.supported_span_m<=.40&&
+           fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL){
+          // Network labels can select a model hypothesis, not certify size.
+          // Require two agreeing current model classifications; for a base
+          // also require current color and positive size evidence.
+          const bool base_hint=pose_class>=0&&pose_class<2&&b.class_id==pose_class&&
+            original_material==pose_class&&size.rejects_top;
+          const bool top_hint=pose_class==2&&b.class_id==2&&!size.rejects_top;
+          size_unknown_gate="CLASS_OR_SIZE_CONFLICT";
+          if(base_hint||top_hint){
+            auto q=nvwa::fitSizeUnknownCube(measured,points,base_hint?.35:.20);
+            size_unknown_gate=q?"NOT_MEASURED_CAD":"INSUFFICIENT_CURRENT_SUPPORT";
+            if(q&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+              if(base_hint)base_cube=q;else top_cube=q;
+            }else if(q)size_unknown_gate="RESULT_EXPIRED";
+          }
+        }
+      }
+      // Old incomplete-outline fits were called measured despite lacking
+      // size evidence. Keep their geometry but mark it inferred for the
+      // existing action / observed-slot safety gates.
+      if(base_cube&&base_cube->size_status==nvwa::CadSizeStatus::NOT_MEASURED)base_cube->inferred=true;
+      if(top_cube&&top_cube->size_status==nvwa::CadSizeStatus::NOT_MEASURED)top_cube->inferred=true;
       auto cube=base_cube?base_cube:top_cube;
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
       std::optional<nvwa::DisplayCubeEstimate> display_cube;
@@ -1974,6 +2003,32 @@ private:
       add(evidence,"outline_mm",cv::format("%.0f",size.outline_m*1000.));
       add(evidence,"supported_span_mm",cv::format("%.0f",size.supported_span_m*1000.));
       add(evidence,"size_reject_reason",oversized?"OVERSIZE_REGION":size.reason);
+      // Size evidence and the fixed geometry model are distinct. The
+      // raw extent of the selected face is logged, never q.edge as raw.
+      const nvwa::FaceOutline* audit_face=nullptr;
+      for(const auto& f:measured.outlines){
+        const auto count=[](const auto& a){return std::count(a.begin(),a.end(),true);};
+        if(!audit_face||count(f.corner_supported)>count(audit_face->corner_supported)||
+           (count(f.corner_supported)==count(audit_face->corner_supported)&&
+            count(f.side_supported)>count(audit_face->side_supported)))audit_face=&f;
+      }
+      const bool selected_outline=cube&&cube->size_corner_support>=0;
+      const int corner_support=selected_outline?cube->size_corner_support:audit_face?
+        int(std::count(audit_face->corner_supported.begin(),audit_face->corner_supported.end(),true)):0;
+      const int side_support=selected_outline?cube->size_side_support:audit_face?
+        int(std::count(audit_face->side_supported.begin(),audit_face->side_supported.end(),true)):0;
+      const double raw_w=selected_outline?cube->size_raw_width_m:audit_face?audit_face->untrimmed_width_m:0.;
+      const double raw_h=selected_outline?cube->size_raw_height_m:audit_face?audit_face->untrimmed_height_m:0.;
+      const char* size_status=selected_outline?
+        (cube->size_status==nvwa::CadSizeStatus::MEASURED?"MEASURED":"NOT_MEASURED"):
+        cube?"INDEPENDENT_CAD":(corner_support==4&&side_support==4?"REJECTED":"NOT_MEASURED");
+      add(evidence,"size_verify_status",size_status);
+      add(evidence,"size_corner_support",std::to_string(corner_support));
+      add(evidence,"size_side_support",std::to_string(side_support));
+      add(evidence,"size_measured_untrimmed",selected_outline||audit_face?
+        cv::format("%.3f,%.3f",raw_w*1000.,raw_h*1000.):std::string("--"));
+      add(evidence,"size_used_for_geometry",cube?cv::format("%.3f",cube->edge*1000.):std::string("--"));
+      add(evidence,"size_unknown_gate",size_unknown_gate);
       add(evidence,"size_audit_base_fit",base_cube?(base_cube->inferred?"INFERRED":"MEASURED"):"NONE");
       add(evidence,"size_audit_top_fit",top_cube?(top_cube->inferred?"INFERRED":"MEASURED"):"NONE");
       add(evidence,"size_audit_top_veto",veto_top?"true":"false");
