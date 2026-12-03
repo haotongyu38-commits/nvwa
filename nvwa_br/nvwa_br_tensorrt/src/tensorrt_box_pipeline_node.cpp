@@ -228,6 +228,7 @@ public:
     b121_tracking_=declare_parameter<bool>("preview_b121_tracking",envFlag("B121_TRACKING"));
     b121_legacy_rigid_=declare_parameter<bool>("preview_b121_legacy_rigid",envFlag("B121_LEGACY_RIGID"));
     b121_disable_missing_projection_=declare_parameter<bool>("preview_b121_disable_missing_projection",envFlag("B121_DISABLE_MISSING_PROJECTION"));
+    b121_full_box_debug_=declare_parameter<bool>("preview_b121_full_box_debug",envFlag("B121_FULL_BOX_DEBUG"));
     RCLCPP_INFO(get_logger(),"B121 model tracking: %s",b121_tracking_?"ON (display only)":"OFF");
     joint_top_enabled_=declare_parameter<bool>("preview_experimental_joint_top",envFlag("B54_EXPERIMENTAL_JOINT_TOP"));
     display_kalman_enabled_=declare_parameter<bool>("preview_display_kalman",displayKalmanDefault());
@@ -2764,7 +2765,8 @@ private:
           int missing_slot=-1;std::array<double,4> missing_box{};
           bool missing_valid=false;std::string missing_reason="NOT_EVALUATED";
         };
-        size_t b121_missing_drawn=0,b121_any_drawn=0,b121_missing_checked=0,b121_missing_accepted=0;
+        size_t b121_missing_drawn=0,b121_any_drawn=0,b121_missing_checked=0,b121_missing_accepted=0,b121_full_snapshots_saved=0;
+        std::string b121_missing_skip_reason;
         std::map<uint64_t,B121Extent> b121_extents;
         size_t b121_attempts=0,b121_accepted=0,b121_drawn=0,b121_budget_skips=0;
         int64_t b121_elapsed_ns=0;
@@ -3158,8 +3160,9 @@ private:
                   else if(steadyNs()-start>5000000LL||steadyNs()-begin>=28000000LL||!fresh(r.job->stamp_ns))reason="TIME_BUDGET";
                   else {
                     auto& ex=b121_extents[tower_id];ex.box=box;ex.slots=ui.observed_slot_tracks;ex.model=result.model;++b121_accepted;
-                    if(metric_full&&action_full&&result.model.observed[0]&&result.model.observed[1]&&result.model.observed[2])
-                      b121_tracker_.confirmFull(tower_id,r.job->stamp_ns,ui.observed_slot_tracks,result.model);
+                    const bool snapshot_ok=metric_full&&action_full&&result.model.observed[0]&&result.model.observed[1]&&result.model.observed[2]&&ui.observed_slot_tracks[0]&&ui.observed_slot_tracks[1]==tower_id&&ui.observed_slot_tracks[2];
+                    if(snapshot_ok){b121_tracker_.confirmFull(tower_id,r.job->stamp_ns,ui.observed_slot_tracks,result.model);++b121_full_snapshots_saved;}
+                    add(task.status[0],"b121_snapshot_gate_"+attempt_suffix,snapshot_ok?"SAVED":!metric_full?"NOT_METRIC_FULL":!action_full?"NOT_ACTION_FULL":"INCOMPLETE_MODEL_OR_IDS");
                   }
                   if(reason!="CURRENT_DEPTH_TRACKED")b121_tracker_.erase(tower_id);
                 }
@@ -3367,16 +3370,21 @@ private:
           // Separate display-only historical slot; never changes the raw
           // measured chain, nominal semantic probe or action authorization.
           auto b121_it=b121_extents.find(tower_id);
+          std::string missing_skip=!b121_tracking_?"DISABLED":b121_disable_missing_projection_?"ABLATION_DISABLED":chain.size()!=2?"NOT_TWO_SLOT_CHAIN":b121_it==b121_extents.end()?"NO_ACCEPTED_CURRENT_TRACK":"NOT_EVALUATED";
           if(ui.missing_slot_state=="EMPTY_CANDIDATE"||ui.missing_slot_state=="CONFIRMED_EMPTY"||missing_bottom)
             b121_tracker_.revokeFull(tower_id);
           if(b121_it!=b121_extents.end()&&chain.size()==2&&!b121_disable_missing_projection_){
             auto& ex=b121_it->second;const int missing=two_with_top?0:2;ex.missing_slot=missing;
             const auto check=[&]()->std::string{
-              if(!ui.missing_extent_valid||ui.missing_slot!=missing||missing_bottom||partial_full||
-                 ui.missing_slot_state=="EMPTY_CANDIDATE"||ui.missing_slot_state=="CONFIRMED_EMPTY")return "CURRENT_STRUCTURE_VETO";
+              if(missing_bottom)return "MISSING_BOTTOM_CONTRADICTION";
+              if(partial_full)return "PARTIAL_FULL_PATH";
+              if(ui.missing_slot_state=="EMPTY_CANDIDATE"||ui.missing_slot_state=="CONFIRMED_EMPTY")return "CURRENT_EMPTY_SLOT";
+              if(!ui.missing_extent_valid)return "NO_NOMINAL_MISSING_EXTENT";
+              if(ui.missing_slot!=missing)return "MISSING_SLOT_MISMATCH";
               if(steadyNs()-begin>=28000000LL||!fresh(r.job->stamp_ns))return "TIME_BUDGET";
-              const auto candidate=b121_tracker_.missingFromFull(tower_id,r.job->stamp_ns,ex.slots,ex.model,missing);
-              if(!candidate)return "NO_COMPATIBLE_RECENT_FULL_POSE";
+              std::string snapshot_reason;
+              const auto candidate=b121_tracker_.missingFromFull(tower_id,r.job->stamp_ns,ex.slots,ex.model,missing,&snapshot_reason);
+              if(!candidate)return snapshot_reason;
               const auto& slot=*candidate;
               const auto& info=*r.job->rgbd.info;const auto& d=*r.job->rgbd.depth;
               const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
@@ -3435,9 +3443,14 @@ private:
               ex.missing_box=box;ex.missing_valid=true;++b121_missing_accepted;
               return "TRACKED_FROM_HISTORY";
             };
-            ex.missing_reason=check();
+            ex.missing_reason=check();missing_skip=ex.missing_reason;
             add(task.status[0],"b121_missing_reason_"+std::to_string(tower_id),ex.missing_reason);
             if(ex.missing_reason=="FREE_SPACE_CONTRADICTION")b121_tracker_.revokeFull(tower_id);
+          }
+          add(task.status[0],"b121_missing_skip_reason_"+std::to_string(tower_id),missing_skip);
+          if(chain.size()==2){
+            if(!b121_missing_skip_reason.empty())b121_missing_skip_reason+="|";
+            b121_missing_skip_reason+=std::to_string(tower_id)+":"+missing_skip;
           }
           const bool rejected_display=std::any_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].rigid_display_rejected;});
           // POSE_OUTLIER_HELD is a temporal DISPLAY innovation gate, not
@@ -3859,8 +3872,17 @@ private:
              !v.partial_supported&&!v.remembered_full&&!v.projected_history&&
              tracked->second.slots==v.observed_slot_tracks;
           if(b121_use_tracked){
-            draw_box=tracked->second.box;++b121_drawn;++b121_any_drawn;
+            draw_box=b121_full_box_debug_?tracked->second.box:nvwa::b121HorizontalPreviewBox(v.box,tracked->second.box);
+            ++b121_drawn;++b121_any_drawn;
           }
+          // Co-located comparison for every displayed tower, regardless of
+          // tracker acceptance. Coordinates are original image pixels.
+          const auto box_text=[](const std::array<double,4>& q){return cv::format("%.3f,%.3f,%.3f,%.3f",q[0],q[1],q[2],q[3]);};
+          const auto render_id=std::to_string(v.id);
+          add(task.status[0],"b121_baseline_box_"+render_id,box_text(v.box));
+          add(task.status[0],"b121_render_mode_"+render_id,b121_use_tracked?(b121_full_box_debug_?"FULL_TRACKED_BOX":"HORIZONTAL_ONLY"):"BASELINE");
+          add(task.status[0],"b121_render_source_"+render_id,std::to_string(t.current_source_id));
+          if(tracked!=b121_extents.end())add(task.status[0],"b121_candidate_box_"+render_id,box_text(tracked->second.box));
           if(!b121_extents.empty()){
             const bool matched=tracked!=b121_extents.end();
             const bool slots_match=matched&&tracked->second.slots==v.observed_slot_tracks;
@@ -3971,6 +3993,9 @@ private:
         add(task.status[0],"b121_any_drawn",std::to_string(b121_any_drawn));
         add(task.status[0],"b121_missing_checked",std::to_string(b121_missing_checked));
         add(task.status[0],"b121_missing_accepted",std::to_string(b121_missing_accepted));
+        add(task.status[0],"b121_full_snapshots_saved",std::to_string(b121_full_snapshots_saved));
+        add(task.status[0],"b121_full_box_debug",b121_full_box_debug_?"true":"false");
+        add(task.status[0],"b121_missing_skip_reason",!b121_tracking_?"DISABLED":b121_disable_missing_projection_?"ABLATION_DISABLED":b121_missing_skip_reason.empty()?"NO_TWO_SLOT_CHAIN":b121_missing_skip_reason);
         std::string b121_frame_reason;
         size_t b121_accepted_sources_drawn=0,b121_accepted_sources_rejected=0;
         for(const auto& entry:b121_extents){
@@ -5086,7 +5111,7 @@ private:
   nvwa::PreviewDisplayKalman upper_pose_kalman_,lower_pose_kalman_,geometry_box_kalman_;
   nvwa::PreviewGeometryKalman geometry_display_kalman_;
   nvwa::B121TowerTracker b121_tracker_;
-  bool b121_tracking_=false,b121_legacy_rigid_=false,b121_disable_missing_projection_=false;
+  bool b121_tracking_=false,b121_legacy_rigid_=false,b121_disable_missing_projection_=false,b121_full_box_debug_=false;
   nvwa::WeightedMaterialTracker weighted_tracker_;
   nvwa::GeometryFairOrder geometry_fair_;
   nvwa::FlipStabilizer flip_stabilizer_;
