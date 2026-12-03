@@ -86,5 +86,46 @@ int main(){
   tracker.confirmFull(2,t,ids,joint.model);
   tracker.revokeFull(2);
   assert(!tracker.missingFromFull(2,t+33333333LL,two_bases,top_hidden,2));
+  // A physically valid tower can have an off-centre and independently
+  // yawed top. Nominal heights are exact; do not flatten transverse geometry.
+  {
+    auto truth=makeModel();
+    truth.slots[2].center+=Eigen::Vector3d(.020,0.,.015);
+    truth.slots[2].axes=Eigen::AngleAxisd(.18,Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const std::array<const LocalCube*,3> measured{&truth.slots[0],&truth.slots[1],&truth.slots[2]};
+    const auto nominal=fitPreviewTowerModel(measured);assert(nominal);
+    const auto articulated=b121ArticulatedModel(*nominal,measured);
+    assert((nominal->slots[2].center-truth.slots[2].center).norm()>.015);
+    assert(articulated.slots[2].center.isApprox(truth.slots[2].center,1e-9));
+    assert(articulated.slots[2].axes.isApprox(truth.slots[2].axes,1e-9));
+    assert(std::abs((articulated.slots[0].center-articulated.middle.center).y()-.35)<1e-9);
+    assert(std::abs((articulated.slots[2].center-articulated.middle.center).y()+.275)<1e-9);
+    const auto xyz=cloud(truth);
+    const std::array<const std::vector<Eigen::Vector3d>*,3> current{&xyz[0],&xyz[1],&xyz[2]};
+    B121TowerTracker multi;
+    const int64_t start=2000000000LL;
+    assert(multi.update(2,start,ids,articulated,current).reason=="INITIALIZED_CURRENT_CAD");
+    const auto tracked=multi.update(2,start+33333333LL,ids,articulated,current);
+    assert(tracked.accepted&&tracked.rms_mm<1e-6);
+    multi.confirmFull(2,start+33333333LL,ids,tracked.model);
+    auto pair=makeModel(.004,.002);pair.observed[2]=false;pair.slots[2].inferred=true;
+    const B121Slots visible{1,2,0};
+    const auto missing_top=multi.missingFromFull(2,start+66666666LL,visible,pair,2);
+    assert(missing_top&&missing_top->inferred&&!pair.observed[2]);
+    assert(missing_top->center.isApprox(truth.slots[2].center+Eigen::Vector3d(.004,0.,.002),1e-8));
+    assert(missing_top->axes.isApprox(truth.slots[2].axes,1e-8));
+    // A prediction must not refresh full history or survive a contradiction.
+    assert(!multi.missingFromFull(2,start+1100000000LL,visible,pair,2));
+    multi.confirmFull(2,start+1200000000LL,ids,tracked.model);
+    multi.revokeFull(2);
+    assert(!multi.missingFromFull(2,start+1233333333LL,visible,pair,2));
+    multi.confirmFull(2,start+1300000000LL,ids,tracked.model);
+    assert(!multi.missingFromFull(2,start+1333333333LL,{7,2,0},pair,2));
+    // Established two-slot seed is unchanged.
+    const std::array<const LocalCube*,3> two{&truth.slots[0],&truth.slots[1],nullptr};
+    const auto two_nominal=fitPreviewTowerModel(two);assert(two_nominal);
+    const auto two_seed=b121ArticulatedModel(*two_nominal,two);
+    assert(two_seed.middle.center.isApprox(two_nominal->middle.center,1e-10)&&!two_seed.observed[2]);
+  }
   std::cout<<"PASS B121 multi-slot model tracking, symmetry, missing evidence, identity and relocalization\n";
 }
