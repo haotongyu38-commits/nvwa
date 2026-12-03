@@ -1945,8 +1945,17 @@ private:
         // One physical measurement per instance, then test both sizes
         // against that SAME observation. Do not charge quota before an
         // eligible plane and actual work budget are available.
-        auto budget=[&](){return fresh(job.stamp_ns)&&rgbd_spent_ns+steadyNs()-start<rgbd_budget_ns&&
-          steadyNs()-work_start<24000000LL;};
+        // Keep a share of the 5 ms work budget for later raw instances.
+        // A single block can use the full budget; with multiple blocks,
+        // reserve up to 1 ms per later attempt rather than burning all 5
+        // ms on the first failed search.
+        const size_t remaining_slots=rgbd_attempts_limit-rgbd_attempts_used-1;
+        const size_t later=std::min(remaining_slots,primary_count>0?primary_count-1:0);
+        const int64_t available=rgbd_budget_ns-rgbd_spent_ns;
+        const int64_t reserve=std::min<int64_t>(1000000LL*int64_t(later),std::max<int64_t>(0,available-1500000LL));
+        const int64_t local_budget=available-reserve;
+        auto budget=[&](){return fresh(job.stamp_ns)&&steadyNs()-start<local_budget&&
+          rgbd_spent_ns+steadyNs()-start<rgbd_budget_ns&&steadyNs()-work_start<24000000LL;};
         auto depth_at=[&](int x,int y)->double{
           if(x<0||y<0||x>=int(d.width)||y>=int(d.height))return 0.;
           const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;

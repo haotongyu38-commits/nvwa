@@ -398,12 +398,20 @@ inline std::optional<RgbdFaceMeasurement> previewJointMetricFace(
     seeds.push_back({"CLOUD",project(raw)});
     // A raw mask quad supplies only a search seed for a front-facing face.
     // No mask-derived boundary is accepted without current RGB-D support.
-    if(!mask.empty()&&std::abs(plane.normal.z())>=.90&&seeds.size()<2&&budget()){
-      auto q=previewFrontMaskQuad(mask,1.,1.);
-      if(q.size()==4)seeds.push_back({"MASK_QUAD",std::move(q)});
-    }
-    for(const auto& seed:seeds){
+    if(!mask.empty()&&std::abs(plane.normal.z())>=.90&&seeds.size()<2)
+      seeds.push_back({"MASK_QUAD",{}});
+    for(auto& seed:seeds){
       if(!budget()){audit.detail="TIME_BUDGET";return {};}
+      if(seed.first=="MASK_QUAD"){
+        // Only compute the mask fallback when needed, and only on its
+        // padded bounding ROI. A clipped silhouette is not a full face.
+        const auto box=cv::boundingRect(mask);
+        if(box.area()>0&&box.x>=5&&box.y>=5&&box.br().x<=mask.cols-5&&box.br().y<=mask.rows-5){
+          const cv::Rect roi(box.x-5,box.y-5,box.width+10,box.height+10);
+          seed.second=previewFrontMaskQuad(mask(roi),1.,1.);
+          for(auto& p:seed.second){p.x+=roi.x;p.y+=roi.y;}
+        }
+      }
       if(seed.second.size()!=4)continue;
       audit.search_init=seed.first;
       std::array<JointEdgePoint,4> initial{},corners{};
