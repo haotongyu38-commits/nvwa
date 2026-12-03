@@ -58,5 +58,18 @@ int main(){
   auto observed_rect=nvwa::measureObservedRgbdFace(multi,1,rect,rectangular,K,D,rect_depth,why);
   assert(observed_rect&&std::abs(observed_rect->lengths_mm[0]-200.)<1e-9&&std::abs(observed_rect->lengths_mm[1]-170.)<1e-9);
   assert(!nvwa::nominalFaceFromObservedQuad(plane,pts,.2,rect,K,D,why));
+  // Current R geometry replaces a close biased CAD only when independent
+  // measured-corner residual is not worsened. No history can create a fit.
+  auto biased=fit->cube;biased.center.x()+=.008;
+  assert(nvwa::rgbdRefinementCompatible(biased,fit->cube,*measured));
+  biased.center.x()+=.030;
+  assert(!nvwa::rgbdRefinementCompatible(biased,fit->cube,*measured));
+  const auto sig=nvwa::rgbdFaceSignature(measured->corners,multi.planes[1]);
+  auto adjacent=sig;adjacent.normal=Eigen::Vector3d(1,0,0);
+  assert(nvwa::sameRgbdFace(sig,sig)&&!nvwa::sameRgbdFace(sig,adjacent));
+  auto far=sig;far.center.z()+=.1;
+  assert(!nvwa::sameRgbdFace(sig,far));
+  // Opposite size is rejected explicitly by actual RGB-D side lengths.
+  assert(!nvwa::nominalFaceFromObservedQuad(plane,pts,.35,observed,K,D,why)&&why=="RGBD_SIZE_GATE");
   std::cout<<"Top-face red/blue rectification and reversal tests passed\n";
 }

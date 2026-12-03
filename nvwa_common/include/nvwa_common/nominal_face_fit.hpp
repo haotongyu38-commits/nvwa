@@ -1,5 +1,6 @@
 #pragma once
 #include <nvwa_common/preview_front_face.hpp>
+#include <chrono>
 namespace nvwa {
 // Alternative current-frame pose evidence; dimensions are rule parameters.
 // Never use a nominal outline as an observed RGB boundary.
@@ -28,6 +29,10 @@ inline std::optional<NominalFaceFit> nominalFaceFromObservedQuad(
     if(!std::isfinite(z)||z<.15||z>4.)return fail("RANGE");
     p[i]=r*z;center+=p[i]*.25;
   }
+  // Actual ray/plane edge lengths replace cloud-outline spans in this
+  // alternative size gate. Retain the existing nearSize tolerance.
+  for(size_t i=0;i<4;++i)
+    if(!nearSize((p[(i+1)%4]-p[i]).norm(),edge))return fail("RGBD_SIZE_GATE");
   Eigen::Vector3d x=(p[1]-p[0]+p[2]-p[3])*.5,y=(p[3]-p[0]+p[2]-p[1])*.5;
   if(x.norm()<.045||y.norm()<.045)return fail("DEGENERATE");
   x.normalize();y-=x*x.dot(y);
@@ -75,13 +80,55 @@ struct RgbdFaceMeasurement {
   std::array<Eigen::Vector3d,4> corners{};
   std::array<double,4> lengths_mm{},edge_support{};
   std::vector<cv::Point2d> pixels;
+  std::string search_init;
 };
+// Previous face only orders CURRENT candidate processing; never supplies
+// geometry or eligibility. Both center and outward normal are in one frame.
+struct RgbdFacePreference {
+  Eigen::Vector3d center=Eigen::Vector3d::Zero(),normal=Eigen::Vector3d::Zero();
+};
+inline RgbdFacePreference rgbdFaceSignature(const std::array<Eigen::Vector3d,4>& corners,
+    const PlaneFit& plane){
+  RgbdFacePreference f;
+  for(const auto& p:corners)f.center+=p*.25;
+  f.normal=plane.normal;
+  if(f.normal.dot(f.center)>0.)f.normal=-f.normal;
+  return f;
+}
+inline bool sameRgbdFace(const RgbdFacePreference& a,const RgbdFacePreference& b){
+  if(!a.center.allFinite()||!b.center.allFinite()||!a.normal.allFinite()||!b.normal.allFinite())return false;
+  const Eigen::Vector3d d=a.center-b.center;
+  return a.normal.dot(b.normal)>=.94&&d.norm()<=.12&&std::abs(d.dot(b.normal))<=.04;
+}
+// Compare to current observed corners, respecting all cube symmetries.
+inline double rgbdCornerRms(const LocalCube& q,const RgbdFaceMeasurement& obs){
+  const auto vertices=q.vertices();double sum=0.;
+  for(const auto& p:obs.corners){
+    double best=INFINITY;
+    for(const auto& v:vertices)best=std::min(best,(v-p).squaredNorm());
+    sum+=best;
+  }
+  return std::sqrt(sum/4.);
+}
+inline bool rgbdRefinementCompatible(const LocalCube& legacy,const LocalCube& current,
+    const RgbdFaceMeasurement& obs){
+  if(legacy.inferred||current.inferred||!nearSize(current.edge,legacy.edge,.001)||
+     !legacy.center.allFinite()||!current.center.allFinite()||!legacy.axes.allFinite()||
+     !current.axes.allFinite()||current.coverage<.78||
+     (current.center-legacy.center).norm()>.025)return false;
+  const Eigen::Matrix3d alignment=(legacy.axes.transpose()*current.axes).cwiseAbs();
+  for(int i=0;i<3;++i)if(alignment.col(i).maxCoeff()<.984807753)return false;
+  // Do not replace an accepted pose with one worse on independent current
+  // boundary correspondences. 0.5 mm allows numerical/measurement ties.
+  return rgbdCornerRms(current,obs)<=rgbdCornerRms(legacy,obs)+.0005;
+}
 struct NominalFaceAudit {
   size_t candidates=0,tried=0,best_inliers=0;
-  double best_score=0.;
+  double best_score=0.,edge_fit_ms=0.;
   std::string detail;
 };
-inline std::vector<size_t> nominalFaceCandidates(const MeasuredCuboid& m,NominalFaceAudit& audit){
+inline std::vector<size_t> nominalFaceCandidates(const MeasuredCuboid& m,NominalFaceAudit& audit,
+    const RgbdFacePreference* preferred=nullptr){
   std::vector<size_t> out;
   for(size_t i=0;i<m.outlines.size();++i){
     const auto& o=m.outlines[i];
@@ -97,7 +144,13 @@ inline std::vector<size_t> nominalFaceCandidates(const MeasuredCuboid& m,Nominal
   std::sort(out.begin(),out.end(),[&](size_t a,size_t b){
     const auto& x=m.planes[m.outlines[a].plane_index];
     const auto& y=m.planes[m.outlines[b].plane_index];
-    return x.inliers.size()*std::abs(x.normal.z())>y.inliers.size()*std::abs(y.normal.z());
+    if(preferred){
+      const bool ax=sameRgbdFace(rgbdFaceSignature(m.outlines[a].raw_extent_corners,x),*preferred);
+      const bool by=sameRgbdFace(rgbdFaceSignature(m.outlines[b].raw_extent_corners,y),*preferred);
+      if(ax!=by)return ax;
+    }
+    const double xs=x.inliers.size()*std::abs(x.normal.z()),ys=y.inliers.size()*std::abs(y.normal.z());
+    return xs==ys?a<b:xs>ys;
   });
   audit.candidates=out.size();
   if(out.empty())audit.detail=m.outlines.empty()?"NO_OUTLINE":"NO_PLANE_WITH_80_INLIERS_RMS_6MM_NORMAL_Z_065";
@@ -194,8 +247,8 @@ inline std::optional<NominalFaceFit> previewNominalFaceCube(
     const MeasuredCuboid& m,const std::vector<Eigen::Vector3d>& cloud,double edge,
     const cv::Mat& rgb,const cv::Mat& K,const cv::Mat& D,DepthAt depth_at,std::string& why,
     NominalFaceAudit& audit,std::optional<RgbdFaceMeasurement>& measurement,
-    Budget budget,const LocalCube* legacy=nullptr){
-  const auto order=nominalFaceCandidates(m,audit);
+    Budget budget,const LocalCube* legacy=nullptr,const RgbdFacePreference* preferred=nullptr){
+  const auto order=nominalFaceCandidates(m,audit,preferred);
   if(order.empty()){why=audit.detail;return {};}
   std::optional<NominalFaceFit> best;
   for(size_t oi:order){
@@ -235,10 +288,13 @@ inline std::optional<NominalFaceFit> previewNominalFaceCube(
       for(const auto& c:corners)if(c.allFinite()&&c.z()>.15)xyz.emplace_back(c.x(),c.y(),c.z());
       if(xyz.size()!=4)continue;
       std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+      const auto edge_begin=std::chrono::steady_clock::now();
       const auto observed=previewRefineFrontRgbQuad(rgb,uv,12);
+      audit.edge_fit_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-edge_begin).count();
       if(observed.size()!=4){reason="RGB_FOUR_EDGES";continue;}
       auto obs=measureObservedRgbdFace(m,o.plane_index,observed,rgb,K,D,depth_at,reason);
       if(!obs)continue;
+      obs->search_init=use_raw?"CLOUD":legacy?"CAD_POSE":"NOMINAL_SEED";
       auto fit=nominalFaceFromObservedQuad(plane,cloud,edge,observed,K,D,reason);
       if(!fit){
         // Measured boundary remains usable even if fixed-size pose fails.

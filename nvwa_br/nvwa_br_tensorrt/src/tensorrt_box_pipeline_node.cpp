@@ -794,6 +794,14 @@ private:
     nvwa::MeasuredCuboid completion_planes;
   };
   bool b121_nominal_face_=false;
+  struct RgbdFaceHistory {
+    nvwa::RgbdFacePreference signature;
+    int64_t stamp=0;
+    uint64_t face_id=0;
+    bool world=false;
+  };
+  std::map<uint64_t,RgbdFaceHistory> rgbd_face_history_;
+  uint64_t rgbd_next_face_id_=1;
   struct BorderAuditRequest {
     size_t row,seg,face;
     std::array<Eigen::Vector3d,4> raw;
@@ -1240,7 +1248,12 @@ private:
     }
     std::vector<nvwa::DisplayBoxResult> display_tracks;
     if(display_kf)display_tracks=geometry_box_kalman_.update(display_samples,job.stamp_ns,false);
-    else geometry_box_kalman_.reset();
+    else {geometry_box_kalman_.reset();rgbd_face_history_.clear();}
+    for(auto it=rgbd_face_history_.begin();it!=rgbd_face_history_.end();){
+      if(job.stamp_ns<=it->second.stamp||job.stamp_ns-it->second.stamp>180000000LL||it->second.world!=world)
+        it=rgbd_face_history_.erase(it);
+      else ++it;
+    }
     size_t display_filtered_cubes=0,rigid_depth_tracks=0,rigid_pose_rejected=0;
     rejected.resize(primary_count,false);measured_ok.resize(primary_count,false);
     const auto initial=nvwa::fusePreviewInstances(job.pose_boxes,segs,merged_pose,merged_seg,int(im.width),int(im.height));
@@ -1899,6 +1912,30 @@ private:
       std::optional<nvwa::NominalFaceFit> nominal_fit;
       std::optional<nvwa::RgbdFaceMeasurement> rgbd_measurement;
       nvwa::NominalFaceAudit nominal_audit;
+      std::string rgbd_geometry="NOT_USED";
+      uint64_t rgbd_face_id=0;
+      const uint64_t rgbd_track=si<display_tracks.size()?display_tracks[si].id:0;
+      const auto previous=rgbd_face_history_.find(rgbd_track);
+      std::optional<nvwa::RgbdFacePreference> preferred;
+      const auto toReference=[&](const nvwa::RgbdFacePreference& f){
+        if(!world)return f;
+        const auto p=track_pose.apply({f.center.x(),f.center.y(),f.center.z()});
+        const Eigen::Vector3d tip=f.center+f.normal;
+        const auto q=track_pose.apply({tip.x(),tip.y(),tip.z()});
+        return nvwa::RgbdFacePreference{Eigen::Vector3d(p[0],p[1],p[2]),
+          Eigen::Vector3d(q[0]-p[0],q[1]-p[1],q[2]-p[2])};
+      };
+      if(rgbd_track&&previous!=rgbd_face_history_.end()){
+        preferred=previous->second.signature;
+        if(world){
+          const auto f=*preferred;
+          const auto p=track_pose.inverse({f.center.x(),f.center.y(),f.center.z()});
+          const Eigen::Vector3d tip=f.center+f.normal;
+          const auto q=track_pose.inverse({tip.x(),tip.y(),tip.z()});
+          preferred=nvwa::RgbdFacePreference{Eigen::Vector3d(p[0],p[1],p[2]),
+            Eigen::Vector3d(q[0]-p[0],q[1]-p[1],q[2]-p[2])};
+        }
+      }
       if(std::string(nominal_gate)=="ELIGIBLE"){
         nominal_face_slots[nominal_slot]=true;
         const auto start=steadyNs();
@@ -1911,24 +1948,32 @@ private:
         };
         try{
           if(legacy){
-            // Improve displayed/measured lengths even when legacy CAD
-            // already succeeded. Never replace accepted legacy geometry.
+            // R is a current metric pose proposal, not a display-only quad.
             auto& why=legacy->edge<.25?nominal200:nominal350;
-            (void)nvwa::previewNominalFaceCube(measured,points,legacy->edge,color_raw,K,D,depth_at,why,
-              nominal_audit,rgbd_measurement,budget,legacy);
+            auto fit=nvwa::previewNominalFaceCube(measured,points,legacy->edge,color_raw,K,D,depth_at,why,
+              nominal_audit,rgbd_measurement,budget,legacy,preferred?&*preferred:nullptr);
+            if(fit&&rgbd_measurement&&(!top_cube||!size.rejects_top)&&
+               fresh(job.stamp_ns)&&steadyNs()-start<5000000LL&&steadyNs()-work_start<24000000LL){
+              if(nvwa::rgbdRefinementCompatible(*legacy,fit->cube,*rgbd_measurement)){
+                nominal_fit=fit;
+                if(base_cube)base_cube=fit->cube;else top_cube=fit->cube;
+                rgbd_geometry="REFINED_CURRENT_CAD";
+              }else {why="LEGACY_POSE_CONFLICT";rgbd_geometry="LEGACY_POSE_CONFLICT";}
+            }else if(fit){why="RESULT_EXPIRED_OR_VETO";rgbd_geometry=why;}
           }else{
             std::optional<nvwa::NominalFaceFit> a,t;
             std::optional<nvwa::RgbdFaceMeasurement> ma,mt;
             nvwa::NominalFaceAudit aa,ta;
-            auto base=[&](){if(budget())a=nvwa::previewNominalFaceCube(measured,points,.35,color_raw,K,D,depth_at,nominal350,aa,ma,budget);
+            auto base=[&](){if(budget())a=nvwa::previewNominalFaceCube(measured,points,.35,color_raw,K,D,depth_at,nominal350,aa,ma,budget,nullptr,preferred?&*preferred:nullptr);
               else nominal350="TIME_BUDGET";};
             auto top=[&](){if(size.rejects_top)nominal200="SIZE_VETO";
-              else if(budget())t=nvwa::previewNominalFaceCube(measured,points,.20,color_raw,K,D,depth_at,nominal200,ta,mt,budget);
+              else if(budget())t=nvwa::previewNominalFaceCube(measured,points,.20,color_raw,K,D,depth_at,nominal200,ta,mt,budget,nullptr,preferred?&*preferred:nullptr);
               else nominal200="TIME_BUDGET";};
             // Network class only orders computation; never chooses the winner.
             if(nominal_top_hint){top();base();}else{base();top();}
             nominal_audit.candidates=std::max(aa.candidates,ta.candidates);
             nominal_audit.tried=aa.tried+ta.tried;
+            nominal_audit.edge_fit_ms=aa.edge_fit_ms+ta.edge_fit_ms;
             nominal_audit.best_inliers=std::max(aa.best_inliers,ta.best_inliers);
             nominal_audit.best_score=std::max(aa.best_score,ta.best_score);
             nominal_audit.detail="350:"+aa.detail+";200:"+ta.detail;
@@ -1936,12 +1981,24 @@ private:
                fresh(job.stamp_ns)&&steadyNs()-start<5000000LL&&steadyNs()-work_start<24000000LL){
               nominal_fit=a?a:t;rgbd_measurement=a?ma:mt;
               if(a)base_cube=a->cube;else top_cube=t->cube;
+              rgbd_geometry="RECOVERED_CURRENT_CAD";
             }else if(a||t){nominal350="AMBIGUOUS_OR_EXPIRED";nominal200="AMBIGUOUS_OR_EXPIRED";}
             else if(bool(ma)!=bool(mt))rgbd_measurement=ma?ma:mt;
           }
-          if(!fresh(job.stamp_ns)||steadyNs()-start>=5000000LL||steadyNs()-work_start>=24000000LL)
-            rgbd_measurement.reset();
+          // Never invalidate the measurement after committing its current
+          // CAD: the drawing, size evidence and logs must stay in lockstep.
+          if(!nominal_fit&&(!fresh(job.stamp_ns)||steadyNs()-start>=5000000LL||steadyNs()-work_start>=24000000LL)){
+            rgbd_measurement.reset();rgbd_geometry="RESULT_EXPIRED";
+          }
         }catch(const cv::Exception&){nominal350="CV_EXCEPTION";nominal200="CV_EXCEPTION";rgbd_measurement.reset();}
+      }
+      const bool rgbd_used=bool(nominal_fit)&&bool(rgbd_measurement);
+      if(rgbd_used&&rgbd_track&&rgbd_measurement->plane_index<measured.planes.size()){
+        const auto sig=toReference(nvwa::rgbdFaceSignature(rgbd_measurement->corners,
+          measured.planes[rgbd_measurement->plane_index]));
+        rgbd_face_id=previous!=rgbd_face_history_.end()&&nvwa::sameRgbdFace(sig,previous->second.signature)?
+          previous->second.face_id:rgbd_next_face_id_++;
+        rgbd_face_history_[rgbd_track]={sig,job.stamp_ns,rgbd_face_id,world};
       }
       auto cube=base_cube?base_cube:top_cube;
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
@@ -1951,7 +2008,9 @@ private:
         for(const auto& p:measured.corners)observed.push_back({p,3});
         for(const auto& p:measured.edge_corners)observed.push_back({p,2});
         for(const auto& f:measured.outlines)for(size_t k=0;k<4;++k)
-          if(f.corner_supported[k])observed.push_back({f.corners[k],1});
+          if(f.corner_supported[k]&&(!rgbd_used||f.plane_index!=rgbd_measurement->plane_index))
+            observed.push_back({f.corners[k],1});
+        if(rgbd_used)for(const auto& p:rgbd_measurement->corners)observed.push_back({p,1});
         const uint64_t display_id=si<display_tracks.size()?display_tracks[si].id:0;
         const bool track_budget=rigid_depth_track_&&steadyNs()-work_start<22000000LL;
         if(track_budget)display_cube=geometry_display_kalman_.update(display_id,*cube,observed,points);
@@ -2014,16 +2073,18 @@ private:
       };
       for(const auto& pt:measured.corners)collect(pt,1.);
       for(const auto& pt:measured.edge_corners)collect(pt,.8);
+      if(rgbd_used)for(const auto& p:rgbd_measurement->corners)collect(p,.55);
       for(const auto& face:measured.outlines)for(size_t i=0;i<4;++i)
-        if(face.corner_supported[i])collect(face.corners[i],.55);
+        if(face.corner_supported[i]&&(!rgbd_used||face.plane_index!=rgbd_measurement->plane_index))
+          collect(face.corners[i],.55);
       rejected[si]=size.rejects_top;
       const cv::Scalar outline_color(255,80,255);
       // Draw supported plane-boundary estimates separately from actual
       // two-/three-plane intersections. Suppress image-border corner claims.
       for(const auto& face:measured.outlines){
-        // Independently measured RGB-D boundary replaces the raw outline
-        // only in the display. Keep the RANSAC and raw size records intact.
-        if(rgbd_measurement&&rgbd_measurement->plane_index==face.plane_index){
+        // R is drawn only when the same observed quad entered current CAD.
+        // Raw extent diagnostics remain intact and separate.
+        if(rgbd_used&&rgbd_measurement->plane_index==face.plane_index){
           for(size_t i=0;i<4;++i){
             auto a=project(rgbd_measurement->corners[i]),z=project(rgbd_measurement->corners[(i+1)%4]);
             if(!a||!z)continue;
@@ -2137,10 +2198,26 @@ private:
       add(evidence,"nominal_face_required_score","NO_GLOBAL_SCORE:inliers>=80,rmse<=6mm,abs_normal_z>=0.65");
       add(evidence,"nominal_face_reject_detail",nominal_audit.detail);
       add(evidence,"b121_rgbd_edge_measured",rgbd_measurement?"true":"false");
+      add(evidence,"rgbd_measure_valid",rgbd_measurement?"true":"false");
+      add(evidence,"rgbd_measure_used_in_geometry",rgbd_used?"true":"false");
+      add(evidence,"rgbd_measure_geometry_result",rgbd_geometry);
+      add(evidence,"rgbd_measure_plane_index",rgbd_measurement?std::to_string(rgbd_measurement->plane_index):"--");
+      add(evidence,"rgbd_measure_candidates",std::to_string(nominal_audit.candidates));
+      add(evidence,"rgbd_measure_edge_fit_ms",cv::format("%.3f",nominal_audit.edge_fit_ms));
+      add(evidence,"rgbd_measure_search_init",rgbd_measurement?rgbd_measurement->search_init:"--");
+      add(evidence,"rgbd_measure_reject_reason",rgbd_used?"OK":"350:"+nominal350+";200:"+nominal200+";geometry:"+rgbd_geometry);
+      add(evidence,"rgbd_measure_track_id",std::to_string(rgbd_track));
+      add(evidence,"rgbd_measure_face_id",std::to_string(rgbd_face_id));
       if(rgbd_measurement){
         const auto& e=rgbd_measurement->lengths_mm;
         const auto& es=rgbd_measurement->edge_support;
         add(evidence,"b121_rgbd_measured_edges_mm",cv::format("%.3f,%.3f,%.3f,%.3f",e[0],e[1],e[2],e[3]));
+        for(size_t i=0;i<4;++i){
+          add(evidence,"rgbd_measure_len_mm_"+std::to_string(i),cv::format("%.3f",e[i]));
+          const auto& p=rgbd_measurement->pixels[i];
+          add(evidence,"rgbd_measure_corners_px_"+std::to_string(2*i),cv::format("%.3f",p.x));
+          add(evidence,"rgbd_measure_corners_px_"+std::to_string(2*i+1),cv::format("%.3f",p.y));
+        }
         add(evidence,"b121_rgbd_measured_plane",std::to_string(rgbd_measurement->plane_index));
         add(evidence,"b121_rgbd_edge_support",cv::format("%.3f,%.3f,%.3f,%.3f",es[0],es[1],es[2],es[3]));
       }
@@ -2721,6 +2798,7 @@ private:
     const auto reset_consensus=[&](bool reset_display=true){
       ++cert_reset_count;
       b121_tracker_.reset();
+      rgbd_face_history_.clear();
       if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();tower_semantic.reset();inset_id=0;cropped_base_verdict={};}
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
