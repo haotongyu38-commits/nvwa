@@ -56,5 +56,35 @@ int main(){
   tracker.reset();tracker.update(2,t,ids,real,ptr);
   auto moved=makeModel(.10,0.);
   assert(tracker.update(2,t+=33333333LL,ids,moved,ptr).reason=="RELOCALIZED_CURRENT_CAD");
+  // A correctly sized tower need not be horizontally coaxial.
+  auto offset=makeModel();
+  offset.slots[2].center+=Eigen::Vector3d(.016,0.,-.019);
+  offset.slots[2].axes=Eigen::AngleAxisd(.10,Eigen::Vector3d::UnitY()).toRotationMatrix();
+  std::array<const LocalCube*,3> measured{&offset.slots[0],&offset.slots[1],&offset.slots[2]};
+  const auto common=fitPreviewTowerModel(measured);assert(common);
+  const auto articulated=b121ArticulatedModel(*common,measured);
+  assert(articulated.slots[2].center.isApprox(offset.slots[2].center,1e-8));
+  assert(articulated.slots[2].axes.isApprox(offset.slots[2].axes,1e-8));
+  assert(std::abs((articulated.slots[0].center-articulated.middle.center).y()-.35)<1e-9);
+  assert(std::abs((articulated.slots[2].center-articulated.middle.center).y()+.275)<1e-9);
+  auto offset_points=cloud(offset);
+  std::array<const std::vector<Eigen::Vector3d>*,3> offset_ptr{&offset_points[0],&offset_points[1],&offset_points[2]};
+  tracker.reset();t+=33333333LL;
+  tracker.update(2,t,ids,articulated,offset_ptr);
+  const auto joint=tracker.update(2,t+=33333333LL,ids,articulated,offset_ptr);
+  assert(joint.accepted&&joint.rms_mm<1e-5);
+  // A hidden slot requires a prior complete validated observation and
+  // two consistent current IDs; partial hypotheses never become measurements.
+  tracker.confirmFull(2,t,ids,joint.model);
+  auto top_hidden=joint.model;top_hidden.observed[2]=false;top_hidden.slots[2].inferred=true;
+  const B121Slots two_bases{1,2,0};
+  auto guess=tracker.missingFromFull(2,t+33333333LL,two_bases,top_hidden,2);
+  assert(guess&&guess->inferred&&guess->center.isApprox(joint.model.slots[2].center,1e-8));
+  auto displaced=top_hidden;displaced.slots[0].center.x()+=.020;
+  assert(!tracker.missingFromFull(2,t+33333333LL,two_bases,displaced,2));
+  assert(!tracker.missingFromFull(2,t+1000000001LL,two_bases,top_hidden,2));
+  tracker.confirmFull(2,t,ids,joint.model);
+  tracker.revokeFull(2);
+  assert(!tracker.missingFromFull(2,t+33333333LL,two_bases,top_hidden,2));
   std::cout<<"PASS B121 multi-slot model tracking, symmetry, missing evidence, identity and relocalization\n";
 }
