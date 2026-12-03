@@ -44,6 +44,30 @@ int main(){
   assert(o.untrimmed_width_m<.35&&o.untrimmed_height_m<.35);
   assert((o.corners[1]-o.corners[0]).norm()>.28);
   assert((o.corners[1]-o.corners[0]).norm()<.36);
+  // Deliberately nonuniform sampling: a sparse genuine boundary is
+  // outside the 1% quantile, but has distributed tangential support.
+  std::vector<Eigen::Vector2d> xy;
+  for(int i=0;i<30;++i)for(int j=0;j<30;++j)
+    xy.emplace_back(.01+.33*i/29.,.35*j/29.);
+  for(int j=0;j<5;++j)xy.emplace_back(0.,.035+.07*j);
+  xy.emplace_back(-.04,.17); // isolated coplanar flying point
+  std::vector<double> xs;for(const auto& p:xy)xs.push_back(p.x());
+  std::sort(xs.begin(),xs.end());
+  bool recovered=false;
+  const auto lo=recoverSupportedOutlineTail(xy,xs,xs.size()/100,0,false,0.,.35,recovered);
+  assert(recovered&&std::abs(lo)<1e-9);
+  // Remove the distributed evidence: the outlier must stay excluded.
+  xy.resize(900);xy.emplace_back(-.04,.17);
+  xs.clear();for(const auto& p:xy)xs.push_back(p.x());
+  std::sort(xs.begin(),xs.end());
+  const auto safe=recoverSupportedOutlineTail(xy,xs,xs.size()/100,0,false,0.,.35,recovered);
+  assert(!recovered&&std::abs(safe-.01)<1e-9);
+  // Symmetric high-side check; no CAD nominal prior in the estimator.
+  for(auto& p:xy)p.x()=-p.x();
+  xs.clear();for(const auto& p:xy)xs.push_back(p.x());
+  std::sort(xs.begin(),xs.end());
+  const auto hi=recoverSupportedOutlineTail(xy,xs,xs.size()/100,0,true,0.,.35,recovered);
+  assert(!recovered&&std::abs(hi+.01)<1e-9);
   assert(measureVisibleEdges({}).outlines.empty());
   assert(!measureVisibleEdges({}).exceeds_top);
   std::cout<<"PASS independent visible-edge support fixtures\n";

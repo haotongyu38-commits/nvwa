@@ -892,7 +892,11 @@ private:
       // The native aligned depth grid may already be sparse at distance.
       // Densify only small ROIs (<=1600 examined pixels), not full frames.
       // Keep existing mask erosion and explicit sampling modes unchanged.
-      const int stride=requested?requested:area<=1600.?1:std::max(2,int(std::ceil(std::sqrt(area/1000.))));
+      // TOP masks often cover only a few depth samples across a face.
+      // Increase spatial sampling modestly under the existing time budget;
+      // class selects sampling density only, never the measured dimensions.
+      const double grid_target=b.class_id==2&&steadyNs()-work_start<18000000LL?1500.:1000.;
+      const int stride=requested?requested:area<=1600.?1:std::max(2,int(std::ceil(std::sqrt(area/grid_target))));
       if(!requested&&stride==1)++dense_small_roi_samples;
       std::vector<cv::Point2d> uv,norm;std::vector<double> z;
       SampleAudit audit;
@@ -1769,6 +1773,23 @@ private:
       add(evidence,"size_audit_top_requested",top?"true":"false");
       add(evidence,"size_audit_clipped",b.x1<5||b.y1<5||b.x2>im.width-5||b.y2>im.height-5?"true":"false");
       add(evidence,"size_audit_mask_source",hint.source);
+      add(evidence,"size_audit_span_rejects_top",size.rejects_top?"true":"false");
+      // Count sampled depth pixels, not estimated full visible face area.
+      // Plane inliers index the very same samples used to construct points.
+      for(size_t j=0;j<measured.planes.size();++j){
+        const auto& plane=measured.planes[j];
+        int minx=int(im.width),miny=int(im.height),maxx=-1,maxy=-1;
+        size_t count=0;
+        for(size_t k:plane.inliers)if(k<samples.size()){
+          const auto& px=samples[k].pixel;
+          minx=std::min(minx,px.x);miny=std::min(miny,px.y);
+          maxx=std::max(maxx,px.x);maxy=std::max(maxy,px.y);++count;
+        }
+        const bool border=count&&(minx<5||miny<5||maxx>=int(im.width)-5||maxy>=int(im.height)-5);
+        add(evidence,"size_audit_plane_"+std::to_string(j),cv::format(
+          "sampled_pixels=%zu sample_bbox=%d,%d,%d,%d near_image_border=%d rmse_mm=%.3f abs_normal_z=%.4f",
+          count,minx,miny,maxx,maxy,int(border),1000.*plane.rmse,std::abs(plane.normal.z())));
+      }
       // Observed geometric extents are distinct from the nominal CAD edge.
       // All candidates (including rejected ones) retain actual support masks.
       for(size_t j=0;j<measured.outlines.size();++j){
@@ -1779,10 +1800,17 @@ private:
           sides+=face.side_supported[a]?'1':'0';corners+=face.corner_supported[a]?'1':'0';
           lengths[a]=1000.*(face.corners[(a+1)%4]-face.corners[a]).norm();
         }
+        std::string tails,projected;
+        for(size_t a=0;a<4;++a){
+          tails+=face.recovered_tail[a]?'1':'0';
+          const auto uv=projectFull(face.corners[a],false);
+          projected+=!uv?'?':(uv->x>=0&&uv->x<im.width&&uv->y>=0&&uv->y<im.height?'1':'0');
+        }
         add(evidence,"size_audit_face_"+std::to_string(j),cv::format(
-          "plane=%zu edges_mm=%.3f,%.3f,%.3f,%.3f untrimmed_mm=%.3f,%.3f sides=%s corners=%s",
+          "plane=%zu edges_mm=%.3f,%.3f,%.3f,%.3f untrimmed_mm=%.3f,%.3f sides=%s corners=%s quantile_mm=%.3f,%.3f recovered_tails=%s projected_inside=%s",
           face.plane_index,lengths[0],lengths[1],lengths[2],lengths[3],
-          1000.*face.untrimmed_width_m,1000.*face.untrimmed_height_m,sides.c_str(),corners.c_str()));
+          1000.*face.untrimmed_width_m,1000.*face.untrimmed_height_m,sides.c_str(),corners.c_str(),
+          1000.*face.quantile_width_m,1000.*face.quantile_height_m,tails.c_str(),projected.c_str()));
       }
       for(size_t j=0;j<measured.edges.size();++j)
         add(evidence,"size_audit_seam_mm_"+std::to_string(j),cv::format("%.3f",1000.*measured.edges[j].length()));

@@ -16,9 +16,11 @@ struct FaceOutline {
   std::array<bool,4> side_supported{};
   std::array<bool,4> corner_supported{};
   size_t plane_index=0;
-  // Diagnostic only: extent of the same projected inlier set before 1% trim.
-  // Not a certified physical edge; may include outliers or occlusion.
+  // Raw extrema and legacy quantile extent are diagnostic, not CAD truth.
   double untrimmed_width_m=0.,untrimmed_height_m=0.;
+  double quantile_width_m=0.,quantile_height_m=0.;
+  // x-min, x-max, y-min, y-max; true only for a recovered supported tail.
+  std::array<bool,4> recovered_tail{};
 };
 struct MeasuredCuboid {
   std::vector<MeasuredEdge> edges;
@@ -34,6 +36,38 @@ struct MeasuredCuboid {
   std::optional<PlaneFit> single_face;
   std::vector<PlaneFit> planes; // indices into the same current cloud
 };
+// A fixed percentile can remove real planar boundaries when perspective
+// and sparse depth sampling distribute points unevenly. Recover only a
+// measured tail supported across >=4 of 5 tangential bins in a narrow
+// metric strip. Otherwise retain the original quantile (outlier protection).
+// No nominal edge size, extrapolation, or relaxed CAD tolerance.
+inline double recoverSupportedOutlineTail(
+    const std::vector<Eigen::Vector2d>& xy,const std::vector<double>& sorted,
+    size_t trim,int axis,bool high,double tangent_lo,double tangent_hi,
+    bool& recovered) {
+  recovered=false;
+  const size_t count=sorted.size();
+  const double baseline=sorted[high?count-1-trim:trim];
+  const double span=tangent_hi-tangent_lo;
+  if(trim==0||span<.045)return baseline;
+  constexpr double strip_m=.003;
+  // Search from the actual extreme inwards; never return a value outside
+  // the observed samples. At most 1% of the bounded cloud is examined.
+  for(size_t k=0;k<trim;++k){
+    const double candidate=sorted[high?count-1-k:k];
+    if(candidate==baseline)break;
+    std::array<bool,5> bins{};
+    for(const auto& p:xy){
+      if(std::abs(p[axis]-candidate)>strip_m)continue;
+      const double t=(p[1-axis]-tangent_lo)/span;
+      if(t>=0.&&t<=1.)bins[std::min(4,int(t*5))]=true;
+    }
+    if(std::count(bins.begin(),bins.end(),true)>=4){
+      recovered=true;return candidate;
+    }
+  }
+  return baseline;
+}
 // Estimate visible planar boundary in metric plane coordinates. A neighboring
 // perpendicular plane provides a direction when available; otherwise search
 // rectangle orientations. The boundary must have actual nearby support along
@@ -74,12 +108,17 @@ inline std::optional<FaceOutline> fitVisibleOutline(
     q=Eigen::Vector2d(x,y);xs.push_back(x);ys.push_back(y);}
   std::sort(xs.begin(),xs.end());std::sort(ys.begin(),ys.end());
   const size_t trim=xs.size()/100;
-  const double x0=xs[trim],x1=xs[xs.size()-1-trim],y0=ys[trim],y1=ys[ys.size()-1-trim];
+  const double qx0=xs[trim],qx1=xs[xs.size()-1-trim],qy0=ys[trim],qy1=ys[ys.size()-1-trim];
+  FaceOutline result;result.plane_index=index;
+  result.quantile_width_m=qx1-qx0;result.quantile_height_m=qy1-qy0;
+  const double x0=recoverSupportedOutlineTail(xy,xs,trim,0,false,qy0,qy1,result.recovered_tail[0]);
+  const double x1=recoverSupportedOutlineTail(xy,xs,trim,0,true,qy0,qy1,result.recovered_tail[1]);
+  const double y0=recoverSupportedOutlineTail(xy,ys,trim,1,false,qx0,qx1,result.recovered_tail[2]);
+  const double y1=recoverSupportedOutlineTail(xy,ys,trim,1,true,qx0,qx1,result.recovered_tail[3]);
   const double w=x1-x0,h=y1-y0;
   if(w<.045||h<.045||w>.8||h>.8)return std::nullopt;
   const double tol=std::clamp(std::min(w,h)*.09,.008,.022);
   const std::array<Eigen::Vector2d,4> q{{{x0,y0},{x1,y0},{x1,y1},{x0,y1}}};
-  FaceOutline result;result.plane_index=index;
   result.untrimmed_width_m=xs.back()-xs.front();
   result.untrimmed_height_m=ys.back()-ys.front();
   for(size_t i=0;i<4;++i){
