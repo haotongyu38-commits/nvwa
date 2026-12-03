@@ -1811,6 +1811,10 @@ private:
       add(evidence,"pure_red_front",pure_front_color==0?"true":"false");
       add(evidence,"pure_blue_front",pure_front_color==1?"true":"false");
       add(evidence,"metric_front_top",pure_front_color>=0?"true":"false");
+      add(evidence,"pure_front_gate",!gravity_valid?"NO_GRAVITY":!split_assumed_?"NO_SPLIT_ASSUMPTION":
+        !top_cube?"NO_TOP_CAD":veto_top?"TOP_VETO":inferred?"INFERRED":top_quality<.78?"LOW_QUALITY":
+        (hints[si].source!="RAW_MASK"&&hints[si].source!="POSE_TOP_RGBD_RECOVERY")?"MASK_SOURCE":
+        pure_front_color<0?"NO_PURE_DISTRIBUTED_FACE":"ACCEPTED");
       add(evidence,"metric_top_preview",metric_top?"true":"false");
       add(evidence,"color_original",std::to_string(original_material));
       add(evidence,"color_depth_pure",std::to_string(local_pure));
@@ -2603,7 +2607,9 @@ private:
         }
         // Estimates are diagnostics only, never feed classification, CAD,
         // association, tower evidence or flip planning.
+        const auto motion_start=steadyNs();
         const auto motion=motion_filter.update(motion_samples,r.job->stamp_ns);
+        add(task.status[0],"track_motion_diagnostic_ms",cv::format("%.4f",(steadyNs()-motion_start)*1e-6));
         add(task.status[0],"track_filtered_count",std::to_string(std::count_if(motion.begin(),motion.end(),
           [](const auto& v){return v.valid;})));
         auto get=[](const Status& s,const std::string& key){
@@ -2756,7 +2762,7 @@ private:
           int missing_slot=-1;std::array<double,4> missing_box{};
           bool missing_valid=false;std::string missing_reason="NOT_EVALUATED";
         };
-        size_t b121_missing_drawn=0;
+        size_t b121_missing_drawn=0,b121_any_drawn=0,b121_missing_checked=0,b121_missing_accepted=0;
         std::map<uint64_t,B121Extent> b121_extents;
         size_t b121_attempts=0,b121_accepted=0,b121_drawn=0,b121_budget_skips=0;
         int64_t b121_elapsed_ns=0;
@@ -3062,10 +3068,11 @@ private:
                   const auto i=candidates[j];const int k=layers[j].cls==2?2:i==identity_i?1:0;
                   if(!weighted[i].b121_cloud.empty())clouds[k]=&weighted[i].b121_cloud;
                 }
-                const auto tracking_model=nvwa::b121ArticulatedModel(*common,observed);
+                const bool articulated=common->observed[0]&&common->observed[1]&&common->observed[2]&&!envFlag("B121_LEGACY_RIGID");
+                const auto tracking_model=articulated?nvwa::b121ArticulatedModel(*common,observed):*common;
                 const auto result=b121_tracker_.update(tower_id,r.job->stamp_ns,ui.observed_slot_tracks,tracking_model,clouds);
                 add(task.status[0],"b121_model_mode_"+std::to_string(tower_id),
-                  tracking_model.observed[0]&&tracking_model.observed[2]?"INDEPENDENT_YAW_TRANSVERSE":"LEGACY_TWO_SLOT");
+                  articulated?"INDEPENDENT_YAW_TRANSVERSE":common->observed[0]&&common->observed[2]?"LEGACY_RIGID_FULL":"LEGACY_TWO_SLOT");
                 b121_solver_ns=steadyNs()-start;
                 b121_optimizer_accepted+=result.accepted;
                 std::string reason=result.reason;
@@ -3360,7 +3367,7 @@ private:
           auto b121_it=b121_extents.find(tower_id);
           if(ui.missing_slot_state=="EMPTY_CANDIDATE"||ui.missing_slot_state=="CONFIRMED_EMPTY"||missing_bottom)
             b121_tracker_.revokeFull(tower_id);
-          if(b121_it!=b121_extents.end()&&chain.size()==2){
+          if(b121_it!=b121_extents.end()&&chain.size()==2&&!envFlag("B121_DISABLE_MISSING_PROJECTION")){
             auto& ex=b121_it->second;const int missing=two_with_top?0:2;ex.missing_slot=missing;
             const auto check=[&]()->std::string{
               if(!ui.missing_extent_valid||ui.missing_slot!=missing||missing_bottom||partial_full||
@@ -3401,6 +3408,7 @@ private:
                 box[2]=std::max(box[2],std::clamp(p.x,0.,double(im.width)));
                 box[3]=std::max(box[3],std::clamp(p.y,0.,double(im.height)));
               }
+              ++b121_missing_checked;
               int outside=0,invalid=0,duplicate=0,support=0,occluded=0,free=0,borderline=0;
               std::vector<cv::Point> sampled;
               for(size_t j=0;j<pixels.size();++j){
@@ -3422,7 +3430,7 @@ private:
               if(box[2]<=box[0]||box[3]<=box[1])return "OUT_OF_FRAME";
               if(support+occluded<3)return "INSUFFICIENT_VALID_DEPTH";
               if(steadyNs()-begin>=28000000LL||!fresh(r.job->stamp_ns))return "TIME_BUDGET";
-              ex.missing_box=box;ex.missing_valid=true;
+              ex.missing_box=box;ex.missing_valid=true;++b121_missing_accepted;
               return "TRACKED_FROM_HISTORY";
             };
             ex.missing_reason=check();
@@ -3849,7 +3857,7 @@ private:
              !v.partial_supported&&!v.remembered_full&&!v.projected_history&&
              tracked->second.slots==v.observed_slot_tracks;
           if(b121_use_tracked){
-            draw_box=tracked->second.box;++b121_drawn;
+            draw_box=tracked->second.box;++b121_drawn;++b121_any_drawn;
           }
           if(!b121_extents.empty()){
             const bool matched=tracked!=b121_extents.end();
@@ -3898,7 +3906,9 @@ private:
             if(mz.x>ma.x&&mz.y>ma.y){
               b54::dashedTowerBox(r.base,ma,mz,cv::Scalar(160,160,160));
               overlayText(r.base,"缺测层跟踪 · 历史","TRACKED_FROM_HISTORY",ma+cv::Point(0,14),.36,{160,160,160});
-              ++b121_missing_drawn;
+              ++b121_missing_drawn;if(!b121_use_tracked)++b121_any_drawn;
+              b121_draw_outcomes[tracked->first]="DRAWN_HISTORY_SLOT";
+              add(task.status[0],"b121_missing_draw_box_"+std::to_string(v.id),cv::format("%.3f,%.3f,%.3f,%.3f",mb[0],mb[1],mb[2],mb[3]));
             }
           }
           if(history_structure||v.projected_unconfirmed)b54::dashedTowerBox(r.base,a,b,col);
@@ -3954,13 +3964,16 @@ private:
         add(task.status[0],"b121_solver_ms",cv::format("%.3f",b121_solver_ns*1e-6));
         add(task.status[0],"b121_drawn",std::to_string(b121_drawn));
         add(task.status[0],"b121_missing_drawn",std::to_string(b121_missing_drawn));
+        add(task.status[0],"b121_any_drawn",std::to_string(b121_any_drawn));
+        add(task.status[0],"b121_missing_checked",std::to_string(b121_missing_checked));
+        add(task.status[0],"b121_missing_accepted",std::to_string(b121_missing_accepted));
         std::string b121_frame_reason;
         size_t b121_accepted_sources_drawn=0,b121_accepted_sources_rejected=0;
         for(const auto& entry:b121_extents){
           const auto id=entry.first;const auto outcome=b121_draw_outcomes.find(id);
           const auto reason=outcome!=b121_draw_outcomes.end()?outcome->second:
             shown_towers.empty()?"NO_SHOWN_TOWER":"NO_MATCHING_SOURCE";
-          if(reason=="DRAWN")++b121_accepted_sources_drawn;
+          if(reason=="DRAWN"||reason=="DRAWN_HISTORY_SLOT")++b121_accepted_sources_drawn;
           else ++b121_accepted_sources_rejected;
           add(task.status[0],"b121_accepted_slots_"+std::to_string(id),b121_slot_string(entry.second.slots));
           add(task.status[0],"b121_draw_source_reason_"+std::to_string(id),reason);
