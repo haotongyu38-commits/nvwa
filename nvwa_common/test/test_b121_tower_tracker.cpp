@@ -127,5 +127,39 @@ int main(){
     const auto two_seed=b121ArticulatedModel(*two_nominal,two);
     assert(two_seed.middle.center.isApprox(two_nominal->middle.center,1e-10)&&!two_seed.observed[2]);
   }
+  // Render-path invariant: acceptance/rejection may change horizontal
+  // edges but can never add vertical motion relative to the current baseline.
+  {
+    const std::array<double,4> baseline{{100.,200.,300.,500.}};
+    const std::array<double,4> candidate{{94.,180.,311.,532.}};
+    const auto preview=b121HorizontalPreviewBox(baseline,candidate);
+    assert(preview[0]==94.&&preview[2]==311.);
+    assert(preview[1]==baseline[1]&&preview[3]==baseline[3]);
+    assert(b121HorizontalPreviewBox(baseline,{300.,180.,100.,532.})==baseline);
+  }
+  // Layer spacing is measured along the support axis, not optical Y.
+  {
+    auto truth=makeModel();
+    const Eigen::Matrix3d rot=Eigen::AngleAxisd(.12,Eigen::Vector3d::UnitX()).toRotationMatrix();
+    const Eigen::Vector3d down=rot*Eigen::Vector3d::UnitY();
+    for(auto& q:truth.slots){q.center=truth.middle.center+rot*(q.center-truth.middle.center);q.axes=rot*q.axes;}
+    truth.slots[2].center+=rot*Eigen::Vector3d(.020,.006,.015);
+    truth.slots[2].axes=rot*Eigen::AngleAxisd(.18,Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const std::array<const LocalCube*,3> measured{&truth.slots[0],&truth.slots[1],&truth.slots[2]};
+    const auto nominal=fitPreviewTowerModel(measured);assert(nominal);
+    const auto seed=b121ArticulatedModel(*nominal,measured);
+    assert(std::abs(down.dot(seed.slots[0].center-seed.middle.center)-.35)<1e-9);
+    assert(std::abs(down.dot(seed.middle.center-seed.slots[2].center)-.275)<1e-9);
+    for(const auto& q:seed.slots)assert(std::abs((q.axes.transpose()*down).cwiseAbs().maxCoeff()-1.)<1e-9);
+    const Eigen::Matrix3d motion=Eigen::AngleAxisd(.025,Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const Eigen::Vector3d moved_down=motion*down;
+    assert(std::abs(moved_down.dot(motion*(seed.slots[0].center-seed.middle.center))-.35)<1e-9);
+    assert(std::abs(moved_down.dot(motion*(seed.middle.center-seed.slots[2].center))-.275)<1e-9);
+    B121TowerTracker cache;std::string reason;
+    auto partial=seed;partial.observed[2]=false;partial.slots[2].inferred=true;
+    assert(!cache.missingFromFull(2,2000000000LL,{1,2,0},partial,2,&reason)&&reason=="NO_FULL_SNAPSHOT");
+    cache.confirmFull(2,2000000000LL,ids,seed);
+    assert(!cache.missingFromFull(2,3100000000LL,{1,2,0},partial,2,&reason)&&reason=="FULL_SNAPSHOT_EXPIRED");
+  }
   std::cout<<"PASS B121 multi-slot model tracking, symmetry, missing evidence, identity and relocalization\n";
 }
