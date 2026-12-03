@@ -36,6 +36,7 @@
 #include <nvwa_common/preview_class_stability.hpp>
 #include <nvwa_common/physical_preview.hpp>
 #include <nvwa_common/edge_border_audit.hpp>
+#include <nvwa_common/face_grid_audit.hpp>
 #include <nvwa_common/acquisition_cache.hpp>
 #include <nvwa_common/geometry_fair_order.hpp>
 #include <nvwa_common/track_reference.hpp>
@@ -796,7 +797,66 @@ private:
     Eigen::Vector3d normal;
     double offset;
     bool legacy_full;
+    // Snapshot exact inlier coordinates; no additional plane fitting.
+    std::vector<Eigen::Vector3d> inliers;
   };
+  // Separate budget from the image border audit: shape remains available for
+  // clipped, incomplete and border-unresolved faces. Never changes geometry.
+  void auditFaceGrids(Array& task,const std::vector<BorderAuditRequest>& requests,size_t sequence){
+    if(requests.empty())return;
+    const auto start=steadyNs();
+    size_t done=0,skipped=0;
+    for(size_t i=0;i<requests.size();++i){
+      const auto& q=requests[(i+sequence%requests.size())%requests.size()];
+      if(q.row>=task.status.size())continue;
+      auto& row=task.status[q.row];
+      const auto suffix=std::to_string(q.face);
+      if(done>=8||steadyNs()-start>=1500000LL){
+        ++skipped;add(row,"face_occupancy_status_"+suffix,"BUDGET_SKIPPED");continue;
+      }
+      const Eigen::Vector3d ex=q.raw[1]-q.raw[0],ey=q.raw[3]-q.raw[0];
+      const double w=ex.norm(),h=ey.norm();
+      nvwa::FaceGridAudit a{w,h};
+      if(!a.valid()||q.inliers.empty()){
+        add(row,"face_occupancy_status_"+suffix,"INVALID");continue;
+      }
+      const Eigen::Vector3d u=ex/w,v=ey/h;
+      for(const auto& p:q.inliers){
+        const Eigen::Vector3d delta=p-q.raw[0];
+        a.add(delta.dot(u),delta.dot(v),q.normal.dot(p)+q.offset);
+      }
+      ++done;
+      std::string grid,residual;grid.reserve(1024);residual.reserve(2048);
+      for(size_t k=0;k<a.cells.size();++k){
+        if(k){grid+=',';residual+=',';}
+        grid+=std::to_string(a.cells[k]);
+        residual+=a.cells[k]?cv::format("%.2f",1000.*std::sqrt(a.residual_sq[k]/a.cells[k])):std::string("-");
+      }
+      add(row,"face_occupancy_status_"+suffix,"MEASURED_INLIERS");
+      add(row,"face_occupancy_grid_"+suffix,grid);
+      add(row,"face_residual_grid_mm_"+suffix,residual);
+      add(row,"face_occupancy_meta_"+suffix,cv::format(
+        "grid=16x16 order=row_major_yx width_mm=%.3f height_mm=%.3f inliers=%zu counted=%u outside=%u invalid=%u edge_band_mm=6",
+        1000.*w,1000.*h,q.inliers.size(),a.accepted,a.outside,a.invalid));
+      std::string lengths,ratios,runs,counts;
+      for(size_t k=0;k<4;++k){
+        if(k){lengths+=',';ratios+=',';runs+=',';counts+=',';}
+        const auto& e=a.edges[k];const double span=e.observedSpan();
+        lengths+=span>=0.?cv::format("%.3f",1000.*span):std::string("--");
+        ratios+=cv::format("%.3f",e.coverage());runs+=cv::format("%.3f",e.longestRun());
+        counts+=std::to_string(e.count);
+      }
+      // Independent projected sample spans, not fitted rectangle lengths.
+      // Disjoint endpoints may span a gap: inspect coverage and longest run.
+      add(row,"face_edge_len_mm_"+suffix,lengths);
+      add(row,"face_edge_inlier_support_ratio_"+suffix,ratios);
+      add(row,"face_edge_inlier_longest_run_ratio_"+suffix,runs);
+      add(row,"face_edge_inlier_count_"+suffix,counts);
+    }
+    add(task.status[0],"face_grid_audit_ms",cv::format("%.3f",(steadyNs()-start)*1e-6));
+    add(task.status[0],"face_grid_audit_done",std::to_string(done));
+    add(task.status[0],"face_grid_audit_budget_skipped",std::to_string(skipped));
+  }
   // Run after the rendering snapshot and all production decisions. Bounded
   // diagnostic only; never write measured geometry, tracker or metric_full.
   void auditSizeBorders(const Job& job,Array& task,const std::vector<BorderAuditRequest>& requests){
@@ -1968,7 +2028,9 @@ private:
           const auto& plane=measured.planes[face.plane_index];
           const bool unclipped=b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5;
           border_requests.push_back({task.status.size(),si,j,face.raw_extent_corners,plane.normal,plane.offset,
-            unclipped&&sides=="1111"&&corners=="1111"&&projected=="1111"});
+            unclipped&&sides=="1111"&&corners=="1111"&&projected=="1111",{}});
+          auto& request=border_requests.back();request.inliers.reserve(plane.inliers.size());
+          for(size_t k:plane.inliers)if(k<points.size())request.inliers.push_back(points[k]);
         }
       }
       for(size_t j=0;j<measured.edges.size();++j)
@@ -4584,7 +4646,10 @@ private:
           render_cv_.notify_one();
         }
         // Border sampling is after the published snapshot and all task decisions.
-        if(jitter_audit_enabled_)auditSizeBorders(*r.job,task,border_requests);
+        if(jitter_audit_enabled_){
+          auditSizeBorders(*r.job,task,border_requests);
+          auditFaceGrids(task,border_requests,r.job->sequence);
+        }
         // Opt-in per-completed-acquisition audit, separate from the ordinary
         // throttled task topic. Nothing here changes certification.
         if(jitter_pub_){

@@ -1,5 +1,6 @@
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/edge_border_audit.hpp>
+#include <nvwa_common/face_grid_audit.hpp>
 #include <cassert>
 #include <iostream>
 using namespace nvwa;
@@ -90,5 +91,24 @@ int main(){
   a=auditEdgeProfile(profile);assert(a.censored&&a.mask_extension==-1);
   profile[7]={true,false,false,false};
   a=auditEdgeProfile(profile);assert(a.mask_extension==-1);
+  FaceGridAudit rect{.35,.35};
+  for(int y=0;y<16;++y)for(int x=0;x<16;++x)
+    rect.add(.35*x/15.,.35*y/15.,.001);
+  assert(rect.accepted==256&&rect.outside==0);
+  for(auto c:rect.cells)assert(c==1);
+  for(const auto& e:rect.edges){
+    assert(std::abs(e.observedSpan()-.35)<1e-9);
+    assert(e.coverage()==1.&&e.longestRun()==1.);
+  }
+  FaceGridAudit lshape{.35,.35};
+  for(int y=0;y<16;++y)for(int x=0;x<16;++x)
+    if(x<8||y>=8)lshape.add(.35*x/15.,.35*y/15.,.002);
+  assert(lshape.accepted==192&&lshape.cells[15]==0);
+  assert(lshape.edges[0].observedSpan()<.18&&lshape.edges[2].observedSpan()>.34);
+  assert(lshape.edges[0].coverage()==.5);
+  lshape.add(.5,.1,0.);assert(lshape.outside==1);
+  FaceGridAudit sparse{.2,.2};sparse.add(0.,0.,0.);sparse.add(.2,0.,0.);
+  assert(sparse.edges[0].observedSpan()>.19&&sparse.edges[0].longestRun()==1./16.);
+  assert(sparse.edges[2].observedSpan()<0.);
   std::cout<<"PASS independent visible-edge support fixtures\n";
 }
