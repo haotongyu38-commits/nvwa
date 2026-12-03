@@ -37,6 +37,7 @@
 #include <nvwa_common/physical_preview.hpp>
 #include <nvwa_common/edge_border_audit.hpp>
 #include <nvwa_common/face_grid_audit.hpp>
+#include <nvwa_common/b123_shadow_pnp.hpp>
 #include <nvwa_common/acquisition_cache.hpp>
 #include <nvwa_common/geometry_fair_order.hpp>
 #include <nvwa_common/track_reference.hpp>
@@ -108,6 +109,9 @@ class BoxPipeline final:public rclcpp::Node {
     int64_t stamp_ns=0;
     RgbdMatch rgbd;
     std::vector<nvwa::PoseBox> pose_boxes;
+    // Original raw mask -> detector association used for R9 ROI inference.
+    // Shadow reads this acquisition-local map, never a later CAD association.
+    std::vector<int> b123_roi_seg_to_pose;
     nvwa::SegFrame seg_frame;
     bool pose_ok=false,seg_ok=false;
     int roi_matched=0,roi_processed=0,roi_valid=0,roi_batches=0;
@@ -241,6 +245,21 @@ public:
       jitter_pub_=create_publisher<Array>("/br/diagnostics/b54_jitter",rclcpp::QoS(20).best_effort());
       trace_pub_=create_publisher<Array>("/br/diagnostics/b54_trace",rclcpp::QoS(20).best_effort());
     }
+    b123_shadow_=envFlag("B123_SHADOW");
+    if(b123_shadow_){
+      if(!trace_pub_)trace_pub_=create_publisher<Array>("/br/diagnostics/b54_trace",rclcpp::QoS(20).best_effort());
+      const char* order=std::getenv("B123_KPT_ORDER");
+      const char* engine=std::getenv("B56_ROI_ENGINE");
+      const std::string filename=engine?engine:"";
+      const std::string expected="r9_cube_kpt8_roi_fp16.engine";
+      b123_order_defined_=observation_mode_=="r9_three_models"&&order&&
+        std::string(order)==nvwa::b123::order_name&&
+        (filename==expected||(filename.size()>expected.size()&&
+          filename.compare(filename.size()-expected.size(),expected.size(),expected)==0&&
+          filename[filename.size()-expected.size()-1]=='/'));
+      RCLCPP_INFO(get_logger(),"B123 SHADOW ONLY: order_defined=%d mapping=%s",
+        int(b123_order_defined_),b123_order_defined_?nvwa::b123::order_mapping:"UNDEFINED");
+    }
     const double sync_ms=declare_parameter<double>("rgbd_sync_tolerance_ms",12.);
     if(!std::isfinite(sync_ms)||sync_ms<0.||sync_ms>16.)
       throw std::invalid_argument("rgbd_sync_tolerance_ms must be 0..16 (30 FPS)");
@@ -301,6 +320,7 @@ public:
     pose_worker_=std::thread([this]{poseLoop();});
     seg_worker_=std::thread([this]{segLoop();});
     if(observation_mode_!="legacy")roi_worker_=std::thread([this]{roiLoop();});
+    if(b123_shadow_)b123_worker_=std::thread([this]{b123ShadowLoop();});
     if(depth_preview_)geometry_worker_=std::thread([this]{geometryLoop();});
     if(render_enabled_)render_worker_=std::thread([this]{renderLoop();});
     RCLCPP_INFO(get_logger(),
@@ -331,6 +351,9 @@ public:
     if(roi_worker_.joinable())roi_worker_.join();
     if(render_worker_.joinable())render_worker_.join();
     if(geometry_worker_.joinable())geometry_worker_.join();
+    {std::lock_guard<std::mutex> lock(b123_mutex_);b123_stop_=true;}
+    b123_cv_.notify_all();
+    if(b123_worker_.joinable())b123_worker_.join();
   }
 
 private:
@@ -655,6 +678,7 @@ private:
           const auto& im=*job->image;
           auto assoc=nvwa::fusePreviewInstances(job->pose_boxes,job->seg_frame.instances,
             merged_pose,merged_seg,int(im.width),int(im.height));
+          if(b123_shadow_)job->b123_roi_seg_to_pose=assoc.seg_to_pose;
           cv::Mat raw(int(im.height),int(im.width),CV_8UC3,const_cast<uint8_t*>(im.data.data()),im.step),rgb;
           if(im.encoding=="bgr8")cv::cvtColor(raw,rgb,cv::COLOR_BGR2RGB);else rgb=raw;
           std::vector<size_t> matched;
@@ -791,6 +815,119 @@ private:
     std::vector<Eigen::Vector3d> completion_cloud;
     nvwa::MeasuredCuboid completion_planes;
   };
+  struct B123LegacyEvidence {
+    std::optional<cv::Vec3d> plane,center_mm;
+    size_t plane_inliers=0;
+  };
+  struct B123ShadowJob {
+    std::shared_ptr<const Job> job;
+    std::vector<B123LegacyEvidence> legacy;
+  };
+  // One independent bounded CPU mailbox; never delay production decisions
+  // waiting for PnP. Publish an explicit failed acquisition on overload.
+  void publishB123Shadow(const B123ShadowJob& item,const char* skipped=nullptr){
+    const auto& job=*item.job;const auto& im=*job.image;
+    Array audit;audit.header=im.header;
+    Status meta;meta.name="b123/shadow/frame";
+    add(meta,"sequence",std::to_string(job.sequence));
+    add(meta,"stamp_ns",std::to_string(job.stamp_ns));
+    add(meta,"raw_seg_count",std::to_string(item.legacy.size()));
+    add(meta,"shadow_only","true");
+    add(meta,"queue_status",skipped?skipped:"PROCESSED");
+    audit.status.push_back(std::move(meta));
+    cv::Mat K,D;
+    const auto& info=job.rgbd.info;
+    if(info&&info->width==im.width&&info->height==im.height&&
+       info->header.frame_id==im.header.frame_id&&
+       info->binning_x<=1&&info->binning_y<=1&&!info->roi.x_offset&&!info->roi.y_offset&&
+       (!info->roi.width||info->roi.width==info->width)&&(!info->roi.height||info->roi.height==info->height)&&
+       (info->distortion_model=="plumb_bob"||info->distortion_model=="rational_polynomial")&&
+       (info->d.empty()||info->d.size()==(info->distortion_model=="plumb_bob"?5u:8u))){
+      K=cv::Mat(3,3,CV_64F,const_cast<double*>(info->k.data())).clone();
+      if(!info->d.empty())D=cv::Mat(info->d,true);
+    }
+    const auto str=[](double x){return std::isfinite(x)&&x>=0.?cv::format("%.6f",x):std::string("--");};
+    const auto vec=[](const cv::Vec3d& p){return cv::format("%.6f,%.6f,%.6f",p[0],p[1],p[2]);};
+    for(size_t si=0;si<std::max<size_t>(1,item.legacy.size());++si){
+      const bool has_seg=si<item.legacy.size()&&si<job.seg_frame.instances.size();
+      const auto* seg=has_seg?&job.seg_frame.instances[si]:nullptr;
+      const int pi=has_seg&&si<job.b123_roi_seg_to_pose.size()?job.b123_roi_seg_to_pose[si]:-1;
+      const auto* pose=pi>=0&&size_t(pi)<job.pose_boxes.size()?&job.pose_boxes[size_t(pi)]:nullptr;
+      const auto* legacy=has_seg?&item.legacy[si]:nullptr;
+      const int sc=seg?seg->box.class_id:-1,pc=pose?pose->class_id:-1;
+      const auto nominal=[](int cls){return cls==0||cls==1?350.:cls==2?200.:0.;};
+      const double edge=nominal(sc)==nominal(pc)?nominal(sc):0.;
+      cv::Mat mask;
+      if(seg&&seg->mask.size()==size_t(im.width)*im.height)
+        mask=cv::Mat(int(im.height),int(im.width),CV_8UC1,const_cast<uint8_t*>(seg->mask.data()));
+      nvwa::b123::Result result;result.order_defined=b123_order_defined_;
+      if(skipped)result.reason=skipped;
+      else if(!has_seg)result.reason="NO_SEG_INSTANCE";
+      else {
+        const std::array<nvwa::PoseKeypoint2D,8> empty{};
+        result=nvwa::b123::solve(pose?pose->keypoints:empty,edge,K,D,int(im.width),int(im.height),
+          b123_order_defined_,mask,legacy&&legacy->plane?&*legacy->plane:nullptr);
+      }
+      Status row;row.name=has_seg?"b123/shadow/instance/"+std::to_string(si):"b123/shadow/no_instance";
+      row.level=Status::OK;row.message="SHADOW_ONLY";
+      add(row,"sequence",std::to_string(job.sequence));
+      add(row,"seg_class",std::to_string(sc));add(row,"pose_class",std::to_string(pc));
+      add(row,"pose_index",std::to_string(pi));add(row,"b123_nominal_mm",edge?str(edge):"--");
+      add(row,"b123_pnp_valid",result.valid?"true":"false");
+      add(row,"b123_pnp_reject_reason",result.reason);
+      add(row,"b123_pnp_points_used",std::to_string(result.points_used));
+      add(row,"b123_pnp_reproj_median_px",str(result.median));
+      add(row,"b123_pnp_reproj_max_px",str(result.maximum));
+      add(row,"b123_pnp_mask_iou",str(result.mask_iou));
+      add(row,"b123_pnp_vs_plane_angle_deg",str(result.plane_angle));
+      add(row,"b123_pnp_center_mm",result.valid?vec(result.center):"--");
+      add(row,"b123_legacy_center_mm",legacy&&legacy->center_mm?vec(*legacy->center_mm):"--");
+      add(row,"b123_center_delta_mm",result.valid&&legacy&&legacy->center_mm?
+        str(cv::norm(result.center-*legacy->center_mm)):"--");
+      add(row,"b123_pnp_solve_ms",str(result.solve_ms));
+      add(row,"b123_pnp_ambiguous",result.ambiguous?"true":"false");
+      add(row,"b123_kpt_order_defined",result.order_defined?"true":"false");
+      add(row,"b123_kpt_order",result.order_defined?nvwa::b123::order_name:"UNDEFINED");
+      add(row,"b123_kpt_to_model_vertex",result.order_defined?nvwa::b123::order_mapping:"--");
+      add(row,"b123_pnp_rvec_rad",result.valid?vec(result.rvec):"--");
+      add(row,"b123_pnp_inliers",std::to_string(result.inliers));
+      add(row,"b123_pnp_yaw_index",std::to_string(result.yaw_index));
+      add(row,"b123_pnp_yaw_candidates",std::to_string(result.candidates));
+      std::string errors;for(double e:result.yaw_rms){if(!errors.empty())errors+=",";errors+=str(e);}
+      add(row,"b123_pnp_yaw_rms_px",errors);
+      add(row,"b123_depth_plane_inliers",std::to_string(legacy?legacy->plane_inliers:0));
+      audit.status.push_back(std::move(row));
+    }
+    if(trace_pub_)trace_pub_->publish(audit);
+  }
+  void enqueueB123Shadow(std::shared_ptr<const Job> job,std::vector<B123LegacyEvidence> legacy){
+    B123ShadowJob item{std::move(job),std::move(legacy)};
+    bool queued=false;
+    {
+      std::lock_guard<std::mutex> lock(b123_mutex_);
+      if(!b123_stop_&&b123_pending_.size()<2){
+        b123_pending_.push_back(std::move(item));queued=true;
+      }
+    }
+    if(queued)b123_cv_.notify_one();
+    else publishB123Shadow(item,"SHADOW_QUEUE_FULL");
+  }
+  void b123ShadowLoop(){
+    for(;;){
+      B123ShadowJob item;
+      {
+        std::unique_lock<std::mutex> lock(b123_mutex_);
+        b123_cv_.wait(lock,[this]{return b123_stop_||!b123_pending_.empty();});
+        if(b123_stop_&&b123_pending_.empty())return;
+        item=std::move(b123_pending_.front());b123_pending_.pop_front();
+      }
+      try{publishB123Shadow(item);}
+      catch(const std::exception& e){
+        RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"B123 shadow: %s",e.what());
+        try{publishB123Shadow(item,"SHADOW_EXCEPTION");}catch(const std::exception&){}
+      }
+    }
+  }
   struct BorderAuditRequest {
     size_t row,seg,face;
     std::array<Eigen::Vector3d,4> raw;
@@ -1000,7 +1137,8 @@ private:
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
       std::vector<int>& association,std::vector<bool>& rejected,std::vector<bool>& measured_ok,
       std::vector<WeightedRow>& weighted,const nvwa::TrackReferencePose& track_pose,bool world,
-      bool gravity_valid,const Eigen::Vector3d& gravity_up,std::vector<BorderAuditRequest>& border_requests) {
+      bool gravity_valid,const Eigen::Vector3d& gravity_up,std::vector<BorderAuditRequest>& border_requests,
+      std::vector<B123LegacyEvidence>& b123_legacy) {
     const auto& im=*job.image;
     // Consume the pinned job acquisition; only incomplete jobs receive a
     // final bounded lookup at geometry start. All existing validation remains.
@@ -1809,6 +1947,17 @@ private:
         }
       }
       auto cube=base_cube?base_cube:top_cube;
+      // Snapshot the current original raw-mask evidence only, with no
+      // changes to the legacy estimate or any subsequent decision.
+      if(si<b123_legacy.size()&&hint.source=="RAW_MASK"&&!hint.inferred){
+        auto& audit=b123_legacy[si];
+        for(const auto& p:measured.planes)if(p.normal.allFinite()&&p.inliers.size()>audit.plane_inliers){
+          audit.plane=cv::Vec3d(p.normal.x(),p.normal.y(),p.normal.z());
+          audit.plane_inliers=p.inliers.size();
+        }
+        if(cube&&!cube->inferred&&cube->center.allFinite())audit.center_mm=
+          cv::Vec3d(cube->center.x()*1000.,cube->center.y()*1000.,cube->center.z()*1000.);
+      }
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
       std::optional<nvwa::DisplayCubeEstimate> display_cube;
       if(display_kf&&cube&&!inferred){
@@ -2715,11 +2864,14 @@ private:
         std::vector<bool> rejected(r.job->seg_frame.instances.size(),false),measured_ok(rejected.size(),false);
         std::vector<WeightedRow> weighted;
         std::vector<BorderAuditRequest> border_requests;
+        // Capture the original Seg count before the existing recovery path
+        // appends synthetic masks. Only those original masks enter shadow.
+        std::vector<B123LegacyEvidence> b123_legacy(b123_shadow_?r.job->seg_frame.instances.size():0);
         const bool display_kf=display_kalman_enabled_;
         add(task.status[0],"display_kalman_enabled",display_kf?"true":"false");
         geometry_display_kalman_.begin(r.job->stamp_ns);
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
-          association,rejected,measured_ok,weighted,track_pose,reference.world,gravity_valid,gravity_up,border_requests);
+          association,rejected,measured_ok,weighted,track_pose,reference.world,gravity_valid,gravity_up,border_requests,b123_legacy);
         geometry_display_kalman_.finish();
         add(task.status[0],"geometry",detail);
         // Same-acquisition TOP duplicates must not create two physical
@@ -4838,6 +4990,10 @@ private:
           last_flip_plan_key_=std::move(flip_plan_key);
           task_pub_->publish(task);
         }
+        // Production task, render snapshot and existing logs are complete.
+        // No PnP result can reach any production object or filter.
+        if(b123_shadow_)try{enqueueB123Shadow(r.job,std::move(b123_legacy));}
+        catch(const std::exception& e){RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"B123 enqueue: %s",e.what());}
       }catch(const std::exception& e){
         reset_consensus();++geometry_errors_;
         RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"Depth preview: %s",e.what());
@@ -5490,6 +5646,11 @@ private:
   std::shared_ptr<Job> geometry_pending_;
   std::optional<GeometrySnapshot> geometry_snapshot_;
   std::thread geometry_worker_;
+  bool b123_shadow_=false,b123_order_defined_=false,b123_stop_=false;
+  std::mutex b123_mutex_;
+  std::condition_variable b123_cv_;
+  std::deque<B123ShadowJob> b123_pending_;
+  std::thread b123_worker_;
   int64_t last_geometry_stamp_ns_=0; // acquisition cadence, under mutex_
   uint64_t last_geometry_completed_=0;
   std::atomic<double> geometry_fps_{0};
