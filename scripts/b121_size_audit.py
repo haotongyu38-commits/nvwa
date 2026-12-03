@@ -116,7 +116,7 @@ def audit(paths,first=None,last=None,limit=None,static=False):
                     v=num(r.get(k))
                     if v is not None and v>0:per[label+"/"+k].append(v)
                 for k,v in r.items():
-                    if not k.startswith("size_audit_face_"):
+                    if not k.startswith("size_audit_face_") or not k[len("size_audit_face_"):].isdigit():
                         continue
                     vals=dict(x.split("=",1) for x in v.split() if "=" in x)
                     edge=vec(vals.get("edges_mm"),4); untrim=vec(vals.get("untrimmed_mm"),2)

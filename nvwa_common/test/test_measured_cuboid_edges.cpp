@@ -1,4 +1,5 @@
 #include <nvwa_common/measured_cuboid_edges.hpp>
+#include <nvwa_common/edge_border_audit.hpp>
 #include <cassert>
 #include <iostream>
 using namespace nvwa;
@@ -70,5 +71,24 @@ int main(){
   assert(!recovered&&std::abs(hi+.01)<1e-9);
   assert(measureVisibleEdges({}).outlines.empty());
   assert(!measureVisibleEdges({}).exceeds_top);
+  // Read-only boundary-profile audit: genuine continuation, invalid depth,
+  // off-plane exterior, censored search and unknown outside.
+  std::array<EdgeAuditPixel,edge_audit_samples> profile{};
+  for(auto& p:profile)p={true,false,true,false};
+  for(int i=0;i<=6;++i)profile[i]={true,true,true,true};
+  auto a=auditEdgeProfile(profile);
+  assert(a.resolved&&a.supported&&a.mask_extension==0&&a.hole_run==0);
+  profile[7].on_plane=true;profile[8].on_plane=true;
+  a=auditEdgeProfile(profile);assert(a.mask_extension==2&&a.hole_run==0);
+  profile[6].valid=false;profile[6].on_plane=false;
+  profile[5].valid=false;profile[5].on_plane=false;
+  a=auditEdgeProfile(profile);assert(!a.supported&&a.hole_run==2&&a.mask_extension==-1);
+  profile[5].valid=true;profile[5].on_plane=false;
+  a=auditEdgeProfile(profile);assert(a.hole_run==-1);
+  profile[5]={true,true,true,true};profile[6]={true,true,true,true};
+  for(int i=7;i<edge_audit_samples;++i)profile[i].on_plane=true;
+  a=auditEdgeProfile(profile);assert(a.censored&&a.mask_extension==-1);
+  profile[7]={true,false,false,false};
+  a=auditEdgeProfile(profile);assert(a.mask_extension==-1);
   std::cout<<"PASS independent visible-edge support fixtures\n";
 }

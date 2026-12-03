@@ -35,6 +35,7 @@
 #include <nvwa_common/weighted_preview_fusion.hpp>
 #include <nvwa_common/preview_class_stability.hpp>
 #include <nvwa_common/physical_preview.hpp>
+#include <nvwa_common/edge_border_audit.hpp>
 #include <nvwa_common/acquisition_cache.hpp>
 #include <nvwa_common/geometry_fair_order.hpp>
 #include <nvwa_common/track_reference.hpp>
@@ -789,11 +790,157 @@ private:
     std::vector<Eigen::Vector3d> completion_cloud;
     nvwa::MeasuredCuboid completion_planes;
   };
+  struct BorderAuditRequest {
+    size_t row,seg,face;
+    std::array<Eigen::Vector3d,4> raw;
+    Eigen::Vector3d normal;
+    double offset;
+    bool legacy_full;
+  };
+  // Run after the rendering snapshot and all production decisions. Bounded
+  // diagnostic only; never write measured geometry, tracker or metric_full.
+  void auditSizeBorders(const Job& job,Array& task,const std::vector<BorderAuditRequest>& requests){
+    if(requests.empty()||!job.rgbd.depth||!job.rgbd.info)return;
+    const auto start=steadyNs();
+    const auto& d=*job.rgbd.depth;const auto& info=*job.rgbd.info;
+    const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
+    if(!bytes)return; // grid already validated by drawDepthGeometry
+    const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
+    const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
+    constexpr int B=nvwa::edge_audit_band_px,N=nvwa::edge_audit_stations,S=nvwa::edge_audit_samples;
+    size_t done=0,skipped=0;
+    auto fmt=[](double v){return v>=0.&&std::isfinite(v)?cv::format("%.3f",v):std::string("--");};
+    auto list=[&](const std::array<double,4>& a){return fmt(a[0])+","+fmt(a[1])+","+fmt(a[2])+","+fmt(a[3]);};
+    // Rotate sampling order across acquisitions so late faces are not
+    // systematically omitted when the diagnostic budget is exhausted.
+    for(size_t j=0;j<requests.size();++j){
+      const auto& q=requests[(j+job.sequence%requests.size())%requests.size()];
+      if(q.row>=task.status.size()||q.seg>=job.seg_frame.instances.size())continue;
+      auto& row=task.status[q.row];
+      const std::string key="size_audit_border_"+std::to_string(q.face);
+      if(done>=6||steadyNs()-start>=2000000LL){
+        ++skipped;add(row,key,"status=BUDGET_SKIPPED");continue;
+      }
+      ++done;
+      const auto& mask=job.seg_frame.instances[q.seg].mask;
+      if(mask.size()!=size_t(d.width)*d.height){
+        add(row,key,"status=MASK_INVALID");continue;
+      }
+      try{
+        std::vector<cv::Point3d> xyz;xyz.reserve(4);
+        for(const auto& p:q.raw)if(p.allFinite()&&p.z()>.1)xyz.emplace_back(p.x(),p.y(),p.z());
+        if(xyz.size()!=4){add(row,key,"status=RAW_PROJECTION_INVALID");continue;}
+        std::vector<cv::Point2d> uv;
+        cv::projectPoints(xyz,cv::Vec3d(0,0,0),cv::Vec3d(0,0,0),K,D,uv);
+        if(uv.size()!=4||!std::all_of(uv.begin(),uv.end(),[&](const auto& p){
+          return std::isfinite(p.x)&&std::isfinite(p.y)&&p.x>=B&&p.y>=B&&
+            p.x<double(d.width)-B&&p.y<double(d.height)-B;
+        })){add(row,key,"status=RAW_BORDER_CLIPPED face_full_visible=0");continue;}
+        const cv::Point2d center=(uv[0]+uv[1]+uv[2]+uv[3])*.25;
+        std::vector<cv::Point2d> pixels;pixels.reserve(4*N*S);
+        bool geometry_ok=true;
+        for(int side=0;side<4;++side){
+          const auto a=uv[side],b=uv[(side+1)%4],delta=b-a;
+          const double length=cv::norm(delta);
+          if(length<2*B+2){geometry_ok=false;break;}
+          cv::Point2d outward(-delta.y/length,delta.x/length);
+          if(outward.dot(center-(a+b)*.5)>0.)outward=-outward;
+          for(int station=0;station<N;++station){
+            const auto mid=a+delta*(.1+.8*(station+.5)/N);
+            for(int k=-B;k<=B;++k){
+              const auto p=mid+outward*double(k);
+              pixels.emplace_back(std::lround(p.x),std::lround(p.y));
+            }
+          }
+        }
+        if(!geometry_ok){add(row,key,"status=FACE_TOO_SMALL");continue;}
+        std::vector<cv::Point2d> rays;cv::undistortPoints(pixels,rays,K,D);
+        if(rays.size()!=pixels.size()){add(row,key,"status=RAY_INVALID");continue;}
+        std::array<double,4> support{},inset{},hole{},inset_mm{},hole_mm{},valid_side{};
+        std::array<int,4> resolved{},censored{},inset_n{},hole_n{},support_gap{};
+        bool full=q.legacy_full;
+        int border_valid=0,border_count=0;
+        std::vector<double> all_inset;
+        for(int side=0;side<4;++side){
+          std::vector<double> ip,hp,im,hm;int supported=0,run=0,bv=0,bc=0;
+          for(int station=0;station<N;++station){
+            std::array<nvwa::EdgeAuditPixel,S> profile{};
+            std::array<Eigen::Vector3d,S> intersections;
+            for(int k=0;k<S;++k){
+              const size_t i=(side*N+station)*S+k;
+              const int x=int(pixels[i].x),y=int(pixels[i].y);
+              auto& p=profile[k];
+              intersections[k].setConstant(std::numeric_limits<double>::quiet_NaN());
+              if(x<0||y<0||x>=int(d.width)||y>=int(d.height))continue;
+              p.in_image=true;p.in_mask=mask[size_t(y)*d.width+x]!=0;
+              const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+              double z=0.;
+              if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);z=.001*double(v);}
+              else {float v;std::memcpy(&v,ptr,4);z=double(v);}
+              p.valid=std::isfinite(z)&&z>=.15&&z<=4.;
+              const Eigen::Vector3d ray(rays[i].x,rays[i].y,1.);
+              const double den=q.normal.dot(ray);
+              if(ray.allFinite()&&std::abs(den)>1e-8){
+                const double zplane=-q.offset/den;
+                if(zplane>=.15&&zplane<=4.)intersections[k]=ray*zplane;
+                p.on_plane=p.valid&&std::abs(q.normal.dot(ray*z)+q.offset)<=.006;
+              }
+            }
+            const auto a=nvwa::auditEdgeProfile(profile);
+            resolved[side]+=a.resolved;censored[side]+=a.censored;
+            bv+=a.border_valid;bc+=a.border_count;
+            if(a.supported){++supported;run=0;}else support_gap[side]=std::max(support_gap[side],++run);
+            if(a.mask_extension>=0){
+              const auto mm=1000.*(intersections[a.mask_end+a.mask_extension]-intersections[a.mask_end]).norm();
+              if(std::isfinite(mm)){ip.push_back(a.mask_extension);im.push_back(mm);all_inset.push_back(a.mask_extension);}
+            }
+            if(a.hole_run>=0){
+              const auto mm=1000.*(intersections[a.mask_end]-intersections[a.mask_end-a.hole_run]).norm();
+              if(std::isfinite(mm)){hp.push_back(a.hole_run);hm.push_back(mm);}
+            }
+          }
+          border_valid+=bv;border_count+=bc;
+          support[side]=double(supported)/N;valid_side[side]=bc?double(bv)/bc:-1.;
+          inset_n[side]=int(ip.size());hole_n[side]=int(hp.size());
+          // Require >= half the stations for a side-level estimate.
+          inset[side]=ip.size()>=N/2?nvwa::edgeAuditMedian(ip):-1.;
+          hole[side]=hp.size()>=N/2?nvwa::edgeAuditMedian(hp):-1.;
+          inset_mm[side]=im.size()>=N/2?nvwa::edgeAuditMedian(im):-1.;
+          hole_mm[side]=hm.size()>=N/2?nvwa::edgeAuditMedian(hm):-1.;
+          full=full&&supported>=11&&support_gap[side]<=1&&resolved[side]>=11&&
+            inset_n[side]>=10&&hole_n[side]>=10&&censored[side]<=1&&
+            inset[side]>=0.&&inset[side]<=1.&&hole[side]>=0.&&hole[side]<=1.;
+        }
+        auto pair=[&](const std::array<double,4>& a){
+          // Edges 1/3 bound width, edges 0/2 bound height.
+          const double w=a[1]>=0.&&a[3]>=0.?a[1]+a[3]:-1.;
+          const double h=a[0]>=0.&&a[2]>=0.?a[0]+a[2]:-1.;
+          return fmt(w)+","+fmt(h);
+        };
+        auto counts=[](const std::array<int,4>& a){return cv::format("%d,%d,%d,%d",a[0],a[1],a[2],a[3]);};
+        add(row,key,"status=MEASURED_PROXY face_full_visible="+std::to_string(int(full))+
+          " face_edge_support_ratio="+list(support)+
+          " edge_loss_from_mask_inset_mm="+pair(inset_mm)+
+          " edge_loss_from_depth_hole_mm="+pair(hole_mm)+
+          " mask_inset_pixels_p50="+fmt(all_inset.size()>=2*N?nvwa::edgeAuditMedian(all_inset):-1.)+
+          " valid_depth_ratio_at_border="+fmt(border_count?double(border_valid)/border_count:-1.)+
+          " border_band_width_px="+std::to_string(B)+
+          " mask_inset_pixels_by_side="+list(inset)+" depth_hole_pixels_by_side="+list(hole)+
+          " mask_inset_mm_by_side="+list(inset_mm)+" depth_hole_mm_by_side="+list(hole_mm)+
+          " valid_depth_ratio_by_side="+list(valid_side)+" resolved_stations="+counts(resolved)+
+          " censored_stations="+counts(censored)+" inset_observed_stations="+counts(inset_n)+
+          " hole_observed_stations="+counts(hole_n)+" stations_per_side="+std::to_string(N));
+      }catch(const cv::Exception&){add(row,key,"status=CV_EXCEPTION");}
+    }
+    add(task.status[0],"size_border_audit_attempted",std::to_string(done));
+    add(task.status[0],"size_border_audit_budget_skipped",std::to_string(skipped));
+    add(task.status[0],"size_border_audit_ms",cv::format("%.3f",(steadyNs()-start)*1e-6));
+  }
   std::string drawDepthGeometry(Job& job,cv::Mat& display,double sx,double sy,
       std::vector<bool>& merged_seg,const std::vector<bool>& merged_pose,Array& task,
       std::vector<int>& association,std::vector<bool>& rejected,std::vector<bool>& measured_ok,
       std::vector<WeightedRow>& weighted,const nvwa::TrackReferencePose& track_pose,bool world,
-      bool gravity_valid,const Eigen::Vector3d& gravity_up) {
+      bool gravity_valid,const Eigen::Vector3d& gravity_up,std::vector<BorderAuditRequest>& border_requests) {
     const auto& im=*job.image;
     // Consume the pinned job acquisition; only incomplete jobs receive a
     // final bounded lookup at geometry start. All existing validation remains.
@@ -1811,6 +1958,18 @@ private:
           face.plane_index,lengths[0],lengths[1],lengths[2],lengths[3],
           1000.*face.untrimmed_width_m,1000.*face.untrimmed_height_m,sides.c_str(),corners.c_str(),
           1000.*face.quantile_width_m,1000.*face.quantile_height_m,tails.c_str(),projected.c_str()));
+        // Nominal is a network-class grouping label, NOT measured truth.
+        const std::string nominal=b.class_id==2?"200":(b.class_id==0||b.class_id==1)?"350":"unknown";
+        const auto suffix=nominal+"_"+std::to_string(j);
+        add(evidence,"size_audit_face_untrimmed_mm_nominal"+suffix,cv::format("%.3f,%.3f",
+          1000.*face.untrimmed_width_m,1000.*face.untrimmed_height_m));
+        add(evidence,"size_audit_face_trimmed_mm_nominal"+suffix,cv::format("%.3f,%.3f",lengths[0],lengths[1]));
+        if(jitter_audit_enabled_&&hint.source=="RAW_MASK"&&!inferred&&face.plane_index<measured.planes.size()){
+          const auto& plane=measured.planes[face.plane_index];
+          const bool unclipped=b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5;
+          border_requests.push_back({task.status.size(),si,j,face.raw_extent_corners,plane.normal,plane.offset,
+            unclipped&&sides=="1111"&&corners=="1111"&&projected=="1111"});
+        }
       }
       for(size_t j=0;j<measured.edges.size();++j)
         add(evidence,"size_audit_seam_mm_"+std::to_string(j),cv::format("%.3f",1000.*measured.edges[j].length()));
@@ -2493,11 +2652,12 @@ private:
         std::vector<int> association(r.job->pose_boxes.size(),-1);
         std::vector<bool> rejected(r.job->seg_frame.instances.size(),false),measured_ok(rejected.size(),false);
         std::vector<WeightedRow> weighted;
+        std::vector<BorderAuditRequest> border_requests;
         const bool display_kf=display_kalman_enabled_;
         add(task.status[0],"display_kalman_enabled",display_kf?"true":"false");
         geometry_display_kalman_.begin(r.job->stamp_ns);
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
-          association,rejected,measured_ok,weighted,track_pose,reference.world,gravity_valid,gravity_up);
+          association,rejected,measured_ok,weighted,track_pose,reference.world,gravity_valid,gravity_up,border_requests);
         geometry_display_kalman_.finish();
         add(task.status[0],"geometry",detail);
         // Same-acquisition TOP duplicates must not create two physical
@@ -4423,6 +4583,8 @@ private:
           {std::lock_guard<std::mutex> lock(mutex_);if(!stopping_)geometry_refresh_pending_=true;}
           render_cv_.notify_one();
         }
+        // Border sampling is after the published snapshot and all task decisions.
+        if(jitter_audit_enabled_)auditSizeBorders(*r.job,task,border_requests);
         // Opt-in per-completed-acquisition audit, separate from the ordinary
         // throttled task topic. Nothing here changes certification.
         if(jitter_pub_){

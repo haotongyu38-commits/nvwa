@@ -21,6 +21,8 @@ struct FaceOutline {
   double quantile_width_m=0.,quantile_height_m=0.;
   // x-min, x-max, y-min, y-max; true only for a recovered supported tail.
   std::array<bool,4> recovered_tail{};
+  // Diagnostic raw projected extrema, never used by fitting or certification.
+  std::array<Eigen::Vector3d,4> raw_extent_corners{};
 };
 struct MeasuredCuboid {
   std::vector<MeasuredEdge> edges;
@@ -121,6 +123,9 @@ inline std::optional<FaceOutline> fitVisibleOutline(
   const std::array<Eigen::Vector2d,4> q{{{x0,y0},{x1,y0},{x1,y1},{x0,y1}}};
   result.untrimmed_width_m=xs.back()-xs.front();
   result.untrimmed_height_m=ys.back()-ys.front();
+  result.raw_extent_corners={origin+xs.front()*ax+ys.front()*ay,
+    origin+xs.back()*ax+ys.front()*ay,origin+xs.back()*ax+ys.back()*ay,
+    origin+xs.front()*ax+ys.back()*ay};
   for(size_t i=0;i<4;++i){
     result.corners[i]=origin+q[i].x()*ax+q[i].y()*ay;
     const Eigen::Vector2d a=q[i],d=q[(i+1)%4]-a;
