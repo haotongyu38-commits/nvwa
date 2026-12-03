@@ -1808,35 +1808,6 @@ private:
           }catch(const cv::Exception&){ordered_fit.reset();ordered_gate="CV_EXCEPTION";}
         }
       }
-      // P0 missing-corner path is strictly secondary to the existing
-      // measured and independent RGB-D CAD paths. No R search or filter.
-      std::string size_unknown_gate="LEGACY_CAD_AVAILABLE";
-      if(!base_cube&&!top_cube){
-        size_unknown_gate="INELIGIBLE";
-        if(hint.source=="RAW_MASK"&&!hint.inferred&&
-           size.outline_m<=.40&&size.supported_span_m<=.40&&
-           fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL){
-          // Network labels can select a model hypothesis, not certify size.
-          // Require two agreeing current model classifications; for a base
-          // also require current color and positive size evidence.
-          const bool base_hint=pose_class>=0&&pose_class<2&&b.class_id==pose_class&&
-            original_material==pose_class&&size.rejects_top;
-          const bool top_hint=pose_class==2&&b.class_id==2&&!size.rejects_top;
-          size_unknown_gate="CLASS_OR_SIZE_CONFLICT";
-          if(base_hint||top_hint){
-            auto q=nvwa::fitSizeUnknownCube(measured,points,base_hint?.35:.20);
-            size_unknown_gate=q?"NOT_MEASURED_CAD":"INSUFFICIENT_CURRENT_SUPPORT";
-            if(q&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
-              if(base_hint)base_cube=q;else top_cube=q;
-            }else if(q)size_unknown_gate="RESULT_EXPIRED";
-          }
-        }
-      }
-      // Old incomplete-outline fits were called measured despite lacking
-      // size evidence. Keep their geometry but mark it inferred for the
-      // existing action / observed-slot safety gates.
-      if(base_cube&&base_cube->size_status==nvwa::CadSizeStatus::NOT_MEASURED)base_cube->inferred=true;
-      if(top_cube&&top_cube->size_status==nvwa::CadSizeStatus::NOT_MEASURED)top_cube->inferred=true;
       auto cube=base_cube?base_cube:top_cube;
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
       std::optional<nvwa::DisplayCubeEstimate> display_cube;
@@ -1872,8 +1843,7 @@ private:
       if(cube){
         const auto vs=cube->vertices();
         const int faces[6][4]={{0,1,2,3},{4,5,6,7},{0,1,5,4},{1,2,6,5},{2,3,7,6},{3,0,4,7}};
-        const bool size_unknown=cube->size_status==nvwa::CadSizeStatus::NOT_MEASURED;
-        const cv::Scalar cad=size_unknown?cv::Scalar(110,195,110):cv::Scalar(110,215,255);
+        const cv::Scalar cad(110,215,255);
         for(const auto& f:faces){
           const Eigen::Vector3d fc=(vs[f[0]]+vs[f[1]]+vs[f[2]]+vs[f[3]])*.25;
           if((fc-cube->center).dot(fc)>=0.)continue;
@@ -1885,11 +1855,6 @@ private:
             for(double u=0;u<len;u+=9.)
               cv::line(display,*a+(*b-*a)*(u/len),*a+(*b-*a)*(std::min(u+4.,len)/len),cad,1,cv::LINE_AA);
           }
-        }
-        if(size_unknown){
-          const cv::Point at(std::clamp(int(b.x1*sx),0,std::max(0,display.cols-100)),
-            std::clamp(int(b.y1*sy)+31,36,display.rows-8));
-          overlayText(display,"? 尺寸待测","? SIZE UNKNOWN",at,.36,cad);
         }
       }
       const auto physicalCorner=[&](const Eigen::Vector3d& pt){
@@ -2009,71 +1974,6 @@ private:
       add(evidence,"outline_mm",cv::format("%.0f",size.outline_m*1000.));
       add(evidence,"supported_span_mm",cv::format("%.0f",size.supported_span_m*1000.));
       add(evidence,"size_reject_reason",oversized?"OVERSIZE_REGION":size.reason);
-      // Size evidence and the fixed geometry model are distinct. The
-      // raw extent of the selected face is logged, never q.edge as raw.
-      const nvwa::FaceOutline* audit_face=nullptr;
-      for(const auto& f:measured.outlines){
-        const auto count=[](const auto& a){return std::count(a.begin(),a.end(),true);};
-        if(!audit_face||count(f.corner_supported)>count(audit_face->corner_supported)||
-           (count(f.corner_supported)==count(audit_face->corner_supported)&&
-            count(f.side_supported)>count(audit_face->side_supported)))audit_face=&f;
-      }
-      const bool selected_outline=cube&&cube->size_corner_support>=0;
-      const int corner_support=selected_outline?cube->size_corner_support:audit_face?
-        int(std::count(audit_face->corner_supported.begin(),audit_face->corner_supported.end(),true)):0;
-      const int side_support=selected_outline?cube->size_side_support:audit_face?
-        int(std::count(audit_face->side_supported.begin(),audit_face->side_supported.end(),true)):0;
-      double raw_w=selected_outline?cube->size_raw_width_m:audit_face?audit_face->untrimmed_width_m:0.;
-      double raw_h=selected_outline?cube->size_raw_height_m:audit_face?audit_face->untrimmed_height_m:0.;
-      std::string raw_extent_source=selected_outline?"SELECTED_OUTLINE":audit_face?"BEST_OUTLINE":"UNAVAILABLE";
-      // Audit only. Use real current inliers, not nominal q.edge.
-      if(cube&&(!(std::isfinite(raw_w)&&raw_w>0.)||!(std::isfinite(raw_h)&&raw_h>0.))){
-        const nvwa::PlaneFit* best_plane=nullptr;
-        for(const auto& p:measured.planes)if(p.normal.allFinite()&&p.normal.norm()>.9&&
-          p.inliers.size()>=3&&(!best_plane||p.inliers.size()>best_plane->inliers.size()))best_plane=&p;
-        if(best_plane&&cube->axes.allFinite()){
-          const Eigen::Vector3d normal=best_plane->normal.normalized();
-          int axis=0;
-          for(int k=1;k<3;++k)if(std::abs(normal.dot(cube->axes.col(k)))>std::abs(normal.dot(cube->axes.col(axis))))axis=k;
-          Eigen::Vector3d x=cube->axes.col((axis+1)%3);
-          x-=normal*normal.dot(x);
-          if(x.norm()>.1){
-            x.normalize();const Eigen::Vector3d y=normal.cross(x).normalized();
-            double lx=INFINITY,ly=INFINITY,hx=-INFINITY,hy=-INFINITY;size_t hits=0;
-            for(size_t k:best_plane->inliers)if(k<points.size()&&points[k].allFinite()){
-              const double u=x.dot(points[k]),v=y.dot(points[k]);
-              lx=std::min(lx,u);hx=std::max(hx,u);ly=std::min(ly,v);hy=std::max(hy,v);++hits;
-            }
-            if(hits>=3&&hx>lx&&hy>ly){raw_w=hx-lx;raw_h=hy-ly;raw_extent_source="CURRENT_PLANE_INLIER_SPANS";}
-          }
-        }
-      }
-      const bool raw_extent_valid=std::isfinite(raw_w)&&std::isfinite(raw_h)&&raw_w>0.&&raw_h>0.;
-      if(!raw_extent_valid)raw_extent_source="UNAVAILABLE";
-      const char* size_status=selected_outline?
-        (cube->size_status==nvwa::CadSizeStatus::MEASURED?"MEASURED":"NOT_MEASURED"):
-        cube?"INDEPENDENT_CAD":(corner_support==4&&side_support==4?"REJECTED":"NOT_MEASURED");
-      add(evidence,"size_verify_status",size_status);
-      add(evidence,"size_corner_support",std::to_string(corner_support));
-      add(evidence,"size_side_support",std::to_string(side_support));
-      add(evidence,"size_measured_untrimmed",raw_extent_valid?
-        cv::format("%.3f,%.3f",raw_w*1000.,raw_h*1000.):std::string("--"));
-      add(evidence,"size_measured_untrimmed_source",raw_extent_source);
-      add(evidence,"size_used_for_geometry",cube?cv::format("%.3f",cube->edge*1000.):std::string("--"));
-      add(evidence,"size_unknown_gate",size_unknown_gate);
-      if(size_unknown_gate=="CLASS_OR_SIZE_CONFLICT"){
-        std::string detail;
-        auto reason=[&](const char* s){if(!detail.empty())detail+="|";detail+=s;};
-        if(pose_class<0)reason("NO_POSE_CLASS");
-        else if(pose_class!=b.class_id)reason("POSE_SEG_CLASS_MISMATCH");
-        if(b.class_id==2||pose_class==2){
-          if(size.rejects_top)reason("TOP_DIRECT_SPAN_VETO");
-        }else{
-          if(original_material!=pose_class)reason("BASE_COLOR_MISMATCH");
-          if(!size.rejects_top)reason("NO_POSITIVE_BASE_SPAN");
-        }
-        add(evidence,"size_unknown_conflict_detail",detail.empty()?"OTHER_CLASS_CONFLICT":detail);
-      }
       add(evidence,"size_audit_base_fit",base_cube?(base_cube->inferred?"INFERRED":"MEASURED"):"NONE");
       add(evidence,"size_audit_top_fit",top_cube?(top_cube->inferred?"INFERRED":"MEASURED"):"NONE");
       add(evidence,"size_audit_top_veto",veto_top?"true":"false");
@@ -3044,28 +2944,16 @@ private:
           }
           // Normal lower-pane boxes require current CAD plus material
           // evidence, not a network label or an arbitrary plane alone.
-          const bool size_unknown_preview=w.cube&&w.cube->size_status==nvwa::CadSizeStatus::NOT_MEASURED&&
-            w.current_raw_mask&&w.cube->coverage>=.78&&
-            !(w.cube->edge<.25&&w.observation.veto_top);
-          if(w.cube&&(size_unknown_preview||w.observation.observed_color>=0||w.observation.mixed||w.pure_front_color>=0)){
+          if(w.cube&&(w.observation.observed_color>=0||w.observation.mixed||w.pure_front_color>=0)){
             const int shown=w.metric_top?2:st.id>=0?st.id:st.display_id>=0?st.display_id:w.observation.cls.id;
             const char* name=shown==0?"RED350":shown==1?"BLUE350":shown==2?"TOP200":"UNKNOWN";
             const auto& b=w.cad_display_valid?w.cad_display_box:w.display_box;
             const cv::Point at(std::clamp(int(b[0]*r.sx),0,std::max(0,r.base.cols-110)),
               std::clamp(int(b[1]*r.sy)+13,47,r.base.rows-8));
-            const std::string label=std::string(size_unknown_preview?"? SIZE UNKNOWN ":w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
-            const std::string zh=size_unknown_preview?"? 尺寸待测":w.pure_front_color>=0?(w.pure_front_color==0?"200塔顶 红面朝前":"200塔顶 蓝面朝前"):w.metric_top?"塔顶200 尺寸支持":std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
+            const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
+            const std::string zh=w.pure_front_color>=0?(w.pure_front_color==0?"200塔顶 红面朝前":"200塔顶 蓝面朝前"):w.metric_top?"塔顶200 尺寸支持":std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
             const cv::Scalar hatch=shown==0?cv::Scalar(65,65,255):shown==1?cv::Scalar(255,255,0):shown==2||w.pure_front_color>=0?cv::Scalar(0,240,255):cv::Scalar(150,150,150);
-            if(size_unknown_preview){
-              const cv::Point a(std::clamp(int(b[0]*r.sx),0,r.base.cols-1),std::clamp(int(b[1]*r.sy),0,r.base.rows-1));
-              const cv::Point z(std::clamp(int(b[2]*r.sx),0,r.base.cols-1),std::clamp(int(b[3]*r.sy),0,r.base.rows-1));
-              b54::dashedTowerBox(r.base,a,z,{110,195,110});
-              add(row,"size_unknown_preview_drawn",z.x>a.x&&z.y>a.y?"true":"false");
-            }else if(w.cube->size_status==nvwa::CadSizeStatus::MEASURED&&!w.inferred&&!w.cube->inferred){
-              const cv::Point a(std::clamp(int(b[0]*r.sx),0,r.base.cols-1),std::clamp(int(b[1]*r.sy),0,r.base.rows-1));
-              const cv::Point z(std::clamp(int(b[2]*r.sx),0,r.base.cols-1),std::clamp(int(b[3]*r.sy),0,r.base.rows-1));
-              if(z.x>a.x&&z.y>a.y)cv::rectangle(r.base,a,z,{80,220,90},2,cv::LINE_AA);
-            }else b54::hatchBox(r.base,{int(b[0]*r.sx),int(b[1]*r.sy)},{int(b[2]*r.sx),int(b[3]*r.sy)},hatch,6);
+            b54::hatchBox(r.base,{int(b[0]*r.sx),int(b[1]*r.sy)},{int(b[2]*r.sx),int(b[3]*r.sy)},hatch,6);
             const auto ts=overlayExtent(zh,label,.36);
             cv::rectangle(r.base,at+cv::Point(0,-ts.height-1),at+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
             overlayText(r.base,zh,label,at,.36,hatch);
@@ -4259,7 +4147,7 @@ private:
         const auto b121_append_reason=[](std::string& dst,const std::string& reason){
           if(!dst.empty())dst+="|";dst+=reason;
         };
-        size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0,b121_drawn_provisional=0;
+        size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
         for(const auto& t:shown_towers){
           const auto& v=t.value;held_towers+=t.held;
           const auto category=t.visual_category.empty()?nvwa::towerDisplayCategory(v.type,v.action,t.held,t.confirming):t.visual_category;
@@ -4271,41 +4159,6 @@ private:
           const bool b121_use_tracked=tracked!=b121_extents.end()&&!t.held&&!history_structure&&!v.projected_unconfirmed&&
              !v.partial_supported&&!v.remembered_full&&!v.projected_history&&
              tracked->second.slots==v.observed_slot_tracks;
-          // Diagnostic only: preserve the exact existing strict predicate.
-          // Only current metric-full display samples are audited. In the
-          // usual single-tower case emit unsuffixed keys; for multiple
-          // metric-full towers use their semantic display IDs.
-          if(v.metric_full_observed){
-            const bool g_tracked_found=tracked!=b121_extents.end();
-            const bool g_not_held=!t.held;
-            const bool g_not_history=!history_structure;
-            const bool g_not_proj_unconf=!v.projected_unconfirmed;
-            const bool g_not_partial=!v.partial_supported;
-            const bool g_not_remembered=!v.remembered_full;
-            const bool g_not_proj_history=!v.projected_history;
-            const bool g_slot_match=g_tracked_found&&tracked->second.slots==v.observed_slot_tracks;
-            const char* first_fail=!g_tracked_found?"NO_TRACKED_EXTENT":
-              !g_not_held?"HELD":!g_not_history?"HISTORY_STRUCTURE":
-              !g_not_proj_unconf?"PROJECTED_UNCONFIRMED":!g_not_partial?"PARTIAL_SUPPORTED":
-              !g_not_remembered?"REMEMBERED_FULL":!g_not_proj_history?"PROJECTED_HISTORY":
-              !g_slot_match?"SLOT_ID_MISMATCH":"PASS";
-            const bool multi=std::count_if(shown_towers.begin(),shown_towers.end(),
-              [](const auto& item){return item.value.metric_full_observed;})>1;
-            const std::string suffix=multi?"_"+std::to_string(v.id):std::string{};
-            const auto log_gate=[&](const char* name,bool pass){
-              add(task.status[0],std::string("b121_strict_gate_")+name+suffix,pass?"true":"false");
-            };
-            log_gate("tracked_found",g_tracked_found);
-            log_gate("held",g_not_held);
-            log_gate("history_structure",g_not_history);
-            log_gate("projected_unconf",g_not_proj_unconf);
-            log_gate("partial",g_not_partial);
-            log_gate("remembered_full",g_not_remembered);
-            log_gate("projected_history",g_not_proj_history);
-            log_gate("slot_match",g_slot_match);
-            log_gate("metric_full",true);
-            add(task.status[0],"b121_strict_gate_first_fail"+suffix,first_fail);
-          }
           if(b121_use_tracked){
             draw_box=b121_full_box_debug_?tracked->second.box:nvwa::b121HorizontalPreviewBox(v.box,tracked->second.box);
             ++b121_drawn;++b121_any_drawn;
@@ -4370,8 +4223,7 @@ private:
               add(task.status[0],"b121_missing_draw_box_"+std::to_string(v.id),cv::format("%.3f,%.3f,%.3f,%.3f",mb[0],mb[1],mb[2],mb[3]));
             }
           }
-          if(history_structure||v.projected_unconfirmed||(b121_use_tracked&&!v.metric_full_observed))
-            b54::dashedTowerBox(r.base,a,b,col);
+          if(history_structure||v.projected_unconfirmed)b54::dashedTowerBox(r.base,a,b,col);
           else b54::hatchBox(r.base,a,b,col,8);
           const std::string zh=(history_structure?"历史结构 · ":"")+b54::towerCategoryLabel(v.type,category);
           const auto current_action=nvwa::towerCurrentAdvisory(t);
@@ -4384,37 +4236,6 @@ private:
           const cv::Point pos(std::clamp(a.x,0,std::max(0,r.base.cols-ts.width-2)),std::clamp(a.y-4,48,r.base.rows-8));
           cv::rectangle(r.base,pos+cv::Point(0,-ts.height-2),pos+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
           overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+category+" "+v.type+" "+current_action,pos,.40,col);
-        }
-        // Render-only fallback: accepted current observed-slot projection,
-        // never a missing-slot model. Do not feed back into semantics.
-        for(const auto& entry:b121_extents){
-          const auto id=entry.first;const auto& ex=entry.second;
-          const auto outcome=b121_draw_outcomes.find(id);
-          if(outcome!=b121_draw_outcomes.end()&&outcome->second=="DRAWN")continue;
-          const auto source=std::find_if(tower_display_input.begin(),tower_display_input.end(),
-            [&](const auto& s){return s.id==id;});
-          if(source==tower_display_input.end()||source->type.find(" WRONG")!=std::string::npos||
-             source->missing_slot_state=="EMPTY_CANDIDATE"||source->missing_slot_state=="CONFIRMED_EMPTY")continue;
-          if(source->observed_slot_tracks!=ex.slots)continue;
-          const auto& box=ex.box;
-          if(!std::all_of(box.begin(),box.end(),[](double x){return std::isfinite(x);}))continue;
-          const cv::Point a(std::clamp(int(box[0]*r.sx),0,r.base.cols-1),
-            std::clamp(int(box[1]*r.sy),36,r.base.rows-1));
-          const cv::Point z(std::clamp(int(box[2]*r.sx),0,r.base.cols-1),
-            std::clamp(int(box[3]*r.sy),36,r.base.rows-1));
-          if(z.x<=a.x||z.y<=a.y)continue;
-          const cv::Scalar green(110,195,110);
-          b54::dashedTowerBox(r.base,a,z,green);
-          const auto at=cv::Point(std::clamp(a.x,0,std::max(0,r.base.cols-160)),
-            std::clamp(a.y+14,48,r.base.rows-8));
-          overlayText(r.base,"? 当前局部几何 · 未确认","? CURRENT GEOMETRY / UNVERIFIED",at,.36,green);
-          ++b121_drawn_provisional;++b121_drawn;
-          if(outcome==b121_draw_outcomes.end()||outcome->second!="DRAWN_HISTORY_SLOT")++b121_any_drawn;
-          const std::string prior=outcome==b121_draw_outcomes.end()?"NO_SEMANTIC_DRAW":outcome->second;
-          add(task.status[0],"b121_provisional_original_gate_"+std::to_string(id),prior);
-          add(task.status[0],"b121_provisional_render_box_"+std::to_string(id),
-            cv::format("%.3f,%.3f,%.3f,%.3f",box[0],box[1],box[2],box[3]));
-          b121_draw_outcomes[id]="DRAWN_PROVISIONAL";
         }
         // Fixed bottom-right pose inset. Keep the selected material identity
         // while observed, otherwise choose the closest current measured cube.
@@ -4456,8 +4277,6 @@ private:
         add(task.status[0],"b121_accept_stage",b121_accept_stage);
         add(task.status[0],"b121_solver_ms",cv::format("%.3f",b121_solver_ns*1e-6));
         add(task.status[0],"b121_drawn",std::to_string(b121_drawn));
-        add(task.status[0],"b121_drawn_provisional",std::to_string(b121_drawn_provisional));
-        add(task.status[0],"b121_drawn_strict",std::to_string(b121_drawn-b121_drawn_provisional));
         add(task.status[0],"b121_missing_drawn",std::to_string(b121_missing_drawn));
         add(task.status[0],"b121_any_drawn",std::to_string(b121_any_drawn));
         add(task.status[0],"b121_missing_checked",std::to_string(b121_missing_checked));
@@ -4471,7 +4290,7 @@ private:
           const auto id=entry.first;const auto outcome=b121_draw_outcomes.find(id);
           const auto reason=outcome!=b121_draw_outcomes.end()?outcome->second:
             shown_towers.empty()?"NO_SHOWN_TOWER":"NO_MATCHING_SOURCE";
-          if(reason=="DRAWN"||reason=="DRAWN_HISTORY_SLOT"||reason=="DRAWN_PROVISIONAL")++b121_accepted_sources_drawn;
+          if(reason=="DRAWN"||reason=="DRAWN_HISTORY_SLOT")++b121_accepted_sources_drawn;
           else ++b121_accepted_sources_rejected;
           add(task.status[0],"b121_accepted_slots_"+std::to_string(id),b121_slot_string(entry.second.slots));
           add(task.status[0],"b121_draw_source_reason_"+std::to_string(id),reason);
