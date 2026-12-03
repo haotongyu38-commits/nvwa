@@ -90,14 +90,15 @@ public:
       for(int k=0;k<3;++k){
         if(!raw.observed[k]||!clouds[k]||clouds[k]->size()<80)continue;
         const auto& slot=raw.slots[k];const Eigen::Vector3d origin=c+delta*(slot.center-raw.middle.center);
+        const Eigen::Matrix3d axes=delta*slot.axes;
         const double half=slot.edge*.5;
         const auto& points=*clouds[k];const size_t stride=std::max<size_t>(1,(points.size()+159)/160);
         for(size_t j=0;j<points.size();j+=stride){
           const auto& p=points[j];if(!p.allFinite())continue;
-          const Eigen::Vector3d v=R.transpose()*(p-origin);
+          const Eigen::Vector3d v=axes.transpose()*(p-origin);
           Eigen::Index a=0;v.cwiseAbs().maxCoeff(&a);
           const double sign=v[a]>=0.?1.:-1.;
-          const Eigen::Vector3d n=sign*R.col(a),face=origin+half*n;
+          const Eigen::Vector3d n=sign*axes.col(a),face=origin+half*n;
           if(face.norm()<.15||n.dot(face.normalized())>-.25||
              std::abs(sign*v[a]-half)>.018||std::abs(v[(a+1)%3])>half-.008||
              std::abs(v[(a+2)%3])>half-.008)continue;
