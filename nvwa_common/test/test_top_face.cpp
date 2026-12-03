@@ -34,5 +34,29 @@ int main(){
   assert(!nvwa::nominalFaceFromObservedQuad(plane,pts,.2,wrong,K,D,why));
   auto bad=pts;for(auto& p:bad)p.z()+=.025;
   assert(!nvwa::nominalFaceFromObservedQuad(plane,bad,.2,observed,K,D,why));
+  nvwa::MeasuredCuboid multi;multi.planes={plane,plane};multi.plane_count=2;
+  multi.planes[0].inliers.resize(150);multi.planes[1].inliers.resize(200);
+  nvwa::FaceOutline o;o.plane_index=1;o.untrimmed_width_m=.2;o.untrimmed_height_m=.2;
+  multi.outlines.push_back(o);nvwa::NominalFaceAudit audit;
+  const auto candidates=nvwa::nominalFaceCandidates(multi,audit);
+  assert(!multi.single_face&&candidates.size()==1&&candidates[0]==0&&audit.best_inliers==200);
+  cv::Mat scene(400,400,CV_8UC3,cv::Scalar(30,30,30));
+  cv::rectangle(scene,cv::Rect(150,150,100,100),cv::Scalar(0,0,220),cv::FILLED);
+  auto depth_at=[](int x,int y){return x>=150&&x<250&&y>=150&&y<250?1.:1.2;};
+  auto measured=nvwa::measureObservedRgbdFace(multi,1,observed,scene,K,D,depth_at,why);
+  assert(measured);
+  for(double e:measured->lengths_mm)assert(std::abs(e-200.)<1e-9);
+  // Same-depth color boundary is not a physical edge.
+  auto same=[](int,int){return 1.;};
+  assert(!nvwa::measureObservedRgbdFace(multi,1,observed,scene,K,D,same,why));
+  // A true non-square observed boundary must retain its actual dimensions,
+  // not be rounded or clamped to the 200 mm rule.
+  cv::Mat rectangular(400,400,CV_8UC3,cv::Scalar(30,30,30));
+  cv::rectangle(rectangular,cv::Rect(150,150,100,85),cv::Scalar(0,0,220),cv::FILLED);
+  const std::vector<cv::Point2d> rect{{150,150},{250,150},{250,235},{150,235}};
+  auto rect_depth=[](int x,int y){return x>=150&&x<250&&y>=150&&y<235?1.:1.2;};
+  auto observed_rect=nvwa::measureObservedRgbdFace(multi,1,rect,rectangular,K,D,rect_depth,why);
+  assert(observed_rect&&std::abs(observed_rect->lengths_mm[0]-200.)<1e-9&&std::abs(observed_rect->lengths_mm[1]-170.)<1e-9);
+  assert(!nvwa::nominalFaceFromObservedQuad(plane,pts,.2,rect,K,D,why));
   std::cout<<"Top-face red/blue rectification and reversal tests passed\n";
 }

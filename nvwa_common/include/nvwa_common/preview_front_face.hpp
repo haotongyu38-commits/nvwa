@@ -201,11 +201,11 @@ inline std::vector<cv::Point2d> previewRectifiedMaskQuad(const MeasuredCuboid& m
 // synthesized or expanded. A weak, ambiguous or clipped edge gives no result.
 // Work is bounded by four sides, 24 samples per side and 13 normal offsets.
 inline std::vector<cv::Point2d> previewRefineFrontRgbQuad(
-    const cv::Mat& color,const std::vector<cv::Point2d>& seed){
-  if(color.empty()||color.type()!=CV_8UC3||seed.size()!=4)return {};
+    const cv::Mat& color,const std::vector<cv::Point2d>& seed,int search_px=6){
+  if(color.empty()||color.type()!=CV_8UC3||seed.size()!=4||search_px<6||search_px>14)return {};
   for(const auto& p:seed)
-    if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<9||p.y<9||
-       p.x>=color.cols-9||p.y>=color.rows-9)return {};
+    if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<search_px+3||p.y<search_px+3||
+       p.x>=color.cols-search_px-3||p.y>=color.rows-search_px-3)return {};
   const auto sample=[&](const cv::Point2d& p){
     const int x=int(std::floor(p.x)),y=int(std::floor(p.y));
     const double a=p.x-x,b=p.y-y;
@@ -225,20 +225,21 @@ inline std::vector<cv::Point2d> previewRefineFrontRgbQuad(
     std::vector<cv::Point2f> hits;
     for(int j=0;j<24;++j){
       const auto p=a+d*(.12+.76*j/23.);
-      std::array<double,13> g{};
-      for(int k=-6;k<=6;++k){
+      std::array<double,29> g{};
+      const int last=2*search_px;
+      for(int k=-search_px;k<=search_px;++k){
         const auto q=p+normal*double(k);
-        g[k+6]=cv::norm(sample(q+normal)-sample(q-normal));
+        g[k+search_px]=cv::norm(sample(q+normal)-sample(q-normal));
       }
-      const int best=int(std::max_element(g.begin(),g.end())-g.begin());
-      if(best==0||best==12||g[best]<24.)continue;
+      const int best=int(std::max_element(g.begin(),g.begin()+last+1)-g.begin());
+      if(best==0||best==last||g[best]<24.)continue;
       double competing=0.;
-      for(int k=0;k<13;++k)if(std::abs(k-best)>2)competing=std::max(competing,g[k]);
+      for(int k=0;k<=last;++k)if(std::abs(k-best)>2)competing=std::max(competing,g[k]);
       if(competing>.80*g[best])continue;
       const double curvature=g[best-1]-2*g[best]+g[best+1];
       const double sub=curvature< -1e-6?
         std::clamp(.5*(g[best-1]-g[best+1])/curvature,-.5,.5):0.;
-      const double shift=best-6+sub;
+      const double shift=best-search_px+sub;
       const auto q=p+normal*shift;
       hits.emplace_back(float(q.x),float(q.y));
     }
@@ -264,7 +265,7 @@ inline std::vector<cv::Point2d> previewRefineFrontRgbQuad(
     if(std::abs(den)<.30)return {};
     const auto q=anchors[prev]+directions[prev]*
       (cross(anchors[i]-anchors[prev],directions[i])/den);
-    if(!std::isfinite(q.x)||!std::isfinite(q.y)||cv::norm(q-seed[i])>8.||
+    if(!std::isfinite(q.x)||!std::isfinite(q.y)||cv::norm(q-seed[i])>search_px+2.||
        q.x<3||q.y<3||q.x>=color.cols-3||q.y>=color.rows-3)return {};
     result.push_back(q);
   }

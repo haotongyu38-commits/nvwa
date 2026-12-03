@@ -68,77 +68,194 @@ inline std::optional<NominalFaceFit> nominalFaceFromObservedQuad(
   if(std::count(interior.begin(),interior.end(),true)<12)return fail("INTERIOR");
   why="POSE_CANDIDATE";return fit;
 }
+// A measurement is a ray/plane intersection of independently detected
+// RGB boundary lines. No known edge dimension is used in these lengths.
+struct RgbdFaceMeasurement {
+  size_t plane_index=0;
+  std::array<Eigen::Vector3d,4> corners{};
+  std::array<double,4> lengths_mm{},edge_support{};
+  std::vector<cv::Point2d> pixels;
+};
+struct NominalFaceAudit {
+  size_t candidates=0,tried=0,best_inliers=0;
+  double best_score=0.;
+  std::string detail;
+};
+inline std::vector<size_t> nominalFaceCandidates(const MeasuredCuboid& m,NominalFaceAudit& audit){
+  std::vector<size_t> out;
+  for(size_t i=0;i<m.outlines.size();++i){
+    const auto& o=m.outlines[i];
+    if(o.plane_index>=m.planes.size())continue;
+    const auto& p=m.planes[o.plane_index];
+    const double score=p.inliers.size()*std::abs(p.normal.z());
+    audit.best_score=std::max(audit.best_score,score);
+    audit.best_inliers=std::max(audit.best_inliers,p.inliers.size());
+    if(p.inliers.size()<80||p.rmse>.006||!p.normal.allFinite()||
+       std::abs(p.normal.z())<.65||o.untrimmed_width_m<.045||o.untrimmed_height_m<.045)continue;
+    out.push_back(i);
+  }
+  std::sort(out.begin(),out.end(),[&](size_t a,size_t b){
+    const auto& x=m.planes[m.outlines[a].plane_index];
+    const auto& y=m.planes[m.outlines[b].plane_index];
+    return x.inliers.size()*std::abs(x.normal.z())>y.inliers.size()*std::abs(y.normal.z());
+  });
+  audit.candidates=out.size();
+  if(out.empty())audit.detail=m.outlines.empty()?"NO_OUTLINE":"NO_PLANE_WITH_80_INLIERS_RMS_6MM_NORMAL_Z_065";
+  return out;
+}
 template<class DepthAt>
-inline std::optional<NominalFaceFit> previewNominalFaceCube(
-    const MeasuredCuboid& m,const std::vector<Eigen::Vector3d>& cloud,double edge,
+inline std::optional<RgbdFaceMeasurement> measureObservedRgbdFace(
+    const MeasuredCuboid& m,size_t plane_index,const std::vector<cv::Point2d>& observed,
     const cv::Mat& rgb,const cv::Mat& K,const cv::Mat& D,DepthAt depth_at,std::string& why){
-  auto fail=[&](const char* s)->std::optional<NominalFaceFit>{why=s;return {};};
-  if(!m.single_face||m.outlines.empty())return fail("NO_DOMINANT_FACE");
-  const auto& plane=*m.single_face;
-  if(plane.rmse>.006||std::abs(plane.normal.z())<.65||rgb.empty()||rgb.type()!=CV_8UC3)return fail("PLANE");
-  const auto& raw=m.outlines.front().raw_extent_corners;
-  if(m.outlines.front().plane_index!=0)return fail("PLANE_ASSOCIATION");
-  const Eigen::Vector3d a=raw[1]-raw[0],b=raw[3]-raw[0];
-  if(!a.allFinite()||!b.allFinite()||a.norm()<.045||b.norm()<.045)return fail("RAW_EXTENT");
-  const Eigen::Vector3d x=a.normalized(),y=b.normalized(),fc=(raw[0]+raw[1]+raw[2]+raw[3])*.25;
-  const std::array<Eigen::Vector3d,4> seed{{fc-(x+y)*edge*.5,fc+(x-y)*edge*.5,
-    fc+(x+y)*edge*.5,fc+(-x+y)*edge*.5}};
-  std::vector<cv::Point3d> xyz;
-  for(const auto& c:seed){if(!c.allFinite()||c.z()<.15)return fail("SEED");xyz.emplace_back(c.x(),c.y(),c.z());}
-  std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
-  // Existing subpixel RGB line fitter: >=18/24 inliers per edge, no
-  // ambiguous competing gradient, bounded search. Seed alone is no evidence.
-  const auto observed=previewRefineFrontRgbQuad(rgb,uv);
-  if(observed.size()!=4)return fail("RGB_FOUR_EDGES");
-  auto fit=nominalFaceFromObservedQuad(plane,cloud,edge,observed,K,D,why);
-  if(!fit)return {};
-  const auto& q=fit->cube;
-  const Eigen::Vector3d u=q.axes.col(0),v=q.axes.col(1);
-  Eigen::Vector3d normal=q.axes.col(2);if(normal.dot(q.center)>0.)normal=-normal;
-  const Eigen::Vector3d center=q.center+normal*edge*.5;
-  const std::array<Eigen::Vector3d,4> corners{{center-(u+v)*edge*.5,center+(u-v)*edge*.5,
-    center+(u+v)*edge*.5,center+(-u+v)*edge*.5}};
-  xyz.clear();for(const auto& c:corners)xyz.emplace_back(c.x(),c.y(),c.z());
-  cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
-  const auto midpoint=(uv[0]+uv[1]+uv[2]+uv[3])*.25;
-  constexpr int stations=12;
+  auto fail=[&](const char* s)->std::optional<RgbdFaceMeasurement>{why=s;return {};};
+  if(plane_index>=m.planes.size()||observed.size()!=4||rgb.empty()||rgb.type()!=CV_8UC3)return fail("INPUT");
+  const auto& plane=m.planes[plane_index];
+  if(plane.inliers.size()<80||plane.rmse>.006||std::abs(plane.normal.z())<.65)return fail("PLANE");
+  std::vector<cv::Point2d> rays;
+  cv::undistortPoints(observed,rays,K,D);
+  if(rays.size()!=4)return fail("RAYS");
+  RgbdFaceMeasurement result;result.plane_index=plane_index;result.pixels=observed;
+  for(size_t i=0;i<4;++i){
+    const Eigen::Vector3d ray(rays[i].x,rays[i].y,1.);
+    const double den=plane.normal.dot(ray);
+    if(!ray.allFinite()||std::abs(den)<.30)return fail("GRAZING");
+    const double z=-plane.offset/den;
+    if(!std::isfinite(z)||z<.15||z>4.)return fail("RANGE");
+    result.corners[i]=ray*z;
+  }
+  for(size_t i=0;i<4;++i){
+    const Eigen::Vector3d a=result.corners[(i+1)%4]-result.corners[i],
+      b=result.corners[(i+2)%4]-result.corners[(i+1)%4];
+    if(a.norm()<.045||b.norm()<.045||std::abs(a.normalized().dot(b.normalized()))>.10)
+      return fail("QUAD_GEOMETRY");
+    result.lengths_mm[i]=1000.*a.norm();
+  }
+  if(std::abs(result.lengths_mm[0]-result.lengths_mm[2])>8.||
+     std::abs(result.lengths_mm[1]-result.lengths_mm[3])>8.)return fail("OPPOSITE_EDGE_DISAGREEMENT");
+  const auto center=(observed[0]+observed[1]+observed[2]+observed[3])*.25;
+  constexpr int N=12;
   std::vector<cv::Point2d> pixels;
   for(int side=0;side<4;++side){
-    const auto delta=uv[(side+1)%4]-uv[side];const double len=cv::norm(delta);
-    if(!std::isfinite(len)||len<24.)return fail("SHORT_PROJECTION");
+    const auto delta=observed[(side+1)%4]-observed[side];const double len=cv::norm(delta);
+    if(!std::isfinite(len)||len<24.)return fail("SHORT_EDGE");
     cv::Point2d out(-delta.y/len,delta.x/len);
-    if(out.dot(midpoint-(uv[side]+uv[(side+1)%4])*.5)>0.)out=-out;
-    for(int j=0;j<stations;++j){
-      const auto p=uv[side]+delta*(.12+.76*(j+.5)/stations);
-      for(double d:{-5.,5.,-2.,2.}){
-        const auto z=p+out*d;
-        if(!std::isfinite(z.x)||!std::isfinite(z.y)||z.x<1||z.y<1||z.x>=rgb.cols-1||z.y>=rgb.rows-1)
-          return fail("PROJECTED_CLIPPED");
-        pixels.emplace_back(cvRound(z.x),cvRound(z.y));
+    if(out.dot(center-(observed[side]+observed[(side+1)%4])*.5)>0.)out=-out;
+    for(int j=0;j<N;++j){
+      const auto p=observed[side]+delta*(.12+.76*(j+.5)/N);
+      // First two depth probes farther from the unstable depth border.
+      for(double d:{-5.,5.,-2.,2.,0.}){
+        const auto q=p+out*d;
+        if(!std::isfinite(q.x)||!std::isfinite(q.y)||q.x<1||q.y<1||
+           q.x>=rgb.cols-1||q.y>=rgb.rows-1)return fail("PROJECTED_CLIPPED");
+        pixels.emplace_back(cvRound(q.x),cvRound(q.y));
       }
     }
   }
-  std::vector<cv::Point2d> rays;cv::undistortPoints(pixels,rays,K,D);
+  cv::undistortPoints(pixels,rays,K,D);
   if(rays.size()!=pixels.size())return fail("RAYS");
   for(int side=0;side<4;++side){
     int hits=0;
-    for(int j=0;j<stations;++j){
-      const size_t i=4*(side*stations+j);
+    for(int j=0;j<N;++j){
+      const size_t i=5*(side*N+j);
       const double z0=depth_at(int(pixels[i].x),int(pixels[i].y)),z1=depth_at(int(pixels[i+1].x),int(pixels[i+1].y));
-      const Eigen::Vector3d r0(rays[i].x,rays[i].y,1.),r1(rays[i+1].x,rays[i+1].y,1.);
-      const double den=plane.normal.dot(r1);
-      if(!std::isfinite(z0)||!std::isfinite(z1)||z0<.15||z1<.15||z0>4.||z1>4.||std::abs(den)<.30)continue;
+      const Eigen::Vector3d r0(rays[i].x,rays[i].y,1.),r1(rays[i+1].x,rays[i+1].y,1.),re(rays[i+4].x,rays[i+4].y,1.);
+      const double den=plane.normal.dot(r1),de=plane.normal.dot(re);
+      if(!std::isfinite(z0)||!std::isfinite(z1)||z0<.15||z1<.15||z0>4.||z1>4.||
+         std::abs(den)<.30||std::abs(de)<.30)continue;
+      if(std::abs(signedDistance(plane,r0*z0))>.006)continue;
       const double expected=-plane.offset/den;
-      if(std::abs(plane.normal.dot(r0*z0)+plane.offset)>.006||z1<expected+.008||
-         std::abs(plane.normal.dot(r1*z1)+plane.offset)<.006)continue;
+      const Eigen::Vector3d outside=r1*z1,on_edge=re*(-plane.offset/de);
+      bool boundary=z1>=expected+.008&&std::abs(signedDistance(plane,outside))>=.006;
+      // A shared cube seam need not be a background silhouette. Require a
+      // real independently fitted perpendicular plane AND intersection at
+      // the detected RGB edge. A same-plane color seam cannot satisfy this.
+      for(size_t k=0;!boundary&&k<m.planes.size();++k)if(k!=plane_index){
+        const auto& other=m.planes[k];
+        if(other.inliers.size()<40||other.rmse>.006||std::abs(other.normal.dot(plane.normal))>.15)continue;
+        if(std::abs(signedDistance(other,outside))<=.006&&
+           std::abs(signedDistance(other,on_edge))<=.004&&
+           std::abs(signedDistance(plane,outside))>.002)boundary=true;
+      }
+      if(!boundary)continue;
       const auto c0=rgb.at<cv::Vec3b>(int(pixels[i+2].y),int(pixels[i+2].x));
       const auto c1=rgb.at<cv::Vec3b>(int(pixels[i+3].y),int(pixels[i+3].x));
-      const cv::Vec3d diff(double(c0[0])-c1[0],double(c0[1])-c1[1],double(c0[2])-c1[2]);
-      if(cv::norm(diff)>=24.)++hits;
+      if(cv::norm(cv::Vec3d(double(c0[0])-c1[0],double(c0[1])-c1[1],double(c0[2])-c1[2]))>=24.)++hits;
     }
-    fit->edge_support[side]=double(hits)/stations;
+    result.edge_support[side]=double(hits)/N;
   }
-  if(*std::min_element(fit->edge_support.begin(),fit->edge_support.end())<.70)return fail("RGB_DEPTH_EDGE_SUPPORT");
-  why="ACCEPTED";return fit;
+  if(*std::min_element(result.edge_support.begin(),result.edge_support.end())<.70)
+    return fail("RGB_DEPTH_EDGE_SUPPORT");
+  why="MEASURED_RGBD";return result;
+}
+// Bounded per-outline search, not a dominant-plane gate. The seed's
+// nominal extent is never reported as a measurement.
+template<class DepthAt,class Budget>
+inline std::optional<NominalFaceFit> previewNominalFaceCube(
+    const MeasuredCuboid& m,const std::vector<Eigen::Vector3d>& cloud,double edge,
+    const cv::Mat& rgb,const cv::Mat& K,const cv::Mat& D,DepthAt depth_at,std::string& why,
+    NominalFaceAudit& audit,std::optional<RgbdFaceMeasurement>& measurement,
+    Budget budget,const LocalCube* legacy=nullptr){
+  const auto order=nominalFaceCandidates(m,audit);
+  if(order.empty()){why=audit.detail;return {};}
+  std::optional<NominalFaceFit> best;
+  for(size_t oi:order){
+    if(audit.tried>=2)break;
+    if(!budget()){why="TIME_BUDGET";return {};}
+    ++audit.tried;
+    const auto& o=m.outlines[oi];const auto& plane=m.planes[o.plane_index];
+    const auto& raw=o.raw_extent_corners;
+    const Eigen::Vector3d a=raw[1]-raw[0],b=raw[3]-raw[0];
+    if(!a.allFinite()||!b.allFinite()||a.norm()<.045||b.norm()<.045)continue;
+    const Eigen::Vector3d x=a.normalized(),y=b.normalized();
+    Eigen::Vector3d fc=(raw[0]+raw[1]+raw[2]+raw[3])*.25;
+    // Existing accepted cube is only an initialization, not evidence.
+    // Align its nearest face center to the measured plane.
+    if(legacy&&std::abs(legacy->edge-edge)<1e-9){
+      Eigen::Vector3d closest=fc;double distance=INFINITY;
+      for(int axis=0;axis<3;++axis)for(int sign:{-1,1}){
+        const Eigen::Vector3d normal=sign*legacy->axes.col(axis);
+        if(std::abs(normal.dot(plane.normal))<.96)continue;
+        const Eigen::Vector3d q=legacy->center+normal*edge*.5;
+        const double d=std::abs(signedDistance(plane,q));
+        if(d<distance){distance=d;closest=q-signedDistance(plane,q)*plane.normal;}
+      }
+      if(distance<.012&&(closest-fc).norm()<.05)fc=closest;
+    }
+    const std::array<Eigen::Vector3d,4> seed{{fc-(x+y)*edge*.5,fc+(x-y)*edge*.5,
+      fc+(x+y)*edge*.5,fc+(-x+y)*edge*.5}};
+    std::string reason="RGB_FOUR_EDGES";
+    for(int attempt=0;attempt<2;++attempt){
+      if(!budget()){why="TIME_BUDGET";return {};}
+      // Raw extent first when it is already close to the hypothesis,
+      // otherwise search from the nominal/legacy pose initialization.
+      const bool raw_first=std::abs(a.norm()-edge)<.025&&std::abs(b.norm()-edge)<.025;
+      const bool use_raw=(attempt==0)==raw_first;
+      const auto& corners=use_raw?raw:seed;
+      std::vector<cv::Point3d> xyz;
+      for(const auto& c:corners)if(c.allFinite()&&c.z()>.15)xyz.emplace_back(c.x(),c.y(),c.z());
+      if(xyz.size()!=4)continue;
+      std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+      const auto observed=previewRefineFrontRgbQuad(rgb,uv,12);
+      if(observed.size()!=4){reason="RGB_FOUR_EDGES";continue;}
+      auto obs=measureObservedRgbdFace(m,o.plane_index,observed,rgb,K,D,depth_at,reason);
+      if(!obs)continue;
+      auto fit=nominalFaceFromObservedQuad(plane,cloud,edge,observed,K,D,reason);
+      if(!fit){
+        // Measured boundary remains usable even if fixed-size pose fails.
+        if(!measurement)measurement=obs;
+        continue;
+      }
+      fit->edge_support=obs->edge_support;
+      if(best&&(fit->cube.center-best->cube.center).norm()>.025){why="AMBIGUOUS_FACE";measurement.reset();return {};}
+      if(!best||fit->cube.coverage>best->cube.coverage){best=fit;measurement=obs;}
+      break;
+    }
+    if(!audit.detail.empty())audit.detail+='|';
+    audit.detail+="p"+std::to_string(o.plane_index)+":"+reason;
+    // Accepted pose from one independently verified face is enough; all
+    // current cloud points (including other planes) have been validated.
+    if(best){why="ACCEPTED";return best;}
+  }
+  why=audit.detail.empty()?"NO_VALID_FACE":audit.detail;return {};
 }
 } // namespace nvwa

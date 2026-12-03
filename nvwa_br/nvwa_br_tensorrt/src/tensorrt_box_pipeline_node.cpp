@@ -1142,7 +1142,7 @@ private:
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
     size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
-    size_t nominal_face_attempts=0;
+    std::array<bool,2> nominal_face_slots{};
     add(summary,"b121_nominal_face_enabled",b121_nominal_face_?"true":"false");
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
     size_t ordered_top_attempts=0,ordered_top_extra_attempts=0,ordered_top_refined=0;
@@ -1887,19 +1887,22 @@ private:
           }catch(const cv::Exception&){ordered_fit.reset();ordered_gate="CV_EXCEPTION";}
         }
       }
+      const bool nominal_top_hint=b.class_id==2||pose_class==2;
+      const size_t nominal_slot=nominal_top_hint?1:0;
+      const auto* legacy=base_cube?&*base_cube:top_cube?&*top_cube:nullptr;
       const char* nominal_gate=!b121_nominal_face_?"DISABLED":legacy_size_ambiguous?"LEGACY_AMBIGUOUS":
-        base_cube||top_cube?"LEGACY_CAD_AVAILABLE":hint.source!="RAW_MASK"||hint.inferred?"NON_RAW_MASK":
-        !measured.single_face?"NO_DOMINANT_FACE":size.outline_m>.40||size.supported_span_m>.40?"OVERSIZE":
-        nominal_face_attempts>=1?"ATTEMPT_LIMIT":!fresh(job.stamp_ns)||steadyNs()-work_start>=19000000LL?"TIME_BUDGET":"ELIGIBLE";
+        hint.source!="RAW_MASK"||hint.inferred||(legacy&&legacy->inferred)?"NON_RAW_MASK":
+        measured.outlines.empty()?"NO_OUTLINE":size.outline_m>.40||size.supported_span_m>.40?"OVERSIZE":
+        nominal_face_slots[nominal_slot]?"ATTEMPT_LIMIT":
+        !fresh(job.stamp_ns)||steadyNs()-work_start>=19000000LL?"TIME_BUDGET":"ELIGIBLE";
       std::string nominal350=nominal_gate,nominal200=nominal_gate;
       std::optional<nvwa::NominalFaceFit> nominal_fit;
-      // New evidence path only after all old CAD proposals fail. Preserve
-      // independent TOP-size veto and reject oversized or non-raw masks.
-      if(b121_nominal_face_&&!legacy_size_ambiguous&&!base_cube&&!top_cube&&hint.source=="RAW_MASK"&&!hint.inferred&&
-         measured.single_face&&size.outline_m<=.40&&size.supported_span_m<=.40&&
-         nominal_face_attempts<1&&fresh(job.stamp_ns)&&steadyNs()-work_start<19000000LL){
-        ++nominal_face_attempts;
+      std::optional<nvwa::RgbdFaceMeasurement> rgbd_measurement;
+      nvwa::NominalFaceAudit nominal_audit;
+      if(std::string(nominal_gate)=="ELIGIBLE"){
+        nominal_face_slots[nominal_slot]=true;
         const auto start=steadyNs();
+        auto budget=[&](){return fresh(job.stamp_ns)&&steadyNs()-start<3500000LL&&steadyNs()-work_start<23000000LL;};
         auto depth_at=[&](int x,int y)->double{
           if(x<0||y<0||x>=int(d.width)||y>=int(d.height))return 0.;
           const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
@@ -1907,18 +1910,38 @@ private:
           float raw;std::memcpy(&raw,ptr,4);return double(raw);
         };
         try{
-          auto a=nvwa::previewNominalFaceCube(measured,points,.35,color_raw,K,D,depth_at,nominal350);
-          std::optional<nvwa::NominalFaceFit> t;
-          if(size.rejects_top)nominal200="SIZE_VETO";
-          else if(steadyNs()-start<3000000LL&&steadyNs()-work_start<22000000LL)
-            t=nvwa::previewNominalFaceCube(measured,points,.20,color_raw,K,D,depth_at,nominal200);
-          else nominal200="TIME_BUDGET";
-          if(bool(a)!=bool(t)&&nominal200!="TIME_BUDGET"&&fresh(job.stamp_ns)&&
-             steadyNs()-start<5000000LL&&steadyNs()-work_start<24000000LL){
-            nominal_fit=a?a:t;
-            if(a)base_cube=a->cube;else top_cube=t->cube;
-          }else if(a||t){nominal350="AMBIGUOUS_OR_EXPIRED";nominal200="AMBIGUOUS_OR_EXPIRED";}
-        }catch(const cv::Exception&){nominal350="CV_EXCEPTION";nominal200="CV_EXCEPTION";}
+          if(legacy){
+            // Improve displayed/measured lengths even when legacy CAD
+            // already succeeded. Never replace accepted legacy geometry.
+            auto& why=legacy->edge<.25?nominal200:nominal350;
+            (void)nvwa::previewNominalFaceCube(measured,points,legacy->edge,color_raw,K,D,depth_at,why,
+              nominal_audit,rgbd_measurement,budget,legacy);
+          }else{
+            std::optional<nvwa::NominalFaceFit> a,t;
+            std::optional<nvwa::RgbdFaceMeasurement> ma,mt;
+            nvwa::NominalFaceAudit aa,ta;
+            auto base=[&](){if(budget())a=nvwa::previewNominalFaceCube(measured,points,.35,color_raw,K,D,depth_at,nominal350,aa,ma,budget);
+              else nominal350="TIME_BUDGET";};
+            auto top=[&](){if(size.rejects_top)nominal200="SIZE_VETO";
+              else if(budget())t=nvwa::previewNominalFaceCube(measured,points,.20,color_raw,K,D,depth_at,nominal200,ta,mt,budget);
+              else nominal200="TIME_BUDGET";};
+            // Network class only orders computation; never chooses the winner.
+            if(nominal_top_hint){top();base();}else{base();top();}
+            nominal_audit.candidates=std::max(aa.candidates,ta.candidates);
+            nominal_audit.tried=aa.tried+ta.tried;
+            nominal_audit.best_inliers=std::max(aa.best_inliers,ta.best_inliers);
+            nominal_audit.best_score=std::max(aa.best_score,ta.best_score);
+            nominal_audit.detail="350:"+aa.detail+";200:"+ta.detail;
+            if(bool(a)!=bool(t)&&nominal350!="TIME_BUDGET"&&nominal200!="TIME_BUDGET"&&
+               fresh(job.stamp_ns)&&steadyNs()-start<5000000LL&&steadyNs()-work_start<24000000LL){
+              nominal_fit=a?a:t;rgbd_measurement=a?ma:mt;
+              if(a)base_cube=a->cube;else top_cube=t->cube;
+            }else if(a||t){nominal350="AMBIGUOUS_OR_EXPIRED";nominal200="AMBIGUOUS_OR_EXPIRED";}
+            else if(bool(ma)!=bool(mt))rgbd_measurement=ma?ma:mt;
+          }
+          if(!fresh(job.stamp_ns)||steadyNs()-start>=5000000LL||steadyNs()-work_start>=24000000LL)
+            rgbd_measurement.reset();
+        }catch(const cv::Exception&){nominal350="CV_EXCEPTION";nominal200="CV_EXCEPTION";rgbd_measurement.reset();}
       }
       auto cube=base_cube?base_cube:top_cube;
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
@@ -1998,6 +2021,19 @@ private:
       // Draw supported plane-boundary estimates separately from actual
       // two-/three-plane intersections. Suppress image-border corner claims.
       for(const auto& face:measured.outlines){
+        // Independently measured RGB-D boundary replaces the raw outline
+        // only in the display. Keep the RANSAC and raw size records intact.
+        if(rgbd_measurement&&rgbd_measurement->plane_index==face.plane_index){
+          for(size_t i=0;i<4;++i){
+            auto a=project(rgbd_measurement->corners[i]),z=project(rgbd_measurement->corners[(i+1)%4]);
+            if(!a||!z)continue;
+            cv::line(display,*a,*z,outline_color,1,cv::LINE_AA);++outline_edges;
+            const auto at=(*a+*z)*.5;
+            cv::putText(display,cv::format("R %.1fmm",rgbd_measurement->lengths_mm[i]),at,
+              cv::FONT_HERSHEY_SIMPLEX,.35,outline_color,1,cv::LINE_AA);
+          }
+          continue;
+        }
         for(size_t i=0;i<4;++i){
           const auto edge=use_display_pose?display_cube->mapEdge(face.corners[i],face.corners[(i+1)%4]):std::make_pair(face.corners[i],face.corners[(i+1)%4]);
           auto a=project(edge.first),z=project(edge.second);
@@ -2096,6 +2132,18 @@ private:
       add(evidence,"b121_nominal_face_350",nominal350);
       add(evidence,"b121_nominal_face_200",nominal200);
       add(evidence,"b121_nominal_face_accepted",nominal_fit?"true":"false");
+      add(evidence,"nominal_face_candidate_count",std::to_string(nominal_audit.candidates));
+      add(evidence,"nominal_face_best_score",cv::format("%.2f",nominal_audit.best_score));
+      add(evidence,"nominal_face_required_score","NO_GLOBAL_SCORE:inliers>=80,rmse<=6mm,abs_normal_z>=0.65");
+      add(evidence,"nominal_face_reject_detail",nominal_audit.detail);
+      add(evidence,"b121_rgbd_edge_measured",rgbd_measurement?"true":"false");
+      if(rgbd_measurement){
+        const auto& e=rgbd_measurement->lengths_mm;
+        const auto& es=rgbd_measurement->edge_support;
+        add(evidence,"b121_rgbd_measured_edges_mm",cv::format("%.3f,%.3f,%.3f,%.3f",e[0],e[1],e[2],e[3]));
+        add(evidence,"b121_rgbd_measured_plane",std::to_string(rgbd_measurement->plane_index));
+        add(evidence,"b121_rgbd_edge_support",cv::format("%.3f,%.3f,%.3f,%.3f",es[0],es[1],es[2],es[3]));
+      }
       if(nominal_fit){
         add(evidence,"b121_nominal_model_edge_mm",cv::format("%.3f",1000.*nominal_fit->cube.edge));
         add(evidence,"b121_nominal_surface_rms_mm",cv::format("%.3f",nominal_fit->rms_mm));
