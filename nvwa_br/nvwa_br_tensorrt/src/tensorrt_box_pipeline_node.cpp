@@ -1872,7 +1872,8 @@ private:
       if(cube){
         const auto vs=cube->vertices();
         const int faces[6][4]={{0,1,2,3},{4,5,6,7},{0,1,5,4},{1,2,6,5},{2,3,7,6},{3,0,4,7}};
-        const cv::Scalar cad(110,215,255);
+        const bool size_unknown=cube->size_status==nvwa::CadSizeStatus::NOT_MEASURED;
+        const cv::Scalar cad=size_unknown?cv::Scalar(110,195,110):cv::Scalar(110,215,255);
         for(const auto& f:faces){
           const Eigen::Vector3d fc=(vs[f[0]]+vs[f[1]]+vs[f[2]]+vs[f[3]])*.25;
           if((fc-cube->center).dot(fc)>=0.)continue;
@@ -1884,6 +1885,11 @@ private:
             for(double u=0;u<len;u+=9.)
               cv::line(display,*a+(*b-*a)*(u/len),*a+(*b-*a)*(std::min(u+4.,len)/len),cad,1,cv::LINE_AA);
           }
+        }
+        if(size_unknown){
+          const cv::Point at(std::clamp(int(b.x1*sx),0,std::max(0,display.cols-100)),
+            std::clamp(int(b.y1*sy)+31,36,display.rows-8));
+          overlayText(display,"? 尺寸待测","? SIZE UNKNOWN",at,.36,cad);
         }
       }
       const auto physicalCorner=[&](const Eigen::Vector3d& pt){
@@ -2017,18 +2023,57 @@ private:
         int(std::count(audit_face->corner_supported.begin(),audit_face->corner_supported.end(),true)):0;
       const int side_support=selected_outline?cube->size_side_support:audit_face?
         int(std::count(audit_face->side_supported.begin(),audit_face->side_supported.end(),true)):0;
-      const double raw_w=selected_outline?cube->size_raw_width_m:audit_face?audit_face->untrimmed_width_m:0.;
-      const double raw_h=selected_outline?cube->size_raw_height_m:audit_face?audit_face->untrimmed_height_m:0.;
+      double raw_w=selected_outline?cube->size_raw_width_m:audit_face?audit_face->untrimmed_width_m:0.;
+      double raw_h=selected_outline?cube->size_raw_height_m:audit_face?audit_face->untrimmed_height_m:0.;
+      std::string raw_extent_source=selected_outline?"SELECTED_OUTLINE":audit_face?"BEST_OUTLINE":"UNAVAILABLE";
+      // Audit only. Use real current inliers, not nominal q.edge.
+      if(cube&&(!(std::isfinite(raw_w)&&raw_w>0.)||!(std::isfinite(raw_h)&&raw_h>0.))){
+        const nvwa::PlaneFit* best_plane=nullptr;
+        for(const auto& p:measured.planes)if(p.normal.allFinite()&&p.normal.norm()>.9&&
+          p.inliers.size()>=3&&(!best_plane||p.inliers.size()>best_plane->inliers.size()))best_plane=&p;
+        if(best_plane&&cube->axes.allFinite()){
+          const Eigen::Vector3d normal=best_plane->normal.normalized();
+          int axis=0;
+          for(int k=1;k<3;++k)if(std::abs(normal.dot(cube->axes.col(k)))>std::abs(normal.dot(cube->axes.col(axis))))axis=k;
+          Eigen::Vector3d x=cube->axes.col((axis+1)%3);
+          x-=normal*normal.dot(x);
+          if(x.norm()>.1){
+            x.normalize();const Eigen::Vector3d y=normal.cross(x).normalized();
+            double lx=INFINITY,ly=INFINITY,hx=-INFINITY,hy=-INFINITY;size_t hits=0;
+            for(size_t k:best_plane->inliers)if(k<points.size()&&points[k].allFinite()){
+              const double u=x.dot(points[k]),v=y.dot(points[k]);
+              lx=std::min(lx,u);hx=std::max(hx,u);ly=std::min(ly,v);hy=std::max(hy,v);++hits;
+            }
+            if(hits>=3&&hx>lx&&hy>ly){raw_w=hx-lx;raw_h=hy-ly;raw_extent_source="CURRENT_PLANE_INLIER_SPANS";}
+          }
+        }
+      }
+      const bool raw_extent_valid=std::isfinite(raw_w)&&std::isfinite(raw_h)&&raw_w>0.&&raw_h>0.;
+      if(!raw_extent_valid)raw_extent_source="UNAVAILABLE";
       const char* size_status=selected_outline?
         (cube->size_status==nvwa::CadSizeStatus::MEASURED?"MEASURED":"NOT_MEASURED"):
         cube?"INDEPENDENT_CAD":(corner_support==4&&side_support==4?"REJECTED":"NOT_MEASURED");
       add(evidence,"size_verify_status",size_status);
       add(evidence,"size_corner_support",std::to_string(corner_support));
       add(evidence,"size_side_support",std::to_string(side_support));
-      add(evidence,"size_measured_untrimmed",selected_outline||audit_face?
+      add(evidence,"size_measured_untrimmed",raw_extent_valid?
         cv::format("%.3f,%.3f",raw_w*1000.,raw_h*1000.):std::string("--"));
+      add(evidence,"size_measured_untrimmed_source",raw_extent_source);
       add(evidence,"size_used_for_geometry",cube?cv::format("%.3f",cube->edge*1000.):std::string("--"));
       add(evidence,"size_unknown_gate",size_unknown_gate);
+      if(size_unknown_gate=="CLASS_OR_SIZE_CONFLICT"){
+        std::string detail;
+        auto reason=[&](const char* s){if(!detail.empty())detail+="|";detail+=s;};
+        if(pose_class<0)reason("NO_POSE_CLASS");
+        else if(pose_class!=b.class_id)reason("POSE_SEG_CLASS_MISMATCH");
+        if(b.class_id==2||pose_class==2){
+          if(size.rejects_top)reason("TOP_DIRECT_SPAN_VETO");
+        }else{
+          if(original_material!=pose_class)reason("BASE_COLOR_MISMATCH");
+          if(!size.rejects_top)reason("NO_POSITIVE_BASE_SPAN");
+        }
+        add(evidence,"size_unknown_conflict_detail",detail.empty()?"OTHER_CLASS_CONFLICT":detail);
+      }
       add(evidence,"size_audit_base_fit",base_cube?(base_cube->inferred?"INFERRED":"MEASURED"):"NONE");
       add(evidence,"size_audit_top_fit",top_cube?(top_cube->inferred?"INFERRED":"MEASURED"):"NONE");
       add(evidence,"size_audit_top_veto",veto_top?"true":"false");
@@ -2999,16 +3044,24 @@ private:
           }
           // Normal lower-pane boxes require current CAD plus material
           // evidence, not a network label or an arbitrary plane alone.
-          if(w.cube&&(w.observation.observed_color>=0||w.observation.mixed||w.pure_front_color>=0)){
+          const bool size_unknown_preview=w.cube&&w.cube->size_status==nvwa::CadSizeStatus::NOT_MEASURED&&
+            w.current_raw_mask&&w.cube->coverage>=.78&&
+            !(w.cube->edge<.25&&w.observation.veto_top);
+          if(w.cube&&(size_unknown_preview||w.observation.observed_color>=0||w.observation.mixed||w.pure_front_color>=0)){
             const int shown=w.metric_top?2:st.id>=0?st.id:st.display_id>=0?st.display_id:w.observation.cls.id;
             const char* name=shown==0?"RED350":shown==1?"BLUE350":shown==2?"TOP200":"UNKNOWN";
             const auto& b=w.cad_display_valid?w.cad_display_box:w.display_box;
             const cv::Point at(std::clamp(int(b[0]*r.sx),0,std::max(0,r.base.cols-110)),
               std::clamp(int(b[1]*r.sy)+13,47,r.base.rows-8));
-            const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
-            const std::string zh=w.pure_front_color>=0?(w.pure_front_color==0?"200塔顶 红面朝前":"200塔顶 蓝面朝前"):w.metric_top?"塔顶200 尺寸支持":std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
+            const std::string label=std::string(size_unknown_preview?"? SIZE UNKNOWN ":w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
+            const std::string zh=size_unknown_preview?"? 尺寸待测":w.pure_front_color>=0?(w.pure_front_color==0?"200塔顶 红面朝前":"200塔顶 蓝面朝前"):w.metric_top?"塔顶200 尺寸支持":std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
             const cv::Scalar hatch=shown==0?cv::Scalar(65,65,255):shown==1?cv::Scalar(255,255,0):shown==2||w.pure_front_color>=0?cv::Scalar(0,240,255):cv::Scalar(150,150,150);
-            b54::hatchBox(r.base,{int(b[0]*r.sx),int(b[1]*r.sy)},{int(b[2]*r.sx),int(b[3]*r.sy)},hatch,6);
+            if(size_unknown_preview){
+              const cv::Point a(std::clamp(int(b[0]*r.sx),0,r.base.cols-1),std::clamp(int(b[1]*r.sy),0,r.base.rows-1));
+              const cv::Point z(std::clamp(int(b[2]*r.sx),0,r.base.cols-1),std::clamp(int(b[3]*r.sy),0,r.base.rows-1));
+              b54::dashedTowerBox(r.base,a,z,{110,195,110});
+              add(row,"size_unknown_preview_drawn",z.x>a.x&&z.y>a.y?"true":"false");
+            }else b54::hatchBox(r.base,{int(b[0]*r.sx),int(b[1]*r.sy)},{int(b[2]*r.sx),int(b[3]*r.sy)},hatch,6);
             const auto ts=overlayExtent(zh,label,.36);
             cv::rectangle(r.base,at+cv::Point(0,-ts.height-1),at+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
             overlayText(r.base,zh,label,at,.36,hatch);
@@ -4202,7 +4255,7 @@ private:
         const auto b121_append_reason=[](std::string& dst,const std::string& reason){
           if(!dst.empty())dst+="|";dst+=reason;
         };
-        size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
+        size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0,b121_drawn_provisional=0;
         for(const auto& t:shown_towers){
           const auto& v=t.value;held_towers+=t.held;
           const auto category=t.visual_category.empty()?nvwa::towerDisplayCategory(v.type,v.action,t.held,t.confirming):t.visual_category;
@@ -4292,6 +4345,37 @@ private:
           cv::rectangle(r.base,pos+cv::Point(0,-ts.height-2),pos+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
           overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+category+" "+v.type+" "+current_action,pos,.40,col);
         }
+        // Render-only fallback: accepted current observed-slot projection,
+        // never a missing-slot model. Do not feed back into semantics.
+        for(const auto& entry:b121_extents){
+          const auto id=entry.first;const auto& ex=entry.second;
+          const auto outcome=b121_draw_outcomes.find(id);
+          if(outcome!=b121_draw_outcomes.end()&&outcome->second=="DRAWN")continue;
+          const auto source=std::find_if(tower_display_input.begin(),tower_display_input.end(),
+            [&](const auto& s){return s.id==id;});
+          if(source==tower_display_input.end()||source->type.find(" WRONG")!=std::string::npos||
+             source->missing_slot_state=="EMPTY_CANDIDATE"||source->missing_slot_state=="CONFIRMED_EMPTY")continue;
+          if(source->observed_slot_tracks!=ex.slots)continue;
+          const auto& box=ex.box;
+          if(!std::all_of(box.begin(),box.end(),[](double x){return std::isfinite(x);}))continue;
+          const cv::Point a(std::clamp(int(box[0]*r.sx),0,r.base.cols-1),
+            std::clamp(int(box[1]*r.sy),36,r.base.rows-1));
+          const cv::Point z(std::clamp(int(box[2]*r.sx),0,r.base.cols-1),
+            std::clamp(int(box[3]*r.sy),36,r.base.rows-1));
+          if(z.x<=a.x||z.y<=a.y)continue;
+          const cv::Scalar green(110,195,110);
+          b54::dashedTowerBox(r.base,a,z,green);
+          const auto at=cv::Point(std::clamp(a.x,0,std::max(0,r.base.cols-160)),
+            std::clamp(a.y+14,48,r.base.rows-8));
+          overlayText(r.base,"? 当前局部几何 · 未确认","? CURRENT GEOMETRY / UNVERIFIED",at,.36,green);
+          ++b121_drawn_provisional;++b121_drawn;
+          if(outcome==b121_draw_outcomes.end()||outcome->second!="DRAWN_HISTORY_SLOT")++b121_any_drawn;
+          const std::string prior=outcome==b121_draw_outcomes.end()?"NO_SEMANTIC_DRAW":outcome->second;
+          add(task.status[0],"b121_provisional_original_gate_"+std::to_string(id),prior);
+          add(task.status[0],"b121_provisional_render_box_"+std::to_string(id),
+            cv::format("%.3f,%.3f,%.3f,%.3f",box[0],box[1],box[2],box[3]));
+          b121_draw_outcomes[id]="DRAWN_PROVISIONAL";
+        }
         // Fixed bottom-right pose inset. Keep the selected material identity
         // while observed, otherwise choose the closest current measured cube.
         const WeightedRow* inset_selected=nullptr;
@@ -4332,6 +4416,8 @@ private:
         add(task.status[0],"b121_accept_stage",b121_accept_stage);
         add(task.status[0],"b121_solver_ms",cv::format("%.3f",b121_solver_ns*1e-6));
         add(task.status[0],"b121_drawn",std::to_string(b121_drawn));
+        add(task.status[0],"b121_drawn_provisional",std::to_string(b121_drawn_provisional));
+        add(task.status[0],"b121_drawn_strict",std::to_string(b121_drawn-b121_drawn_provisional));
         add(task.status[0],"b121_missing_drawn",std::to_string(b121_missing_drawn));
         add(task.status[0],"b121_any_drawn",std::to_string(b121_any_drawn));
         add(task.status[0],"b121_missing_checked",std::to_string(b121_missing_checked));
@@ -4345,7 +4431,7 @@ private:
           const auto id=entry.first;const auto outcome=b121_draw_outcomes.find(id);
           const auto reason=outcome!=b121_draw_outcomes.end()?outcome->second:
             shown_towers.empty()?"NO_SHOWN_TOWER":"NO_MATCHING_SOURCE";
-          if(reason=="DRAWN"||reason=="DRAWN_HISTORY_SLOT")++b121_accepted_sources_drawn;
+          if(reason=="DRAWN"||reason=="DRAWN_HISTORY_SLOT"||reason=="DRAWN_PROVISIONAL")++b121_accepted_sources_drawn;
           else ++b121_accepted_sources_rejected;
           add(task.status[0],"b121_accepted_slots_"+std::to_string(id),b121_slot_string(entry.second.slots));
           add(task.status[0],"b121_draw_source_reason_"+std::to_string(id),reason);
