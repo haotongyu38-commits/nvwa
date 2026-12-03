@@ -2,6 +2,7 @@
 #include <nvwa_common/preview_front_face.hpp>
 #include <chrono>
 #include <nvwa_common/rgbd_joint_edges.hpp>
+#include <nvwa_common/rgbd_boundary_profile.hpp>
 namespace nvwa {
 // Alternative current-frame pose evidence; dimensions are rule parameters.
 // Never use a nominal outline as an observed RGB boundary.
@@ -158,13 +159,28 @@ inline std::vector<size_t> nominalFaceCandidates(const MeasuredCuboid& m,Nominal
   if(out.empty())audit.detail=m.outlines.empty()?"NO_OUTLINE":"NO_PLANE_WITH_80_INLIERS_RMS_6MM_NORMAL_Z_065";
   return out;
 }
+// A coplanar layer seam needs a different current raw instance and
+// independently depth-certified contact. The CAD is a seam association
+// guard, never a source of RGB edge coordinates.
+struct RgbdContactNeighbor {
+  cv::Mat mask;
+  LocalCube cube;
+  Eigen::Vector3d contact_normal=Eigen::Vector3d::Zero();
+  double contact_offset=0.;
+};
+struct RgbdBoundaryContext {
+  cv::Mat mask;
+  std::vector<RgbdContactNeighbor> neighbors;
+};
 inline double jointRgbGradient(const cv::Mat&,JointEdgePoint,JointEdgePoint);
 template<class DepthAt>
-inline bool jointRgbdBoundary(const MeasuredCuboid&,size_t,const cv::Mat&,const cv::Mat&,const cv::Mat&,DepthAt,JointEdgePoint,JointEdgePoint);
+inline bool jointRgbdBoundary(const MeasuredCuboid&,size_t,const cv::Mat&,const cv::Mat&,const cv::Mat&,DepthAt,JointEdgePoint,JointEdgePoint,
+    const RgbdBoundaryContext* context=nullptr);
 template<class DepthAt>
 inline std::optional<RgbdFaceMeasurement> measureObservedRgbdFace(
     const MeasuredCuboid& m,size_t plane_index,const std::vector<cv::Point2d>& observed,
-    const cv::Mat& rgb,const cv::Mat& K,const cv::Mat& D,DepthAt depth_at,std::string& why){
+    const cv::Mat& rgb,const cv::Mat& K,const cv::Mat& D,DepthAt depth_at,std::string& why,
+    const RgbdBoundaryContext* context=nullptr){
   auto fail=[&](const char* s)->std::optional<RgbdFaceMeasurement>{why=s;return {};};
   if(plane_index>=m.planes.size()||observed.size()!=4||rgb.empty()||rgb.type()!=CV_8UC3)return fail("INPUT");
   const auto& plane=m.planes[plane_index];
@@ -201,7 +217,7 @@ inline std::optional<RgbdFaceMeasurement> measureObservedRgbdFace(
     for(int j=0;j<N;++j){
       const auto p=observed[side]+delta*(.12+.76*(j+.5)/N);
       const JointEdgePoint pp{p.x,p.y},nn{out.x,out.y};
-      if(jointRgbGradient(rgb,pp,nn)>=24.&&jointRgbdBoundary(m,plane_index,rgb,K,D,depth_at,pp,nn))++hits;
+      if(jointRgbGradient(rgb,pp,nn)>=24.&&jointRgbdBoundary(m,plane_index,rgb,K,D,depth_at,pp,nn,context))++hits;
     }
     result.edge_support[side]=double(hits)/N;
   }
@@ -300,7 +316,8 @@ inline double jointRgbGradient(const cv::Mat& rgb,JointEdgePoint p,JointEdgePoin
 }
 template<class DepthAt>
 inline bool jointRgbdBoundary(const MeasuredCuboid& m,size_t pi,const cv::Mat& rgb,
-    const cv::Mat& K,const cv::Mat& D,DepthAt depth_at,JointEdgePoint p,JointEdgePoint out){
+    const cv::Mat& K,const cv::Mat& D,DepthAt depth_at,JointEdgePoint p,JointEdgePoint out,
+    const RgbdBoundaryContext* context){
   const auto& plane=m.planes[pi];
   std::vector<cv::Point2d> uv;uv.reserve(7);
   for(double d:{0.,-3.,3.,-5.,5.,-8.,8.}){
@@ -318,34 +335,51 @@ inline bool jointRgbdBoundary(const MeasuredCuboid& m,size_t pi,const cv::Mat& r
   const double ze=-plane.offset/de;
   if(!std::isfinite(ze)||ze<.15||ze>4.)return false;
   const Eigen::Vector3d edge=re*ze;
-  bool inner=false;
+  auto contains=[](const cv::Mat& mask,const cv::Point2d& q){
+    const int x=cvRound(q.x),y=cvRound(q.y);
+    return mask.type()==CV_8UC1&&x>=0&&y>=0&&x<mask.cols&&y<mask.rows&&mask.at<uint8_t>(y,x)!=0;
+  };
+  // Require the real mask transition at the nearest bracket before
+  // considering alignment bleed. The raw mask alone is never sufficient.
+  const bool bracket=context&&contains(context->mask,uv[1])&&!contains(context->mask,uv[2]);
+  std::array<RgbdBoundaryProbe,3> probes{};
   for(size_t i=1;i<uv.size();i+=2){
+    auto& q=probes[(i-1)/2];
+    q.mask_bracket=bracket&&contains(context->mask,uv[i])&&!contains(context->mask,uv[i+1]);
     const double zi=depth_at(int(uv[i].x),int(uv[i].y)),zo=depth_at(int(uv[i+1].x),int(uv[i+1].y));
     const Eigen::Vector3d ri(rays[i].x,rays[i].y,1.),ro(rays[i+1].x,rays[i+1].y,1.);
-    if(std::isfinite(zi)&&zi>=.15&&zi<=4.&&std::abs(signedDistance(plane,ri*zi))<=.006)inner=true;
+    q.inner_plane=std::isfinite(zi)&&zi>=.15&&zi<=4.&&std::abs(signedDistance(plane,ri*zi))<=.006;
     if(!std::isfinite(zo)||zo<.15||zo>4.)continue;
     const double den=plane.normal.dot(ro);
     if(std::abs(den)<.30)continue;
+    q.outer_valid=true;
     const Eigen::Vector3d outside=ro*zo;
     const double residual=std::abs(signedDistance(plane,outside));
-    if(inner&&zo>=-plane.offset/den+.008&&residual>=.006)return true;
-    for(size_t k=0;inner&&k<m.planes.size();++k)if(k!=pi){
+    q.outer_coplanar=residual<=.002;
+    q.physical=zo>=-plane.offset/den+.008&&residual>=.006;
+    for(size_t k=0;!q.physical&&k<m.planes.size();++k)if(k!=pi){
       const auto& other=m.planes[k];
       if(other.inliers.size()<40||other.rmse>.006||std::abs(other.normal.dot(plane.normal))>.15)continue;
       if(residual>.002&&std::abs(signedDistance(other,outside))<=.006&&
-         std::abs(signedDistance(other,edge))<=.004)return true;
+         std::abs(signedDistance(other,edge))<=.004)q.physical=true;
     }
-    // A valid coplanar outside sample is not a missing-depth hole. Do not
-    // walk across a color seam until a distant unrelated contour is found.
-    if(residual<=.002)return false;
+    if(q.outer_coplanar&&q.mask_bracket&&context)for(const auto& nb:context->neighbors){
+      if(!contains(nb.mask,uv[i+1])||contains(nb.mask,uv[i]))continue;
+      if(std::abs(nb.contact_normal.dot(edge)+nb.contact_offset)>.006)continue;
+      const Eigen::Vector3d local=nb.cube.axes.transpose()*(outside-nb.cube.center);
+      const double half=nb.cube.edge*.5;
+      const auto v=(local.cwiseAbs()-Eigen::Vector3d::Constant(half)).eval();
+      if(std::abs(v.cwiseMax(0.).norm()+std::min(0.,v.maxCoeff()))<=.006){q.contact=true;break;}
+    }
   }
-  return false;
+  return resolveRgbdBoundary(probes);
 }
 template<class DepthAt,class Budget>
 inline std::optional<RgbdFaceMeasurement> previewJointMetricFace(
     const MeasuredCuboid& m,const cv::Mat& rgb,const cv::Mat& K,const cv::Mat& D,
     const cv::Mat& mask,DepthAt depth_at,Budget budget,NominalFaceAudit& audit,
-    const LocalCube* legacy=nullptr,const RgbdFacePreference* preferred=nullptr){
+    const LocalCube* legacy=nullptr,const RgbdFacePreference* preferred=nullptr,
+    const RgbdBoundaryContext* context=nullptr){
   const auto order=nominalFaceCandidates(m,audit,preferred);
   if(order.empty())return {};
   const double fx=K.at<double>(0,0),fy=K.at<double>(1,1),cx=K.at<double>(0,2),cy=K.at<double>(1,2);
@@ -417,7 +451,7 @@ inline std::optional<RgbdFaceMeasurement> previewJointMetricFace(
       std::array<JointEdgePoint,4> initial{},corners{};
       for(size_t i=0;i<4;++i)initial[i]={seed.second[i].x,seed.second[i].y};
       auto boundary=[&](JointEdgePoint p,JointEdgePoint out){
-        return jointRgbdBoundary(m,o.plane_index,rgb,K,D,depth_at,p,out);
+        return jointRgbdBoundary(m,o.plane_index,rgb,K,D,depth_at,p,out,context);
       };
       // Size-dependent pixel search bandwidth, not a size constraint.
       const double short_px=std::min(jointNorm(initial[1]-initial[0]),jointNorm(initial[3]-initial[0]));
@@ -427,12 +461,14 @@ inline std::optional<RgbdFaceMeasurement> previewJointMetricFace(
       const bool found=fitJointRgbdQuad(initial,radius,grad,boundary,rectify,unrectify,budget,corners,ja);
       audit.edge_fit_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
       // Preserve the most complete failure, and record the successful seed.
+      const size_t gradient_total=audit.joint.gradient_peaks+ja.gradient_peaks,
+        boundary_total=audit.joint.boundary_peaks+ja.boundary_peaks;
       if(ja.found>=audit.joint.found)audit.joint=ja;
+      audit.joint.gradient_peaks=gradient_total;audit.joint.boundary_peaks=boundary_total;
       if(!found){audit.detail="RGB_JOINT_FOUR_EDGES";continue;}
-      audit.joint=ja;
       std::vector<cv::Point2d> observed;for(auto p:corners)observed.emplace_back(p.x,p.y);
       std::string why;
-      auto obs=measureObservedRgbdFace(m,o.plane_index,observed,rgb,K,D,depth_at,why);
+      auto obs=measureObservedRgbdFace(m,o.plane_index,observed,rgb,K,D,depth_at,why,context);
       if(!obs){audit.detail=why;
         if(why=="RAYS"||why=="GRAZING"||why=="RANGE")for(auto& s:audit.joint.side)s="NO_PLANE_INTERSECT";
         continue;

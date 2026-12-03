@@ -101,5 +101,26 @@ int main(){
   for(auto e:joint->lengths_mm)assert(std::abs(e-200.)<3.);
   assert(nvwa::nominalFaceFromObservedQuad(plane,pts,.2,joint->pixels,K,D,why));
   assert(!nvwa::nominalFaceFromObservedQuad(plane,pts,.35,joint->pixels,K,D,why));
+  // Aligned-depth bleed: near outside sample remains on the face;
+  // two farther current samples prove the discontinuity. Without the
+  // independent mask bracket or positive depth, reject.
+  std::array<nvwa::RgbdBoundaryProbe,3> probes{{
+    {true,true,true,false,false,true},{true,true,false,true,false,true},
+    {true,true,false,true,false,true}}};
+  assert(nvwa::resolveRgbdBoundary(probes));
+  auto seam=probes;seam[0].mask_bracket=false;
+  assert(!nvwa::resolveRgbdBoundary(seam));
+  auto hole=probes;hole[2].outer_valid=false;
+  assert(!nvwa::resolveRgbdBoundary(hole));
+  auto coplanar=probes;for(auto& q:coplanar){q.outer_coplanar=true;q.physical=false;}
+  assert(!nvwa::resolveRgbdBoundary(coplanar));
+  coplanar[0].contact=true;assert(nvwa::resolveRgbdBoundary(coplanar));
+  // Full camera adapter with one-pixel-neighborhood depth foreground bleed
+  // around a 200 mm square: still four independently observed RGB lines.
+  nvwa::RgbdBoundaryContext ctx;ctx.mask=synthetic_mask;
+  auto bleed=[](int x,int y){return x>=146&&x<254&&y>=146&&y<254?1.:1.2;};
+  auto aligned=nvwa::measureObservedRgbdFace(multi,1,observed,scene,K,D,bleed,why,&ctx);
+  assert(aligned);
+  assert(!nvwa::measureObservedRgbdFace(multi,1,observed,scene,K,D,same,why,&ctx));
   std::cout<<"Top-face red/blue rectification and reversal tests passed\n";
 }

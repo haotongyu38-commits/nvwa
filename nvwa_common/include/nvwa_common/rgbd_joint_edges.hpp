@@ -17,6 +17,7 @@ inline bool jointFinite(JointEdgePoint a){return std::isfinite(a.x)&&std::isfini
 struct JointEdgeAudit {
   std::array<std::string,4> side{{"NOT_RUN","NOT_RUN","NOT_RUN","NOT_RUN"}};
   int found=0;
+  size_t gradient_peaks=0,boundary_peaks=0;
   double rms_px=-1.;
 };
 struct JointLine {JointEdgePoint p,t;double rms=0.;};
@@ -86,7 +87,8 @@ inline bool fitJointRgbdQuad(const std::array<JointEdgePoint,4>& seed,int radius
       // seams never compete with a verified physical boundary.
       std::vector<Peak> accepted;
       for(size_t k=0;k<std::min<size_t>(peaks.size(),8);++k){
-        const auto& p=peaks[k];if(boundary(mid+out*p.shift,out))accepted.push_back(p);
+        const auto& p=peaks[k];++audit.gradient_peaks;
+        if(boundary(mid+out*p.shift,out)){accepted.push_back(p);++audit.boundary_peaks;}
       }
       if(accepted.empty()){++physical;continue;}
       bool competing=false;

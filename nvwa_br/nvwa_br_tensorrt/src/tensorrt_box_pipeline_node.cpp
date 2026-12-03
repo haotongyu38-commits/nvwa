@@ -1150,7 +1150,7 @@ private:
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
     size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
-    size_t rgbd_attempts_used=0;
+    size_t rgbd_attempts_used=0,rgbd_current_corners=0,rgbd_gradient_peaks=0,rgbd_boundary_peaks=0;
     constexpr size_t rgbd_attempts_limit=3;
     constexpr int64_t rgbd_budget_ns=5000000LL;
     int64_t rgbd_spent_ns=0;
@@ -1965,8 +1965,42 @@ private:
         if(budget()){
           ++rgbd_attempts_used;
           try{
+            nvwa::RgbdBoundaryContext boundary_context;boundary_context.mask=full_mask;
+            // Only independently fitted, non-inferred RAW_MASK base cubes
+            // may certify a coplanar contact. A red/blue half of TOP200
+            // cannot pass the 350 mm size gate. No new neighbor recovery.
+            if(legacy&&!legacy->inferred&&legacy->edge>.25&&gravity_valid){
+              for(size_t k=0;k<primary_count&&boundary_context.neighbors.size()<2&&budget();++k){
+                if(k==si||k>=hints.size()||k>=segs.size()||(k<merged_seg.size()&&merged_seg[k])||
+                   hints[k].source!="RAW_MASK"||hints[k].inferred||!hints[k].measured||
+                   segs[k].mask.size()!=size_t(im.width)*im.height)continue;
+                const auto& nm=*hints[k].measured;
+                const auto ns=nvwa::previewSizeEvidence(nm);
+                if(!ns.rejects_top||ns.outline_m>.40||ns.supported_span_m>.40)continue;
+                auto other=nvwa::fitLocalCube(nm,nvwa::physicalCloud(hints[k].samples),.35,false,gravity_up);
+                if(!other||other->inferred)continue;
+                const bool other_above=(other->center-legacy->center).dot(gravity_up)>0.;
+                const auto& lower=other_above?*legacy:*other;
+                const auto& upper=other_above?*other:*legacy;
+                const auto contact=nvwa::measurePreviewLayerContact(lower,upper,gravity_up);
+                if(!contact.within_limits||std::abs(contact.normal_gap_m)>.006)continue;
+                const auto localNormal=[&](const nvwa::LocalCube& q){
+                  int axis=0;for(int i=1;i<3;++i)
+                    if(std::abs(q.axes.col(i).dot(gravity_up))>std::abs(q.axes.col(axis).dot(gravity_up)))axis=i;
+                  Eigen::Vector3d v=q.axes.col(axis);if(v.dot(gravity_up)<0.)v=-v;return v;
+                };
+                const Eigen::Vector3d lo=localNormal(lower),hi=localNormal(upper);
+                if(lo.dot(hi)<.984807753)continue;
+                const Eigen::Vector3d normal=(lo+hi).normalized();
+                const Eigen::Vector3d cp=(lower.center+lo*lower.edge*.5+upper.center-hi*upper.edge*.5)*.5;
+                nvwa::RgbdContactNeighbor nb;
+                nb.mask=cv::Mat(int(im.height),int(im.width),CV_8UC1,const_cast<uint8_t*>(segs[k].mask.data()));
+                nb.cube=*other;nb.contact_normal=normal;nb.contact_offset=-normal.dot(cp);
+                boundary_context.neighbors.push_back(std::move(nb));
+              }
+            }
             rgbd_measurement=nvwa::previewJointMetricFace(measured,color_raw,K,D,full_mask,depth_at,budget,
-              nominal_audit,legacy,preferred?&*preferred:nullptr);
+              nominal_audit,legacy,preferred?&*preferred:nullptr,&boundary_context);
             if(!rgbd_measurement){nominal350=nominal_audit.detail;nominal200=nominal_audit.detail;}
             else if(!budget()){
               rgbd_measurement.reset();nominal350="RESULT_EXPIRED";nominal200="RESULT_EXPIRED";
@@ -2001,6 +2035,9 @@ private:
         rgbd_spent_ns+=steadyNs()-start;
       }
       const bool rgbd_used=bool(nominal_fit)&&bool(rgbd_measurement);
+      rgbd_gradient_peaks+=nominal_audit.joint.gradient_peaks;
+      rgbd_boundary_peaks+=nominal_audit.joint.boundary_peaks;
+      if(rgbd_used)rgbd_current_corners+=4;
       if(rgbd_used&&rgbd_track&&rgbd_measurement->plane_index<measured.planes.size()){
         const auto sig=toReference(nvwa::rgbdFaceSignature(rgbd_measurement->corners,
           measured.planes[rgbd_measurement->plane_index]));
@@ -2218,6 +2255,8 @@ private:
       add(evidence,"rgbd_measure_attempts_used",std::to_string(rgbd_attempts_used));
       add(evidence,"rgbd_measure_attempts_limit",std::to_string(rgbd_attempts_limit));
       add(evidence,"rgbd_measure_edges_found",std::to_string(nominal_audit.joint.found));
+      add(evidence,"rgbd_measure_gradient_candidates",std::to_string(nominal_audit.joint.gradient_peaks));
+      add(evidence,"rgbd_measure_physical_candidates",std::to_string(nominal_audit.joint.boundary_peaks));
       add(evidence,"rgbd_measure_edges_expected","4");
       add(evidence,"rgbd_measure_edges_subpixel_rms",nominal_audit.joint.rms_px>=0.?cv::format("%.3f",nominal_audit.joint.rms_px):std::string("--"));
       for(size_t i=0;i<4;++i)add(evidence,"rgbd_measure_edge_fail_side_"+std::to_string(i),nominal_audit.joint.side[i]);
@@ -2670,6 +2709,10 @@ private:
       add(task.status[0],"ordered_top_refined",std::to_string(ordered_top_refined));
     add(task.status[0],"orthogonal_triples",std::to_string(triples));
     add(task.status[0],"edge_corners",std::to_string(edge_corners));
+    add(task.status[0],"rgbd_measure_attempted_instances",std::to_string(rgbd_attempts_used));
+    add(task.status[0],"rgbd_measure_gradient_candidates",std::to_string(rgbd_gradient_peaks));
+    add(task.status[0],"rgbd_measure_physical_candidates",std::to_string(rgbd_boundary_peaks));
+    add(task.status[0],"rgbd_measure_committed_corners",std::to_string(rgbd_current_corners));
     return "D "+std::to_string(processed)+"/"+std::to_string(job.seg_frame.instances.size())+
       " E"+std::to_string(edges)+" C"+std::to_string(corners)+"/"+std::to_string(triples)+
       " Q"+std::to_string(edge_corners)+
