@@ -71,5 +71,35 @@ int main(){
   assert(!nvwa::sameRgbdFace(sig,far));
   // Opposite size is rejected explicitly by actual RGB-D side lengths.
   assert(!nvwa::nominalFaceFromObservedQuad(plane,pts,.35,observed,K,D,why)&&why=="RGBD_SIZE_GATE");
+  // Full joint search from an inward-biased 350 mm and 200 mm extent.
+  // Pure core uses the same fitter as production (no CAD-size input).
+  for(double edge:{200.,350.}){
+    const double half=edge/2,l=300-half,r=300+half,t=300-half,b=300+half;
+    using nvwa::JointEdgePoint;using nvwa::JointEdgeAudit;
+    auto inside=[&](JointEdgePoint p){return p.x>=l&&p.x<r&&p.y>=t&&p.y<b;};
+    auto rgb=[&](JointEdgePoint p){return !inside(p)?0.:p.x<300?110.:250.;};
+    auto grad=[&](JointEdgePoint p,JointEdgePoint n){return std::abs(rgb(p+n*1.5)-rgb(p-n*1.5));};
+    auto boundary=[&](JointEdgePoint p,JointEdgePoint n){return inside(p-n*5)&&!inside(p+n*5);};
+    auto id=[](JointEdgePoint p){return p;};auto budget=[](){return true;};
+    std::array<JointEdgePoint,4> seed{{{l+18,t+14},{r-16,t+14},{r-16,b-20},{l+18,b-20}}},out;
+    JointEdgeAudit a;assert(nvwa::fitJointRgbdQuad(seed,32,grad,boundary,id,id,budget,out,a));
+    for(int i=0;i<4;++i)assert(std::abs(nvwa::jointNorm(out[(i+1)%4]-out[i])-edge)<=1.01);
+    JointEdgeAudit bad;auto no=[](JointEdgePoint,JointEdgePoint){return false;};
+    assert(!nvwa::fitJointRgbdQuad(seed,32,grad,no,id,id,budget,out,bad));
+    JointEdgeAudit occluded;auto blocked=[&](JointEdgePoint p,JointEdgePoint n){return n.y<.9&&boundary(p,n);};
+    assert(!nvwa::fitJointRgbdQuad(seed,32,grad,blocked,id,id,budget,out,occluded)&&occluded.found==3);
+  }
+  // Camera/depth integration fixture with an incomplete plane extent.
+  multi.outlines[0].raw_extent_corners={Eigen::Vector3d(-.080,-.080,1.),Eigen::Vector3d(.080,-.080,1.),
+    Eigen::Vector3d(.080,.080,1.),Eigen::Vector3d(-.080,.080,1.)};
+  multi.outlines[0].untrimmed_width_m=.16;multi.outlines[0].untrimmed_height_m=.16;
+  cv::Mat synthetic_mask=cv::Mat::zeros(scene.size(),CV_8UC1);
+  cv::rectangle(synthetic_mask,cv::Rect(150,150,100,100),cv::Scalar(255),cv::FILLED);
+  nvwa::NominalFaceAudit joint_audit;
+  auto joint=nvwa::previewJointMetricFace(multi,scene,K,D,synthetic_mask,depth_at,[](){return true;},joint_audit);
+  assert(joint&&joint_audit.joint.found==4);
+  for(auto e:joint->lengths_mm)assert(std::abs(e-200.)<3.);
+  assert(nvwa::nominalFaceFromObservedQuad(plane,pts,.2,joint->pixels,K,D,why));
+  assert(!nvwa::nominalFaceFromObservedQuad(plane,pts,.35,joint->pixels,K,D,why));
   std::cout<<"Top-face red/blue rectification and reversal tests passed\n";
 }

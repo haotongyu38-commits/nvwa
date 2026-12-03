@@ -1,6 +1,7 @@
 #pragma once
 #include <nvwa_common/preview_front_face.hpp>
 #include <chrono>
+#include <nvwa_common/rgbd_joint_edges.hpp>
 namespace nvwa {
 // Alternative current-frame pose evidence; dimensions are rule parameters.
 // Never use a nominal outline as an observed RGB boundary.
@@ -125,7 +126,8 @@ inline bool rgbdRefinementCompatible(const LocalCube& legacy,const LocalCube& cu
 struct NominalFaceAudit {
   size_t candidates=0,tried=0,best_inliers=0;
   double best_score=0.,edge_fit_ms=0.;
-  std::string detail;
+  std::string detail,search_init="--";
+  JointEdgeAudit joint;
 };
 inline std::vector<size_t> nominalFaceCandidates(const MeasuredCuboid& m,NominalFaceAudit& audit,
     const RgbdFacePreference* preferred=nullptr){
@@ -156,6 +158,9 @@ inline std::vector<size_t> nominalFaceCandidates(const MeasuredCuboid& m,Nominal
   if(out.empty())audit.detail=m.outlines.empty()?"NO_OUTLINE":"NO_PLANE_WITH_80_INLIERS_RMS_6MM_NORMAL_Z_065";
   return out;
 }
+inline double jointRgbGradient(const cv::Mat&,JointEdgePoint,JointEdgePoint);
+template<class DepthAt>
+inline bool jointRgbdBoundary(const MeasuredCuboid&,size_t,const cv::Mat&,const cv::Mat&,const cv::Mat&,DepthAt,JointEdgePoint,JointEdgePoint);
 template<class DepthAt>
 inline std::optional<RgbdFaceMeasurement> measureObservedRgbdFace(
     const MeasuredCuboid& m,size_t plane_index,const std::vector<cv::Point2d>& observed,
@@ -187,52 +192,16 @@ inline std::optional<RgbdFaceMeasurement> measureObservedRgbdFace(
      std::abs(result.lengths_mm[1]-result.lengths_mm[3])>8.)return fail("OPPOSITE_EDGE_DISAGREEMENT");
   const auto center=(observed[0]+observed[1]+observed[2]+observed[3])*.25;
   constexpr int N=12;
-  std::vector<cv::Point2d> pixels;
   for(int side=0;side<4;++side){
     const auto delta=observed[(side+1)%4]-observed[side];const double len=cv::norm(delta);
     if(!std::isfinite(len)||len<24.)return fail("SHORT_EDGE");
     cv::Point2d out(-delta.y/len,delta.x/len);
     if(out.dot(center-(observed[side]+observed[(side+1)%4])*.5)>0.)out=-out;
-    for(int j=0;j<N;++j){
-      const auto p=observed[side]+delta*(.12+.76*(j+.5)/N);
-      // First two depth probes farther from the unstable depth border.
-      for(double d:{-5.,5.,-2.,2.,0.}){
-        const auto q=p+out*d;
-        if(!std::isfinite(q.x)||!std::isfinite(q.y)||q.x<1||q.y<1||
-           q.x>=rgb.cols-1||q.y>=rgb.rows-1)return fail("PROJECTED_CLIPPED");
-        pixels.emplace_back(cvRound(q.x),cvRound(q.y));
-      }
-    }
-  }
-  cv::undistortPoints(pixels,rays,K,D);
-  if(rays.size()!=pixels.size())return fail("RAYS");
-  for(int side=0;side<4;++side){
     int hits=0;
     for(int j=0;j<N;++j){
-      const size_t i=5*(side*N+j);
-      const double z0=depth_at(int(pixels[i].x),int(pixels[i].y)),z1=depth_at(int(pixels[i+1].x),int(pixels[i+1].y));
-      const Eigen::Vector3d r0(rays[i].x,rays[i].y,1.),r1(rays[i+1].x,rays[i+1].y,1.),re(rays[i+4].x,rays[i+4].y,1.);
-      const double den=plane.normal.dot(r1),de=plane.normal.dot(re);
-      if(!std::isfinite(z0)||!std::isfinite(z1)||z0<.15||z1<.15||z0>4.||z1>4.||
-         std::abs(den)<.30||std::abs(de)<.30)continue;
-      if(std::abs(signedDistance(plane,r0*z0))>.006)continue;
-      const double expected=-plane.offset/den;
-      const Eigen::Vector3d outside=r1*z1,on_edge=re*(-plane.offset/de);
-      bool boundary=z1>=expected+.008&&std::abs(signedDistance(plane,outside))>=.006;
-      // A shared cube seam need not be a background silhouette. Require a
-      // real independently fitted perpendicular plane AND intersection at
-      // the detected RGB edge. A same-plane color seam cannot satisfy this.
-      for(size_t k=0;!boundary&&k<m.planes.size();++k)if(k!=plane_index){
-        const auto& other=m.planes[k];
-        if(other.inliers.size()<40||other.rmse>.006||std::abs(other.normal.dot(plane.normal))>.15)continue;
-        if(std::abs(signedDistance(other,outside))<=.006&&
-           std::abs(signedDistance(other,on_edge))<=.004&&
-           std::abs(signedDistance(plane,outside))>.002)boundary=true;
-      }
-      if(!boundary)continue;
-      const auto c0=rgb.at<cv::Vec3b>(int(pixels[i+2].y),int(pixels[i+2].x));
-      const auto c1=rgb.at<cv::Vec3b>(int(pixels[i+3].y),int(pixels[i+3].x));
-      if(cv::norm(cv::Vec3d(double(c0[0])-c1[0],double(c0[1])-c1[1],double(c0[2])-c1[2]))>=24.)++hits;
+      const auto p=observed[side]+delta*(.12+.76*(j+.5)/N);
+      const JointEdgePoint pp{p.x,p.y},nn{out.x,out.y};
+      if(jointRgbGradient(rgb,pp,nn)>=24.&&jointRgbdBoundary(m,plane_index,rgb,K,D,depth_at,pp,nn))++hits;
     }
     result.edge_support[side]=double(hits)/N;
   }
@@ -313,5 +282,157 @@ inline std::optional<NominalFaceFit> previewNominalFaceCube(
     if(best){why="ACCEPTED";return best;}
   }
   why=audit.detail.empty()?"NO_VALID_FACE":audit.detail;return {};
+}
+
+// Physical boundary support is checked at the RGB gradient peak, not at
+// a guessed nominal edge. Multi-distance depth probes bridge edge holes;
+// valid same-plane outside pixels are negative evidence.
+inline double jointRgbGradient(const cv::Mat& rgb,JointEdgePoint p,JointEdgePoint normal){
+  const auto a=p-normal*1.5,b=p+normal*1.5;
+  if(!jointFinite(a)||!jointFinite(b)||a.x<0||a.y<0||b.x<0||b.y<0||
+     a.x>=rgb.cols-1||b.x>=rgb.cols-1||a.y>=rgb.rows-1||b.y>=rgb.rows-1)return -1.;
+  auto sample=[&](JointEdgePoint q){
+    const int x=int(std::floor(q.x)),y=int(std::floor(q.y));const double u=q.x-x,v=q.y-y;
+    auto at=[&](int i,int j){const auto c=rgb.at<cv::Vec3b>(j,i);return cv::Vec3d(c[0],c[1],c[2]);};
+    return (1-v)*((1-u)*at(x,y)+u*at(x+1,y))+v*((1-u)*at(x,y+1)+u*at(x+1,y+1));
+  };
+  return cv::norm(sample(a)-sample(b));
+}
+template<class DepthAt>
+inline bool jointRgbdBoundary(const MeasuredCuboid& m,size_t pi,const cv::Mat& rgb,
+    const cv::Mat& K,const cv::Mat& D,DepthAt depth_at,JointEdgePoint p,JointEdgePoint out){
+  const auto& plane=m.planes[pi];
+  std::vector<cv::Point2d> uv;uv.reserve(7);
+  for(double d:{0.,-3.,3.,-5.,5.,-8.,8.}){
+    const auto q=p+out*d;
+    if(!jointFinite(q)||q.x<1||q.y<1||q.x>=rgb.cols-1||q.y>=rgb.rows-1)return false;
+    uv.emplace_back(cvRound(q.x),cvRound(q.y));
+  }
+  // Preserve subpixel ray at the actual RGB peak for plane intersection.
+  uv[0]=cv::Point2d(p.x,p.y);
+  std::vector<cv::Point2d> rays;cv::undistortPoints(uv,rays,K,D);
+  if(rays.size()!=uv.size())return false;
+  const Eigen::Vector3d re(rays[0].x,rays[0].y,1.);
+  const double de=plane.normal.dot(re);
+  if(!re.allFinite()||std::abs(de)<.30)return false;
+  const double ze=-plane.offset/de;
+  if(!std::isfinite(ze)||ze<.15||ze>4.)return false;
+  const Eigen::Vector3d edge=re*ze;
+  bool inner=false;
+  for(size_t i=1;i<uv.size();i+=2){
+    const double zi=depth_at(int(uv[i].x),int(uv[i].y)),zo=depth_at(int(uv[i+1].x),int(uv[i+1].y));
+    const Eigen::Vector3d ri(rays[i].x,rays[i].y,1.),ro(rays[i+1].x,rays[i+1].y,1.);
+    if(std::isfinite(zi)&&zi>=.15&&zi<=4.&&std::abs(signedDistance(plane,ri*zi))<=.006)inner=true;
+    if(!std::isfinite(zo)||zo<.15||zo>4.)continue;
+    const double den=plane.normal.dot(ro);
+    if(std::abs(den)<.30)continue;
+    const Eigen::Vector3d outside=ro*zo;
+    const double residual=std::abs(signedDistance(plane,outside));
+    if(inner&&zo>=-plane.offset/den+.008&&residual>=.006)return true;
+    for(size_t k=0;inner&&k<m.planes.size();++k)if(k!=pi){
+      const auto& other=m.planes[k];
+      if(other.inliers.size()<40||other.rmse>.006||std::abs(other.normal.dot(plane.normal))>.15)continue;
+      if(residual>.002&&std::abs(signedDistance(other,outside))<=.006&&
+         std::abs(signedDistance(other,edge))<=.004)return true;
+    }
+    // A valid coplanar outside sample is not a missing-depth hole. Do not
+    // walk across a color seam until a distant unrelated contour is found.
+    if(residual<=.002)return false;
+  }
+  return false;
+}
+template<class DepthAt,class Budget>
+inline std::optional<RgbdFaceMeasurement> previewJointMetricFace(
+    const MeasuredCuboid& m,const cv::Mat& rgb,const cv::Mat& K,const cv::Mat& D,
+    const cv::Mat& mask,DepthAt depth_at,Budget budget,NominalFaceAudit& audit,
+    const LocalCube* legacy=nullptr,const RgbdFacePreference* preferred=nullptr){
+  const auto order=nominalFaceCandidates(m,audit,preferred);
+  if(order.empty())return {};
+  const double fx=K.at<double>(0,0),fy=K.at<double>(1,1),cx=K.at<double>(0,2),cy=K.at<double>(1,2);
+  const double nan=std::numeric_limits<double>::quiet_NaN();
+  if(rgb.type()!=CV_8UC3||!(fx>0.)||!(fy>0.)){audit.detail="CAMERA_INPUT";return {};}
+  auto rectify=[&](JointEdgePoint p)->JointEdgePoint{
+    std::vector<cv::Point2d> input{{p.x,p.y}},output;
+    cv::undistortPoints(input,output,K,D,cv::noArray(),K);
+    return output.size()==1?JointEdgePoint{output[0].x,output[0].y}:JointEdgePoint{nan,nan};
+  };
+  auto unrectify=[&](JointEdgePoint p)->JointEdgePoint{
+    std::vector<cv::Point3d> xyz{{(p.x-cx)/fx,(p.y-cy)/fy,1.}};
+    std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+    return uv.size()==1?JointEdgePoint{uv[0].x,uv[0].y}:JointEdgePoint{nan,nan};
+  };
+  auto grad=[&](JointEdgePoint p,JointEdgePoint out){return jointRgbGradient(rgb,p,out);};
+  auto project=[&](const std::array<Eigen::Vector3d,4>& corners){
+    std::vector<cv::Point3d> xyz;
+    for(const auto& c:corners)if(c.allFinite()&&c.z()>.15)xyz.emplace_back(c.x(),c.y(),c.z());
+    std::vector<cv::Point2d> uv;if(xyz.size()==4)cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+    return uv;
+  };
+  for(size_t oi:order){
+    if(audit.tried>=2)break;
+    if(!budget()){audit.detail="TIME_BUDGET";return {};}
+    ++audit.tried;
+    const auto& o=m.outlines[oi];const auto& plane=m.planes[o.plane_index];
+    const auto& raw=o.raw_extent_corners;
+    const Eigen::Vector3d a=raw[1]-raw[0],b=raw[3]-raw[0];
+    if(!a.allFinite()||!b.allFinite()||a.norm()<.045||b.norm()<.045)continue;
+    const Eigen::Vector3d x=a.normalized(),y=b.normalized();
+    const Eigen::Vector3d fc=(raw[0]+raw[1]+raw[2]+raw[3])*.25;
+    std::vector<std::pair<std::string,std::vector<cv::Point2d>>> seeds;
+    if(legacy){
+      double best=INFINITY;Eigen::Vector3d closest=fc;
+      for(int k=0;k<3;++k)for(int sign:{-1,1}){
+        const Eigen::Vector3d normal=sign*legacy->axes.col(k);
+        if(std::abs(normal.dot(plane.normal))<.96)continue;
+        const Eigen::Vector3d p=legacy->center+normal*legacy->edge*.5;
+        const double d=std::abs(signedDistance(plane,p));
+        if(d<best){best=d;closest=p-signedDistance(plane,p)*plane.normal;}
+      }
+      if(best<.012&&(closest-fc).norm()<.06){
+        const double half=legacy->edge*.5;
+        const std::array<Eigen::Vector3d,4> c{{closest-(x+y)*half,closest+(x-y)*half,
+          closest+(x+y)*half,closest+(-x+y)*half}};
+        seeds.push_back({"CAD_POSE",project(c)});
+      }
+    }
+    seeds.push_back({"CLOUD",project(raw)});
+    // A raw mask quad supplies only a search seed for a front-facing face.
+    // No mask-derived boundary is accepted without current RGB-D support.
+    if(!mask.empty()&&std::abs(plane.normal.z())>=.90&&seeds.size()<2&&budget()){
+      auto q=previewFrontMaskQuad(mask,1.,1.);
+      if(q.size()==4)seeds.push_back({"MASK_QUAD",std::move(q)});
+    }
+    for(const auto& seed:seeds){
+      if(!budget()){audit.detail="TIME_BUDGET";return {};}
+      if(seed.second.size()!=4)continue;
+      audit.search_init=seed.first;
+      std::array<JointEdgePoint,4> initial{},corners{};
+      for(size_t i=0;i<4;++i)initial[i]={seed.second[i].x,seed.second[i].y};
+      auto boundary=[&](JointEdgePoint p,JointEdgePoint out){
+        return jointRgbdBoundary(m,o.plane_index,rgb,K,D,depth_at,p,out);
+      };
+      // Size-dependent pixel search bandwidth, not a size constraint.
+      const double short_px=std::min(jointNorm(initial[1]-initial[0]),jointNorm(initial[3]-initial[0]));
+      const int radius=std::clamp(int(std::ceil(.16*short_px)),16,40);
+      JointEdgeAudit ja;
+      const auto begin=std::chrono::steady_clock::now();
+      const bool found=fitJointRgbdQuad(initial,radius,grad,boundary,rectify,unrectify,budget,corners,ja);
+      audit.edge_fit_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+      // Preserve the most complete failure, and record the successful seed.
+      if(ja.found>=audit.joint.found)audit.joint=ja;
+      if(!found){audit.detail="RGB_JOINT_FOUR_EDGES";continue;}
+      audit.joint=ja;
+      std::vector<cv::Point2d> observed;for(auto p:corners)observed.emplace_back(p.x,p.y);
+      std::string why;
+      auto obs=measureObservedRgbdFace(m,o.plane_index,observed,rgb,K,D,depth_at,why);
+      if(!obs){audit.detail=why;
+        if(why=="RAYS"||why=="GRAZING"||why=="RANGE")for(auto& s:audit.joint.side)s="NO_PLANE_INTERSECT";
+        continue;
+      }
+      obs->search_init=seed.first;audit.detail="MEASURED_RGBD";return obs;
+    }
+  }
+  if(audit.detail.empty())audit.detail="NO_VALID_FACE";
+  return {};
 }
 } // namespace nvwa

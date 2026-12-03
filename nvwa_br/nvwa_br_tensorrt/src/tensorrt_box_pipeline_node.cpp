@@ -1150,7 +1150,10 @@ private:
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
     size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
-    std::array<bool,2> nominal_face_slots{};
+    size_t rgbd_attempts_used=0;
+    constexpr size_t rgbd_attempts_limit=3;
+    constexpr int64_t rgbd_budget_ns=5000000LL;
+    int64_t rgbd_spent_ns=0;
     add(summary,"b121_nominal_face_enabled",b121_nominal_face_?"true":"false");
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
     size_t ordered_top_attempts=0,ordered_top_extra_attempts=0,ordered_top_refined=0;
@@ -1900,18 +1903,19 @@ private:
           }catch(const cv::Exception&){ordered_fit.reset();ordered_gate="CV_EXCEPTION";}
         }
       }
-      const bool nominal_top_hint=b.class_id==2||pose_class==2;
-      const size_t nominal_slot=nominal_top_hint?1:0;
       const auto* legacy=base_cube?&*base_cube:top_cube?&*top_cube:nullptr;
+      nvwa::NominalFaceAudit candidate_audit;
+      const auto eligible_faces=b121_nominal_face_?nvwa::nominalFaceCandidates(measured,candidate_audit):std::vector<size_t>{};
       const char* nominal_gate=!b121_nominal_face_?"DISABLED":legacy_size_ambiguous?"LEGACY_AMBIGUOUS":
         hint.source!="RAW_MASK"||hint.inferred||(legacy&&legacy->inferred)?"NON_RAW_MASK":
         measured.outlines.empty()?"NO_OUTLINE":size.outline_m>.40||size.supported_span_m>.40?"OVERSIZE":
-        nominal_face_slots[nominal_slot]?"ATTEMPT_LIMIT":
-        !fresh(job.stamp_ns)||steadyNs()-work_start>=19000000LL?"TIME_BUDGET":"ELIGIBLE";
+        eligible_faces.empty()?"NO_ELIGIBLE_PLANE":
+        !fresh(job.stamp_ns)||steadyNs()-work_start>=19000000LL||rgbd_spent_ns>=rgbd_budget_ns-500000LL?"TIME_BUDGET":
+        rgbd_attempts_used>=rgbd_attempts_limit?"ATTEMPT_LIMIT":"ELIGIBLE";
       std::string nominal350=nominal_gate,nominal200=nominal_gate;
       std::optional<nvwa::NominalFaceFit> nominal_fit;
       std::optional<nvwa::RgbdFaceMeasurement> rgbd_measurement;
-      nvwa::NominalFaceAudit nominal_audit;
+      nvwa::NominalFaceAudit nominal_audit=candidate_audit;
       std::string rgbd_geometry="NOT_USED";
       uint64_t rgbd_face_id=0;
       const uint64_t rgbd_track=si<display_tracks.size()?display_tracks[si].id:0;
@@ -1937,60 +1941,55 @@ private:
         }
       }
       if(std::string(nominal_gate)=="ELIGIBLE"){
-        nominal_face_slots[nominal_slot]=true;
         const auto start=steadyNs();
-        auto budget=[&](){return fresh(job.stamp_ns)&&steadyNs()-start<3500000LL&&steadyNs()-work_start<23000000LL;};
+        // One physical measurement per instance, then test both sizes
+        // against that SAME observation. Do not charge quota before an
+        // eligible plane and actual work budget are available.
+        auto budget=[&](){return fresh(job.stamp_ns)&&rgbd_spent_ns+steadyNs()-start<rgbd_budget_ns&&
+          steadyNs()-work_start<24000000LL;};
         auto depth_at=[&](int x,int y)->double{
           if(x<0||y<0||x>=int(d.width)||y>=int(d.height))return 0.;
           const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
           if(bytes==2){uint16_t raw;std::memcpy(&raw,ptr,2);return .001*double(raw);}
           float raw;std::memcpy(&raw,ptr,4);return double(raw);
         };
-        try{
-          if(legacy){
-            // R is a current metric pose proposal, not a display-only quad.
-            auto& why=legacy->edge<.25?nominal200:nominal350;
-            auto fit=nvwa::previewNominalFaceCube(measured,points,legacy->edge,color_raw,K,D,depth_at,why,
-              nominal_audit,rgbd_measurement,budget,legacy,preferred?&*preferred:nullptr);
-            if(fit&&rgbd_measurement&&(!top_cube||!size.rejects_top)&&
-               fresh(job.stamp_ns)&&steadyNs()-start<5000000LL&&steadyNs()-work_start<24000000LL){
-              if(nvwa::rgbdRefinementCompatible(*legacy,fit->cube,*rgbd_measurement)){
-                nominal_fit=fit;
-                if(base_cube)base_cube=fit->cube;else top_cube=fit->cube;
-                rgbd_geometry="REFINED_CURRENT_CAD";
-              }else {why="LEGACY_POSE_CONFLICT";rgbd_geometry="LEGACY_POSE_CONFLICT";}
-            }else if(fit){why="RESULT_EXPIRED_OR_VETO";rgbd_geometry=why;}
-          }else{
-            std::optional<nvwa::NominalFaceFit> a,t;
-            std::optional<nvwa::RgbdFaceMeasurement> ma,mt;
-            nvwa::NominalFaceAudit aa,ta;
-            auto base=[&](){if(budget())a=nvwa::previewNominalFaceCube(measured,points,.35,color_raw,K,D,depth_at,nominal350,aa,ma,budget,nullptr,preferred?&*preferred:nullptr);
-              else nominal350="TIME_BUDGET";};
-            auto top=[&](){if(size.rejects_top)nominal200="SIZE_VETO";
-              else if(budget())t=nvwa::previewNominalFaceCube(measured,points,.20,color_raw,K,D,depth_at,nominal200,ta,mt,budget,nullptr,preferred?&*preferred:nullptr);
-              else nominal200="TIME_BUDGET";};
-            // Network class only orders computation; never chooses the winner.
-            if(nominal_top_hint){top();base();}else{base();top();}
-            nominal_audit.candidates=std::max(aa.candidates,ta.candidates);
-            nominal_audit.tried=aa.tried+ta.tried;
-            nominal_audit.edge_fit_ms=aa.edge_fit_ms+ta.edge_fit_ms;
-            nominal_audit.best_inliers=std::max(aa.best_inliers,ta.best_inliers);
-            nominal_audit.best_score=std::max(aa.best_score,ta.best_score);
-            nominal_audit.detail="350:"+aa.detail+";200:"+ta.detail;
-            if(bool(a)!=bool(t)&&nominal350!="TIME_BUDGET"&&nominal200!="TIME_BUDGET"&&
-               fresh(job.stamp_ns)&&steadyNs()-start<5000000LL&&steadyNs()-work_start<24000000LL){
-              nominal_fit=a?a:t;rgbd_measurement=a?ma:mt;
-              if(a)base_cube=a->cube;else top_cube=t->cube;
-              rgbd_geometry="RECOVERED_CURRENT_CAD";
-            }else if(a||t){nominal350="AMBIGUOUS_OR_EXPIRED";nominal200="AMBIGUOUS_OR_EXPIRED";}
-            else if(bool(ma)!=bool(mt))rgbd_measurement=ma?ma:mt;
-          }
-          // Never invalidate the measurement after committing its current
-          // CAD: the drawing, size evidence and logs must stay in lockstep.
-          if(!nominal_fit&&(!fresh(job.stamp_ns)||steadyNs()-start>=5000000LL||steadyNs()-work_start>=24000000LL)){
-            rgbd_measurement.reset();rgbd_geometry="RESULT_EXPIRED";
-          }
-        }catch(const cv::Exception&){nominal350="CV_EXCEPTION";nominal200="CV_EXCEPTION";rgbd_measurement.reset();}
+        if(budget()){
+          ++rgbd_attempts_used;
+          try{
+            rgbd_measurement=nvwa::previewJointMetricFace(measured,color_raw,K,D,full_mask,depth_at,budget,
+              nominal_audit,legacy,preferred?&*preferred:nullptr);
+            if(!rgbd_measurement){nominal350=nominal_audit.detail;nominal200=nominal_audit.detail;}
+            else if(!budget()){
+              rgbd_measurement.reset();nominal350="RESULT_EXPIRED";nominal200="RESULT_EXPIRED";
+            }else{
+              const auto& obs=*rgbd_measurement;
+              const auto& plane=measured.planes[obs.plane_index];
+              // Both fixed-size hypotheses are evaluated against one set
+              // of actual corners and one cloud. No detector-size preference.
+              auto a=nvwa::nominalFaceFromObservedQuad(plane,points,.35,obs.pixels,K,D,nominal350);
+              std::optional<nvwa::NominalFaceFit> t;
+              if(size.rejects_top)nominal200="SIZE_VETO";
+              else t=nvwa::nominalFaceFromObservedQuad(plane,points,.20,obs.pixels,K,D,nominal200);
+              if(a)a->edge_support=obs.edge_support;
+              if(t)t->edge_support=obs.edge_support;
+              if(!budget()){nominal350="RESULT_EXPIRED";nominal200="RESULT_EXPIRED";rgbd_measurement.reset();}
+              else if(bool(a)==bool(t)){
+                rgbd_geometry=a?"AMBIGUOUS_SIZE":"SIZE_OR_POSE_REJECTED";
+              }else{
+                const auto& fit=a?*a:*t;
+                if(legacy&&!nvwa::rgbdRefinementCompatible(*legacy,fit.cube,obs)){
+                  rgbd_geometry="LEGACY_POSE_CONFLICT";
+                }else{
+                  nominal_fit=fit;
+                  rgbd_geometry=legacy?"REFINED_CURRENT_CAD":"RECOVERED_CURRENT_CAD";
+                  if(a){base_cube=fit.cube;top_cube.reset();}
+                  else {top_cube=fit.cube;base_cube.reset();}
+                }
+              }
+            }
+          }catch(const cv::Exception&){nominal350="CV_EXCEPTION";nominal200="CV_EXCEPTION";rgbd_measurement.reset();}
+        }else{nominal350="TIME_BUDGET";nominal200="TIME_BUDGET";}
+        rgbd_spent_ns+=steadyNs()-start;
       }
       const bool rgbd_used=bool(nominal_fit)&&bool(rgbd_measurement);
       if(rgbd_used&&rgbd_track&&rgbd_measurement->plane_index<measured.planes.size()){
@@ -2204,7 +2203,15 @@ private:
       add(evidence,"rgbd_measure_plane_index",rgbd_measurement?std::to_string(rgbd_measurement->plane_index):"--");
       add(evidence,"rgbd_measure_candidates",std::to_string(nominal_audit.candidates));
       add(evidence,"rgbd_measure_edge_fit_ms",cv::format("%.3f",nominal_audit.edge_fit_ms));
-      add(evidence,"rgbd_measure_search_init",rgbd_measurement?rgbd_measurement->search_init:"--");
+      add(evidence,"rgbd_measure_search_init",rgbd_measurement?rgbd_measurement->search_init:nominal_audit.search_init);
+      add(evidence,"rgbd_measure_budget_ms_used",cv::format("%.3f",rgbd_spent_ns*1e-6));
+      add(evidence,"rgbd_measure_budget_ms_left",cv::format("%.3f",std::max<int64_t>(0,rgbd_budget_ns-rgbd_spent_ns)*1e-6));
+      add(evidence,"rgbd_measure_attempts_used",std::to_string(rgbd_attempts_used));
+      add(evidence,"rgbd_measure_attempts_limit",std::to_string(rgbd_attempts_limit));
+      add(evidence,"rgbd_measure_edges_found",std::to_string(nominal_audit.joint.found));
+      add(evidence,"rgbd_measure_edges_expected","4");
+      add(evidence,"rgbd_measure_edges_subpixel_rms",nominal_audit.joint.rms_px>=0.?cv::format("%.3f",nominal_audit.joint.rms_px):std::string("--"));
+      for(size_t i=0;i<4;++i)add(evidence,"rgbd_measure_edge_fail_side_"+std::to_string(i),nominal_audit.joint.side[i]);
       add(evidence,"rgbd_measure_reject_reason",rgbd_used?"OK":"350:"+nominal350+";200:"+nominal200+";geometry:"+rgbd_geometry);
       add(evidence,"rgbd_measure_track_id",std::to_string(rgbd_track));
       add(evidence,"rgbd_measure_face_id",std::to_string(rgbd_face_id));
