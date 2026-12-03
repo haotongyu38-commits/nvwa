@@ -226,6 +226,8 @@ public:
     task_pub_=create_publisher<Array>("/br/diagnostics/b53_task_preview",rclcpp::QoS(1).best_effort());
     rigid_depth_track_=declare_parameter<bool>("preview_rigid_depth_track",envFlag("B54_RIGID_DEPTH_TRACK"));
     b121_tracking_=declare_parameter<bool>("preview_b121_tracking",envFlag("B121_TRACKING"));
+    b121_legacy_rigid_=declare_parameter<bool>("preview_b121_legacy_rigid",envFlag("B121_LEGACY_RIGID"));
+    b121_disable_missing_projection_=declare_parameter<bool>("preview_b121_disable_missing_projection",envFlag("B121_DISABLE_MISSING_PROJECTION"));
     RCLCPP_INFO(get_logger(),"B121 model tracking: %s",b121_tracking_?"ON (display only)":"OFF");
     joint_top_enabled_=declare_parameter<bool>("preview_experimental_joint_top",envFlag("B54_EXPERIMENTAL_JOINT_TOP"));
     display_kalman_enabled_=declare_parameter<bool>("preview_display_kalman",displayKalmanDefault());
@@ -3068,7 +3070,7 @@ private:
                   const auto i=candidates[j];const int k=layers[j].cls==2?2:i==identity_i?1:0;
                   if(!weighted[i].b121_cloud.empty())clouds[k]=&weighted[i].b121_cloud;
                 }
-                const bool articulated=common->observed[0]&&common->observed[1]&&common->observed[2]&&!envFlag("B121_LEGACY_RIGID");
+                const bool articulated=common->observed[0]&&common->observed[1]&&common->observed[2]&&!b121_legacy_rigid_;
                 const auto tracking_model=articulated?nvwa::b121ArticulatedModel(*common,observed):*common;
                 const auto result=b121_tracker_.update(tower_id,r.job->stamp_ns,ui.observed_slot_tracks,tracking_model,clouds);
                 add(task.status[0],"b121_model_mode_"+std::to_string(tower_id),
@@ -3367,7 +3369,7 @@ private:
           auto b121_it=b121_extents.find(tower_id);
           if(ui.missing_slot_state=="EMPTY_CANDIDATE"||ui.missing_slot_state=="CONFIRMED_EMPTY"||missing_bottom)
             b121_tracker_.revokeFull(tower_id);
-          if(b121_it!=b121_extents.end()&&chain.size()==2&&!envFlag("B121_DISABLE_MISSING_PROJECTION")){
+          if(b121_it!=b121_extents.end()&&chain.size()==2&&!b121_disable_missing_projection_){
             auto& ex=b121_it->second;const int missing=two_with_top?0:2;ex.missing_slot=missing;
             const auto check=[&]()->std::string{
               if(!ui.missing_extent_valid||ui.missing_slot!=missing||missing_bottom||partial_full||
@@ -3954,6 +3956,8 @@ private:
           overlayText(r.base,"相机坐标 · 显示位姿","Optical / display pose",{x+5,y+98},.30,{180,180,180});
         }
         add(task.status[0],"b121_tracking_enabled",b121_tracking_?"true":"false");
+        add(task.status[0],"b121_legacy_rigid_enabled",b121_legacy_rigid_?"true":"false");
+        add(task.status[0],"b121_missing_projection_enabled",b121_tracking_&&!b121_disable_missing_projection_?"true":"false");
         add(task.status[0],"b121_attempts",std::to_string(b121_attempts));
         add(task.status[0],"b121_accepted",std::to_string(b121_accepted));
         add(task.status[0],"b121_optimizer_accepted",std::to_string(b121_optimizer_accepted));
@@ -5082,7 +5086,7 @@ private:
   nvwa::PreviewDisplayKalman upper_pose_kalman_,lower_pose_kalman_,geometry_box_kalman_;
   nvwa::PreviewGeometryKalman geometry_display_kalman_;
   nvwa::B121TowerTracker b121_tracker_;
-  bool b121_tracking_=false;
+  bool b121_tracking_=false,b121_legacy_rigid_=false,b121_disable_missing_projection_=false;
   nvwa::WeightedMaterialTracker weighted_tracker_;
   nvwa::GeometryFairOrder geometry_fair_;
   nvwa::FlipStabilizer flip_stabilizer_;
