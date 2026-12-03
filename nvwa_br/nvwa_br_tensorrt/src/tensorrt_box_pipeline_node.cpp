@@ -2750,7 +2750,13 @@ private:
         for(size_t i=0;i<layers.size();++i)if(layers[i].cls<2)starts.push_back(i);
         size_t assembly_attempts=0,assembly_ambiguous=0,assembly_short=0;
         std::vector<nvwa::TowerDisplaySample> tower_display_input;
-        struct B121Extent{std::array<double,4> box{};nvwa::B121Slots slots{};};
+        struct B121Extent{
+          std::array<double,4> box{};nvwa::B121Slots slots{};
+          nvwa::PreviewTowerModel model;
+          int missing_slot=-1;std::array<double,4> missing_box{};
+          bool missing_valid=false;std::string missing_reason="NOT_EVALUATED";
+        };
+        size_t b121_missing_drawn=0;
         std::map<uint64_t,B121Extent> b121_extents;
         size_t b121_attempts=0,b121_accepted=0,b121_drawn=0,b121_budget_skips=0;
         int64_t b121_elapsed_ns=0;
@@ -3056,7 +3062,10 @@ private:
                   const auto i=candidates[j];const int k=layers[j].cls==2?2:i==identity_i?1:0;
                   if(!weighted[i].b121_cloud.empty())clouds[k]=&weighted[i].b121_cloud;
                 }
-                const auto result=b121_tracker_.update(tower_id,r.job->stamp_ns,ui.observed_slot_tracks,*common,clouds);
+                const auto tracking_model=nvwa::b121ArticulatedModel(*common,observed);
+                const auto result=b121_tracker_.update(tower_id,r.job->stamp_ns,ui.observed_slot_tracks,tracking_model,clouds);
+                add(task.status[0],"b121_model_mode_"+std::to_string(tower_id),
+                  tracking_model.observed[0]&&tracking_model.observed[2]?"INDEPENDENT_YAW_TRANSVERSE":"LEGACY_TWO_SLOT");
                 b121_solver_ns=steadyNs()-start;
                 b121_optimizer_accepted+=result.accepted;
                 std::string reason=result.reason;
@@ -3138,11 +3147,14 @@ private:
                   else if(!ok||box[2]<=box[0]||box[3]<=box[1])reason="PROJECTION_INVALID";
                   else if(!support_ok)reason="INSUFFICIENT_VISIBLE_DEPTH";
                   else if(steadyNs()-start>5000000LL||steadyNs()-begin>=28000000LL||!fresh(r.job->stamp_ns))reason="TIME_BUDGET";
-                  else {b121_extents[tower_id]={box,ui.observed_slot_tracks};++b121_accepted;}
+                  else {
+                    auto& ex=b121_extents[tower_id];ex.box=box;ex.slots=ui.observed_slot_tracks;ex.model=result.model;++b121_accepted;
+                    if(metric_full&&action_full&&result.model.observed[0]&&result.model.observed[1]&&result.model.observed[2])
+                      b121_tracker_.confirmFull(tower_id,r.job->stamp_ns,ui.observed_slot_tracks,result.model);
+                  }
                   if(reason!="CURRENT_DEPTH_TRACKED")b121_tracker_.erase(tower_id);
                 }
-                // Audit the existing gates only. Missing slots are deliberately
-                // NOT probed by this tracker; no claim of hidden-layer validation.
+                // Observed-layer validation and missing-layer projection remain independent.
                 const auto vec3=[](const Eigen::Vector3d& v){
                   return cv::format("%.6f,%.6f,%.6f",v.x(),v.y(),v.z());
                 };
@@ -3157,10 +3169,11 @@ private:
                   add(task.status[0],"b121_independent_center_m_"+suffix,vec3(observed[k]->center));
                   const Eigen::Vector3d common_shift=1000.*(common->slots[k].center-observed[k]->center);
                   add(task.status[0],"b121_common_minus_independent_mm_"+suffix,vec3(common_shift));
+                  add(task.status[0],"b121_seed_minus_independent_mm_"+suffix,vec3(1000.*(tracking_model.slots[k].center-observed[k]->center)));
                   if(result.candidate_pose_valid){
                     add(task.status[0],"b121_slot_shift_optical_mm_"+suffix,vec3(result.slot_shift_mm[k]));
                     add(task.status[0],"b121_candidate_minus_independent_mm_"+suffix,
-                      vec3(common_shift+result.slot_shift_mm[k]));
+                      vec3(1000.*(tracking_model.slots[k].center-observed[k]->center)+result.slot_shift_mm[k]));
                   }
                   add(task.status[0],"b121_slot_residual_"+suffix,cv::format(
                     "n=%d raw_rms_mm=%.4f candidate_rms_mm=%.4f raw_signed_mm=%.4f candidate_signed_mm=%.4f",
@@ -3341,6 +3354,80 @@ private:
                   cv::format("slot=%d seen=%d free=%d nearer=%d material=%d",ui.missing_slot,seen,free,near,material));
               }
             }
+          }
+          // Separate display-only historical slot; never changes the raw
+          // measured chain, nominal semantic probe or action authorization.
+          auto b121_it=b121_extents.find(tower_id);
+          if(ui.missing_slot_state=="EMPTY_CANDIDATE"||ui.missing_slot_state=="CONFIRMED_EMPTY"||missing_bottom)
+            b121_tracker_.revokeFull(tower_id);
+          if(b121_it!=b121_extents.end()&&chain.size()==2){
+            auto& ex=b121_it->second;const int missing=two_with_top?0:2;ex.missing_slot=missing;
+            const auto check=[&]()->std::string{
+              if(!ui.missing_extent_valid||ui.missing_slot!=missing||missing_bottom||partial_full||
+                 ui.missing_slot_state=="EMPTY_CANDIDATE"||ui.missing_slot_state=="CONFIRMED_EMPTY")return "CURRENT_STRUCTURE_VETO";
+              if(steadyNs()-begin>=28000000LL||!fresh(r.job->stamp_ns))return "TIME_BUDGET";
+              const auto candidate=b121_tracker_.missingFromFull(tower_id,r.job->stamp_ns,ex.slots,ex.model,missing);
+              if(!candidate)return "NO_COMPATIBLE_RECENT_FULL_POSE";
+              const auto& slot=*candidate;
+              const auto& info=*r.job->rgbd.info;const auto& d=*r.job->rgbd.depth;
+              const size_t bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
+              if(!bytes||d.is_bigendian||d.width!=im.width||d.height!=im.height||
+                 d.step<size_t(d.width)*bytes||d.data.size()<size_t(d.step)*d.height)return "INVALID_DEPTH";
+              const cv::Mat K(3,3,CV_64F,const_cast<double*>(info.k.data()));
+              const cv::Mat D=info.d.empty()?cv::Mat():cv::Mat(info.d,true);
+              std::vector<cv::Point3d> xyz,probes;
+              for(const auto& p:slot.vertices()){
+                if(!p.allFinite()||p.z()<=.15)return "INVALID_PROJECTION";
+                xyz.emplace_back(p.x(),p.y(),p.z());
+              }
+              for(int a=0;a<3;++a)for(int sign:{-1,1}){
+                const Eigen::Vector3d n=sign*slot.axes.col(a),face=slot.center+n*slot.edge*.5;
+                if(face.norm()<.15||n.dot(face.normalized())>-.25)continue;
+                for(int u:{-1,0,1})for(int v:{-1,0,1}){
+                  const Eigen::Vector3d p=face+.26*slot.edge*(u*slot.axes.col((a+1)%3)+v*slot.axes.col((a+2)%3));
+                  probes.emplace_back(p.x(),p.y(),p.z());
+                }
+              }
+              std::vector<cv::Point2d> uv,pixels;
+              try{cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+                  cv::projectPoints(probes,cv::Vec3d(),cv::Vec3d(),K,D,pixels);}
+              catch(const cv::Exception&){return "INVALID_PROJECTION";}
+              if(uv.size()!=8||pixels.size()!=probes.size())return "INVALID_PROJECTION";
+              std::array<double,4> box{{double(im.width),double(im.height),0.,0.}};
+              for(const auto& p:uv){
+                if(!std::isfinite(p.x)||!std::isfinite(p.y))return "INVALID_PROJECTION";
+                box[0]=std::min(box[0],std::clamp(p.x,0.,double(im.width)));
+                box[1]=std::min(box[1],std::clamp(p.y,0.,double(im.height)));
+                box[2]=std::max(box[2],std::clamp(p.x,0.,double(im.width)));
+                box[3]=std::max(box[3],std::clamp(p.y,0.,double(im.height)));
+              }
+              int outside=0,invalid=0,duplicate=0,support=0,occluded=0,free=0,borderline=0;
+              std::vector<cv::Point> sampled;
+              for(size_t j=0;j<pixels.size();++j){
+                const auto& p=pixels[j];
+                if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<2||p.y<2||p.x>=d.width-2||p.y>=d.height-2){++outside;continue;}
+                const cv::Point pix(cvRound(p.x),cvRound(p.y));
+                if(std::find(sampled.begin(),sampled.end(),pix)!=sampled.end()){++duplicate;continue;}
+                sampled.push_back(pix);
+                const auto* ptr=d.data.data()+size_t(pix.y)*d.step+size_t(pix.x)*bytes;
+                double z=0.;if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}else{float n;std::memcpy(&n,ptr,4);z=n;}
+                if(!std::isfinite(z)||z<.15||z>4.){++invalid;continue;}
+                const double err=z-probes[j].z;
+                if(err>.05)++free;else if(err<-.05)++occluded;else if(std::abs(err)<=.025)++support;else ++borderline;
+              }
+              add(task.status[0],"b121_missing_probe_"+std::to_string(tower_id),cv::format(
+                "slot=%d planned=%zu support=%d occluded=%d free=%d outside=%d invalid=%d duplicate=%d borderline=%d",
+                missing,probes.size(),support,occluded,free,outside,invalid,duplicate,borderline));
+              if(free)return "FREE_SPACE_CONTRADICTION";
+              if(box[2]<=box[0]||box[3]<=box[1])return "OUT_OF_FRAME";
+              if(support+occluded<3)return "INSUFFICIENT_VALID_DEPTH";
+              if(steadyNs()-begin>=28000000LL||!fresh(r.job->stamp_ns))return "TIME_BUDGET";
+              ex.missing_box=box;ex.missing_valid=true;
+              return "TRACKED_FROM_HISTORY";
+            };
+            ex.missing_reason=check();
+            add(task.status[0],"b121_missing_reason_"+std::to_string(tower_id),ex.missing_reason);
+            if(ex.missing_reason=="FREE_SPACE_CONTRADICTION")b121_tracker_.revokeFull(tower_id);
           }
           const bool rejected_display=std::any_of(chain.begin(),chain.end(),[&](size_t j){return weighted[candidates[j]].rigid_display_rejected;});
           // POSE_OUTLIER_HELD is a temporal DISPLAY innovation gate, not
@@ -3800,6 +3887,20 @@ private:
           const cv::Point a(std::clamp(int(draw_box[0]*r.sx)-5,0,r.base.cols-1),std::clamp(int(draw_box[1]*r.sy)-5,36,r.base.rows-1));
           const cv::Point b(std::clamp(int(draw_box[2]*r.sx)+5,0,r.base.cols-1),std::clamp(int(draw_box[3]*r.sy)+5,36,r.base.rows-1));
           add(task.status[0],"b121_rendered_box_"+std::to_string(v.id),cv::format("%.3f,%.3f,%.3f,%.3f",draw_box[0],draw_box[1],draw_box[2],draw_box[3]));
+          // Keep the legacy history envelope. Only the missing slot gets a
+          // distinct verified hypothesis overlay; no new green certainty.
+          if(tracked!=b121_extents.end()&&!t.held&&v.projected_history&&!v.projected_unconfirmed&&
+             tracked->second.slots==v.observed_slot_tracks&&tracked->second.missing_valid&&
+             tracked->second.missing_slot==v.missing_slot&&!current_structure_contradiction){
+            const auto& mb=tracked->second.missing_box;
+            const cv::Point ma(std::clamp(int(mb[0]*r.sx),0,r.base.cols-1),std::clamp(int(mb[1]*r.sy),36,r.base.rows-1));
+            const cv::Point mz(std::clamp(int(mb[2]*r.sx),0,r.base.cols-1),std::clamp(int(mb[3]*r.sy),36,r.base.rows-1));
+            if(mz.x>ma.x&&mz.y>ma.y){
+              b54::dashedTowerBox(r.base,ma,mz,cv::Scalar(160,160,160));
+              overlayText(r.base,"缺测层跟踪 · 历史","TRACKED_FROM_HISTORY",ma+cv::Point(0,14),.36,{160,160,160});
+              ++b121_missing_drawn;
+            }
+          }
           if(history_structure||v.projected_unconfirmed)b54::dashedTowerBox(r.base,a,b,col);
           else b54::hatchBox(r.base,a,b,col,8);
           const std::string zh=(history_structure?"历史结构 · ":"")+b54::towerCategoryLabel(v.type,category);
@@ -3852,6 +3953,7 @@ private:
         add(task.status[0],"b121_accept_stage",b121_accept_stage);
         add(task.status[0],"b121_solver_ms",cv::format("%.3f",b121_solver_ns*1e-6));
         add(task.status[0],"b121_drawn",std::to_string(b121_drawn));
+        add(task.status[0],"b121_missing_drawn",std::to_string(b121_missing_drawn));
         std::string b121_frame_reason;
         size_t b121_accepted_sources_drawn=0,b121_accepted_sources_rejected=0;
         for(const auto& entry:b121_extents){
