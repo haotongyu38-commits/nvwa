@@ -34,6 +34,14 @@ int main(){
   assert(std::count(single.outlines[0].side_supported.begin(),single.outlines[0].side_supported.end(),true)==4);
   assert(std::count(single.outlines[0].corner_supported.begin(),single.outlines[0].corner_supported.end(),true)==4);
   const auto &o=single.outlines[0];
+  // Audit must report observed inlier extent, not the 350 mm CAD prior.
+  // The fixture deliberately excludes the actual boundary at both ends.
+  const double width=(o.corners[1]-o.corners[0]).norm();
+  const double height=(o.corners[3]-o.corners[0]).norm();
+  assert(o.untrimmed_width_m+1e-9>=width);
+  assert(o.untrimmed_height_m+1e-9>=height);
+  assert(o.untrimmed_width_m>0.&&o.untrimmed_height_m>0.);
+  assert(o.untrimmed_width_m<.35&&o.untrimmed_height_m<.35);
   assert((o.corners[1]-o.corners[0]).norm()>.28);
   assert((o.corners[1]-o.corners[0]).norm()<.36);
   assert(measureVisibleEdges({}).outlines.empty());
