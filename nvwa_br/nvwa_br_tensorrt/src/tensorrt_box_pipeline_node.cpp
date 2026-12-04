@@ -4424,6 +4424,11 @@ private:
           for(size_t b=0;b<layers.size();++b)if(nearContact(b,middle[0]))bottom.push_back(b);
           if(bottom.size()==1)soft_chains.push_back({top,middle[0],bottom[0]});
         }
+        // In a multi-tower scene a display-only soft contact must not
+        // replace an already assembled strict partial tower. Keep its current
+        // identity/observed layers; shadow candidates may only add an unclaimed stack.
+        const bool multi_strict_scene=active_roots.size()>1||tower_display_input.size()>1;
+        size_t soft_strict_preserved=0;
         for(const auto& c:soft_chains){
           if(std::count_if(soft_chains.begin(),soft_chains.end(),[&](const auto& other){
             for(auto a:c)for(auto b:other)if(a==b)return true;return false;
@@ -4437,6 +4442,7 @@ private:
           if(old!=tower_display_input.end()&&old->type.rfind("STANDARD ",0)==0)continue;
           // A confirmed missing base cannot be silently overridden.
           if(old!=tower_display_input.end()&&old->type.find(" WRONG")!=std::string::npos)continue;
+          if(multi_strict_scene&&old!=tower_display_input.end()){++soft_strict_preserved;continue;}
           std::array<double,4> box{{double(im.width),double(im.height),0.,0.}};
           bool ok=true;for(auto j:c){
             const auto& w=weighted[candidates[j]];
@@ -4460,6 +4466,7 @@ private:
           ++soft_full_towers;
         }
         add(task.status[0],"tower_display_soft_contact",std::to_string(soft_full_towers));
+        add(task.status[0],"tower_display_soft_strict_preserved",std::to_string(soft_strict_preserved));
         // A single reliable base can anchor a short current-frame
         // projection. No assembly, class, or task evidence is manufactured.
         std::vector<nvwa::TowerSingleSlotCandidate> single_slots;
@@ -4694,6 +4701,15 @@ private:
               debug_state.structure=="FULL"?" / DIR UNKNOWN":"");
           add(task.status[0],"tower_debug_row_"+std::to_string(debug_tower_row),row_prefix+row_suffix);
           add(task.status[0],"tower_debug_row_en_"+std::to_string(debug_tower_row),row_prefix+row_suffix_en);
+          // Structured, acquisition-local rows for the graphical sidebar.
+          // Never parse the human-readable row or borrow the scene's best pose.
+          const bool card_current=raw_matches==1&&raw!=tower_display_input.end()&&raw->current&&!t.held;
+          const auto card_key=std::to_string(debug_tower_row);
+          add(task.status[0],"tower_card_id_"+card_key,team_id);
+          add(task.status[0],"tower_card_current_"+team_id,card_current?"true":"false");
+          add(task.status[0],"tower_card_measured_"+team_id,
+            b121_slot_string(card_current?raw->observed_slot_tracks:v.observed_slot_tracks));
+          add(task.status[0],"tower_card_reference_"+team_id,debug_state.reference);
           ++debug_tower_row;
           add(task.status[0],"tower_team_owner_"+team_id,team_view.owner);
           add(task.status[0],"tower_team_top_up_"+team_id,team_view.up);

@@ -221,6 +221,8 @@ int main(){
  auto bridge=f.update({},t+=33333333LL,{base_hint});
  assert(bridge.size()==1&&bridge[0].value.id==slot_history_id);
  assert(bridge[0].value.box==base_hint.box&&bridge[0].value.single_slot_history);
+ assert((bridge[0].value.observed_slot_tracks==std::array<uint64_t,3>{0,12,0}));
+ assert((bridge[0].value.measured_slot_tracks==std::array<uint64_t,3>{}));
  assert(bridge[0].held&&towerStructureHistory(bridge[0])&&towerCurrentAdvisory(bridge[0])=="UNKNOWN");
  assert(f.update({},t+=33333333LL,{}).empty());
  auto bad_hint=base_hint;bad_hint.track=99;

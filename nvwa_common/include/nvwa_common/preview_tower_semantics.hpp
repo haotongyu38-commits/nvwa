@@ -487,6 +487,11 @@ public:
          shown.anchor=match->middle;shown.anchor_valid=true;
          shown.action="UNKNOWN";shown.current=false;shown.metric_full_observed=false;
          shown.partial_supported=false;shown.remembered_full=false;shown.projected_history=true;
+         // A single-slot bridge has exactly one current measured layer.
+         // Do not leak the previously complete chain's three observed IDs.
+         shown.observed_slot_tracks={};
+         shown.observed_slot_tracks[size_t(match->slot)]=match->track;
+         shown.measured_slot_tracks={};
          shown.single_slot_history=true;shown.common_model=false;shown.missing_slot=-1;
          shown.missing_slot_state="SINGLE_BASE_ANCHOR";shown.projection_reason="SINGLE_SLOT_HISTORY";
          out.push_back({shown,true,true,false,true,"COMPLETE",e.direction.p,e.structure.p});

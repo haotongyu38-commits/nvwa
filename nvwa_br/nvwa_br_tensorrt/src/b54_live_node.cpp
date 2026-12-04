@@ -217,6 +217,107 @@ static std::string field(const Status& s,const std::string& key,const std::strin
 static std::string field(const Diag::ConstSharedPtr& d,const std::string& key,const std::string& fallback="--"){
   return d&&!d->status.empty()?field(d->status.front(),key,fallback):fallback;
 }
+// Compact competition view. Uses only the structured rows belonging to
+// the same acquisition as the lower image, never cached tower summaries.
+static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr& evidence,
+                           const std::string& target,const std::string& rgb,const std::string& geo){
+  panel.setTo(cv::Scalar(27,23,19));
+  const cv::Scalar white(235,240,245),muted(160,170,180),green(105,220,120),amber(80,205,255);
+  const cv::Scalar red(65,75,235),blue(240,125,45),gray(120,130,140);
+  const auto put=[&](const std::string& s,int x,int y,int size,cv::Scalar c){
+    text.put(panel,s,s,{x,y},size,c);
+  };
+  struct Card {std::string id,code,structure,source,up,relation,flip;bool current=false;
+    std::array<bool,3> measured{};};
+  std::vector<Card> cards;
+  for(int i=0;i<32;++i){
+    const auto id=field(evidence,"tower_card_id_"+std::to_string(i),"");
+    if(id.empty())break;
+    Card c;c.id=id;c.code=field(evidence,"tower_debug_code_"+id,"--");
+    c.structure=field(evidence,"tower_debug_structure_"+id);
+    c.source=field(evidence,"tower_debug_source_"+id);
+    c.up=field(evidence,"tower_team_top_up_"+id);
+    c.relation=field(evidence,"tower_team_relation_"+id);
+    c.flip=field(evidence,"tower_team_flip_"+id);
+    c.current=field(evidence,"tower_card_current_"+id)=="true";
+    std::stringstream ss(field(evidence,"tower_card_measured_"+id,"0,0,0"));
+    std::string v;for(int k=0;k<3&&std::getline(ss,v,',');++k)c.measured[k]=!v.empty()&&v!="0";
+    cards.push_back(std::move(c));
+  }
+  std::sort(cards.begin(),cards.end(),[](const Card& a,const Card& b){
+    if(a.current!=b.current)return a.current>b.current;
+    return a.id.size()!=b.id.size()?a.id.size()<b.id.size():a.id<b.id;
+  });
+  const auto current=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current;});
+  const auto full=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current&&c.structure=="FULL";});
+  put("当前 "+std::to_string(current)+" 座塔",16,36,29,white);
+  put("完整 "+std::to_string(full)+"   待确认 "+std::to_string(current-full)+
+      "   历史 "+std::to_string(cards.size()-size_t(current)),16,66,19,muted);
+  put(target=="RED_UP"?"红队":target=="BLUE_UP"?"蓝队":"队伍未设",16,95,18,
+      target=="RED_UP"?red:target=="BLUE_UP"?blue:muted);
+  put("RGB "+rgb+"  GEO "+geo+" FPS",130,95,15,muted);
+  cv::line(panel,{12,108},{468,108},gray,1,cv::LINE_AA);
+  if(cards.empty()){
+    put(evidence?"暂无确认塔体":"等待同步观测",92,330,26,amber);
+  }else{
+    const int n=std::min<int>(9,int(cards.size()));
+    const int cols=n<=4?2:3,rows=(n+cols-1)/cols;
+    const int w=(456-(cols-1)*8)/cols,h=(508-(rows-1)*8)/rows;
+    for(int i=0;i<n;++i){
+      const auto& c=cards[size_t(i)];
+      const int x=12+(i%cols)*(w+8),y=118+(i/cols)*(h+8),cx=x+w/2;
+      const bool complete=c.current&&c.structure=="FULL";
+      const cv::Scalar accent=!c.current?gray:c.structure=="WRONG"?red:complete?green:amber;
+      cv::rectangle(panel,{x,y,w,h},{40,38,35},-1);
+      cv::rectangle(panel,{x,y,w,h},accent,2,cv::LINE_AA);
+      put("ID "+c.id+"  "+c.code,x+8,y+24,18,white);
+      // Code is bottom-to-top. For a two-layer RT/BT chain the visible base
+      // is the middle slot; for RR/RB/BB it is the bottom and middle.
+      const bool code_ok=c.code.size()>=1&&c.code.size()<=3&&
+        std::all_of(c.code.begin(),c.code.end(),[](char ch){return ch=='R'||ch=='B'||ch=='T';});
+      const int bh=std::min(48,std::max(21,(h-66)/3)),bw=std::min(w-24,bh*2);
+      int bottom=y+h-40;
+      if(code_ok){
+        for(size_t k=0;k<c.code.size();++k){
+          const char ch=c.code[k];const int slot=c.code.size()==2&&c.code.back()=='T'?int(k)+1:
+            c.code.size()==1&&ch=='T'?2:int(k);
+          const int ww=ch=='T'?std::max(22,bw*4/7):bw;
+          const int hh=ch=='T'?std::max(13,bh*4/7):bh;
+          const cv::Rect r(cx-ww/2,bottom-hh,ww,hh);
+          const bool measured=c.measured[size_t(slot)];
+          cv::rectangle(panel,r,{26,26,26},-1);
+          if(ch=='T'){
+            // Unknown orientation is shown as side-by-side colors plus '?',
+            // never as a fabricated red-up or blue-up measurement.
+            if(measured){
+              if(c.up=="RED_UP"||c.up=="BLUE_UP"){
+                cv::rectangle(panel,{r.x,r.y,r.width,r.height/2},c.up=="RED_UP"?red:blue,-1);
+                cv::rectangle(panel,{r.x,r.y+r.height/2,r.width,r.height-r.height/2},c.up=="RED_UP"?blue:red,-1);
+              }else{
+                cv::rectangle(panel,{r.x,r.y,r.width/2,r.height},red,-1);
+                cv::rectangle(panel,{r.x+r.width/2,r.y,r.width-r.width/2,r.height},blue,-1);
+                if(c.up!="MIXED")cv::putText(panel,"?",{cx-5,r.y+r.height-3},cv::FONT_HERSHEY_SIMPLEX,.45,white,1,cv::LINE_AA);
+              }
+            }else{
+              cv::rectangle(panel,{r.x,r.y,r.width/2,r.height},red,2);
+              cv::rectangle(panel,{r.x+r.width/2,r.y,r.width-r.width/2,r.height},blue,2);
+            }
+          }else cv::rectangle(panel,r,ch=='R'?red:blue,measured?-1:2);
+          if(!measured)cv::putText(panel,"?",{cx-5,r.y+r.height-4},cv::FONT_HERSHEY_SIMPLEX,.45,muted,1,cv::LINE_AA);
+          cv::rectangle(panel,r,measured?white:gray,1,cv::LINE_AA);
+          bottom-=hh+3;
+        }
+      }
+      std::string status=!c.current?"历史参考":c.structure=="WRONG"?"结构异常":
+        complete?(c.flip=="KEEP"?"本队 / 保持":c.flip=="HALF_TURN"?"对方 / 翻180":c.flip=="QUARTER_TURN"?"翻90":"完整 / 待定"):
+        c.code.size()==2?"两层 / 待查":"待确认";
+      put(status,x+7,y+h-12,15,accent);
+    }
+    if(cards.size()>size_t(n))put("另有 "+std::to_string(cards.size()-size_t(n))+" 座未展开",16,650,16,amber);
+  }
+  put("实心=实测   空心=未测/参考",16,675,16,muted);
+  put("V 详细数据   F 跟随   Q 退出",16,703,16,muted);
+}
 static std::string chineseSource(const std::string& s){
   if(s=="POSE+SEG+DEPTH")return "双模型+深度";
   if(s=="SEG+DEPTH")return "分割+深度";
@@ -600,6 +701,7 @@ int main(int argc,char** argv){
     Diag::ConstSharedPtr snapshot_task;
     std::deque<FlowFrame> flow_frames;
     nvwa_trt::RawPreviewFrame raw_frame;
+    bool compact_towers=true; // V switches back to the full diagnostic panel
     bool flow_enabled=false; // normal upper pane never changes source on LK success
     uint64_t flow_generation=0;
     int64_t flow_source=0,flow_target=0,flow_display_stamp=0;
@@ -750,7 +852,9 @@ int main(int argc,char** argv){
         auto stats=node->stats();
         was_fresh=fresh;
         next=begin+200ms;panel=cv::Mat(720,480,CV_8UC3,cv::Scalar(35,25,16));
-        auto p=[&](int y,std::string zh,std::string en,int size=18,cv::Scalar c={230,240,245}){text.put(panel,zh,en,{18,y},size,c);};
+        auto p=[&](int y,std::string zh,std::string en,int size=18,cv::Scalar c={230,240,245}){
+          if(!compact_towers||experimental_view)text.put(panel,zh,en,{18,y},size,c);
+        };
         p(38,"MEIC · 视觉识别","MEIC Vision",25);
         const bool red_team=task_target=="RED_UP",blue_team=task_target=="BLUE_UP";
         const std::string team_name=red_team?"红队":blue_team?"蓝队":"未设置";
@@ -999,10 +1103,14 @@ int main(int argc,char** argv){
           motion_segment=="SMOOTH"?"平稳运动":motion_segment=="FAST"?"快速运动":"未标记";
         p(701,"只读 · 测试："+segment_zh+" · "+(flow_enabled?"光流模式":"识别模式"),
           "READ ONLY / "+motion_segment,15);
+        if(compact_towers&&!experimental_view)
+          drawTowerCards(panel,text,evidence,task_target,shortNumber(field(stats,"camera_input_fps")),
+                         shortNumber(field(stats,"geometry_fps")));
       }
       cv::Mat left,out;cv::vconcat(upper,bottom,left);cv::hconcat(left,panel,out);cv::imshow(win,out);
       node->traceGui(oldstamp,oldfresh&&!flow_enabled,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_shown_stamp,flow_box_native,flow_sequence,flow_state,flow_ms,flow_enabled,panel_result_label,panel_result_current,panel_result_status,panel_veto_sources);
       int key=cv::waitKey(1)&255;if(key==27||key=='q')break;
+      if(key=='v'||key=='V'){compact_towers=!compact_towers;next=Clock::now();}
       if(key=='f'||key=='F'){
         flow_enabled=!flow_enabled;++flow_generation;flow_frames.clear();flow_output.reset();
         flow_source=flow_target=flow_display_stamp=0;next=Clock::now();
