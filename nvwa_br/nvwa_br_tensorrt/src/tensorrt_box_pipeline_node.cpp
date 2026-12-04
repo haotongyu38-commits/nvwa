@@ -3654,6 +3654,7 @@ private:
           // Build one current three-slot model for full and partial chains.
           // Keep the independently measured chain untouched for task logic.
           std::optional<nvwa::PreviewTowerModel> common;
+          std::string common_reject_reason;
           if((full||chain.size()==2)&&!partial_full&&!missing_bottom&&ui.anchor_valid&&
              r.job->rgbd.info){
             std::array<const nvwa::LocalCube*,3> observed{};
@@ -3663,7 +3664,8 @@ private:
                 candidates[chain[k]]==identity_i?1:0;
               if(w.cube&&!w.inferred&&!w.cube->inferred)observed[slot_index]=&*w.cube;
             }
-            common=nvwa::fitPreviewTowerModel(observed,gravity_up);
+            common_reject_reason=="";
+            common=nvwa::fitPreviewTowerModel(observed,gravity_up,&common_reject_reason);
             if(b121_tracking_&&common&&r.job->rgbd.depth&&tower_id){
               const auto start=steadyNs();
               if(b121_attempts>=1||start-begin>=22000000LL||!fresh(r.job->stamp_ns))++b121_budget_skips;
@@ -3766,7 +3768,12 @@ private:
                     if(snapshot_ok){b121_tracker_.confirmFull(tower_id,r.job->stamp_ns,ui.observed_slot_tracks,result.model);++b121_full_snapshots_saved;}
                     add(task.status[0],"b121_snapshot_gate_"+attempt_suffix,snapshot_ok?"SAVED":!metric_full?"NOT_METRIC_FULL":!action_full?"NOT_ACTION_FULL":"INCOMPLETE_MODEL_OR_IDS");
                   }
-                  if(reason!="CURRENT_DEPTH_TRACKED")b121_tracker_.erase(tower_id);
+                  // A fresh seed is stored by the tracker itself (remember()).
+                  // Erasing it here discarded exactly the state that makes the
+                  // next frame compatible, so every frame re-seeded and the
+                  // result could never converge to CURRENT_DEPTH_TRACKED.
+                  if(reason!="CURRENT_DEPTH_TRACKED"&&reason!="INITIALIZED_CURRENT_CAD"&&
+                     reason!="RELOCALIZED_CURRENT_CAD")b121_tracker_.erase(tower_id);
                 }
                 // Observed-layer validation and missing-layer projection remain independent.
                 const auto vec3=[](const Eigen::Vector3d& v){
@@ -3841,7 +3848,7 @@ private:
             }
             add(task.status[0],"tower_common_model_"+std::to_string(tower_id),common?
               cv::format("OK residual_mm=%.2f axis_deg=%.2f",1000.*common->max_center_residual,57.295779513*common->max_axis_error):
-              std::string("REJECTED"));
+              common_reject_reason.empty()?"REJECTED":std::string("REJECTED ")+common_reject_reason);
           }
           const auto& lowest=weighted[candidates[chain.back()]];
           ui.bottom_out_of_frame=two_with_top&&!missing_bottom&&!partial_full&&anchor.metric_top&&

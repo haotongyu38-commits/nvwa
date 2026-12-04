@@ -43,7 +43,11 @@ inline Eigen::Matrix3d b121AlignCube(const Eigen::Matrix3d& r,const Eigen::Matri
 inline bool b121CompatibleSlots(const B121Slots& a,const B121Slots& b){
   int matches=0;
   for(int k=0;k<3;++k)if(a[k]&&b[k]){if(a[k]!=b[k])return false;++matches;}
-  return matches>=2&&a[1]&&a[1]==b[1];
+  // Two shared slot tracks with no disagreement already identify the same
+  // physical stack. Requiring the middle slot specifically made every frame
+  // incompatible whenever that layer was occluded, which forced a re-seed on
+  // each frame and dropped the tracked extent.
+  return matches>=2;
 }
 // Conservative rendering ablation: preserve the legacy current-frame
 // vertical envelope exactly. Not a new 3-D pose or measurement.
@@ -95,7 +99,7 @@ public:
   B121TrackResult update(uint64_t id,int64_t stamp,const B121Slots& ids,
       const PreviewTowerModel& raw,const std::array<const std::vector<Eigen::Vector3d>*,3>& clouds){
     B121TrackResult out;out.model=raw;
-    auto reject=[&](const char* reason){out.reason=reason;erase(id);return out;};
+    auto reject=[&](const std::string& reason){out.reason=reason;erase(id);return out;};
     if(!id||stamp<=0||ids[1]!=id||!raw.observed[1]||!raw.middle.center.allFinite()||!raw.middle.axes.allFinite())
       return reject("INVALID_ANCHOR");
     for(auto it=tracks_.begin();it!=tracks_.end();){
@@ -159,7 +163,8 @@ public:
     std::array<int,3> ref_counts{};double raw_sq=0.;
     for(const auto& h:reference){++ref_counts[h.slot];const double e=h.n.dot(h.p-h.origin)-h.half;raw_sq+=e*e;}
     out.reference_counts=ref_counts;
-    for(int k=0;k<3;++k)if(raw.observed[k]&&ref_counts[k]<20)return reject("INSUFFICIENT_CURRENT_SLOT_SUPPORT");
+    for(int k=0;k<3;++k)if(raw.observed[k]&&ref_counts[k]<20)
+      return reject("INSUFFICIENT_CURRENT_SLOT_SUPPORT slot="+std::to_string(k)+" n="+std::to_string(ref_counts[k]));
     if(reference.size()<60)return reject("INSUFFICIENT_CURRENT_POINTS");
     out.raw_rms_mm=1000.*std::sqrt(raw_sq/reference.size());out.support=reference.size();
     Eigen::Vector3d c=predicted;Eigen::Matrix3d R=prior_axes;out.prior_used=true;
@@ -227,8 +232,12 @@ public:
       out.raw_slot_signed_mm[k]=1000.*old_sum[k]/ref_counts[k];
       out.candidate_slot_signed_mm[k]=1000.*new_sum[k]/ref_counts[k];
     }
-    if(!std::isfinite(out.rms_mm)||out.rms_mm>6.||out.rms_mm>out.raw_rms_mm+1.)
-      return reject("CURRENT_SURFACE_RMS");
+    if(!std::isfinite(out.rms_mm)||out.rms_mm>6.||out.rms_mm>out.raw_rms_mm+1.){
+      char b[96];
+      std::snprintf(b,sizeof(b),"CURRENT_SURFACE_RMS rms=%.2f raw=%.2f limit=%.2f",
+        out.rms_mm,out.raw_rms_mm,std::min(6.,out.raw_rms_mm+1.));
+      return reject(b);
+    }
     for(int k=0;k<3;++k)if(raw.observed[k]&&
       std::sqrt(new_sq[k]/ref_counts[k])>std::min(.008,std::sqrt(old_sq[k]/ref_counts[k])+.0015))
       return reject("SLOT_RESIDUAL_REGRESSION");

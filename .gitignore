@@ -1,0 +1,9 @@
+
+# Local build and runtime artifacts
+/build/
+/install/
+/log/
+/debug/*
+!/debug/.gitignore
+__pycache__/
+*.pyc
