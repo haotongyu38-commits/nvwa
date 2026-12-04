@@ -127,6 +127,27 @@ int main(){
     const auto two_seed=b121ArticulatedModel(*two_nominal,two);
     assert(two_seed.middle.center.isApprox(two_nominal->middle.center,1e-10)&&!two_seed.observed[2]);
   }
+  // Independent full and partial stacks share an acquisition timestamp.
+  // In the old code processing the second ID erased the first one's seed.
+  {
+    B121TowerTracker multi;
+    auto a=makeModel(),b=makeModel(.50,0.);
+    b.observed[2]=false;b.slots[2].inferred=true;
+    auto ca=cloud(a),cb=cloud(b);
+    const std::array<const std::vector<Eigen::Vector3d>*,3> pa{&ca[0],&ca[1],&ca[2]},
+      pb{&cb[0],&cb[1],nullptr};
+    const B121Slots ia{1,2,3},ib{11,12,0};
+    int64_t ts=5000000000LL;
+    assert(multi.update(2,ts,ia,a,pa).reason=="INITIALIZED_CURRENT_CAD");
+    assert(multi.update(12,ts,ib,b,pb).reason=="INITIALIZED_CURRENT_CAD");
+    for(int i=0;i<5;++i){
+      ts+=33333333LL;
+      const auto x=multi.update(i%2?12:2,ts,i%2?ib:ia,i%2?b:a,i%2?pb:pa);
+      const auto y=multi.update(i%2?2:12,ts,i%2?ia:ib,i%2?a:b,i%2?pa:pb);
+      assert(x.accepted&&y.accepted&&x.prior_used&&y.prior_used);
+      assert((i%2?x:y).model.observed[2]==false);
+    }
+  }
   // Render-path invariant: acceptance/rejection may change horizontal
   // edges but can never add vertical motion relative to the current baseline.
   {

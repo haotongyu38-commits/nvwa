@@ -146,15 +146,40 @@ public:
    if(now<=0||input.size()>32){reset();return {};}
    if(now<=last_||now-last_>1000000000LL)reset();last_=now;
    std::vector<bool> used(tracks_.size(),false);
-   auto unique=[&](size_t i){return valid(input[i])&&std::count_if(input.begin(),input.end(),[&](const auto& x){return x.id==input[i].id;})==1;};
+   const bool multi_scene=input.size()>1||tracks_.size()>1;
+   const auto slotCount=[](const auto& ids){
+     return std::count_if(ids.begin(),ids.end(),[](uint64_t x){return x!=0;});
+   };
+   auto unique=[&](size_t i){
+     if(!valid(input[i])||std::count_if(input.begin(),input.end(),[&](const auto& x){return x.id==input[i].id;})!=1)return false;
+     if(multi_scene)for(size_t j=0;j<input.size();++j)if(j!=i&&valid(input[j]))
+       for(uint64_t k:input[i].observed_slot_tracks)if(k&&
+         std::find(input[j].observed_slot_tracks.begin(),input[j].observed_slot_tracks.end(),k)!=input[j].observed_slot_tracks.end())
+         return false; // competing claims on one physical layer are not two towers
+     return true;
+   };
+   std::vector<bool> eligible(input.size(),false);
+   for(size_t i=0;i<input.size();++i)eligible[i]=unique(i);
    // Source IDs are hints only: CAD and fallback IDs live in different
    // namespaces and must not become the object's permanent identity.
    std::vector<std::vector<double>> costs(input.size(),std::vector<double>(tracks_.size(),1e6));
-   for(size_t i=0;i<input.size();++i)if(unique(i))for(size_t j=0;j<tracks_.size();++j){
+   for(size_t i=0;i<input.size();++i)if(eligible[i])for(size_t j=0;j<tracks_.size();++j){
      const auto& s=input[i];const auto& e=tracks_[j];const auto& t=e.raw;
      const auto age=now-e.seen;if(age>1000000000LL)continue;
      const double iou=overlap(s.box,t.box);
      const bool same=s.id==t.id,metric=s.anchor_valid&&t.anchor_valid;
+     int shared=0,conflicting=0;
+     for(size_t k=0;k<3;++k)if(s.observed_slot_tracks[k]&&t.observed_slot_tracks[k]){
+       if(s.observed_slot_tracks[k]==t.observed_slot_tracks[k])++shared;else ++conflicting;
+     }
+     if(multi_scene){
+       // Physical IDs, not appearance or a nominal layer-height translation,
+       // distinguish adjacent full/partial towers. Do not inherit a different
+       // observed stack's history even when the 2-D rectangles overlap.
+       if(slotCount(s.observed_slot_tracks)&&slotCount(t.observed_slot_tracks)){
+         if(!shared||conflicting)continue;
+       }else if(!same||!metric)continue;
+     }
      double distance=0.;
      if(metric){
        // Predict the track anchor to the current acquisition. While the
@@ -181,7 +206,8 @@ public:
        // the partial view. Forgive only a displacement that matches a known
        // layer step along the dominant axis; every other offset still counts
        // as a different object.
-       if(std::isfinite(distance)&&distance>.040){
+       if(multi_scene&&!shared&&(!std::isfinite(distance)||distance>.065||iou<.45))continue;
+       if(std::isfinite(distance)&&distance>.040&&(!multi_scene||shared>0)){
          int axis=0;double mag=0.;
          for(int k=0;k<3;++k){const double a=std::abs(s.anchor[k]-predicted[k]);if(a>mag){mag=a;axis=k;}}
          for(int l=0;l<2;++l){
@@ -216,12 +242,28 @@ public:
      if(metric&&distance>.10&&iou<.60)continue;
      costs[i][j]=.75*(1.-iou)+.22*(metric?std::min(1.,distance/.18):.65)+
        .12*double(age)/1e9+(same?0.:.06);
+     if(multi_scene)costs[i][j]-=.40*shared;
+   }
+   if(multi_scene){
+     // With incomplete identities two observations may still compete for
+     // the same old history. A near tie must start fresh, not transfer a
+     // direction/complete-state posterior by input iteration order.
+     for(auto& row:costs){
+       double best=1e6,second=1e6;
+       for(double x:row){if(x<best){second=best;best=x;}else if(x<second)second=x;}
+       if(best<1.25&&second-best<.10)std::fill(row.begin(),row.end(),1e6);
+     }
+     for(size_t j=0;j<tracks_.size();++j){
+       double best=1e6,second=1e6;
+       for(const auto& row:costs){const double x=row[j];if(x<best){second=best;best=x;}else if(x<second)second=x;}
+       if(best<1.25&&second-best<.10)for(auto& row:costs)row[j]=1e6;
+     }
    }
    const auto assoc=previewAssignment(costs);
    for(int j:assoc)if(j>=0)used[size_t(j)]=true;
    std::vector<Entry> next;std::vector<TowerDisplayResult> out;
    for(size_t i=0;i<input.size();++i){
-     if(!unique(i))continue;auto s=input[i];Entry e;
+     if(!eligible[i])continue;auto s=input[i];Entry e;
      const bool fresh=assoc[i]<0;
      if(!fresh)e=tracks_[size_t(assoc[i])];
      else {e.stable=s;e.stable.id=++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}

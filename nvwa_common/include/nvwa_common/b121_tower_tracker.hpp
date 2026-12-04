@@ -103,7 +103,10 @@ public:
     if(!id||stamp<=0||ids[1]!=id||!raw.observed[1]||!raw.middle.center.allFinite()||!raw.middle.axes.allFinite())
       return reject("INVALID_ANCHOR");
     for(auto it=tracks_.begin();it!=tracks_.end();){
-      if(stamp<=it->second.stamp||stamp-it->second.stamp>120000000LL)it=tracks_.erase(it);else ++it;
+      // Different towers are updated sequentially from the SAME RGB-D
+      // acquisition. Equal timestamp for another ID is not time reversal.
+      if(stamp<it->second.stamp||(stamp==it->second.stamp&&it->first==id)||
+         stamp-it->second.stamp>120000000LL)it=tracks_.erase(it);else ++it;
     }
     for(auto it=full_.begin();it!=full_.end();){
       if(stamp<it->second.stamp||stamp-it->second.stamp>1000000000LL)it=full_.erase(it);else ++it;

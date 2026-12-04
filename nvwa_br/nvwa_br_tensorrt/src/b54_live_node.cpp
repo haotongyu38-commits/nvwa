@@ -783,7 +783,10 @@ int main(int argc,char** argv){
         p(407,"物料 / 塔体","MATERIAL / TOWER",20,{220,210,100});
         if(!experimental_view){
           p(304,"深度计算 "+shortNumber(field(stats,"depth_preview_ms"))+" ms  同步 "+chineseSync(field(evidence,"rgbd_sync")),"Depth "+shortNumber(field(stats,"depth_preview_ms"))+" ms / "+field(evidence,"rgbd_sync"),15);
-          if(field(evidence,"tower_pose_valid")=="true"){
+          if(field(evidence,"tower_display_count","0")!="0"&&field(evidence,"tower_display_count","0")!="1"){
+            p(333,"多塔独立识别","MULTIPLE INDEPENDENT TOWERS",15);
+            p(355,"不混用单塔位姿","No shared tower pose",14,{185,170,150});
+          }else if(field(evidence,"tower_pose_valid")=="true"){
             const auto number=field(evidence,"tower_pose_number");
             const auto source=field(evidence,"tower_pose_source");
             const auto xyz=stableNumbers("XYZ"+field(evidence,"tower_pose_bottom_track_id"),field(evidence,"tower_pose_display_xyz_mm",field(evidence,"tower_pose_xyz_mm")),8.,5.);
@@ -825,6 +828,19 @@ int main(int argc,char** argv){
                 field(evidence,"tower_debug_codes","--")+" / see labels",14);
             }
             int row=0;
+            if(tower_count!="0"&&tower_count!="1"){
+              // Do not use the scene's single best pose/action in multi-tower
+              // view. Each line is emitted from one semantic display ID.
+              for(int i=0;i<5;++i){
+                const auto key=std::to_string(i);
+                const auto line=field(evidence,"tower_debug_row_"+key);
+                if(line.empty())break;
+                p(486+row*24,line,field(evidence,"tower_debug_row_en_"+key,line),14);
+                ++row;
+              }
+              // Material rows are not a substitute for missing tower rows.
+              row=5;
+            }
             std::vector<size_t> order;
             for(size_t i=1;i<evidence->status.size();++i)order.push_back(i);
             const auto rank=[&](size_t i){const auto& q=evidence->status[i];
@@ -949,12 +965,15 @@ int main(int argc,char** argv){
         const bool structure_confirmed=!contradiction&&count=="1"&&!id.empty()&&
           field(evidence,"tower_display_metric_full_current")=="true"&&
           field(evidence,"tower_display_type").rfind("STANDARD ",0)==0;
-        panel_result_label=team_known?nvwa::towerTeamLabel(team_view,true):
+        const bool multi_tower=count!="0"&&count!="1";
+        panel_result_label=multi_tower?"多塔独立判断":
+          team_known?nvwa::towerTeamLabel(team_view,true):
           current_known?"当前确认："+label(current):
           completion_ok?"补全参考·暂不翻转":
           history_ok?"历史参考·暂不翻转":
           structure_confirmed?"结构已确认 · 方向待定":"结果待确认";
-        const std::string status=team_known?"塔顶"+
+        const std::string status=multi_tower?"逐塔状态及翻转建议见上方":
+          team_known?"塔顶"+
           std::string(team_view.up=="RED_UP"?"红上":team_view.up=="BLUE_UP"?"蓝上":"双色上")+" · 视觉判定，未核分":
           current_known?"当前完整实测 · 仅预览":
           completion_ok?"条件补全 · 非完整实测":
@@ -964,7 +983,8 @@ int main(int argc,char** argv){
         veto(completion_ok,"CONDITIONAL_COMPLETION_NOT_AUTHORIZED");
         panel_result_status=status;
         const auto debug_code=field(evidence,"tower_debug_code","--");
-        const std::string team_context="本队："+team_name+" · 塔型："+debug_code+
+        const std::string team_context=multi_tower?"本队："+team_name+" · "+count+"座塔":
+          "本队："+team_name+" · 塔型："+debug_code+
           (team_known?" · 归属："+std::string(team_view.owner=="RED"?"红队":team_view.owner=="BLUE"?"蓝队":"无"):
            " · 归属待查");
         panel_context=team_context;

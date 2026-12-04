@@ -2889,6 +2889,7 @@ private:
     nvwa::PreviewFaceModeFilter tower_face_mode;
     nvwa::TowerSemanticDisplay tower_semantic;
     int64_t display_rearm=0;uint64_t display_reset_count=0,cert_reset_count=0;
+    size_t multi_tower_rotation=0;
     // The cropped-base probe votes on a 45-point RGB-D grid under the current
     // middle CAD. With few samples it flips on single-frame depth noise, and
     // its verdict drives partial_full, which changes both the tower type and
@@ -2899,7 +2900,7 @@ private:
     std::array<CroppedBaseVerdict,4> cropped_base_verdict{};
     const auto reset_consensus=[&](bool reset_display=true){
       ++cert_reset_count;
-      b121_tracker_.reset();
+      multi_tower_rotation=0;b121_tracker_.reset();
       if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();tower_semantic.reset();cropped_base_verdict={};}
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
@@ -3404,6 +3405,29 @@ private:
         std::vector<size_t> starts;
         for(size_t i=0;i<layers.size();++i)if(layers[i].cls==2)starts.push_back(i);
         for(size_t i=0;i<layers.size();++i)if(layers[i].cls<2)starts.push_back(i);
+        // Rotate independent root candidates, not raw detections. All roots
+        // are still assembled and displayed; only the bounded optimizer
+        // admission order changes. Single tower preserves its old ordering.
+        std::vector<size_t> active_roots,other_starts;
+        for(size_t a:starts){
+          bool lower=false,upper=false;
+          for(size_t j=0;j<layers.size();++j){
+            lower=lower||supports(j,a);upper=upper||supports(a,j);
+          }
+          if(lower&&(layers[a].cls==2||!upper))active_roots.push_back(a);
+          else other_starts.push_back(a);
+        }
+        if(active_roots.size()>1){
+          std::stable_sort(active_roots.begin(),active_roots.end(),[&](size_t a,size_t b){
+            return stable[candidates[a]].track<stable[candidates[b]].track;
+          });
+          const size_t first=multi_tower_rotation++%active_roots.size();
+          std::rotate(active_roots.begin(),active_roots.begin()+first,active_roots.end());
+          starts=active_roots;starts.insert(starts.end(),other_starts.begin(),other_starts.end());
+        }
+        const size_t b121_attempt_limit=std::clamp<size_t>(active_roots.size(),1,3);
+        add(task.status[0],"tower_active_roots",std::to_string(active_roots.size()));
+        add(task.status[0],"b121_multi_attempt_limit",std::to_string(b121_attempt_limit));
         size_t assembly_attempts=0,assembly_ambiguous=0,assembly_short=0;
         std::vector<nvwa::TowerDisplaySample> tower_display_input;
         struct B121Extent{
@@ -3440,8 +3464,11 @@ private:
           for(int step=0;step<(layers[a].cls==2?2:1);++step){
             int match=-1;
             for(size_t j=0;j<layers.size();++j)
-              if(!used[j]&&std::find(chain.begin(),chain.end(),j)==chain.end()&&supports(j,chain.back())){
-                if(match>=0){ambiguous=true;break;}match=int(j);
+              if(std::find(chain.begin(),chain.end(),j)==chain.end()&&supports(j,chain.back())){
+                // Test ALL contacts, including a previously claimed layer.
+                // Greedy iteration must not turn an ambiguous graph into a
+                // seemingly unique second tower.
+                if(used[j]||match>=0){ambiguous=true;break;}match=int(j);
               }
             if(ambiguous||match<0)break;
             // A shared lower-layer hypothesis cannot be assigned greedily.
@@ -3713,8 +3740,11 @@ private:
             common=nvwa::fitPreviewTowerModel(observed,gravity_up,&common_reject_reason);
             if(b121_tracking_&&common&&r.job->rgbd.depth&&tower_id){
               const auto start=steadyNs();
-              if(b121_attempts>=1||start-begin>=22000000LL||!fresh(r.job->stamp_ns))++b121_budget_skips;
-              else{
+              if(b121_attempts>=b121_attempt_limit||start-begin>=22000000LL||!fresh(r.job->stamp_ns)){
+                ++b121_budget_skips;
+                add(task.status[0],"b121_admission_"+std::to_string(tower_id),"TIME_OR_ATTEMPT_BUDGET");
+              }else{
+                add(task.status[0],"b121_admission_"+std::to_string(tower_id),"ATTEMPTED");
                 ++b121_attempts;
                 std::array<const std::vector<Eigen::Vector3d>*,3> clouds{};
                 for(size_t j:chain){
@@ -3726,7 +3756,7 @@ private:
                 const auto result=b121_tracker_.update(tower_id,r.job->stamp_ns,ui.observed_slot_tracks,tracking_model,clouds);
                 add(task.status[0],"b121_model_mode_"+std::to_string(tower_id),
                   articulated?"INDEPENDENT_YAW_TRANSVERSE":common->observed[0]&&common->observed[2]?"LEGACY_RIGID_FULL":"LEGACY_TWO_SLOT");
-                b121_solver_ns=steadyNs()-start;
+                b121_solver_ns+=steadyNs()-start;
                 b121_optimizer_accepted+=result.accepted;
                 std::string reason=result.reason;
                 const auto attempt_suffix=std::to_string(tower_id);
@@ -4516,6 +4546,7 @@ private:
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
         add(task.status[0],"tower_debug_team",flip_target_=="RED_UP"?"RED":flip_target_=="BLUE_UP"?"BLUE":"UNKNOWN");
         std::string debug_tower_codes;
+        size_t debug_tower_row=0;
         for(const auto& t:shown_towers){
           const auto& v=t.value;held_towers+=t.held;
           const auto category=t.visual_category.empty()?nvwa::towerDisplayCategory(v.type,v.action,t.held,t.confirming):t.visual_category;
@@ -4644,6 +4675,19 @@ private:
             add(task.status[0],"tower_debug_source",debug_state.source);
           }
           const auto team_id=std::to_string(v.id);
+          add(task.status[0],"tower_debug_code_"+team_id,debug_state.code);
+          add(task.status[0],"tower_debug_structure_"+team_id,debug_state.structure);
+          add(task.status[0],"tower_debug_source_"+team_id,debug_state.source);
+          add(task.status[0],"tower_debug_slots_"+team_id,b121_slot_string(v.observed_slot_tracks));
+          const std::string row_prefix="ID"+team_id+" "+debug_state.code+" ";
+          const bool reference_only=debug_state.source=="HISTORY"||debug_state.source=="CURRENT_WITH_HISTORY";
+          const auto row_suffix=team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
+            reference_only?"历史参考·不翻转":nvwa::towerDebugStructure(debug_state.structure,true);
+          const auto row_suffix_en=team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
+            reference_only?"HISTORY / NO FLIP":nvwa::towerDebugStructure(debug_state.structure,false);
+          add(task.status[0],"tower_debug_row_"+std::to_string(debug_tower_row),row_prefix+row_suffix);
+          add(task.status[0],"tower_debug_row_en_"+std::to_string(debug_tower_row),row_prefix+row_suffix_en);
+          ++debug_tower_row;
           add(task.status[0],"tower_team_owner_"+team_id,team_view.owner);
           add(task.status[0],"tower_team_top_up_"+team_id,team_view.up);
           add(task.status[0],"tower_team_relation_"+team_id,team_view.relation);

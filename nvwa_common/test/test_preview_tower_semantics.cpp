@@ -235,6 +235,41 @@ int main(){
  f.reset();for(int i=0;i<3;++i)step(full);
  auto other=full;other.id=8;other.anchor[0]=.3;other.box={300,0,400,200};
  a=step(other);assert(a.value.action=="UNKNOWN"||a.held);
+ // Two overlapping boxes, different layer IDs and a plausible horizontal
+ // 350mm displacement must never share the full tower's posterior.
+ {
+   TowerSemanticDisplay multi;
+   int64_t ts=4000000000LL;
+   auto left=full;left.id=101;left.type="STANDARD RRT";left.action="KEEP";
+   left.observed_slot_tracks={11,12,13};left.measured_slot_tracks=left.observed_slot_tracks;
+   auto right=left;right.id=201;right.type="STANDARD BBT";right.action="HALF_TURN";
+   right.anchor[0]+=.35;right.box={35,0,135,200};
+   right.observed_slot_tracks={21,22,23};right.measured_slot_tracks=right.observed_slot_tracks;
+   uint64_t li=0,ri=0;
+   for(int i=0;i<8;++i){
+     auto pair=multi.update(i%2?std::vector<TowerDisplaySample>{right,left}:std::vector<TowerDisplaySample>{left,right},ts+=33333333LL);
+     assert(pair.size()==2);
+     if(i==0){li=pair[0].value.id;ri=pair[1].value.id;}
+     assert(pair[i%2].value.id==li&&pair[1-i%2].value.id==ri&&li!=ri);
+     if(i>=2){assert(towerCurrentAdvisory(pair[i%2])=="KEEP");assert(towerCurrentAdvisory(pair[1-i%2])=="HALF_TURN");}
+   }
+   auto half=right;half.id=202;half.type="BB PARTIAL";half.action="NO_ACT";
+   half.metric_full_observed=false;half.measured_slot_tracks={};half.observed_slot_tracks={21,22,0};
+   half.box={35,60,135,200};
+   auto pair=multi.update({half,left},ts+=33333333LL);
+   assert(pair.size()==2&&pair[0].value.id==ri&&pair[1].value.id==li);
+   assert(towerCurrentAdvisory(pair[0])=="UNKNOWN"&&towerCurrentAdvisory(pair[1])=="KEEP");
+   // Simulate a new physical stack occupying the same box/anchor and even
+   // the same upstream source ID. Disjoint layer evidence must start fresh.
+   auto replacement=right;replacement.observed_slot_tracks={31,32,33};
+   replacement.measured_slot_tracks=replacement.observed_slot_tracks;
+   pair=multi.update({left,replacement},ts+=33333333LL);
+   assert(pair.size()==2&&pair[0].value.id==li&&pair[1].value.id!=ri);
+   assert(towerCurrentAdvisory(pair[1])=="UNKNOWN");
+   // Conflicting ownership cannot create two complete stacks.
+   replacement.observed_slot_tracks[0]=11;
+   assert(multi.update({left,replacement},ts+=33333333LL).empty());
+ }
  // Static independent whole-box KF, including variable extents.
  f.reset();double raw=0.,filtered=0.;int n=0;const double noise[]={-6,5,-3,7,-5,2,6,-7,3,0};
  for(int i=0;i<160;++i){
