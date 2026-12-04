@@ -4541,7 +4541,22 @@ private:
           else b54::hatchBox(r.base,a,b,col,8);
           const std::string zh=(history_structure?"历史结构 · ":"")+b54::towerCategoryLabel(v.type,category);
           const auto current_action=nvwa::towerCurrentAdvisory(t);
-          const std::string action=v.projected_unconfirmed?"缺槽外形假设·未确认":v.single_slot_history?"单层锚定·待复核":t.held?"历史复核":v.projected_history?"缺测槽位·待复核":v.remembered_full?"底层出画·待复核":
+          // Text only: distinguish the unobserved layer from a proven empty
+          // slot. Never derive a current layer from a historical rectangle.
+          const auto& slots=v.observed_slot_tracks;
+          const bool pending_layer=!t.held&&v.current&&!v.metric_full_observed&&!v.single_slot_history&&
+            v.missing_slot_state!="EMPTY_CANDIDATE"&&v.missing_slot_state!="CONFIRMED_EMPTY"&&
+            v.type.find(" WRONG")==std::string::npos;
+          const int unknown_layer=!pending_layer?-1:
+            slots[0]&&slots[1]&&!slots[2]?2:
+            !slots[0]&&slots[1]&&slots[2]?0:
+            slots[0]&&!slots[1]&&slots[2]?1:-1;
+          const std::string pending_zh=unknown_layer==2?"顶层待查":
+            unknown_layer==0?"底层待查":unknown_layer==1?"中层待查":"";
+          const std::string pending_en=unknown_layer==2?"TOP UNVERIFIED":
+            unknown_layer==0?"BASE UNVERIFIED":unknown_layer==1?"MIDDLE UNVERIFIED":"";
+          const std::string action=!pending_zh.empty()?pending_zh:
+            v.projected_unconfirmed?"缺槽外形假设·未确认":v.single_slot_history?"单层锚定·待复核":t.held?"历史复核":v.projected_history?"缺测槽位·待复核":v.remembered_full?"底层出画·待复核":
             v.partial_supported?"底层局部·待复核":current_action=="NO_ACT"?"暂无翻转建议":
             current_action=="QUARTER_TURN"?"翻转90°":current_action=="HALF_TURN"?"翻转180°":
             current_action=="KEEP"?"无需翻转":"证据不足·待复核";
@@ -4549,7 +4564,7 @@ private:
           const auto ts=overlayExtent(label,label,.40);
           const cv::Point pos(std::clamp(a.x,0,std::max(0,r.base.cols-ts.width-2)),std::clamp(a.y-4,48,r.base.rows-8));
           cv::rectangle(r.base,pos+cv::Point(0,-ts.height-2),pos+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
-          overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+category+" "+v.type+" "+current_action,pos,.40,col);
+          overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+category+" "+v.type+" "+(pending_en.empty()?current_action:pending_en),pos,.40,col);
         }
         // Fixed bottom-right pose inset. Keep the selected material identity
         // while observed, otherwise choose the closest current measured cube.
