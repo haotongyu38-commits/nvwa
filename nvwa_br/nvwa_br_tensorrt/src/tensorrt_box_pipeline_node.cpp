@@ -112,6 +112,8 @@ class BoxPipeline final:public rclcpp::Node {
     // Original raw mask -> detector association used for R9 ROI inference.
     // Shadow reads this acquisition-local map, never a later CAD association.
     std::vector<int> b123_roi_seg_to_pose;
+    std::vector<std::string> b123_roi_stage;
+    std::vector<nvwa_trt::R9Keypoints> b123_roi_audit;
     nvwa::SegFrame seg_frame;
     bool pose_ok=false,seg_ok=false;
     int roi_matched=0,roi_processed=0,roi_valid=0,roi_batches=0;
@@ -150,7 +152,8 @@ public:
     if(observation_mode_=="r9_three_models"){
       const char* path=std::getenv("B56_ROI_ENGINE");
       if(!path||!*path)throw std::invalid_argument("B56_ROI_ENGINE required");
-      roi_engine_=std::make_unique<nvwa_trt::R9RoiEngine>(path);
+      const char* shadow=std::getenv("B123_SHADOW");
+      roi_engine_=std::make_unique<nvwa_trt::R9RoiEngine>(path,shadow&&std::string(shadow)=="1");
     }
     pose_engine_=std::make_unique<Engine>(pose_path,31,false,observation_mode_=="legacy"?"pose":"r9_detect");
     seg_engine_=std::make_unique<nvwa_trt::SegEngine>(
@@ -249,14 +252,14 @@ public:
     if(b123_shadow_){
       if(!trace_pub_)trace_pub_=create_publisher<Array>("/br/diagnostics/b54_trace",rclcpp::QoS(20).best_effort());
       const char* order=std::getenv("B123_KPT_ORDER");
-      const char* engine=std::getenv("B56_ROI_ENGINE");
-      const std::string filename=engine?engine:"";
-      const std::string expected="r9_cube_kpt8_roi_fp16.engine";
+      const char* expected=std::getenv("B123_EXPECTED_ROI_SHA256");
+      b123_expected_sha_=expected?expected:"";
+      b123_loaded_sha_=roi_engine_?roi_engine_->loaded_sha256:"";
       b123_order_defined_=observation_mode_=="r9_three_models"&&order&&
-        std::string(order)==nvwa::b123::order_name&&
-        (filename==expected||(filename.size()>expected.size()&&
-          filename.compare(filename.size()-expected.size(),expected.size(),expected)==0&&
-          filename[filename.size()-expected.size()-1]=='/'));
+        nvwa::b123::verifiedOrderDigest(b123_loaded_sha_,b123_expected_sha_,order);
+      RCLCPP_INFO(get_logger(),"B123 ROI SHA256 loaded=%s expected=%s",
+        b123_loaded_sha_.empty()?"UNAVAILABLE":b123_loaded_sha_.c_str(),
+        b123_expected_sha_.empty()?"UNDECLARED":b123_expected_sha_.c_str());
       RCLCPP_INFO(get_logger(),"B123 SHADOW ONLY: order_defined=%d mapping=%s",
         int(b123_order_defined_),b123_order_defined_?nvwa::b123::order_mapping:"UNDEFINED");
     }
@@ -678,7 +681,13 @@ private:
           const auto& im=*job->image;
           auto assoc=nvwa::fusePreviewInstances(job->pose_boxes,job->seg_frame.instances,
             merged_pose,merged_seg,int(im.width),int(im.height));
-          if(b123_shadow_)job->b123_roi_seg_to_pose=assoc.seg_to_pose;
+          if(b123_shadow_){
+            job->b123_roi_seg_to_pose=assoc.seg_to_pose;
+            job->b123_roi_stage.assign(job->pose_boxes.size(),"UNMATCHED");
+            job->b123_roi_audit.resize(job->pose_boxes.size());
+            for(size_t i=0;i<assoc.pose_to_seg.size();++i)
+              if(assoc.pose_to_seg[i]>=0)job->b123_roi_stage[i]="MATCHED_NOT_BATCHED";
+          }
           cv::Mat raw(int(im.height),int(im.width),CV_8UC3,const_cast<uint8_t*>(im.data.data()),im.step),rgb;
           if(im.encoding=="bgr8")cv::cvtColor(raw,rgb,cv::COLOR_BGR2RGB);else rgb=raw;
           std::vector<size_t> matched;
@@ -703,18 +712,22 @@ private:
             while(offset<matched.size()&&n<nvwa_trt::r9_max_batch&&budget()){
               const size_t i=matched[offset++];
               const auto roi=nvwa_trt::prepareR9Roi(rgb,job->seg_frame.instances[size_t(assoc.pose_to_seg[i])],roi_engine_->input(n));
-              if(!roi)continue;
+              if(!roi){if(b123_shadow_)job->b123_roi_stage[i]="CROP_REJECTED";continue;}
+              if(b123_shadow_)job->b123_roi_stage[i]="PREPARED_NOT_INFERRED";
               transforms[n]=*roi;indices[n++]=i;
             }
             if(!n||!budget())break;
             const auto remain=std::min<int64_t>(max_age_ns_-(now().nanoseconds()-job->stamp_ns),20000000LL-(steadyNs()-begin));
             if(remain<=0)break;
+            if(b123_shadow_)for(int j=0;j<n;++j)job->b123_roi_stage[indices[j]]="INFERENCE_STARTED";
             const float* output=roi_engine_->infer(n,std::max<int64_t>(1,std::min<int64_t>(8,remain/1000000LL)));
+            if(b123_shadow_)for(int j=0;j<n;++j)job->b123_roi_stage[indices[j]]="INFERRED_NOT_DECODED";
             ++job->roi_batches;job->roi_infer_ms+=roi_engine_->wall_ms;job->roi_wait_ms+=roi_engine_->wait_ms;
             for(int j=0;j<n;++j){
               const auto k=nvwa_trt::decodeR9Roi(output+size_t(j)*nvwa_trt::r9_output_elements,
                 transforms[j],int(im.width),int(im.height));
               job->pose_boxes[indices[j]].keypoints=k.points;
+              if(b123_shadow_){job->b123_roi_stage[indices[j]]="DECODE_COMPLETE";job->b123_roi_audit[indices[j]]=k;}
               ++job->roi_processed;if(k.count>=4)++job->roi_valid;
             }
           }
@@ -816,12 +829,23 @@ private:
     nvwa::MeasuredCuboid completion_planes;
   };
   struct B123LegacyEvidence {
-    std::optional<cv::Vec3d> plane,center_mm;
+    std::optional<cv::Vec3d> plane,center_mm,depth_seed_mm,pre_ordered_mm;
     size_t plane_inliers=0;
+    std::string source="NONE",pre_ordered_source="NONE",dependency="NO_LEGACY",seed_source="NONE";
+    bool used_pose_front=false,used_ordered=false;
+    int seed_points=0,legacy_pose_index=-1;
+    double seed_edge_mm=0.,legacy_edge_mm=0.;
+  };
+  struct B123SamplingEvidence {
+    nvwa::PhysicalSamplingAudit sampling;
+    std::string source="RAW_MASK",stage="NOT_REACHED",reason="NOT_REACHED";
+    int fit_input=-1;
   };
   struct B123ShadowJob {
     std::shared_ptr<const Job> job;
     std::vector<B123LegacyEvidence> legacy;
+    std::vector<B123SamplingEvidence> sampling;
+    int64_t queued_ns=0;
   };
   // One independent bounded CPU mailbox; never delay production decisions
   // waiting for PnP. Publish an explicit failed acquisition on overload.
@@ -834,6 +858,10 @@ private:
     add(meta,"raw_seg_count",std::to_string(item.legacy.size()));
     add(meta,"shadow_only","true");
     add(meta,"queue_status",skipped?skipped:"PROCESSED");
+    add(meta,"b123_roi_sha256",b123_loaded_sha_.empty()?"--":b123_loaded_sha_);
+    add(meta,"b123_expected_roi_sha256",b123_expected_sha_.empty()?"--":b123_expected_sha_);
+    add(meta,"b123_order_manifest",b123_order_defined_?nvwa::b123::order_name:"UNVERIFIED");
+    const double queue_wait=skipped?-1.:double(steadyNs()-item.queued_ns)*1e-6;
     audit.status.push_back(std::move(meta));
     cv::Mat K,D;
     const auto& info=job.rgbd.info;
@@ -849,6 +877,7 @@ private:
     const auto str=[](double x){return std::isfinite(x)&&x>=0.?cv::format("%.6f",x):std::string("--");};
     const auto vec=[](const cv::Vec3d& p){return cv::format("%.6f,%.6f,%.6f",p[0],p[1],p[2]);};
     for(size_t si=0;si<std::max<size_t>(1,item.legacy.size());++si){
+      const auto eval_start=steadyNs();
       const bool has_seg=si<item.legacy.size()&&si<job.seg_frame.instances.size();
       const auto* seg=has_seg?&job.seg_frame.instances[si]:nullptr;
       const int pi=has_seg&&si<job.b123_roi_seg_to_pose.size()?job.b123_roi_seg_to_pose[si]:-1;
@@ -860,6 +889,18 @@ private:
       cv::Mat mask;
       if(seg&&seg->mask.size()==size_t(im.width)*im.height)
         mask=cv::Mat(int(im.height),int(im.width),CV_8UC1,const_cast<uint8_t*>(seg->mask.data()));
+      const bool roi_index=pi>=0&&size_t(pi)<job.b123_roi_stage.size();
+      const std::string roi_stage=roi_index?job.b123_roi_stage[size_t(pi)]:
+        !job.pose_ok||job.pose_boxes.empty()?"NO_DETECTION":!pose?"NO_ASSOCIATION":"NOT_DECODED";
+      const auto* roi=roi_index&&size_t(pi)<job.b123_roi_audit.size()?&job.b123_roi_audit[size_t(pi)]:nullptr;
+      const int eligible=pose?nvwa_trt::r9ValidCorners(*pose):0;
+      const std::string zero_reason=eligible?"NONE":
+        !job.pose_ok||job.pose_boxes.empty()?"NO_DETECTION":
+        !pose?"ROI_MISS":
+        roi_stage=="DECODE_COMPLETE"&&roi&&roi->raw_count==8&&roi->after_conf==0?"LOW_CONF":
+        roi_stage=="DECODE_COMPLETE"&&roi&&roi->raw_count==0?"ROI_MISS":
+        roi_stage=="INFERRED_NOT_DECODED"||
+        (roi_stage=="DECODE_COMPLETE"&&roi&&roi->after_conf>0)?"KPT_NOT_DECODED":"ROI_MISS";
       nvwa::b123::Result result;result.order_defined=b123_order_defined_;
       if(skipped)result.reason=skipped;
       else if(!has_seg)result.reason="NO_SEG_INSTANCE";
@@ -885,6 +926,46 @@ private:
       add(row,"b123_center_delta_mm",result.valid&&legacy&&legacy->center_mm?
         str(cv::norm(result.center-*legacy->center_mm)):"--");
       add(row,"b123_pnp_solve_ms",str(result.solve_ms));
+      add(row,"b123_pnp_entered_solve",result.entered_solve?"true":"false");
+      add(row,"b123_pnp_entered_opencv",result.entered_opencv?"true":"false");
+      add(row,"b123_pnp_opencv_ms",str(result.opencv_ms));
+      add(row,"b123_queue_wait_ms",str(queue_wait));
+      add(row,"b123_roi_stage",roi_stage);
+      add(row,"b123_roi_sha256",b123_loaded_sha_.empty()?"--":b123_loaded_sha_);
+      add(row,"b123_expected_roi_sha256",b123_expected_sha_.empty()?"--":b123_expected_sha_);
+      add(row,"b123_roi_frame_reason",job.roi_reason);
+      add(row,"b123_roi_decode_reason",roi?roi->audit_reason:"UNAVAILABLE");
+      add(row,"b123_roi_matched",pose?"true":"false");
+      add(row,"b123_roi_in_batch",roi_index&&(roi_stage=="PREPARED_NOT_INFERRED"||roi_stage=="INFERENCE_STARTED"||roi_stage=="INFERRED_NOT_DECODED"||roi_stage=="DECODE_COMPLETE")?"true":"false");
+      add(row,"b123_roi_inference_completed",roi_stage=="INFERRED_NOT_DECODED"||roi_stage=="DECODE_COMPLETE"?"true":"false");
+      add(row,"b123_kpt_tensor_slots_per_anchor","8");
+      add(row,"b123_kpt_tensor_anchors","3024");
+      add(row,"b123_kpt_raw_count",roi?std::to_string(roi->raw_count):"0");
+      add(row,"b123_kpt_after_conf_count",roi?std::to_string(roi->after_conf):"0");
+      add(row,"b123_kpt_final_count",std::to_string(eligible));
+      add(row,"b123_kpt_zero_reason",zero_reason);
+      add(row,"b123_pnp_worst_point_index",result.worst_index>=0?std::to_string(result.worst_index):"--");
+      add(row,"b123_pnp_worst_point_px",str(result.maximum));
+      add(row,"b123_pnp_worst_point_conf",str(result.worst_conf));
+      add(row,"b123_pnp_inlier_count",std::to_string(result.ransac_inliers));
+      add(row,"b123_pnp_reproj_inlier_count",std::to_string(result.inliers));
+      add(row,"b123_pnp_yaw_gap_pct",str(result.yaw_gap_pct));
+      add(row,"b123_pnp_yaw_selection","MIN_ALL_POINT_RMS_EQUIVALENT_FRAME");
+      add(row,"b123_depth_seed_center_mm",legacy&&legacy->depth_seed_mm?vec(*legacy->depth_seed_mm):"--");
+      add(row,"b123_depth_seed_independent",legacy&&legacy->depth_seed_mm?"true":"false");
+      add(row,"b123_depth_seed_source",legacy?legacy->seed_source:"NONE");
+      add(row,"b123_depth_seed_points",legacy?std::to_string(legacy->seed_points):"0");
+      add(row,"b123_depth_seed_edge_mm",legacy&&legacy->depth_seed_mm?str(legacy->seed_edge_mm):"--");
+      add(row,"b123_depth_seed_delta_mm",result.valid&&legacy&&legacy->depth_seed_mm&&edge==legacy->seed_edge_mm?
+        str(cv::norm(result.center-*legacy->depth_seed_mm)):"--");
+      add(row,"b123_pre_ordered_center_mm",legacy&&legacy->pre_ordered_mm?vec(*legacy->pre_ordered_mm):"--");
+      add(row,"b123_legacy_source",legacy?legacy->source:"NONE");
+      add(row,"b123_pre_ordered_source",legacy?legacy->pre_ordered_source:"NONE");
+      add(row,"b123_legacy_used_pose_front",legacy&&legacy->used_pose_front?"true":"false");
+      add(row,"b123_legacy_used_ordered",legacy&&legacy->used_ordered?"true":"false");
+      add(row,"b123_legacy_kpt_dependency",legacy?legacy->dependency:"NO_LEGACY");
+      add(row,"b123_legacy_pose_index",legacy?std::to_string(legacy->legacy_pose_index):"-1");
+      add(row,"b123_legacy_edge_mm",legacy&&legacy->center_mm?str(legacy->legacy_edge_mm):"--");
       add(row,"b123_pnp_ambiguous",result.ambiguous?"true":"false");
       add(row,"b123_kpt_order_defined",result.order_defined?"true":"false");
       add(row,"b123_kpt_order",result.order_defined?nvwa::b123::order_name:"UNDEFINED");
@@ -896,12 +977,36 @@ private:
       std::string errors;for(double e:result.yaw_rms){if(!errors.empty())errors+=",";errors+=str(e);}
       add(row,"b123_pnp_yaw_rms_px",errors);
       add(row,"b123_depth_plane_inliers",std::to_string(legacy?legacy->plane_inliers:0));
+      add(row,"b123_instance_eval_ms",skipped?"--":str(double(steadyNs()-eval_start)*1e-6));
       audit.status.push_back(std::move(row));
+    }
+    for(size_t si=0;si<item.sampling.size();++si){
+      const auto& row=item.sampling[si];const auto& a=row.sampling;
+      Status s;s.name="b123/shadow/sampling/"+std::to_string(si);s.message="SAMPLING_AUDIT";
+      add(s,"sequence",std::to_string(job.sequence));
+      add(s,"raw_seg_index",si<item.legacy.size()?std::to_string(si):"-1");
+      add(s,"geometry_seg_index",std::to_string(si));
+      add(s,"seg_class",si<job.seg_frame.instances.size()?std::to_string(job.seg_frame.instances[si].box.class_id):"-1");
+      add(s,"derived_mask_id",si<item.legacy.size()?"--":std::to_string(si));
+      add(s,"mask_source",row.source);add(s,"stage",row.stage);add(s,"reject_reason",row.reason);
+      add(s,"sampling_available",a.available?"true":"false");
+      const auto count=[&](int v){return a.available?std::to_string(v):std::string("--");};
+      add(s,"depth_sampling_stride",count(a.stride));
+      add(s,"depth_sampling_probes",count(a.probes));
+      add(s,"depth_sampling_mask",count(a.mask));
+      add(s,"depth_sampling_raw_valid",count(a.raw_valid));
+      add(s,"depth_sampling_eroded_valid",count(a.eroded_valid));
+      add(s,"depth_sampling_used",count(a.used));
+      add(s,"depth_sampling_actual",count(a.actual));
+      add(s,"depth_sampling_fit_input",row.fit_input>=0?std::to_string(row.fit_input):"--");
+      add(s,"depth_sampling_coverage_cells_16",count(int(a.coverage16)));
+      audit.status.push_back(std::move(s));
     }
     if(trace_pub_)trace_pub_->publish(audit);
   }
-  void enqueueB123Shadow(std::shared_ptr<const Job> job,std::vector<B123LegacyEvidence> legacy){
-    B123ShadowJob item{std::move(job),std::move(legacy)};
+  void enqueueB123Shadow(std::shared_ptr<const Job> job,std::vector<B123LegacyEvidence> legacy,
+      std::vector<B123SamplingEvidence> sampling){
+    B123ShadowJob item{std::move(job),std::move(legacy),std::move(sampling),steadyNs()};
     bool queued=false;
     {
       std::lock_guard<std::mutex> lock(b123_mutex_);
@@ -1138,7 +1243,7 @@ private:
       std::vector<int>& association,std::vector<bool>& rejected,std::vector<bool>& measured_ok,
       std::vector<WeightedRow>& weighted,const nvwa::TrackReferencePose& track_pose,bool world,
       bool gravity_valid,const Eigen::Vector3d& gravity_up,std::vector<BorderAuditRequest>& border_requests,
-      std::vector<B123LegacyEvidence>& b123_legacy) {
+      std::vector<B123LegacyEvidence>& b123_legacy,std::vector<B123SamplingEvidence>& b123_sampling) {
     const auto& im=*job.image;
     // Consume the pinned job acquisition; only incomplete jobs receive a
     // final bounded lookup at geometry start. All existing validation remains.
@@ -1225,9 +1330,7 @@ private:
       return cv::Point(int(std::lround(uv->x*sx)),int(std::lround(uv->y*sy)));
     };
     size_t dense_small_roi_samples=0,adaptive_depth_retries=0;
-    struct SampleAudit {int stride=0,mask=0,raw_valid=0,eroded_valid=0,used=0;};
-    std::map<std::array<int,4>,SampleAudit> sample_audit;
-    const auto sample=[&](const nvwa::SegInstance& inst,int requested){
+    const auto sample=[&](const nvwa::SegInstance& inst,int requested,nvwa::PhysicalSamplingAudit* out=nullptr){
       std::vector<nvwa::PhysicalSample> result;
       const auto& b=inst.box;
       const int x0=std::max(1,int(std::ceil(b.x1))),y0=std::max(1,int(std::ceil(b.y1)));
@@ -1244,10 +1347,11 @@ private:
       const int stride=requested?requested:area<=1600.?1:std::max(2,int(std::ceil(std::sqrt(area/grid_target))));
       if(!requested&&stride==1)++dense_small_roi_samples;
       std::vector<cv::Point2d> uv,norm;std::vector<double> z;
-      SampleAudit audit;
+      nvwa::PhysicalSamplingAudit audit;
       auto collect=[&](int step){
-        uv.clear();z.clear();audit={};audit.stride=step;
+        uv.clear();z.clear();audit={};audit.stride=step;audit.available=true;
         for(int y=y0;y<y1;y+=step)for(int x=x0;x<x1;x+=step){
+          ++audit.probes;
           const size_t q=size_t(y)*im.width+x;
           if(!inst.mask[q])continue;
           ++audit.mask;
@@ -1278,11 +1382,20 @@ private:
         uv.swap(sub);z.swap(zz);
       }
       audit.used=int(uv.size());
-      if(!requested)sample_audit[{x0,y0,x1,y1}]=audit;
-      if(uv.empty())return result;
+      if(uv.empty()){if(out)*out=audit;return result;}
       cv::undistortPoints(uv,norm,K,D);result.reserve(uv.size());
-      for(size_t i=0;i<uv.size();++i)if(std::isfinite(norm[i].x)&&std::isfinite(norm[i].y))
+      unsigned occupied=0;
+      for(size_t i=0;i<uv.size();++i)if(std::isfinite(norm[i].x)&&std::isfinite(norm[i].y)){
         result.push_back({cv::Point(int(uv[i].x),int(uv[i].y)),Eigen::Vector3d(norm[i].x*z[i],norm[i].y*z[i],z[i])});
+        if(b123_shadow_&&out){
+          const int cx=std::clamp(4*(int(uv[i].x)-x0)/std::max(1,x1-x0),0,3);
+          const int cy=std::clamp(4*(int(uv[i].y)-y0)/std::max(1,y1-y0),0,3);
+          occupied|=1u<<(cy*4+cx);
+        }
+      }
+      audit.actual=int(result.size());
+      for(;occupied;occupied&=occupied-1)++audit.coverage16;
+      if(out)*out=audit;
       return result;
     };
     std::vector<nvwa::PhysicalHint> hints;
@@ -1362,7 +1475,8 @@ private:
         if(std::isfinite(z)&&std::abs(z-center_z)<.22&&coloredAt(x,y))
           candidate.mask[size_t(y)*im.width+x]=1;
       }
-      auto samples=sample(candidate,0);
+      nvwa::PhysicalSamplingAudit recovery_sample;
+      auto samples=sample(candidate,0,&recovery_sample);
       report("points",std::to_string(samples.size()));
       if(samples.size()<80||samples.size()>1600){report("result",samples.size()<80?"POINTS_LOW":"POINTS_HIGH");++top_rejected_samples;continue;}
       if(!recoveryBudget()){report("result","TIME_BUDGET");++top_rejected_budget;continue;}
@@ -1438,7 +1552,8 @@ private:
           for(int y=py0;y<py1;++y)
             std::memcpy(expanded.mask.data()+size_t(y)*im.width+px0,
                         roi_mask.ptr<uint8_t>(y-py0),size_t(px1-px0));
-          auto ex_samples=sample(expanded,0);
+          nvwa::PhysicalSamplingAudit expanded_sample;
+          auto ex_samples=sample(expanded,0,&expanded_sample);
           report("mask_points",std::to_string(ex_samples.size()));
           if(ex_samples.size()>=80&&ex_samples.size()<=1600&&recoveryBudget()){
             const auto ex_cloud=nvwa::physicalCloud(ex_samples);
@@ -1456,7 +1571,7 @@ private:
                 if(b)++top_mask_veto;
                 if(t&&!b&&recoveryBudget()){
                   fit=std::move(t);candidate=std::move(expanded);
-                  samples=std::move(ex_samples);measured=std::move(ex_measured);
+                  samples=std::move(ex_samples);measured=std::move(ex_measured);recovery_sample=expanded_sample;
                   ++top_mask_recovered;
                 }
               }catch(const cv::Exception&){}
@@ -1476,7 +1591,7 @@ private:
       report("result","RECOVERED");
       pose_recovered_cad.emplace(segs.size(),*fit);
       segs.push_back(std::move(candidate));merged_seg.push_back(false);
-      hints.push_back({"POSE_TOP_RGBD_RECOVERY",false,std::move(samples),std::move(measured)});
+      hints.push_back({"POSE_TOP_RGBD_RECOVERY",false,std::move(samples),std::move(measured),recovery_sample});
       ++recovery_count;++pose_guided;
     }
     add(task.status[0],"pose_top_recovery_attempted",std::to_string(top_attempted));
@@ -1636,7 +1751,8 @@ private:
           candidate.box.x1=float(bx0);candidate.box.y1=float(by0);
           candidate.box.x2=float(bx1);candidate.box.y2=float(by1);
           if(!nvwa::validMergeBox(candidate.box)||!recoveryBudget())continue;
-          auto samples=sample(candidate,0);
+          nvwa::PhysicalSamplingAudit recovery_sample;
+          auto samples=sample(candidate,0,&recovery_sample);
           if(samples.size()<80||samples.size()>1600||!recoveryBudget())continue;
           const auto cloud=nvwa::physicalCloud(samples);
           auto measured=nvwa::measureVisibleEdges(cloud);
@@ -1678,7 +1794,7 @@ private:
           if(!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL)break;
           const bool guided=poseSupport(region);
           segs.push_back(std::move(candidate));merged_seg.push_back(false);
-          hints.push_back({guided?"POSE_RGBD_RECOVERY":"RGBD_RECOVERY",false,std::move(samples),std::move(measured)});
+          hints.push_back({guided?"POSE_RGBD_RECOVERY":"RGBD_RECOVERY",false,std::move(samples),std::move(measured),recovery_sample});
           ++recovery_count;pose_guided+=guided;
         }
       }
@@ -1725,37 +1841,52 @@ private:
       for(size_t i=0;i<ranked.size();++i)order[i]=original_order[ranked[i]];
       add(task.status[0],"geometry_fair_max_debt",std::to_string(geometry_fair_.maxDebt()));
     }else for(size_t i=primary_count;i<segs.size();++i)order.push_back(i);
+    if(b123_shadow_){
+      b123_sampling.resize(segs.size());
+      for(size_t i:order){
+        auto& a=b123_sampling[i];a.source=hints[i].source;
+        a.sampling=hints[i].sampling;
+        a.stage=hints[i].measured?"PREPASS":"NOT_SAMPLED";
+      }
+    }
     // Limit the debug work per frame. No depth processing in GPU workers.
     for(size_t si:order){
       const auto& inst=job.seg_frame.instances[si];
-      if(si<merged_seg.size()&&merged_seg[si]){++merged_skipped;continue;}
+      auto note=[&](const char* stage,const char* reason){
+        if(si<b123_sampling.size()){b123_sampling[si].stage=stage;b123_sampling[si].reason=reason;}
+      };
+      if(si<merged_seg.size()&&merged_seg[si]){note("SKIPPED","MERGED_OR_DUPLICATE");++merged_skipped;continue;}
       // Prefer all visible instances in ordinary scenes; bound worst-case
       // CPU work and expose the number actually processed.
-      if(!fresh(job.stamp_ns)){++expired_skipped;continue;}
-      if(inst.mask.size()!=size_t(im.width)*im.height){++invalid_candidate;continue;}
+      if(!fresh(job.stamp_ns)){note("SKIPPED","EXPIRED");++expired_skipped;continue;}
+      if(inst.mask.size()!=size_t(im.width)*im.height){note("SKIPPED","INVALID_MASK");++invalid_candidate;continue;}
       const auto& b=inst.box;
       if(!std::isfinite(b.x1)||!std::isfinite(b.y1)||!std::isfinite(b.x2)||!std::isfinite(b.y2)||
-         b.x1<0||b.y1<0||b.x2>im.width||b.y2>im.height||b.x2<=b.x1||b.y2<=b.y1){++invalid_candidate;continue;}
+         b.x1<0||b.y1<0||b.x2>im.width||b.y2>im.height||b.x2<=b.x1||b.y2<=b.y1){note("SKIPPED","INVALID_BOX");++invalid_candidate;continue;}
       const int x0=std::max(1,int(std::ceil(b.x1))),y0=std::max(1,int(std::ceil(b.y1)));
       const int x1=std::min(int(im.width)-1,int(std::ceil(b.x2)));
       const int y1=std::min(int(im.height)-1,int(std::ceil(b.y2)));
-      if(x1<=x0||y1<=y0){++invalid_candidate;continue;}
-      if(processed>=8||(processed>0&&steadyNs()-work_start>24000000LL)){++budget_skipped;if(phase==0)deferred[si]=true;continue;}
+      if(x1<=x0||y1<=y0){note("SKIPPED","EMPTY_ROI");++invalid_candidate;continue;}
+      if(processed>=8||(processed>0&&steadyNs()-work_start>24000000LL)){note("SKIPPED","TIME_BUDGET");++budget_skipped;if(phase==0)deferred[si]=true;continue;}
       ++processed;
       cv::Mat full_mask(int(im.height),int(im.width),CV_8UC1,
         const_cast<uint8_t*>(inst.mask.data())),small_mask;
       cv::resize(full_mask,small_mask,color_clean.size(),0,0,cv::INTER_NEAREST);
-      if(nvwa::previewBackgroundMask(hsv,small_mask)){++background;continue;}
+      if(nvwa::previewBackgroundMask(hsv,small_mask)){note("SKIPPED","BACKGROUND");++background;continue;}
       // Same sampling/erosion for prepass and normal fit. Reuse the
       // measured geometry, rather than running RANSAC twice per mask.
       const auto& hint=hints[si];
-      const auto samples=hint.measured?hint.samples:sample(inst,0);
-      if(samples.size()<80||samples.size()>1600){add(task.status[0],"geometry_seg_reject_"+std::to_string(si),std::string(samples.size()<80?"POINTS_LOW":"POINTS_HIGH")+":"+std::to_string(samples.size()));++depth_insufficient;continue;}
+      auto sampling=hint.sampling;
+      const auto samples=hint.measured?hint.samples:sample(inst,0,&sampling);
+      if(si<b123_sampling.size())b123_sampling[si].sampling=sampling;
+      if(samples.size()<80||samples.size()>1600){note("SAMPLED",samples.size()<80?"POINTS_LOW":"POINTS_HIGH");add(task.status[0],"geometry_seg_reject_"+std::to_string(si),std::string(samples.size()<80?"POINTS_LOW":"POINTS_HIGH")+":"+std::to_string(samples.size()));++depth_insufficient;continue;}
+      if(si<b123_sampling.size())b123_sampling[si].fit_input=int(samples.size());
       const auto points=nvwa::physicalCloud(samples);
       std::vector<double> zs;zs.reserve(samples.size());
       for(const auto& q:samples)zs.push_back(q.point.z());
       const auto measured=hint.measured?*hint.measured:nvwa::measureVisibleEdges(points);
-      if(!measured.plane_count){add(task.status[0],"geometry_seg_reject_"+std::to_string(si),"NO_PLANE");++no_plane;continue;}
+      if(!measured.plane_count){note("FITTED","NO_PLANE");add(task.status[0],"geometry_seg_reject_"+std::to_string(si),"NO_PLANE");++no_plane;continue;}
+      note("FITTED","PLANE_AVAILABLE");
       measured_ok[si]=true;
       triples+=measured.orthogonal_triples;
       const auto size=nvwa::previewSizeEvidence(measured);
@@ -1768,6 +1899,16 @@ private:
       const bool partial=gravity_valid&&b.y2>=im.height-10&&b.y1>5;
       auto base_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::base_edge,partial,up);
       auto top_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::top_edge,false,up);
+      // Strictly the pre-keypoint, pre-recovery raw-mask depth seed.
+      if(si<b123_legacy.size()&&hint.source=="RAW_MASK"&&!hint.inferred&&bool(base_cube)!=bool(top_cube)){
+        const auto& seed=base_cube?*base_cube:*top_cube;
+        if(!seed.inferred&&seed.center.allFinite()){
+          auto& a=b123_legacy[si];
+          a.depth_seed_mm=cv::Vec3d(seed.center.x()*1000.,seed.center.y()*1000.,seed.center.z()*1000.);
+          a.seed_edge_mm=seed.edge<.25?200.:350.;a.seed_points=int(points.size());
+          a.seed_source="RAW_MASK_DEPTH_FIT";
+        }
+      }
       const auto recovered_cad=pose_recovered_cad.find(si);
       if(!base_cube&&!top_cube&&!size.rejects_top&&recovered_cad!=pose_recovered_cad.end())top_cube=recovered_cad->second;
       bool front_recovery=false,front_mask_recovery=false,front_rgb_recovery=false,dual_recovery=false;
@@ -1912,6 +2053,15 @@ private:
           }else joint_top.reset();
         }catch(const cv::Exception&){joint_top.reset();}
       }
+      if(si<b123_legacy.size()&&hint.source=="RAW_MASK"&&!hint.inferred&&(base_cube||top_cube)){
+        const auto& q=base_cube?*base_cube:*top_cube;
+        auto& a=b123_legacy[si];
+        if(!q.inferred&&q.center.allFinite()){
+          a.pre_ordered_mm=cv::Vec3d(q.center.x()*1000.,q.center.y()*1000.,q.center.z()*1000.);
+          a.pre_ordered_source=joint_top?"JOINT_TOP":near_top?"NEAR_TOP":front_recovery?"POSE_FRONT":
+            front_rgb_recovery?"RGB_FRONT":front_mask_recovery?"MASK_FRONT":dual_recovery?"DUAL_FACE":"DEPTH_FIT";
+        }
+      }
       std::optional<nvwa::OrderedCadRefinement> ordered_fit;
       std::string ordered_gate="NO_CURRENT_CAD";
       // Preserve the first two existing slots. A three-model frame with
@@ -1947,6 +2097,7 @@ private:
         }
       }
       auto cube=base_cube?base_cube:top_cube;
+      note("CAD",cube?"CAD_AVAILABLE":"NO_CAD");
       // Snapshot the current original raw-mask evidence only, with no
       // changes to the legacy estimate or any subsequent decision.
       if(si<b123_legacy.size()&&hint.source=="RAW_MASK"&&!hint.inferred){
@@ -1955,8 +2106,18 @@ private:
           audit.plane=cv::Vec3d(p.normal.x(),p.normal.y(),p.normal.z());
           audit.plane_inliers=p.inliers.size();
         }
-        if(cube&&!cube->inferred&&cube->center.allFinite())audit.center_mm=
-          cv::Vec3d(cube->center.x()*1000.,cube->center.y()*1000.,cube->center.z()*1000.);
+        if(cube&&!cube->inferred&&cube->center.allFinite()){
+          audit.center_mm=cv::Vec3d(cube->center.x()*1000.,cube->center.y()*1000.,cube->center.z()*1000.);
+          audit.legacy_edge_mm=cube->edge<.25?200.:350.;
+          audit.legacy_pose_index=pi;
+          audit.source=ordered_fit?"ORDERED_KEYPOINT_REFINED":joint_top?"JOINT_TOP":
+            near_top?"NEAR_TOP":front_recovery?"POSE_FRONT":front_rgb_recovery?"RGB_FRONT":
+            front_mask_recovery?"MASK_FRONT":dual_recovery?"DUAL_FACE":"DEPTH_FIT";
+          // Conservative even if a different association supplied the points.
+          audit.used_pose_front=front_recovery;audit.used_ordered=bool(ordered_fit);
+          audit.dependency=ordered_fit||front_recovery?"SHARED_OR_POSSIBLY_SHARED":
+            "NO_KEYPOINT_REFINEMENT";
+        }
       }
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
       std::optional<nvwa::DisplayCubeEstimate> display_cube;
@@ -2197,9 +2358,8 @@ private:
       add(evidence,"front_plane_rmse_mm",measured.single_face?cv::format("%.2f",1000.*measured.single_face->rmse):"--");
       add(evidence,"front_plane_abs_normal_z",measured.single_face?cv::format("%.4f",std::abs(measured.single_face->normal.z())):"--");
       add(evidence,"front_size_state",cube?"CAD_AVAILABLE":size.rejects_top?"SIZE_VETO":"SIZE_UNKNOWN");
-      const auto sampling=sample_audit.find({x0,y0,x1,y1});
-      if(sampling!=sample_audit.end()){
-        const auto& a=sampling->second;
+      if(sampling.available){
+        const auto& a=sampling;
         add(evidence,"depth_sampling_stride",std::to_string(a.stride));
         add(evidence,"depth_sampling_mask",std::to_string(a.mask));
         add(evidence,"depth_sampling_raw_valid",std::to_string(a.raw_valid));
@@ -2867,11 +3027,13 @@ private:
         // Capture the original Seg count before the existing recovery path
         // appends synthetic masks. Only those original masks enter shadow.
         std::vector<B123LegacyEvidence> b123_legacy(b123_shadow_?r.job->seg_frame.instances.size():0);
+        std::vector<B123SamplingEvidence> b123_sampling(b123_legacy.size());
         const bool display_kf=display_kalman_enabled_;
         add(task.status[0],"display_kalman_enabled",display_kf?"true":"false");
         geometry_display_kalman_.begin(r.job->stamp_ns);
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
-          association,rejected,measured_ok,weighted,track_pose,reference.world,gravity_valid,gravity_up,border_requests,b123_legacy);
+          association,rejected,measured_ok,weighted,track_pose,reference.world,gravity_valid,gravity_up,border_requests,b123_legacy,b123_sampling);
+        for(auto& a:b123_sampling)if(a.reason=="NOT_REACHED")a.reason=detail;
         geometry_display_kalman_.finish();
         add(task.status[0],"geometry",detail);
         // Same-acquisition TOP duplicates must not create two physical
@@ -4992,7 +5154,7 @@ private:
         }
         // Production task, render snapshot and existing logs are complete.
         // No PnP result can reach any production object or filter.
-        if(b123_shadow_)try{enqueueB123Shadow(r.job,std::move(b123_legacy));}
+        if(b123_shadow_)try{enqueueB123Shadow(r.job,std::move(b123_legacy),std::move(b123_sampling));}
         catch(const std::exception& e){RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"B123 enqueue: %s",e.what());}
       }catch(const std::exception& e){
         reset_consensus();++geometry_errors_;
@@ -5647,6 +5809,7 @@ private:
   std::optional<GeometrySnapshot> geometry_snapshot_;
   std::thread geometry_worker_;
   bool b123_shadow_=false,b123_order_defined_=false,b123_stop_=false;
+  std::string b123_loaded_sha_,b123_expected_sha_;
   std::mutex b123_mutex_;
   std::condition_variable b123_cv_;
   std::deque<B123ShadowJob> b123_pending_;

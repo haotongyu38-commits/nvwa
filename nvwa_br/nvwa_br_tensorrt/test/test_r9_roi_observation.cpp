@@ -28,9 +28,16 @@ int main(){
   set(7+3*7,.1f);
   const auto result=decodeR9Roi(raw.data(),*roi,160,100);
   assert(result.count==7&&result.points[7].confidence==0);
+  assert(result.raw_count==8&&result.after_conf==7&&std::string(result.audit_reason)=="DECODED");
   assert(cv::norm(roi->back(90,100)-cv::Point2d(result.points[0].x,result.points[0].y))<1e-4);
   set(5+3,90);set(6+3,100);
   assert(decodeR9Roi(raw.data(),*roi,160,100).count==6);
-  set(0,0);set(1,0);assert(decodeR9Roi(raw.data(),*roi,160,100).count==0);
+  for(int k=0;k<8;++k)set(7+3*k,.1f);
+  const auto low=decodeR9Roi(raw.data(),*roi,160,100);
+  assert(low.count==0&&low.raw_count==8&&low.after_conf==0&&std::string(low.audit_reason)=="LOW_CONF");
+  set(0,0);set(1,0);
+  const auto miss=decodeR9Roi(raw.data(),*roi,160,100);
+  assert(miss.count==0&&miss.raw_count==0&&std::string(miss.audit_reason)=="NO_ROI_ANCHOR");
+  assert(std::string(decodeR9Roi(nullptr,*roi,160,100).audit_reason)=="NO_RAW_OUTPUT");
   std::cout<<"PASS R9 mask crop / inverse / RGB CHW / keypoint layout\n";
 }

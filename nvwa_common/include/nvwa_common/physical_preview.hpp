@@ -4,13 +4,20 @@
 #include <nvwa_common/preview_fusion.hpp>
 #include <nvwa_common/physical_cad.hpp>
 #include <opencv2/imgproc.hpp>
+#include <type_traits>
 namespace nvwa {
 struct PhysicalSample {cv::Point pixel;Eigen::Vector3d point;};
+struct PhysicalSamplingAudit {
+  int stride=0,probes=0,mask=0,raw_valid=0,eroded_valid=0,used=0,actual=0;
+  unsigned coverage16=0; // occupied 4x4 cells of this sample's bbox
+  bool available=false;
+};
 struct PhysicalHint {
   std::string source="RAW_MASK";
   bool inferred=false;
   std::vector<PhysicalSample> samples;
   std::optional<MeasuredCuboid> measured;
+  PhysicalSamplingAudit sampling{};
 };
 inline std::vector<Eigen::Vector3d> physicalCloud(const std::vector<PhysicalSample>& s){
   std::vector<Eigen::Vector3d> p;p.reserve(s.size());for(const auto& q:s)p.push_back(q.point);return p;
@@ -41,13 +48,20 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     const Eigen::Vector3d& up=Eigen::Vector3d(0,-1,0)){
   const size_t n=seg.size();hints.resize(n);
   if(n>16||w<=0||h<=0||skip.size()!=n)return;
+  // Keep existing two-argument callers source-compatible. When present,
+  // the audit is returned with the actual samples, including empty samples.
+  const auto collect=[&](const SegInstance& inst,int stride,PhysicalSamplingAudit* audit){
+    if constexpr(std::is_invocable_v<Sample,const SegInstance&,int,PhysicalSamplingAudit*>)
+      return sample(inst,stride,audit);
+    else return sample(inst,stride);
+  };
   struct Part {int color=-1;};
   std::vector<Part> parts(n);
   for(size_t i=0;i<n&&budget();++i){
     if(skip[i]||!validMergeBox(seg[i].box)||seg[i].mask.size()!=size_t(w)*h)continue;
     parts[i].color=materialColor(hsv,smallPhysicalMask(seg[i],w,h,rgb.size()));
     if(parts[i].color<0)continue;
-    hints[i].samples=sample(seg[i],0);
+    hints[i].samples=collect(seg[i],0,&hints[i].sampling);
     hints[i].measured=measureVisibleEdges(physicalCloud(hints[i].samples));
   }
   // A red/blue pair must have compatible planes, true half dimensions,
@@ -79,7 +93,8 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     joined.box.score=std::min(seg[i].box.score,seg[j].box.score);
     joined.mask=seg[i].mask;for(size_t k=0;k<joined.mask.size();++k)joined.mask[k]|=seg[j].mask[k];
     physicalBounds(joined,w,h);
-    auto joined_samples=sample(joined,0);
+    PhysicalSamplingAudit joined_audit;
+    auto joined_samples=collect(joined,0,&joined_audit);
     auto cloud=physicalCloud(joined_samples);auto geom=measureVisibleEdges(cloud);
     const auto cube=fitLocalCube(geom,cloud,v3_material::top_edge,false,up);if(!cube)continue;
     const auto mask=smallPhysicalMask(joined,w,h,rgb.size());
@@ -95,7 +110,7 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     // Do not count a duplicate whole-top mask or either constituent again.
     for(size_t k=0;k<n;++k)if(k!=i&&k!=j&&!skip[k]&&maskAgreement(joined,seg[k])>.80)skip[k]=true;
     skip[i]=skip[j]=true;seg.push_back(std::move(joined));skip.push_back(false);
-    hints.push_back({"MERGED_COLOR_HALVES",false,std::move(joined_samples),std::move(geom)});break;
+    hints.push_back({"MERGED_COLOR_HALVES",false,std::move(joined_samples),std::move(geom),joined_audit});break;
   }
   if(!level)return;
   // Split same-colored tall masks using observed total height if complete,
@@ -129,7 +144,7 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
       vertical=v;top=hi;upper_height=upper;break;
     }
     if(!vertical)continue;
-    auto grid=sample(seg[i],4);
+    auto grid=collect(seg[i],4,nullptr);
     SegInstance upper,lower;upper.box=lower.box=box;
     // Do not manufacture a network class vote from physical color.
     upper.box.class_id=lower.box.class_id=box.class_id;
@@ -146,7 +161,8 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     if(counts[0]<500||counts[1]<500||!budget())continue;
     physicalBounds(upper,w,h);physicalBounds(lower,w,h);
     if(!validMergeBox(upper.box)||!validMergeBox(lower.box))continue;
-    auto us=sample(upper,0),ls=sample(lower,0);
+    PhysicalSamplingAudit ua,la;
+    auto us=collect(upper,0,&ua),ls=collect(lower,0,&la);
     const auto uc=physicalCloud(us),lc=physicalCloud(ls);
     auto ug=measureVisibleEdges(uc),lg=measureVisibleEdges(lc);
     const auto uq=fitLocalCube(ug,uc,v3_material::base_edge,false,up);
@@ -154,9 +170,9 @@ void rebuildPhysicalMasks(std::vector<SegInstance>& seg,std::vector<bool>& skip,
     if(!uq||!lq||!physicalLayerContact(*lq,*uq,up)||!budget())continue;
     skip[i]=true;
     seg.push_back(std::move(upper));skip.push_back(false);
-    hints.push_back({"INFERRED_STACK_SPLIT",true,std::move(us),std::move(ug)});
+    hints.push_back({"INFERRED_STACK_SPLIT",true,std::move(us),std::move(ug),ua});
     seg.push_back(std::move(lower));skip.push_back(false);
-    hints.push_back({"INFERRED_STACK_SPLIT",true,std::move(ls),std::move(lg)});
+    hints.push_back({"INFERRED_STACK_SPLIT",true,std::move(ls),std::move(lg),la});
   }
 }
 }

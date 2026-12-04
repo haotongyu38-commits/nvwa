@@ -14,6 +14,11 @@ namespace nvwa {
 namespace b123 {
 inline constexpr const char* order_name="R9_CAMERA_YAW_CYCLIC";
 inline constexpr const char* order_mapping="8,4,2,6,7,3,1,5"; // kpt 0..7 -> user vertex 1..8, yaw 0 representative
+inline bool verifiedOrderDigest(const std::string& loaded,const std::string& expected,
+    const std::string& order){
+  return order==order_name&&loaded.size()==64&&loaded==expected&&
+    std::all_of(loaded.begin(),loaded.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});
+}
 inline std::array<cv::Point3d,8> cubeVertices(double e){
   const double a=e*.5;
   return {{{a,a,a},{a,a,-a},{a,-a,a},{a,-a,-a},
@@ -35,10 +40,11 @@ inline bool calibrationValid(const cv::Mat& K,const cv::Mat& D){
       (D.total()==5||D.total()==8)&&cv::checkRange(D)));
 }
 struct Result {
-  bool valid=false,ambiguous=false,order_defined=false;
+  bool valid=false,ambiguous=false,order_defined=false,entered_solve=false,entered_opencv=false;
   std::string reason="PNP_FAILED";
-  int points_used=0,inliers=0,yaw_index=-1,candidates=0;
-  double median=-1.,maximum=-1.,mask_iou=-1.,plane_angle=-1.,solve_ms=0.;
+  int points_used=0,inliers=0,ransac_inliers=0,yaw_index=-1,candidates=0,worst_index=-1;
+  double worst_conf=-1.,yaw_gap_pct=-1.;
+  double median=-1.,maximum=-1.,mask_iou=-1.,plane_angle=-1.,solve_ms=-1.,opencv_ms=-1.;
   cv::Vec3d center{},rvec{},front_normal{};
   std::array<double,4> yaw_rms{{-1.,-1.,-1.,-1.}};
 };
@@ -72,7 +78,7 @@ inline double silhouetteIoU(const std::array<cv::Point3d,8>& verts,const cv::Vec
 inline Result solve(const std::array<PoseKeypoint2D,8>& keypoints,double edge_mm,
     const cv::Mat& K,const cv::Mat& D,int width,int height,bool order_defined,
     const cv::Mat& mask=cv::Mat(),const cv::Vec3d* plane=nullptr){
-  Result r;r.order_defined=order_defined;
+  Result r;r.order_defined=order_defined;r.entered_solve=true;
   const auto started=std::chrono::steady_clock::now();
   auto finish=[&](){r.solve_ms=std::chrono::duration<double,std::milli>(
     std::chrono::steady_clock::now()-started).count();return r;};
@@ -97,8 +103,15 @@ inline Result solve(const std::array<PoseKeypoint2D,8>& keypoints,double edge_mm
     for(int k:ids)object.push_back(canonical[k]);
     cv::Vec3d rv,tv;std::vector<int> inliers;
     const int method=ids.size()==4?cv::SOLVEPNP_AP3P:cv::SOLVEPNP_EPNP;
-    if(!cv::solvePnPRansac(object,image,K,D,rv,tv,false,100,3.0f,.99,inliers,method)||
-       inliers.size()<4||!finite(rv)||!finite(tv))return finish();
+    r.entered_opencv=true;
+    const auto cv_started=std::chrono::steady_clock::now();
+    bool solved=false;
+    try{solved=cv::solvePnPRansac(object,image,K,D,rv,tv,false,100,3.0f,.99,inliers,method);}
+    catch(const cv::Exception&){r.opencv_ms=std::chrono::duration<double,std::milli>(
+      std::chrono::steady_clock::now()-cv_started).count();return finish();}
+    r.opencv_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cv_started).count();
+    r.ransac_inliers=int(inliers.size());
+    if(!solved||inliers.size()<4||!finite(rv)||!finite(tv))return finish();
     std::vector<cv::Point3d> io;std::vector<cv::Point2d> ii;
     for(int k:inliers)if(k>=0&&size_t(k)<object.size()){io.push_back(object[k]);ii.push_back(image[k]);}
     if(io.size()<4)return finish();
@@ -135,6 +148,11 @@ inline Result solve(const std::array<PoseKeypoint2D,8>& keypoints,double edge_mm
     if(best_yaw<0||r.candidates!=4)return finish();
     r.inliers=int(std::count_if(best_errors.begin(),best_errors.end(),[](double x){return x<=3.;}));
     if(r.inliers<4)return finish();
+    const auto worst=std::max_element(best_errors.begin(),best_errors.end());
+    r.worst_index=ids[size_t(std::distance(best_errors.begin(),worst))];
+    r.worst_conf=keypoints[size_t(r.worst_index)].confidence;
+    r.yaw_gap_pct=best>1e-6?100.*(second-best)/best:
+      (second-best<=1e-6?0.:-1.);
     std::sort(best_errors.begin(),best_errors.end());
     const size_t n=best_errors.size();
     r.median=n%2?best_errors[n/2]:(best_errors[n/2-1]+best_errors[n/2])*.5;

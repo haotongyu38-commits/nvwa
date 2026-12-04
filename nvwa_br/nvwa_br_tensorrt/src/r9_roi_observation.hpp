@@ -57,6 +57,9 @@ inline std::optional<R9Roi> prepareR9Roi(const cv::Mat& rgb,
 struct R9Keypoints {
   std::array<nvwa::PoseKeypoint2D,8> points{};
   int count=0;float score=0.f;
+  // Audit only: eight slots per selected raw anchor, not eight valid points.
+  int raw_count=0,after_conf=0;
+  const char* audit_reason="NO_RAW_OUTPUT";
 };
 // Output [29,3024] for ONE batch element. The original detector BBox
 // and class remain unchanged. Do not substitute the ROI head's class.
@@ -77,17 +80,19 @@ inline R9Keypoints decodeR9Roi(const float* raw,const R9Roi& roi,int width,int h
     const float q=b.score*nvwa::bboxIoU(b,roi.expected);
     if(q>merit){merit=q;best=a;best_box=b;}
   }
-  if(best<0)return result;
+  if(best<0){result.audit_reason="NO_ROI_ANCHOR";return result;}
   // Two distinct, similarly strong ROI objects: don't assign arbitrary points.
   for(int a=0;a<r9_anchors;++a){
     if(a==best)continue;
     nvwa::PoseBox b;
     if(candidate(a,b)&&b.score*nvwa::bboxIoU(b,roi.expected)>=.90f*merit&&
-       nvwa::bboxIoU(b,best_box)<.50f)return result;
+       nvwa::bboxIoU(b,best_box)<.50f){result.audit_reason="ROI_AMBIGUOUS";return result;}
   }
   result.score=best_box.score;
+  result.raw_count=8;result.audit_reason="DECODED";
   for(int k=0;k<8;++k){
     const float x=at(best,5+3*k),y=at(best,6+3*k),c=at(best,7+3*k);
+    if(std::isfinite(c)&&c>=.50f&&c<=1.f)++result.after_conf;
     if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(c)||c<.50f||c>1.f||
        x<0||y<0||x>=r9_size||y>=r9_size)continue;
     const auto p=roi.back(x,y);
@@ -104,6 +109,7 @@ inline R9Keypoints decodeR9Roi(const float* raw,const R9Roi& roi,int width,int h
     }
   }
   for(const auto& p:result.points)if(p.confidence>=.5f)++result.count;
+  if(!result.count)result.audit_reason=result.after_conf==0?"LOW_CONF":"INVALID_OR_DUPLICATE_COORDS";
   return result;
 }
 inline int r9ValidCorners(const nvwa::PoseBox& b){

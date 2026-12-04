@@ -3,13 +3,13 @@
 set -eo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
-if [[ "$(git branch --show-current)" != b123 ]]; then
-  echo "Run from the dedicated b123 checkout." >&2; exit 2
+if [[ "$(git branch --show-current)" != b123-audit ]]; then
+  echo "Run from the dedicated b123-audit checkout." >&2; exit 2
 fi
 # Reject known conflicting underlays rather than silently mixing ABI types.
 for name in AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH LD_LIBRARY_PATH; do
   value="${!name:-}"
-  if [[ "$value" =~ /data/workspace/nvwa_b(53|54|55|56|121|_test)(/|:|$) ]]; then
+  if [[ "$value" =~ /data/workspace/nvwa_b(53|54|55|56|121|123|_test)(/|:|$) ]]; then
     echo "Conflicting old overlay in $name. Open a clean shell and source only ROS Humble and external driver overlays." >&2; exit 2
   fi
 done
@@ -17,7 +17,7 @@ source /opt/ros/humble/setup.bash
 # Optional external driver/Isaac workspace, NOT a previous NVWA workspace.
 if [[ -n "${B56_DRIVER_SETUP:-}" ]]; then
   setup="$(realpath "$B56_DRIVER_SETUP")"
-  [[ -r "$setup" && ! "$setup" =~ /data/workspace/nvwa_b(53|54|55|56|121|_test)/ ]] || { echo "Invalid driver overlay" >&2; exit 2; }
+  [[ -r "$setup" && ! "$setup" =~ /data/workspace/nvwa_b(53|54|55|56|121|123|_test)/ ]] || { echo "Invalid driver overlay" >&2; exit 2; }
   source "$setup"
 fi
 for pkg in nvwa_interfaces nvwa_common nvwa_br_tensorrt; do
@@ -28,9 +28,13 @@ for pkg in nvwa_interfaces nvwa_common nvwa_br_tensorrt; do
 done
 # Shadow is opt-in at node level; this branch's dedicated run enables it.
 export B123_SHADOW="${B123_SHADOW:-1}"
-# The known deployed R9 ROI engine has the recovered generator's ordering.
-# Override with UNDEFINED for an engine whose labeling is not verified.
+# Only an independently verified, pinned engine digest establishes the
+# ordering contract. Never auto-enroll a same-name replacement.
 export B123_KPT_ORDER="${B123_KPT_ORDER:-R9_CAMERA_YAW_CYCLIC}"
+if [[ -z "${B123_EXPECTED_ROI_SHA256:-}" && -r "${HOME}/.config/nvwa/b123_roi.sha256" ]]; then
+  read -r B123_EXPECTED_ROI_SHA256 _ < "${HOME}/.config/nvwa/b123_roi.sha256" || true
+fi
+export B123_EXPECTED_ROI_SHA256="${B123_EXPECTED_ROI_SHA256:-}"
 case "${1:-}" in
 build|build-all)
   colcon build --symlink-install --packages-select nvwa_interfaces nvwa_common nvwa_br_tensorrt \

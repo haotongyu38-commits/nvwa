@@ -1,6 +1,9 @@
 #pragma once
 #include "trt_runtime.hpp"
 #include "r9_roi_observation.hpp"
+#ifdef NVWA_B123_HAS_SHA256
+#include <openssl/sha.h>
+#endif
 namespace nvwa_trt {
 // Dedicated raw trtexec plan. Dynamic input shape is set on every batch;
 // max-size pinned host and device buffers are allocated once.
@@ -26,13 +29,25 @@ class R9RoiEngine {
   }
 public:
   double wall_ms=0.,wait_ms=0.;
-  explicit R9RoiEngine(const std::string& path){
+  std::string loaded_sha256;
+  explicit R9RoiEngine(const std::string& path,bool audit_hash=false){
     std::ifstream file(path,std::ios::binary|std::ios::ate);
     if(!file)throw std::runtime_error("Cannot open R9 ROI engine: "+path);
     const auto len=file.tellg();
     if(len<=0||len>std::streamoff(1ULL<<30))throw std::runtime_error("Invalid R9 ROI engine size");
     std::vector<char> data(static_cast<size_t>(len));file.seekg(0);file.read(data.data(),data.size());
     if(!file)throw std::runtime_error("R9 ROI engine read failed");
+#ifdef NVWA_B123_HAS_SHA256
+    if(audit_hash){
+      unsigned char digest[SHA256_DIGEST_LENGTH];
+      if(SHA256(reinterpret_cast<const unsigned char*>(data.data()),data.size(),digest)){
+        constexpr char hex[]="0123456789abcdef";
+        for(unsigned char b:digest){loaded_sha256+=hex[b>>4];loaded_sha256+=hex[b&15];}
+      }
+    }
+#else
+    (void)audit_hash;
+#endif
     runtime_.reset(nvinfer1::createInferRuntime(logger_));
     if(!runtime_)throw std::runtime_error("R9 ROI runtime failed");
     engine_.reset(runtime_->deserializeCudaEngine(data.data(),data.size()));
