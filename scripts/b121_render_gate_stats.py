@@ -57,6 +57,10 @@ def summarize(frames):
     single = {s:r for s,r in frames.items() if number(r,'tower_display_count')==1}
     full = {s:r for s,r in single.items() if r.get('tower_display_metric_full_current')=='true'}
     fail, provenance, stage, optimizer, acceptance, missing, consistency, modes, transitions = [Counter() for _ in range(9)]
+    table_by_gate = {}
+    query_by_gate = {}
+    table_lookup = Counter()
+    admission_common = Counter()
     previous = None
     pairs = flips = 0
     for seq,r in sorted(full.items()):
@@ -65,7 +69,27 @@ def summarize(frames):
         ident=r.get('tower_display_id','')
         mode=r.get('b121_render_mode_'+ident,'UNKNOWN')
         modes[mode]+=1
+        size=number(r,'b121_track_table_size')
+        query=r.get('b121_track_query_key',r.get('b121_render_source_'+ident,'UNKNOWN'))
+        raw_keys=r.get('b121_track_table_keys')
+        table_by_gate.setdefault(reason,Counter())[str(size) if size is not None else 'UNAVAILABLE']+=1
+        query_by_gate.setdefault(reason,Counter())[query]+=1
         if reason=='NO_TRACKED_EXTENT':
+            if size is None:
+                table_lookup['UNAVAILABLE']+=1
+            elif size==0:
+                table_lookup['EMPTY_TABLE']+=1
+            elif raw_keys is None:
+                table_lookup['NONEMPTY_KEYS_UNAVAILABLE']+=1
+            elif query in raw_keys.split(','):
+                table_lookup['QUERY_PRESENT_INCONSISTENT']+=1
+            elif size<=4:
+                table_lookup['NONEMPTY_QUERY_MISSING']+=1
+            else:
+                table_lookup['NONEMPTY_QUERY_NOT_IN_FIRST_FOUR']+=1
+            if number(r,'b121_attempts')==0:
+                common=r.get('tower_common_model_'+query,'NOT_RECORDED')
+                admission_common['OK' if common.startswith('OK ') else common]+=1
             stage[r.get('b121_accept_stage','UNKNOWN')]+=1
             acceptance[r.get('b121_accept_reject_reason','UNKNOWN')]+=1
             source_id=r.get('b121_render_source_'+ident,'')
@@ -94,6 +118,11 @@ def summarize(frames):
             'no_extent_breakdown':dict(missing),'no_extent_accept_stage':dict(stage),
             'no_extent_frame_accept_reason':dict(acceptance),'no_extent_same_source_optimizer_reason':dict(optimizer),
             'gate_draw_inconsistency':dict(consistency),'render_modes_metric_full':dict(modes),
+            'table_size_by_gate':{k:dict(v) for k,v in table_by_gate.items()},
+            'query_key_by_gate':{k:dict(v.most_common(20)) for k,v in query_by_gate.items()},
+            'query_key_unique_count_by_gate':{k:len(v) for k,v in query_by_gate.items()},
+            'no_extent_table_lookup':dict(table_lookup),
+            'no_attempt_same_source_common_model':dict(admission_common),
             'consecutive_full_same_id_pairs':pairs,'render_mode_flips':flips,
             'render_mode_flip_rate':flips/pairs if pairs else None,'render_mode_transitions':dict(transitions)}
 
@@ -108,6 +137,14 @@ def self_test():
     assert x['gate_first_fail']=={'NO_TRACKED_EXTENT':2,'PASS':1}
     assert x['no_extent_breakdown']=={'NO_ATTEMPT_BUDGET':1,'POST_OPTIMIZER_REJECTED':1}
     assert x['render_mode_flips']==2 and x['gate_draw_inconsistency']=={}
+    # Distinguish an empty table from a wrong key; never infer truncated keys.
+    for i, size, keys, query in ((1,'0','EMPTY','42'),(3,'1','17','42')):
+        rows[i].update(b121_track_table_size=size,b121_track_table_keys=keys,b121_track_query_key=query)
+    rows[1]['tower_common_model_42']='REJECTED'
+    y=summarize(rows)
+    assert y['no_extent_table_lookup']=={'EMPTY_TABLE':1,'NONEMPTY_QUERY_MISSING':1}
+    assert y['no_attempt_same_source_common_model']=={'REJECTED':1}
+    assert y['query_key_by_gate']['NO_TRACKED_EXTENT']=={'42':2}
     assert gate({'tower_display_id':'7','b121_draw_gate_7':'source_match=1 held=0'})==('UNKNOWN','UNAVAILABLE')
     assert gate({'tower_display_id':'7','b121_draw_gate_7':'source_match=1 held=0 history_structure=1'})==('HISTORY_STRUCTURE','RECONSTRUCTED')
     print('PASS render gate statistics fixtures')

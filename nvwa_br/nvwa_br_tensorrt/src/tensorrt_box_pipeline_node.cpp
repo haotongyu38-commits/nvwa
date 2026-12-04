@@ -4483,6 +4483,18 @@ private:
               v.projected_history?"PROJECTED_HISTORY":
               tracked->second.slots!=v.observed_slot_tracks?"SLOT_ID_MISMATCH":"PASS";
             add(task.status[0],"b121_strict_gate_first_fail",first_fail);
+            // This is the per-acquisition accepted extent table, not
+            // the persistent tracker state. Keys use current source IDs.
+            add(task.status[0],"b121_track_table_size",std::to_string(b121_extents.size()));
+            add(task.status[0],"b121_track_query_key",std::to_string(t.current_source_id));
+            std::string table_keys;
+            size_t key_count=0;
+            for(const auto& entry:b121_extents){
+              if(key_count++>=4)break;
+              if(!table_keys.empty())table_keys+=",";
+              table_keys+=std::to_string(entry.first);
+            }
+            add(task.status[0],"b121_track_table_keys",table_keys.empty()?"EMPTY":table_keys);
           }
           if(b121_use_tracked){
             draw_box=b121_full_box_debug_?tracked->second.box:nvwa::b121HorizontalPreviewBox(v.box,tracked->second.box);
