@@ -4558,6 +4558,8 @@ private:
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
         add(task.status[0],"tower_debug_team",flip_target_=="RED_UP"?"RED":flip_target_=="BLUE_UP"?"BLUE":"UNKNOWN");
         std::string debug_tower_codes;
+        [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V2";
+        add(task.status[0],"tower_card_schema",card_schema);
         size_t debug_tower_row=0;
         for(const auto& t:shown_towers){
           const auto& v=t.value;held_towers+=t.held;

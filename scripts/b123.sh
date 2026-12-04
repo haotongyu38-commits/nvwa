@@ -35,11 +35,54 @@ if [[ -z "${B123_EXPECTED_ROI_SHA256:-}" && -r "${HOME}/.config/nvwa/b123_roi.sh
   read -r B123_EXPECTED_ROI_SHA256 _ < "${HOME}/.config/nvwa/b123_roi.sha256" || true
 fi
 export B123_EXPECTED_ROI_SHA256="${B123_EXPECTED_ROI_SHA256:-}"
+# Keep the source revision and installed executables in lockstep.
+# The receipt is local build output; it is never checked into Git.
+receipt="$root/build/nvwa_br_tensorrt/b123_build_receipt"
+verify_b123_binaries() {
+  local prefix exe component
+  prefix="$(ros2 pkg prefix nvwa_br_tensorrt)"
+  [[ "$(realpath "$prefix")" == "$(realpath "$root/install/nvwa_br_tensorrt")" ||
+     "$(realpath "$prefix")" == "$(realpath "$root/install")" ]] || {
+    echo "[B123] Wrong installed prefix: $prefix" >&2; return 1;
+  }
+  for exe in "$prefix/lib/nvwa_br_tensorrt/br_b54_live" "$prefix/lib/nvwa_br_tensorrt/br_tensorrt_box_pipeline"; do
+    [[ -x "$exe" ]] && LC_ALL=C grep -aFq B123_TOWER_CARDS_V2 "$exe" || {
+      echo "[B123] Missing or stale binary: $exe; run bash scripts/b123.sh build" >&2; return 1;
+    }
+  done
+  component="$prefix/lib/libbr_tensorrt_box_component.so"
+  [[ -f "$component" ]] && LC_ALL=C grep -aFq B123_TOWER_CARDS_V2 "$component" || {
+    echo "[B123] Missing or stale component: $component" >&2; return 1;
+  }
+  export B123_REQUIRED_PREFIX="$(realpath "$prefix")"
+}
+verify_b123_receipt() {
+  [[ -r "$receipt" ]] && [[ "$(head -n 1 "$receipt")" == "$(git rev-parse HEAD)" ]] &&
+    git diff --quiet HEAD -- || {
+      echo "[B123] Source/build revision mismatch; run bash scripts/b123.sh build" >&2; return 1;
+    }
+  verify_b123_binaries
+  tail -n +2 "$receipt" | sha256sum --check --status || {
+    echo "[B123] Installed binaries changed since build; rebuild." >&2; return 1;
+  }
+  echo "[B123] VERIFIED BUILD $(git rev-parse --short HEAD) | $B123_REQUIRED_PREFIX | B123_TOWER_CARDS_V2"
+}
 case "${1:-}" in
 build|build-all)
+  git diff --quiet HEAD -- || { echo "[B123] Tracked source has local changes; commit or preserve them before building." >&2; exit 2; }
+  rm -f "$receipt"
   colcon build --symlink-install --packages-select nvwa_interfaces nvwa_common nvwa_br_tensorrt \
     --cmake-args -DNVWA_BUILD_TENSORRT=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
   source install/local_setup.bash
+  verify_b123_binaries
+  {
+    git rev-parse HEAD
+    sha256sum "$B123_REQUIRED_PREFIX/lib/nvwa_br_tensorrt/br_b54_live" \
+      "$B123_REQUIRED_PREFIX/lib/nvwa_br_tensorrt/br_tensorrt_box_pipeline" \
+      "$B123_REQUIRED_PREFIX/lib/libbr_tensorrt_box_component.so"
+  } > "$receipt.tmp"
+  mv "$receipt.tmp" "$receipt"
+  verify_b123_receipt
   if [[ "$1" == build-all ]]; then
     ros2 pkg prefix isaac_ros_apriltag_interfaces >/dev/null || { echo "Missing external Isaac ROS interfaces overlay" >&2; exit 1; }
     opencv_dir="$(python3 -c 'import yaml; print(yaml.safe_load(open("nvwa_optical_tag/config/csv_demo.yaml"))["b54_optical_build"]["ros__parameters"]["opencv_dir"])')"
@@ -54,6 +97,7 @@ test)
   ;;
 run|run-all)
   source install/local_setup.bash
+  verify_b123_receipt
   prefix="$(ros2 pkg prefix nvwa_br_tensorrt)"
   [[ "$prefix" == "$root/install/"* || "$prefix" == "$root/install" ]] || { echo "Wrong package overlay: $prefix" >&2; exit 2; }
   case "${2:-three}" in

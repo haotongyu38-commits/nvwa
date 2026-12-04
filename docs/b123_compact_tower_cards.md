@@ -20,3 +20,11 @@ Validate full+full, full+partial and two partial stacks with a moving camera.
 Compare ID swaps, slot conflicts, soft-strict preservation, per-ID card counts,
 current full and history, and geometry FPS. Verify V switches views and that
 stale evidence clears the cards. Test command: bash scripts/b123.sh test.
+
+## Build and runtime verification
+B123 build now verifies the version marker in the viewer, standalone pipeline
+and component. It writes a revision/hash receipt; B123 run refuses missing,
+stale or changed binaries. The camera child also verifies its resolved overlay
+and starts the exact verified viewer. Window title: MEIC - B123_TOWER_CARDS_V2.
+If the current acquisition has no matching card schema, the compact panel
+explicitly requests a pipeline rebuild instead of silently showing empty cards.

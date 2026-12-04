@@ -53,6 +53,13 @@ fi
 if [[ "${B54_LIVE:-0}" == 1 ]]; then
   prefix="$(ros2 pkg prefix nvwa_br_tensorrt)"
   test -x "$prefix/lib/nvwa_br_tensorrt/br_b54_live" || { echo "[B54] C++ viewer missing. Build B54 first." >&2; exit 1; }
+  if [[ -n "${B123_REQUIRED_PREFIX:-}" ]]; then
+    [[ "$(realpath "$prefix")" == "$B123_REQUIRED_PREFIX" ]] &&
+      LC_ALL=C grep -aFq B123_TOWER_CARDS_V2 "$prefix/lib/nvwa_br_tensorrt/br_b54_live" || {
+      echo "[B123] Refusing stale/wrong viewer after overlay setup: $prefix" >&2; exit 2;
+    }
+    echo "[B123] Viewer: $(realpath "$prefix/lib/nvwa_br_tensorrt/br_b54_live")"
+  fi
   [[ "$B53_PREVIEW_TRANSPORT" == shm ]] || { echo "[B54] Native comparison requires SHM" >&2; exit 2; }
 else
   python3 -c 'import cv2, numpy, rclpy; from nvwa_interfaces.msg import CuboidKeypoints'
@@ -209,7 +216,11 @@ elif [[ "${B54_LIVE:-0}" == 1 ]]; then
   if [[ -n "$preview_path" ]]; then native_args+=(-p "preview_shm_path:=$preview_path"); fi
   if [[ "${B53_ASSUME_LEVEL:-0}" == 1 ]]; then native_args+=(-p assume_level:=true); fi
   if [[ -n "${B54_UP:-}" ]]; then native_args+=(-p "optical_up:=[${B54_UP}]"); fi
-  start viewer ros2 run nvwa_br_tensorrt br_b54_live --ros-args "${native_args[@]}"
+  if [[ -n "${B123_REQUIRED_PREFIX:-}" ]]; then
+    start viewer "$B123_REQUIRED_PREFIX/lib/nvwa_br_tensorrt/br_b54_live" --ros-args "${native_args[@]}"
+  else
+    start viewer ros2 run nvwa_br_tensorrt br_b54_live --ros-args "${native_args[@]}"
+  fi
 elif [[ "$render_preview" == 1 ]]; then
   if [[ -n "$preview_path" ]]; then
     start viewer python3 -u scripts/b53_shm_view.py "$preview_path"

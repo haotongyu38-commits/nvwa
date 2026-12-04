@@ -248,6 +248,13 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
     if(a.current!=b.current)return a.current>b.current;
     return a.id.size()!=b.id.size()?a.id.size()<b.id.size():a.id<b.id;
   });
+  [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V2";
+  if(evidence&&field(evidence,"tower_card_schema")!=card_schema){
+    put("塔卡协议不匹配",24,80,27,amber);
+    put("请重新编译 B123 推理节点",24,125,20,white);
+    put("V 详细数据 / Q 退出",16,703,16,muted);
+    return;
+  }
   const auto current=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current;});
   const auto full=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current&&c.structure=="FULL";});
   put("当前 "+std::to_string(current)+" 座塔",16,36,29,white);
@@ -696,7 +703,7 @@ int main(int argc,char** argv){
   rclcpp::executors::SingleThreadedExecutor ex;ex.add_node(node);
   std::thread spin([&]{ex.spin();});
   try{
-    const std::string win="MEIC_nvwa_vision_debug";cv::namedWindow(win,cv::WINDOW_NORMAL);cv::resizeWindow(win,1120,720);
+    const std::string win="MEIC - B123_TOWER_CARDS_V2";cv::namedWindow(win,cv::WINDOW_NORMAL);cv::resizeWindow(win,1120,720);
     cv::Mat old,blank(360,640,CV_8UC3,cv::Scalar(12,18,24)),upper=blank.clone(),lower=blank.clone(),panel;
     Diag::ConstSharedPtr snapshot_task;
     std::deque<FlowFrame> flow_frames;
@@ -1098,7 +1105,7 @@ int main(int argc,char** argv){
         p(633,panel_result_label,team_known?nvwa::towerTeamLabel(team_view,false):panel_result_label,team_known?20:23,(current_known||(!completion_ok&&history_ok))?cv::Scalar(230,240,245):cv::Scalar(80,210,255));
         p(654,status,status,14,panel_result_current?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
         if(node->experimental())p(676,"B 切换融合/实验  D 深度  A 平面  Q 退出","B fusion/exp D depth A planes Q quit",15);
-        else p(676,"F 切换跟随  1静止  2平稳  3快速  Q退出","F flow mode / 1 static / 2 smooth / 3 fast / Q",15);
+        else p(676,"V 小塔  F 跟随  1静止  2平稳  3快速  Q退出","V cards / F flow / 1 static / 2 smooth / 3 fast / Q",15);
         const std::string segment_zh=motion_segment=="STATIC"?"静止":
           motion_segment=="SMOOTH"?"平稳运动":motion_segment=="FAST"?"快速运动":"未标记";
         p(701,"只读 · 测试："+segment_zh+" · "+(flow_enabled?"光流模式":"识别模式"),
