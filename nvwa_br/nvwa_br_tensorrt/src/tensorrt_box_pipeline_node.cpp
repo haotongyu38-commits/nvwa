@@ -4473,6 +4473,17 @@ private:
           const bool b121_use_tracked=tracked!=b121_extents.end()&&!t.held&&!history_structure&&!v.projected_unconfirmed&&
              !v.partial_supported&&!v.remembered_full&&!v.projected_history&&
              tracked->second.slots==v.observed_slot_tracks;
+          // Diagnostic only; use exactly the single-tower metric_full_current
+          // denominator reported below. Also cover an empty extent map.
+          if(shown_towers.size()==1&&v.metric_full_observed){
+            const char* first_fail=tracked==b121_extents.end()?"NO_TRACKED_EXTENT":
+              t.held?"HELD":history_structure?"HISTORY_STRUCTURE":
+              v.projected_unconfirmed?"PROJECTED_UNCONFIRMED":
+              v.partial_supported?"PARTIAL_SUPPORTED":v.remembered_full?"REMEMBERED_FULL":
+              v.projected_history?"PROJECTED_HISTORY":
+              tracked->second.slots!=v.observed_slot_tracks?"SLOT_ID_MISMATCH":"PASS";
+            add(task.status[0],"b121_strict_gate_first_fail",first_fail);
+          }
           if(b121_use_tracked){
             draw_box=b121_full_box_debug_?tracked->second.box:nvwa::b121HorizontalPreviewBox(v.box,tracked->second.box);
             ++b121_drawn;++b121_any_drawn;
