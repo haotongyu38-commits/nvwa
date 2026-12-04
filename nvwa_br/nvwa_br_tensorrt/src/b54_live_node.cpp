@@ -3,6 +3,7 @@
 #include <cmath>
 #include <vector>
 #include "b54_hatch.hpp"
+#include <nvwa_common/tower_team_preview.hpp>
 #include "b54_geometry.hpp"
 #include "preview_shm.hpp"
 #include "raw_preview_shm.hpp"
@@ -919,23 +920,38 @@ int main(int argc,char** argv){
         const bool completion_ok=!contradiction&&!current_known&&count=="1"&&!id.empty()&&
           field(evidence,"tower_metric_completed")=="true"&&field(evidence,"tower_completion_id")==id&&
           evidence_stamp>0&&now_ns>=evidence_stamp&&now_ns-evidence_stamp<=250000000LL;
+        // Read-only rule label, only from the matching current tower result.
+        // Do not reinterpret an old/held action or use material color as owner.
+        const bool team_current=current_known&&field(evidence,"tower_team_self")==
+          (task_target=="RED_UP"?"RED":"BLUE")&&field(evidence,"tower_team_flip")==current;
+        auto team_view=nvwa::towerTeamPreview(task_target,team_current,current);
+        if(team_view.owner!=field(evidence,"tower_team_owner")||
+           team_view.relation!=field(evidence,"tower_team_relation")||
+           team_view.up!=field(evidence,"tower_team_top_up"))team_view={};
+        const bool team_known=team_view.relation!="UNKNOWN";
         panel_result_current=current_known;
         const bool structure_confirmed=!contradiction&&count=="1"&&!id.empty()&&
           field(evidence,"tower_display_metric_full_current")=="true"&&
           field(evidence,"tower_display_type").rfind("STANDARD ",0)==0;
-        panel_result_label=current_known?"当前确认："+label(current):
+        panel_result_label=team_known?nvwa::towerTeamLabel(team_view,true):
+          current_known?"当前确认："+label(current):
           completion_ok?(known(completion_action)?"补全参考："+label(completion_action):"底层补全 · 方向待定"):
           history_ok?"历史保持："+label(semantic):
           structure_confirmed?"结构已确认 · 方向待定":"结果待确认";
-        const std::string status=current_known?"当前完整实测 · 仅预览":
+        const std::string status=team_known?"塔顶"+
+          std::string(team_view.up=="RED_UP"?"红上":team_view.up=="BLUE_UP"?"蓝上":"双色上")+" · 视觉判定，未核分":
+          current_known?"当前完整实测 · 仅预览":
           completion_ok?"条件补全 · 非完整实测":
           history_ok?"当前未确认 · 历史 "+std::to_string((age+now_ns-evidence_stamp)/1000000LL)+"ms":
           structure_confirmed?"三层尺寸已实测 · 翻转方向未定":!gravity_ok?"重力参考无效 · 方向未知":hint.state;
         veto(semantic_state=="HELD"&&!age_valid,"SEMANTIC_EXPIRED");
         veto(completion_ok,"CONDITIONAL_COMPLETION_NOT_AUTHORIZED");
         panel_result_status=status;
-        p(609,hint.context,hint.context,14,{185,190,195});
-        p(633,panel_result_label,panel_result_label,23,(current_known||(!completion_ok&&history_ok))?cv::Scalar(230,240,245):cv::Scalar(80,210,255));
+        const std::string team_context=team_known?
+          std::string(task_target=="RED_UP"?"本队：红队":"本队：蓝队")+" · "+field(evidence,"tower_display_type"):
+          hint.context;
+        p(609,team_context,team_known?"Team "+team_view.team+" / "+field(evidence,"tower_display_type"):team_context,14,{185,190,195});
+        p(633,panel_result_label,team_known?nvwa::towerTeamLabel(team_view,false):panel_result_label,team_known?20:23,(current_known||(!completion_ok&&history_ok))?cv::Scalar(230,240,245):cv::Scalar(80,210,255));
         p(654,status,status,14,panel_result_current?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
         if(node->experimental())p(676,"B 切换融合/实验  D 深度  A 平面  Q 退出","B fusion/exp D depth A planes Q quit",15);
         else p(676,"F 切换跟随  1静止  2平稳  3快速  Q退出","F flow mode / 1 static / 2 smooth / 3 fast / Q",15);

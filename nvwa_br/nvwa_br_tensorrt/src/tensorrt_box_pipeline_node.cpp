@@ -38,6 +38,7 @@
 #include <nvwa_common/edge_border_audit.hpp>
 #include <nvwa_common/face_grid_audit.hpp>
 #include <nvwa_common/b123_shadow_pnp.hpp>
+#include <nvwa_common/tower_team_preview.hpp>
 #include <nvwa_common/b123_mask_plane_span.hpp>
 #include <nvwa_common/acquisition_cache.hpp>
 #include <nvwa_common/geometry_fair_order.hpp>
@@ -4615,6 +4616,31 @@ private:
           else b54::hatchBox(r.base,a,b,col,8);
           const std::string zh=(history_structure?"历史结构 · ":"")+b54::towerCategoryLabel(v.type,category);
           const auto current_action=nvwa::towerCurrentAdvisory(t);
+          // Ownership is independent of base colors. Require current full
+          // geometry and a unique matching raw current observation/action.
+          const auto raw_matches=std::count_if(tower_display_input.begin(),tower_display_input.end(),
+            [&](const auto& s){return s.id==t.current_source_id;});
+          const auto raw=std::find_if(tower_display_input.begin(),tower_display_input.end(),
+            [&](const auto& s){return s.id==t.current_source_id;});
+          const bool team_full=raw_matches==1&&raw!=tower_display_input.end()&&raw->current&&
+            raw->metric_full_observed&&v.metric_full_observed&&raw->type==v.type&&
+            raw->action==current_action&&raw->observed_slot_tracks==v.observed_slot_tracks&&
+            v.type.rfind("STANDARD ",0)==0&&!history_structure&&!t.held&&
+            v.missing_slot_state!="EMPTY_CANDIDATE"&&v.missing_slot_state!="CONFIRMED_EMPTY";
+          const auto team_view=nvwa::towerTeamPreview(flip_target_,team_full,current_action);
+          const auto team_id=std::to_string(v.id);
+          add(task.status[0],"tower_team_owner_"+team_id,team_view.owner);
+          add(task.status[0],"tower_team_top_up_"+team_id,team_view.up);
+          add(task.status[0],"tower_team_relation_"+team_id,team_view.relation);
+          add(task.status[0],"tower_team_flip_"+team_id,team_view.action);
+          if(shown_towers.size()==1){
+            add(task.status[0],"tower_team_self",team_view.team);
+            add(task.status[0],"tower_team_owner",team_view.owner);
+            add(task.status[0],"tower_team_top_up",team_view.up);
+            add(task.status[0],"tower_team_relation",team_view.relation);
+            add(task.status[0],"tower_team_flip",team_view.action);
+            add(task.status[0],"tower_team_score_verified","false");
+          }
           // Text only: distinguish the unobserved layer from a proven empty
           // slot. Never derive a current layer from a historical rectangle.
           const auto& slots=v.observed_slot_tracks;
@@ -4634,11 +4660,14 @@ private:
             v.partial_supported?"底层局部·待复核":current_action=="NO_ACT"?"暂无翻转建议":
             current_action=="QUARTER_TURN"?"翻转90°":current_action=="HALF_TURN"?"翻转180°":
             current_action=="KEEP"?"无需翻转":"证据不足·待复核";
-          const std::string label="ID"+std::to_string(v.id)+" "+zh+" "+action;
+          const bool team_known=team_view.relation!="UNKNOWN";
+          const std::string label="ID"+std::to_string(v.id)+" "+(team_known?
+            nvwa::towerTeamLabel(team_view,true):zh+" "+action);
           const auto ts=overlayExtent(label,label,.40);
           const cv::Point pos(std::clamp(a.x,0,std::max(0,r.base.cols-ts.width-2)),std::clamp(a.y-4,48,r.base.rows-8));
           cv::rectangle(r.base,pos+cv::Point(0,-ts.height-2),pos+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
-          overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+category+" "+v.type+" "+(pending_en.empty()?current_action:pending_en),pos,.40,col);
+          overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+(team_known?
+            nvwa::towerTeamLabel(team_view,false):category+" "+v.type+" "+(pending_en.empty()?current_action:pending_en)),pos,.40,col);
         }
         // Fixed bottom-right pose inset. Keep the selected material identity
         // while observed, otherwise choose the closest current measured cube.
