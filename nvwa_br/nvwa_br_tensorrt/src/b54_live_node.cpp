@@ -220,14 +220,17 @@ static std::string field(const Diag::ConstSharedPtr& d,const std::string& key,co
 // Compact competition view. Uses only the structured rows belonging to
 // the same acquisition as the lower image, never cached tower summaries.
 static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr& evidence,
-                           const std::string& target,const std::string& rgb,const std::string& geo){
+                           const std::string& target,const std::string& rgb,const std::string& geo,
+                           const std::string& pose,const std::string& seg,const std::string& depth,
+                           const std::string& sync,const std::string& gravity,const std::string& xyz,
+                           const std::string& rpy){
   panel.setTo(cv::Scalar(27,23,19));
   const cv::Scalar white(235,240,245),muted(160,170,180),green(105,220,120),amber(80,205,255);
   const cv::Scalar red(65,75,235),blue(240,125,45),gray(120,130,140);
   const auto put=[&](const std::string& s,int x,int y,int size,cv::Scalar c){
     text.put(panel,s,s,{x,y},size,c);
   };
-  struct Card {std::string id,code,structure,source,up,relation,flip;bool current=false;
+  struct Card {std::string id,code,structure,source,up,relation,flip;bool current=false,top_current=false;
     std::array<bool,3> measured{};};
   std::vector<Card> cards;
   for(int i=0;i<32;++i){
@@ -236,7 +239,8 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
     Card c;c.id=id;c.code=field(evidence,"tower_debug_code_"+id,"--");
     c.structure=field(evidence,"tower_debug_structure_"+id);
     c.source=field(evidence,"tower_debug_source_"+id);
-    c.up=field(evidence,"tower_team_top_up_"+id);
+    c.up=field(evidence,"tower_card_top_visual_"+id);
+    c.top_current=field(evidence,"tower_card_top_current_"+id)=="true";
     c.relation=field(evidence,"tower_team_relation_"+id);
     c.flip=field(evidence,"tower_team_flip_"+id);
     c.current=field(evidence,"tower_card_current_"+id)=="true";
@@ -248,7 +252,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
     if(a.current!=b.current)return a.current>b.current;
     return a.id.size()!=b.id.size()?a.id.size()<b.id.size():a.id<b.id;
   });
-  [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V2";
+  [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V3";
   if(evidence&&field(evidence,"tower_card_schema")!=card_schema){
     put("塔卡协议不匹配",24,80,27,amber);
     put("请重新编译 B123 推理节点",24,125,20,white);
@@ -257,7 +261,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   }
   const auto current=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current;});
   const auto full=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current&&c.structure=="FULL";});
-  put("当前 "+std::to_string(current)+" 座塔",16,36,29,white);
+  put("当前 "+std::to_string(current)+" 座塔",16,34,26,white);
   put("完整 "+std::to_string(full)+"   待确认 "+std::to_string(current-full)+
       "   历史 "+std::to_string(cards.size()-size_t(current)),16,66,19,muted);
   put(target=="RED_UP"?"红队":target=="BLUE_UP"?"蓝队":"队伍未设",16,95,18,
@@ -265,31 +269,31 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   put("RGB "+rgb+"  GEO "+geo+" FPS",130,95,15,muted);
   cv::line(panel,{12,108},{468,108},gray,1,cv::LINE_AA);
   if(cards.empty()){
-    put(evidence?"暂无确认塔体":"等待同步观测",92,330,26,amber);
+    put(evidence?"暂无确认塔体":"等待同步观测",92,205,22,amber);
   }else{
     const int n=std::min<int>(9,int(cards.size()));
-    const int cols=n<=4?2:3,rows=(n+cols-1)/cols;
-    const int w=(456-(cols-1)*8)/cols,h=(508-(rows-1)*8)/rows;
+    const int cols=3,rows=(n+cols-1)/cols;
+    const int w=(456-(cols-1)*8)/cols,h=std::min(112,(328-(rows-1)*6)/rows);
     for(int i=0;i<n;++i){
       const auto& c=cards[size_t(i)];
-      const int x=12+(i%cols)*(w+8),y=118+(i/cols)*(h+8),cx=x+w/2;
+      const int x=12+(i%cols)*(w+8),y=118+(i/cols)*(h+6),cx=x+w/2;
       const bool complete=c.current&&c.structure=="FULL";
       const cv::Scalar accent=!c.current?gray:c.structure=="WRONG"?red:complete?green:amber;
       cv::rectangle(panel,{x,y,w,h},{40,38,35},-1);
       cv::rectangle(panel,{x,y,w,h},accent,2,cv::LINE_AA);
-      put("ID "+c.id+"  "+c.code,x+8,y+24,18,white);
+      put("ID "+c.id+" "+c.code,x+6,y+17,14,white);
       // Code is bottom-to-top. For a two-layer RT/BT chain the visible base
       // is the middle slot; for RR/RB/BB it is the bottom and middle.
       const bool code_ok=c.code.size()>=1&&c.code.size()<=3&&
         std::all_of(c.code.begin(),c.code.end(),[](char ch){return ch=='R'||ch=='B'||ch=='T';});
-      const int bh=std::min(48,std::max(21,(h-66)/3)),bw=std::min(w-24,bh*2);
-      int bottom=y+h-40;
+      const int bh=std::min(22,std::max(12,(h-43)/3)),bw=std::min(w-24,bh*2);
+      int bottom=y+h-22;
       if(code_ok){
         for(size_t k=0;k<c.code.size();++k){
           const char ch=c.code[k];const int slot=c.code.size()==2&&c.code.back()=='T'?int(k)+1:
             c.code.size()==1&&ch=='T'?2:int(k);
-          const int ww=ch=='T'?std::max(22,bw*4/7):bw;
-          const int hh=ch=='T'?std::max(13,bh*4/7):bh;
+          const int ww=ch=='T'?std::max(12,bw*4/7):bw;
+          const int hh=ch=='T'?std::max(8,bh*4/7):bh;
           const cv::Rect r(cx-ww/2,bottom-hh,ww,hh);
           const bool measured=c.measured[size_t(slot)];
           cv::rectangle(panel,r,{26,26,26},-1);
@@ -312,17 +316,36 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
           }else cv::rectangle(panel,r,ch=='R'?red:blue,measured?-1:2);
           if(!measured)cv::putText(panel,"?",{cx-5,r.y+r.height-4},cv::FONT_HERSHEY_SIMPLEX,.45,muted,1,cv::LINE_AA);
           cv::rectangle(panel,r,measured?white:gray,1,cv::LINE_AA);
-          bottom-=hh+3;
+          if(ch=='T'&&measured&&!c.top_current)
+            cv::circle(panel,{r.x+r.width+5,r.y+3},3,amber,-1,cv::LINE_AA);
+          bottom-=hh+2;
         }
       }
       std::string status=!c.current?"历史参考":c.structure=="WRONG"?"结构异常":
         complete?(c.flip=="KEEP"?"本队 / 保持":c.flip=="HALF_TURN"?"对方 / 翻180":c.flip=="QUARTER_TURN"?"翻90":"完整 / 待定"):
         c.code.size()==2?"两层 / 待查":"待确认";
-      put(status,x+7,y+h-12,15,accent);
+      put(status,x+5,y+h-5,12,accent);
     }
-    if(cards.size()>size_t(n))put("另有 "+std::to_string(cards.size()-size_t(n))+" 座未展开",16,650,16,amber);
+    if(cards.size()>size_t(n))put("另有 "+std::to_string(cards.size()-size_t(n))+" 座未展开",16,461,14,amber);
   }
-  put("实心=实测   空心=未测/参考",16,675,16,muted);
+  const int shown=std::min<int>(9,int(cards.size()));
+  const int summary_y=std::max(250,126+((shown+2)/3)*std::min(118,(328-(((shown+2)/3)-1)*6)/std::max(1,(shown+2)/3)+6));
+  int y=std::min(470,summary_y);
+  cv::line(panel,{12,y-5},{468,y-5},gray,1,cv::LINE_AA);
+  for(size_t i=0;i<cards.size()&&i<3;++i){
+    const auto& c=cards[i];
+    const std::string dir=c.up=="RED_UP"?"红上":c.up=="BLUE_UP"?"蓝上":c.up=="MIXED"?"双色上":"方向待定";
+    const std::string status=!c.current?"历史":c.structure=="FULL"?"完整":c.structure=="WRONG"?"异常":"待确认";
+    put("ID"+c.id+" "+c.code+"  "+status+"  "+dir+(c.top_current?"":"(待复核)"),16,y+15,15,white);
+    y+=21;
+  }
+  if(cards.size()>3){put("其余逐塔详情按 V",16,y+15,14,muted);y+=18;}
+  y=std::max(y,538);
+  put("Pose "+pose+"  Seg "+seg+" FPS",16,y+16,16,white);
+  put("深度 "+depth+" ms  同步 "+sync,16,y+38,16,white);
+  put("重力 "+gravity,16,y+60,14,muted);
+  if(current==1&&cards.size()==1){put("XYZ "+xyz,16,y+81,14,muted);put("RPY "+rpy,16,y+100,14,muted);}
+  put("实心=实测  空心=参考  黄点=方向待复核",16,675,14,muted);
   put("V 详细数据   F 跟随   Q 退出",16,703,16,muted);
 }
 static std::string chineseSource(const std::string& s){
@@ -703,7 +726,7 @@ int main(int argc,char** argv){
   rclcpp::executors::SingleThreadedExecutor ex;ex.add_node(node);
   std::thread spin([&]{ex.spin();});
   try{
-    const std::string win="MEIC - B123_TOWER_CARDS_V2";cv::namedWindow(win,cv::WINDOW_NORMAL);cv::resizeWindow(win,1120,720);
+    const std::string win="MEIC - B123_TOWER_CARDS_V3";cv::namedWindow(win,cv::WINDOW_NORMAL);cv::resizeWindow(win,1120,720);
     cv::Mat old,blank(360,640,CV_8UC3,cv::Scalar(12,18,24)),upper=blank.clone(),lower=blank.clone(),panel;
     Diag::ConstSharedPtr snapshot_task;
     std::deque<FlowFrame> flow_frames;
@@ -1112,7 +1135,11 @@ int main(int argc,char** argv){
           "READ ONLY / "+motion_segment,15);
         if(compact_towers&&!experimental_view)
           drawTowerCards(panel,text,evidence,task_target,shortNumber(field(stats,"camera_input_fps")),
-                         shortNumber(field(stats,"geometry_fps")));
+                         shortNumber(field(stats,"geometry_fps")),
+                         shortNumber(field(stats,"pose_completed_fps")),shortNumber(field(stats,"seg_completed_fps")),
+                         shortNumber(field(stats,"depth_preview_ms")),chineseSync(field(evidence,"rgbd_sync")),
+                         field(evidence,"tower_gravity_source"),field(evidence,"tower_pose_display_xyz_mm"),
+                         field(evidence,"tower_pose_display_rpy_deg"));
       }
       cv::Mat left,out;cv::vconcat(upper,bottom,left);cv::hconcat(left,panel,out);cv::imshow(win,out);
       node->traceGui(oldstamp,oldfresh&&!flow_enabled,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_shown_stamp,flow_box_native,flow_sequence,flow_state,flow_ms,flow_enabled,panel_result_label,panel_result_current,panel_result_status,panel_veto_sources);

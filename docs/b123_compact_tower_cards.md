@@ -28,3 +28,6 @@ stale or changed binaries. The camera child also verifies its resolved overlay
 and starts the exact verified viewer. Window title: MEIC - B123_TOWER_CARDS_V2.
 If the current acquisition has no matching card schema, the compact panel
 explicitly requests a pipeline rebuild instead of silently showing empty cards.
+
+## Compact mixed view and TOP identity isolation
+V3 limits card height, restores per-ID summaries and key performance/depth/pose fields. V opens the original detailed panel. The visual top direction has three consecutive measured votes, an explicit pending mark and a 750ms expiry. It cannot authorize actions. A TOP track remap is permitted in multi-tower association only with matching base IDs and no base conflicts; one matching base also needs the same source and tight current metric/overlap. The existing posterior is retained for action switching, with an additional consecutive-vote requirement and immediate contradiction veto. Added regression for alternating TOP IDs/directions. Full ROS build and camera tests are required.

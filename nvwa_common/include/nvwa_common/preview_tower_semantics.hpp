@@ -45,6 +45,8 @@ struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=f
  std::string semantic_action="UNKNOWN",semantic_state="UNKNOWN",veto_sources;
  int64_t semantic_age_ns=-1;
  uint64_t current_source_id=0; // current input namespace, not display ID
+ std::string top_action_raw="UNKNOWN",top_action_visual="UNKNOWN",top_action_pending="UNKNOWN";
+ int top_action_streak=0;bool top_action_current=false,base_identity_reused=false;
 };
 // Semantic state belongs to the associated object, not the current rectangle.
  // Evidence timestamps describe freshness; they never erase an associated model.
@@ -73,6 +75,10 @@ class TowerSemanticDisplay {
    // semantic verdict.
    std::array<double,3> anchor_velocity{};
    int64_t anchor_stamp=0;
+   // Visual top direction is separate from tower identity and action gates.
+   std::string top_visual="UNKNOWN",top_pending="UNKNOWN",action_pending="UNKNOWN";
+   int top_streak=0,action_streak=0;
+   int64_t top_seen=0;
  };
  std::vector<Entry> tracks_;int64_t last_=0;uint64_t serial_=0;
  static bool valid(const TowerDisplaySample& s){
@@ -136,6 +142,8 @@ public:
  // Loss of reference revokes physical evidence without resetting identity.
  void invalidateGravityEvidence(){for(auto& e:tracks_){
    e.direction=PreviewCategoricalFilter<3>{};e.structure=PreviewCategoricalFilter<2>{};
+   e.top_visual=e.top_pending=e.action_pending="UNKNOWN";
+   e.top_streak=e.action_streak=0;e.top_seen=0;
    e.types.clear();e.stable.action="UNKNOWN";e.action_seen=0;e.type_seen=0;
    e.measured_full_at=0;e.measured_full_type.clear();e.full_slot_tracks={};
    e.evidence_action="UNKNOWN";e.evidence_type.clear();e.evidence_slots={};e.evidence_at=0;
@@ -168,16 +176,23 @@ public:
      const auto age=now-e.seen;if(age>1000000000LL)continue;
      const double iou=overlap(s.box,t.box);
      const bool same=s.id==t.id,metric=s.anchor_valid&&t.anchor_valid;
-     int shared=0,conflicting=0;
+     int shared=0,conflicting=0,base_shared=0,base_conflicts=0;
+     bool top_conflict=false;
      for(size_t k=0;k<3;++k)if(s.observed_slot_tracks[k]&&t.observed_slot_tracks[k]){
-       if(s.observed_slot_tracks[k]==t.observed_slot_tracks[k])++shared;else ++conflicting;
+       if(s.observed_slot_tracks[k]==t.observed_slot_tracks[k]){++shared;if(k<2)++base_shared;}
+       else {++conflicting;if(k<2)++base_conflicts;else top_conflict=true;}
      }
+     // TOP detector identity may change with its appearance. Preserve the
+     // tower ID only when independently measured base identity corroborates it.
+     const bool base_pair=base_shared==2&&!base_conflicts;
+     const bool top_remap=top_conflict&&!base_conflicts&&
+       (base_pair||(base_shared==1&&same&&metric));
      if(multi_scene){
        // Physical IDs, not appearance or a nominal layer-height translation,
        // distinguish adjacent full/partial towers. Do not inherit a different
        // observed stack's history even when the 2-D rectangles overlap.
        if(slotCount(s.observed_slot_tracks)&&slotCount(t.observed_slot_tracks)){
-         if(!shared||conflicting)continue;
+         if(!shared||base_conflicts||(conflicting&&!top_remap))continue;
        }else if(!same||!metric)continue;
      }
      double distance=0.;
@@ -197,6 +212,9 @@ public:
        }
        for(int k=0;k<3;++k){const double d=s.anchor[k]-predicted[k];distance+=d*d;}
        distance=std::sqrt(distance);
+       // A one-base TOP remap needs tight actual spatial evidence; do not
+       // let the nominal-height exception justify a different tower.
+       if(top_remap&&!base_pair&&(!std::isfinite(distance)||distance>.065||iou<.45))continue;
        // The identity anchor is the centre of the LOWEST visible block, so a
        // chain that gains or loses a layer moves it by exactly that layer
        // height (350 mm for a base or middle, 200 mm for the top). When the
@@ -242,7 +260,7 @@ public:
      if(metric&&distance>.10&&iou<.60)continue;
      costs[i][j]=.75*(1.-iou)+.22*(metric?std::min(1.,distance/.18):.65)+
        .12*double(age)/1e9+(same?0.:.06);
-     if(multi_scene)costs[i][j]-=.40*shared;
+     if(multi_scene)costs[i][j]-=.40*shared+(base_pair?.20:0.);
    }
    if(multi_scene){
      // With incomplete identities two observations may still compete for
@@ -267,6 +285,26 @@ public:
      const bool fresh=assoc[i]<0;
      if(!fresh)e=tracks_[size_t(assoc[i])];
      else {e.stable=s;e.stable.id=++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}
+     const bool base_reused=!fresh&&(
+       (s.observed_slot_tracks[0]&&s.observed_slot_tracks[0]==e.raw.observed_slot_tracks[0])||
+       (s.observed_slot_tracks[1]&&s.observed_slot_tracks[1]==e.raw.observed_slot_tracks[1]));
+     const bool consecutive=!fresh&&now-e.seen<=100000000LL;
+     // Independent current top color is preferred; if the two current
+     // sources disagree, neither is a reliable vote. This visual-only
+     // filter is allowed on partial towers, never used to authorize action.
+     std::string top_raw=s.observed_slot_tracks[2]?s.measured_top_action:"UNKNOWN";
+     if(s.observed_slot_tracks[2]&&s.metric_full_observed&&knownAction(s.action)){
+       if(!knownAction(top_raw))top_raw=s.action;
+       else if(top_raw!=s.action)top_raw="UNKNOWN";
+     }
+     if(knownAction(top_raw)){
+       if(consecutive&&e.top_pending==top_raw)++e.top_streak;
+       else {e.top_pending=top_raw;e.top_streak=1;}
+       e.top_streak=std::min(3,e.top_streak);
+       if(e.top_streak>=3){e.top_visual=top_raw;e.top_seen=now;}
+       else if(top_raw==e.top_visual)e.top_seen=now;
+     }else{e.top_pending="UNKNOWN";e.top_streak=0;}
+     if(!s.observed_slot_tracks[2]||!e.top_seen||now-e.top_seen>750000000LL)e.top_visual="UNKNOWN";
      // Update the association-only anchor velocity from the PREVIOUS raw
      // sample still carried in e.raw. Nothing here becomes a measurement.
      if(s.anchor_valid){
@@ -325,12 +363,18 @@ public:
      else {e.stable.box=s.box;e.stable.rigid_box=false;e.filter={};}
      e.stable.partial_supported=s.partial_supported;
      const bool current_structure=kind(e.stable.type)==new_kind&&new_kind!=1;
+     const bool action_vote=current_structure&&new_kind==3&&s.metric_full_observed&&knownAction(s.action)&&
+       (!knownAction(s.measured_top_action)||s.measured_top_action==s.action);
+     if(!action_vote||structure_change){e.action_pending="UNKNOWN";e.action_streak=0;}
      if(new_kind==2&&kind(e.stable.type)==2){e.direction.reset();e.stable.action="NO_ACT";e.action_seen=0;}
-     else if(current_structure&&new_kind==3&&s.metric_full_observed&&knownAction(s.action)){
+     else if(action_vote){
        const int candidate=actionIndex(s.action);
+       if(consecutive&&e.action_pending==s.action)++e.action_streak;
+       else {e.action_pending=s.action;e.action_streak=1;}
+       e.action_streak=std::min(3,e.action_streak);
        e.direction.observe(candidate);
        if(s.action==e.stable.action)e.action_seen=now;
-       if(e.direction.supports(candidate,knownAction(e.stable.action)?.95:.92,3)){
+       if(e.action_streak>=3&&e.direction.supports(candidate,knownAction(e.stable.action)?.95:.92,3)){
          e.stable.action=s.action;e.action_seen=now;
        }
      }
@@ -345,7 +389,8 @@ public:
      // A current confirmed missing layer always vetoes the suggestion,
      // regardless of the smoothed category. A mere partial view is history.
      if(kind(shown.type)==2||kind(shown.type)==1)shown.action="NO_ACT";
-     const bool action_held=knownAction(shown.action)&&(stale_action||!current_structure||s.action!=shown.action||s.type!=shown.type);
+     const bool action_held=knownAction(shown.action)&&(stale_action||!current_structure||s.action!=shown.action||s.type!=shown.type||
+       (knownAction(s.measured_top_action)&&s.measured_top_action!=shown.action));
      const bool confirming=s.type!=shown.type||!current_structure;
      // Structure certainty is independent of flip direction. Only a current
      // measured full chain (or explicitly marked history) earns green.
@@ -405,6 +450,10 @@ public:
      out.push_back({shown,false,confirming||limited,action_held&&!limited,
        new_kind!=3||action_held||limited||!s.metric_full_observed,hue,e.direction.p,e.structure.p});
      auto& result=out.back();result.current_source_id=s.id;
+     result.base_identity_reused=base_reused;
+     result.top_action_raw=top_raw;result.top_action_visual=e.top_visual;
+     result.top_action_pending=e.top_pending;result.top_action_streak=e.top_streak;
+     result.top_action_current=knownAction(top_raw)&&top_raw==e.top_visual&&e.top_streak>=3;
      auto reason=[&](bool active,const char* why){
        if(active){if(!result.veto_sources.empty())result.veto_sources+=",";result.veto_sources+=why;}
      };

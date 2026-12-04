@@ -255,6 +255,21 @@ int main(){
      assert(pair[i%2].value.id==li&&pair[1-i%2].value.id==ri&&li!=ri);
      if(i>=2){assert(towerCurrentAdvisory(pair[i%2])=="KEEP");assert(towerCurrentAdvisory(pair[1-i%2])=="HALF_TURN");}
    }
+   // Alternating TOP track IDs and color votes must not mint tower IDs
+   // when both independently measured bases still agree.
+   for(int i=0;i<12;++i){
+     auto flicker=left;flicker.observed_slot_tracks[2]=i%2?13:113;
+     flicker.measured_slot_tracks=flicker.observed_slot_tracks;
+     flicker.action=i%2?"KEEP":"HALF_TURN";flicker.measured_top_action=flicker.action;
+     const auto p=multi.update({right,flicker},ts+=33333333LL);
+     assert(p.size()==2&&p[0].value.id==ri&&p[1].value.id==li);
+     assert(p[1].base_identity_reused&&p[1].top_action_visual=="KEEP");
+     if(i%2==0)assert(towerCurrentAdvisory(p[1])=="UNKNOWN"&&!p[1].top_action_current);
+   }
+   for(int i=0;i<8;++i){
+     const auto p=multi.update({left,right},ts+=33333333LL);
+     assert(p[0].value.id==li&&p[1].value.id==ri);
+   }
    auto half=right;half.id=202;half.type="BB PARTIAL";half.action="NO_ACT";
    half.metric_full_observed=false;half.measured_slot_tracks={};half.observed_slot_tracks={21,22,0};
    half.box={35,60,135,200};

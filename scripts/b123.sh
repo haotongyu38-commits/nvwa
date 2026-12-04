@@ -46,12 +46,12 @@ verify_b123_binaries() {
     echo "[B123] Wrong installed prefix: $prefix" >&2; return 1;
   }
   for exe in "$prefix/lib/nvwa_br_tensorrt/br_b54_live" "$prefix/lib/nvwa_br_tensorrt/br_tensorrt_box_pipeline"; do
-    [[ -x "$exe" ]] && LC_ALL=C grep -aFq B123_TOWER_CARDS_V2 "$exe" || {
+    [[ -x "$exe" ]] && LC_ALL=C grep -aFq B123_TOWER_CARDS_V3 "$exe" || {
       echo "[B123] Missing or stale binary: $exe; run bash scripts/b123.sh build" >&2; return 1;
     }
   done
   component="$prefix/lib/libbr_tensorrt_box_component.so"
-  [[ -f "$component" ]] && LC_ALL=C grep -aFq B123_TOWER_CARDS_V2 "$component" || {
+  [[ -f "$component" ]] && LC_ALL=C grep -aFq B123_TOWER_CARDS_V3 "$component" || {
     echo "[B123] Missing or stale component: $component" >&2; return 1;
   }
   export B123_REQUIRED_PREFIX="$(realpath "$prefix")"
@@ -65,7 +65,7 @@ verify_b123_receipt() {
   tail -n +2 "$receipt" | sha256sum --check --status || {
     echo "[B123] Installed binaries changed since build; rebuild." >&2; return 1;
   }
-  echo "[B123] VERIFIED BUILD $(git rev-parse --short HEAD) | $B123_REQUIRED_PREFIX | B123_TOWER_CARDS_V2"
+  echo "[B123] VERIFIED BUILD $(git rev-parse --short HEAD) | $B123_REQUIRED_PREFIX | B123_TOWER_CARDS_V3"
 }
 case "${1:-}" in
 build|build-all)

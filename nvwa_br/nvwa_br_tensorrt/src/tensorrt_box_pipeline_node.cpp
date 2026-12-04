@@ -4558,7 +4558,7 @@ private:
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
         add(task.status[0],"tower_debug_team",flip_target_=="RED_UP"?"RED":flip_target_=="BLUE_UP"?"BLUE":"UNKNOWN");
         std::string debug_tower_codes;
-        [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V2";
+        [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V3";
         add(task.status[0],"tower_card_schema",card_schema);
         size_t debug_tower_row=0;
         for(const auto& t:shown_towers){
@@ -4712,6 +4712,14 @@ private:
           add(task.status[0],"tower_card_measured_"+team_id,
             b121_slot_string(card_current?raw->observed_slot_tracks:v.observed_slot_tracks));
           add(task.status[0],"tower_card_reference_"+team_id,debug_state.reference);
+          const auto visual_top=nvwa::towerTeamPreview(flip_target_,true,t.top_action_visual);
+          add(task.status[0],"tower_card_top_visual_"+team_id,visual_top.up);
+          add(task.status[0],"tower_card_top_current_"+team_id,t.top_action_current?"true":"false");
+          add(task.status[0],"tower_top_action_raw_"+team_id,t.top_action_raw);
+          add(task.status[0],"tower_top_action_stable_"+team_id,t.top_action_visual);
+          add(task.status[0],"tower_top_action_pending_"+team_id,t.top_action_pending);
+          add(task.status[0],"tower_top_action_streak_"+team_id,std::to_string(t.top_action_streak));
+          add(task.status[0],"tower_base_identity_reused_"+team_id,t.base_identity_reused?"true":"false");
           ++debug_tower_row;
           add(task.status[0],"tower_team_owner_"+team_id,team_view.owner);
           add(task.status[0],"tower_team_top_up_"+team_id,team_view.up);
