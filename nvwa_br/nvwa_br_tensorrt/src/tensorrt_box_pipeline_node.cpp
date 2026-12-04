@@ -3368,7 +3368,7 @@ private:
         size_t pose_valid_count=0,pose_fused_count=0,pose_budget_skips=0;
         int64_t pnp_elapsed_ns=0;
         std::string best_pose_gate="NO_STRICT_TOWER";
-        uint64_t best_pose_track=0;
+        uint64_t best_pose_track=0,best_pose_source_id=0;
         const auto tower_pose_start=steadyNs();
         // Cache each ordered candidate pair once. The legacy optical-XY
         // screen is diagnostic only: pitch/roll must not veto local contact.
@@ -4389,7 +4389,12 @@ private:
           }
           add(pose_row,"execution_authorized","false");
           task.status.push_back(std::move(pose_row));
-          if(chain.size()>best_layers||(chain.size()==best_layers&&pose.valid&&!best_pose.valid)){
+          // Root scheduling is no longer detection order. Keep the legacy
+          // best-pose tie deterministic for equally supported towers.
+          if(chain.size()>best_layers||(chain.size()==best_layers&&
+             ((pose.valid&&!best_pose.valid)||(active_roots.size()>1&&pose.valid==best_pose.valid&&
+               tower_id&&(!best_pose_source_id||tower_id<best_pose_source_id))))){
+            best_pose_source_id=tower_id;
             best_layers=chain.size();best_inferred=inferred;best_sequence=sequence;
             best_pose=pose;best_pose_number=towers;best_pose_planes=bottom.plane_count;
             best_pose_gate=pnp_gate;
@@ -4682,9 +4687,11 @@ private:
           const std::string row_prefix="ID"+team_id+" "+debug_state.code+" ";
           const bool reference_only=debug_state.source=="HISTORY"||debug_state.source=="CURRENT_WITH_HISTORY";
           const auto row_suffix=team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
-            reference_only?"历史参考·不翻转":nvwa::towerDebugStructure(debug_state.structure,true);
+            nvwa::towerDebugStructure(debug_state.structure,true)+(reference_only?"·历史参考":
+              debug_state.structure=="FULL"?"·方向待查":"");
           const auto row_suffix_en=team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
-            reference_only?"HISTORY / NO FLIP":nvwa::towerDebugStructure(debug_state.structure,false);
+            nvwa::towerDebugStructure(debug_state.structure,false)+(reference_only?" / HISTORY":
+              debug_state.structure=="FULL"?" / DIR UNKNOWN":"");
           add(task.status[0],"tower_debug_row_"+std::to_string(debug_tower_row),row_prefix+row_suffix);
           add(task.status[0],"tower_debug_row_en_"+std::to_string(debug_tower_row),row_prefix+row_suffix_en);
           ++debug_tower_row;
@@ -4825,6 +4832,7 @@ private:
         add(task.status[0],"tower_sequence",best_sequence);
         add(task.status[0],"tower_pose_valid",best_pose.valid?"true":"false");
         add(task.status[0],"tower_pose_number",std::to_string(best_pose_number));
+        add(task.status[0],"tower_pose_source_id",std::to_string(best_pose_source_id));
         add(task.status[0],"tower_pose_source",best_pose.source);
         add(task.status[0],"tower_pose_pnp_reason",best_pose.pnp_reason);
         add(task.status[0],"tower_pose_pnp_gate",best_pose_gate);

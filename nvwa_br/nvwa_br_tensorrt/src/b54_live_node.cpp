@@ -833,7 +833,7 @@ int main(int argc,char** argv){
               // view. Each line is emitted from one semantic display ID.
               for(int i=0;i<5;++i){
                 const auto key=std::to_string(i);
-                const auto line=field(evidence,"tower_debug_row_"+key);
+                const auto line=field(evidence,"tower_debug_row_"+key,"");
                 if(line.empty())break;
                 p(486+row*24,line,field(evidence,"tower_debug_row_en_"+key,line),14);
                 ++row;
@@ -988,8 +988,9 @@ int main(int argc,char** argv){
           (team_known?" · 归属："+std::string(team_view.owner=="RED"?"红队":team_view.owner=="BLUE"?"蓝队":"无"):
            " · 归属待查");
         panel_context=team_context;
-        p(609,team_context,"Team "+std::string(red_team?"RED":blue_team?"BLUE":"UNSET")+" / "+debug_code+
-          (team_known?" / owner "+team_view.owner:" / owner unknown"),15,{185,190,195});
+        p(609,team_context,"Team "+std::string(red_team?"RED":blue_team?"BLUE":"UNSET")+
+          (multi_tower?" / "+count+" towers":" / "+debug_code+
+            (team_known?" / owner "+team_view.owner:" / owner unknown")),15,{185,190,195});
         p(633,panel_result_label,team_known?nvwa::towerTeamLabel(team_view,false):panel_result_label,team_known?20:23,(current_known||(!completion_ok&&history_ok))?cv::Scalar(230,240,245):cv::Scalar(80,210,255));
         p(654,status,status,14,panel_result_current?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
         if(node->experimental())p(676,"B 切换融合/实验  D 深度  A 平面  Q 退出","B fusion/exp D depth A planes Q quit",15);
