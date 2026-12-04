@@ -38,6 +38,7 @@
 #include <nvwa_common/edge_border_audit.hpp>
 #include <nvwa_common/face_grid_audit.hpp>
 #include <nvwa_common/b123_shadow_pnp.hpp>
+#include <nvwa_common/b123_mask_plane_span.hpp>
 #include <nvwa_common/acquisition_cache.hpp>
 #include <nvwa_common/geometry_fair_order.hpp>
 #include <nvwa_common/track_reference.hpp>
@@ -249,6 +250,7 @@ public:
       trace_pub_=create_publisher<Array>("/br/diagnostics/b54_trace",rclcpp::QoS(20).best_effort());
     }
     b123_shadow_=envFlag("B123_SHADOW");
+    b123_edge_shadow_=b123_shadow_&&envFlag("B123_EDGE_SHADOW");
     if(b123_shadow_){
       if(!trace_pub_)trace_pub_=create_publisher<Array>("/br/diagnostics/b54_trace",rclcpp::QoS(20).best_effort());
       const char* order=std::getenv("B123_KPT_ORDER");
@@ -831,6 +833,7 @@ private:
   struct B123LegacyEvidence {
     std::optional<cv::Vec3d> plane,center_mm,depth_seed_mm,pre_ordered_mm;
     size_t plane_inliers=0;
+    nvwa::b123::MetricFace span_face;
     std::string source="NONE",pre_ordered_source="NONE",dependency="NO_LEGACY",seed_source="NONE";
     bool used_pose_front=false,used_ordered=false;
     int seed_points=0,legacy_pose_index=-1;
@@ -977,6 +980,33 @@ private:
       std::string errors;for(double e:result.yaw_rms){if(!errors.empty())errors+=",";errors+=str(e);}
       add(row,"b123_pnp_yaw_rms_px",errors);
       add(row,"b123_depth_plane_inliers",std::to_string(legacy?legacy->plane_inliers:0));
+      if(b123_edge_shadow_){
+        const auto started=steadyNs();
+        nvwa::b123::MaskSpan span;
+        if(skipped)span.reason=skipped;
+        else if(!legacy||!has_seg)span.reason="NO_SEG_INSTANCE";
+        else if(!nvwa::b123::calibrationValid(K,D))span.reason="INVALID_CALIB";
+        else span=nvwa::b123::measureMaskSpan(legacy->span_face,mask,K,D);
+        add(row,"b123_span_valid",span.valid?"true":"false");
+        add(row,"b123_span_reason",span.reason);
+        add(row,"b123_span_seg_nominal_mm",nominal(sc)?str(nominal(sc)):"--");
+        add(row,"b123_span_facing",str(span.facing));
+        add(row,"b123_span_plane_fraction",legacy&&legacy->span_face.available?str(legacy->span_face.fraction):"--");
+        for(int axis=0;axis<2;++axis){
+          const std::string k=axis?"_v":"_u";
+          add(row,"b123_span_depth_mm"+k,str(1000.*span.depth[axis]));
+          add(row,"b123_span_rgb_mm"+k,str(1000.*span.rgb[axis]));
+          add(row,"b123_span_mad_mm"+k,str(1000.*span.mad[axis]));
+          add(row,"b123_span_sections"+k,std::to_string(span.scans[axis]));
+        }
+        std::string extensions;
+        if(span.rgb[0]>=0.&&span.rgb[1]>=0.)for(double x:span.extension){
+          if(!extensions.empty())extensions+=",";
+          extensions+=cv::format("%.3f",x*1000.);
+        }
+        add(row,"b123_span_side_extension_mm",extensions.empty()?"--":extensions);
+        add(row,"b123_span_ms",skipped?"--":str(double(steadyNs()-started)*1e-6));
+      }
       add(row,"b123_instance_eval_ms",skipped?"--":str(double(steadyNs()-eval_start)*1e-6));
       audit.status.push_back(std::move(row));
     }
@@ -1887,6 +1917,20 @@ private:
       const auto measured=hint.measured?*hint.measured:nvwa::measureVisibleEdges(points);
       if(!measured.plane_count){note("FITTED","NO_PLANE");add(task.status[0],"geometry_seg_reject_"+std::to_string(si),"NO_PLANE");++no_plane;continue;}
       note("FITTED","PLANE_AVAILABLE");
+      // Copy only the original dominant plane and its raw observed outline.
+      // No size, class, PnP or refined CAD prior enters the experimental span.
+      if(b123_edge_shadow_&&si<b123_legacy.size()&&hint.source=="RAW_MASK"&&!hint.inferred&&
+         measured.single_face&&!measured.planes.empty()){
+        const auto& plane=measured.planes.front();
+        for(const auto& face:measured.outlines)if(face.plane_index==0){
+          auto& f=b123_legacy[si].span_face;
+          f.normal={plane.normal.x(),plane.normal.y(),plane.normal.z()};
+          f.offset=plane.offset;f.rms=plane.rmse;f.inliers=plane.inliers.size();
+          f.fraction=double(f.inliers)/points.size();
+          for(size_t i=0;i<4;++i){const auto& q=face.raw_extent_corners[i];f.raw[i]={q.x(),q.y(),q.z()};}
+          f.available=true;break;
+        }
+      }
       measured_ok[si]=true;
       triples+=measured.orthogonal_triples;
       const auto size=nvwa::previewSizeEvidence(measured);
@@ -5853,7 +5897,7 @@ private:
   std::shared_ptr<Job> geometry_pending_;
   std::optional<GeometrySnapshot> geometry_snapshot_;
   std::thread geometry_worker_;
-  bool b123_shadow_=false,b123_order_defined_=false,b123_stop_=false;
+  bool b123_shadow_=false,b123_order_defined_=false,b123_stop_=false,b123_edge_shadow_=false;
   std::string b123_loaded_sha_,b123_expected_sha_;
   std::mutex b123_mutex_;
   std::condition_variable b123_cv_;
