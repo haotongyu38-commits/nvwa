@@ -2888,7 +2888,7 @@ private:
     nvwa::TowerPoseDisplayFilter tower_pose_display;
     nvwa::PreviewFaceModeFilter tower_face_mode;
     nvwa::TowerSemanticDisplay tower_semantic;
-    int64_t display_rearm=0;uint64_t inset_id=0;uint64_t display_reset_count=0,cert_reset_count=0;
+    int64_t display_rearm=0;uint64_t display_reset_count=0,cert_reset_count=0;
     // The cropped-base probe votes on a 45-point RGB-D grid under the current
     // middle CAD. With few samples it flips on single-frame depth noise, and
     // its verdict drives partial_full, which changes both the tower type and
@@ -2900,7 +2900,7 @@ private:
     const auto reset_consensus=[&](bool reset_display=true){
       ++cert_reset_count;
       b121_tracker_.reset();
-      if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();tower_semantic.reset();inset_id=0;cropped_base_verdict={};}
+      if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();tower_semantic.reset();cropped_base_verdict={};}
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
@@ -4514,6 +4514,8 @@ private:
           if(!dst.empty())dst+="|";dst+=reason;
         };
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
+        add(task.status[0],"tower_debug_team",flip_target_=="RED_UP"?"RED":flip_target_=="BLUE_UP"?"BLUE":"UNKNOWN");
+        std::string debug_tower_codes;
         for(const auto& t:shown_towers){
           const auto& v=t.value;held_towers+=t.held;
           const auto category=t.visual_category.empty()?nvwa::towerDisplayCategory(v.type,v.action,t.held,t.confirming):t.visual_category;
@@ -4614,7 +4616,6 @@ private:
           }
           if(history_structure||v.projected_unconfirmed)b54::dashedTowerBox(r.base,a,b,col);
           else b54::hatchBox(r.base,a,b,col,8);
-          const std::string zh=(history_structure?"历史结构 · ":"")+b54::towerCategoryLabel(v.type,category);
           const auto current_action=nvwa::towerCurrentAdvisory(t);
           // Ownership is independent of base colors. Require current full
           // geometry and a unique matching raw current observation/action.
@@ -4628,6 +4629,20 @@ private:
             v.type.rfind("STANDARD ",0)==0&&!history_structure&&!t.held&&
             v.missing_slot_state!="EMPTY_CANDIDATE"&&v.missing_slot_state!="CONFIRMED_EMPTY";
           const auto team_view=nvwa::towerTeamPreview(flip_target_,team_full,current_action);
+          const auto debug_state=nvwa::towerDebugState(v.type,
+            raw_matches==1&&raw!=tower_display_input.end()&&raw->current&&!t.held?raw->type:"",
+            v.metric_full_observed,history_structure||t.held||v.remembered_full||v.projected_history||v.single_slot_history,
+            v.projected_unconfirmed,v.partial_supported);
+          if(shown_towers.size()<=3||std::count(debug_tower_codes.begin(),debug_tower_codes.end(),',')<2){
+            if(!debug_tower_codes.empty())debug_tower_codes+=", ";
+            debug_tower_codes+="ID"+std::to_string(v.id)+":"+debug_state.code;
+          }
+          if(shown_towers.size()==1){
+            add(task.status[0],"tower_debug_code",debug_state.code);
+            add(task.status[0],"tower_debug_reference",debug_state.reference);
+            add(task.status[0],"tower_debug_structure",debug_state.structure);
+            add(task.status[0],"tower_debug_source",debug_state.source);
+          }
           const auto team_id=std::to_string(v.id);
           add(task.status[0],"tower_team_owner_"+team_id,team_view.owner);
           add(task.status[0],"tower_team_top_up_"+team_id,team_view.up);
@@ -4661,42 +4676,22 @@ private:
             current_action=="QUARTER_TURN"?"翻转90°":current_action=="HALF_TURN"?"翻转180°":
             current_action=="KEEP"?"无需翻转":"证据不足·待复核";
           const bool team_known=team_view.relation!="UNKNOWN";
-          const std::string label="ID"+std::to_string(v.id)+" "+(team_known?
-            nvwa::towerTeamLabel(team_view,true):zh+" "+action);
+          const std::string prefix="ID"+std::to_string(v.id)+" "+debug_state.code+" ";
+          const std::string historical=debug_state.source=="HISTORY"||debug_state.source=="CURRENT_WITH_HISTORY"?"历史参考·":"";
+          const std::string top_up=team_view.up=="RED_UP"?"红上":team_view.up=="BLUE_UP"?"蓝上":"双色上";
+          const std::string label=prefix+(team_known?
+            (team_view.relation=="UNCLAIMED"?nvwa::towerTeamLabel(team_view,true):
+              top_up+"·"+nvwa::towerTeamLabel(team_view,true)):
+            historical+(pending_zh.empty()?nvwa::towerDebugStructure(debug_state.structure,true)+"·"+action:pending_zh));
           const auto ts=overlayExtent(label,label,.40);
           const cv::Point pos(std::clamp(a.x,0,std::max(0,r.base.cols-ts.width-2)),std::clamp(a.y-4,48,r.base.rows-8));
           cv::rectangle(r.base,pos+cv::Point(0,-ts.height-2),pos+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
-          overlayText(r.base,label,"ID"+std::to_string(v.id)+" "+(team_known?
-            nvwa::towerTeamLabel(team_view,false):category+" "+v.type+" "+(pending_en.empty()?current_action:pending_en)),pos,.40,col);
+          overlayText(r.base,label,prefix+(team_known?
+            nvwa::towerTeamLabel(team_view,false):nvwa::towerDebugStructure(debug_state.structure,false)+" "+(pending_en.empty()?current_action:pending_en)),pos,.40,col);
         }
-        // Fixed bottom-right pose inset. Keep the selected material identity
-        // while observed, otherwise choose the closest current measured cube.
-        const WeightedRow* inset_selected=nullptr;
-        for(const auto& w:weighted)if(w.shown_cube&&!w.inferred&&!w.shown_cube->inferred){
-          if(w.rigid_display_id&&w.rigid_display_id==inset_id){inset_selected=&w;break;}
-          if(!inset_selected||w.shown_cube->center.z()<inset_selected->shown_cube->center.z())inset_selected=&w;
-        }
-        if(inset_selected&&r.base.cols>=220&&r.base.rows>=160){
-          const auto& pose=*inset_selected->shown_cube;inset_id=inset_selected->rigid_display_id;
-          const int x=r.base.cols-184,y=r.base.rows-132; // reserve GUI footer
-          cv::rectangle(r.base,{x,y},{r.base.cols-1,r.base.rows-25},cv::Scalar(18,18,18),-1);
-          const cv::Point origin(x+137,y+59);
-          const cv::Scalar colors[3]={{50,70,255},{70,220,70},{255,150,45}};
-          const char* names[3]={"X","Y","Z"};
-          for(int k=0;k<3;++k){
-            const Eigen::Vector3d axis=pose.axes.col(k);
-            const cv::Point end=origin+cv::Point(cvRound(29*axis.x()),cvRound(29*axis.y()));
-            if(cv::norm(end-origin)>2.)cv::arrowedLine(r.base,origin,end,colors[k],2,cv::LINE_AA,0,.22);
-            else cv::circle(r.base,origin,3,colors[k],axis.z()>0?1:-1,cv::LINE_AA);
-            overlayText(r.base,names[k],names[k],end+cv::Point(3,-3),.32,colors[k]);
-          }
-          const std::string title="方块 "+std::to_string(inset_id)+" 位姿";
-          overlayText(r.base,title,"Cube pose",{x+5,y+15},.32,{220,220,220});
-          overlayText(r.base,cv::format("X %.0f mm",pose.center.x()*1000.),cv::format("X %.0f mm",pose.center.x()*1000.),{x+5,y+36},.32,colors[0]);
-          overlayText(r.base,cv::format("Y %.0f mm",pose.center.y()*1000.),cv::format("Y %.0f mm",pose.center.y()*1000.),{x+5,y+54},.32,colors[1]);
-          overlayText(r.base,cv::format("Z %.0f mm",pose.center.z()*1000.),cv::format("Z %.0f mm",pose.center.z()*1000.),{x+5,y+72},.32,colors[2]);
-          overlayText(r.base,"相机坐标 · 显示位姿","Optical / display pose",{x+5,y+98},.30,{180,180,180});
-        }
+        // Per-cube XYZ/axis inset removed from the debug canvas only.
+        // The pose calculation, publications and diagnostics remain unchanged.
+        add(task.status[0],"tower_debug_codes",debug_tower_codes);
         add(task.status[0],"b121_tracking_enabled",b121_tracking_?"true":"false");
         add(task.status[0],"b121_legacy_rigid_enabled",b121_legacy_rigid_?"true":"false");
         add(task.status[0],"b121_missing_projection_enabled",b121_tracking_&&!b121_disable_missing_projection_?"true":"false");

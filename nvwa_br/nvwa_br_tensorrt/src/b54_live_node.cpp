@@ -751,7 +751,12 @@ int main(int argc,char** argv){
         was_fresh=fresh;
         next=begin+200ms;panel=cv::Mat(720,480,CV_8UC3,cv::Scalar(35,25,16));
         auto p=[&](int y,std::string zh,std::string en,int size=18,cv::Scalar c={230,240,245}){text.put(panel,zh,en,{18,y},size,c);};
-        p(38,"MEIC · 视觉识别","MEIC Vision",25);p(65,"只读预览","READ ONLY",15,{185,170,150});
+        p(38,"MEIC · 视觉识别","MEIC Vision",25);
+        const bool red_team=task_target=="RED_UP",blue_team=task_target=="BLUE_UP";
+        const std::string team_name=red_team?"红队":blue_team?"蓝队":"未设置";
+        const cv::Scalar team_color=red_team?cv::Scalar(95,105,255):blue_team?cv::Scalar(255,175,85):cv::Scalar(185,190,195);
+        p(65,"当前队伍："+team_name+"  ·  只读预览",
+          red_team?"TEAM RED / READ ONLY":blue_team?"TEAM BLUE / READ ONLY":"TEAM UNSET / READ ONLY",18,team_color);
         for(int y:{85,215,380})cv::rectangle(panel,{12,y,456,y==85?115:y==215?150:260},{53,39,26},-1);
         p(112,"帧率","PERFORMANCE",20,{220,210,100});
         if(!experimental_view){
@@ -799,15 +804,26 @@ int main(int argc,char** argv){
             p(355,"塔位姿待测","Tower pose unavailable",14,{185,170,150});
           }
           if(evidence){
-            if(field(evidence,"tower_display_category").empty()){
-              p(438,"完全 "+field(evidence,"tower_display_complete","0")+"  三层 "+field(evidence,"tower_display_three_layer","0")+"  错误 "+field(evidence,"tower_display_wrong","0"),
-                "Complete "+field(evidence,"tower_display_complete","0")+" / Three "+field(evidence,"tower_display_three_layer","0")+" / Wrong "+field(evidence,"tower_display_wrong","0"),15);
+            const auto tower_count=field(evidence,"tower_display_count","0");
+            if(tower_count=="1"){
+              const auto code=field(evidence,"tower_debug_code",nvwa::towerTypeCode(field(evidence,"tower_display_type")));
+              const auto structure=field(evidence,"tower_debug_structure");
+              const auto source=field(evidence,"tower_debug_source");
+              const auto ref=field(evidence,"tower_debug_reference","--");
+              p(438,"塔型："+code+"  ·  "+nvwa::towerDebugStructure(structure,true),
+                "Tower "+code+" / "+nvwa::towerDebugStructure(structure,false),19,
+                structure=="FULL"?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
+              const auto reference=ref!="--"&&ref!=code?" · 参考 "+ref:"";
+              p(461,"来源："+nvwa::towerDebugSource(source,true)+reference,
+                "Source: "+nvwa::towerDebugSource(source,false)+(ref!="--"&&ref!=code?" / ref "+ref:""),14);
+            }else if(tower_count=="0"){
+              p(438,"当前未确认塔体","NO CURRENT TOWER",18,{80,210,255});
+              p(461,"等待独立塔体观测","Waiting for tower evidence",14);
             }else{
-              const auto category=field(evidence,"tower_display_category");
-              const auto type=field(evidence,"tower_display_type");
-              p(438,b54::towerCategoryLabel(type,category),"Tower "+category+" "+type,15,b54::towerCategoryColor(category));
+              p(438,"多塔："+tower_count+"座 · 独立判断","Multiple towers: "+tower_count,18);
+              p(461,field(evidence,"tower_debug_codes","--")+" · 详见图中标签",
+                field(evidence,"tower_debug_codes","--")+" / see labels",14);
             }
-            p(461,"局部方向 "+field(evidence,"local_flip_max_frames","0")+"/5  未决 "+field(evidence,"unresolved_top")+"  局部框 "+field(evidence,"b56_upper_partial_count","0"),"Flip consensus "+field(evidence,"flip_frames")+"/5 unresolved "+field(evidence,"unresolved_top")+" partial "+field(evidence,"b56_upper_partial_count","0"),15);
             int row=0;
             std::vector<size_t> order;
             for(size_t i=1;i<evidence->status.size();++i)order.push_back(i);
@@ -935,22 +951,25 @@ int main(int argc,char** argv){
           field(evidence,"tower_display_type").rfind("STANDARD ",0)==0;
         panel_result_label=team_known?nvwa::towerTeamLabel(team_view,true):
           current_known?"当前确认："+label(current):
-          completion_ok?(known(completion_action)?"补全参考："+label(completion_action):"底层补全 · 方向待定"):
-          history_ok?"历史保持："+label(semantic):
+          completion_ok?"补全参考·暂不翻转":
+          history_ok?"历史参考·暂不翻转":
           structure_confirmed?"结构已确认 · 方向待定":"结果待确认";
         const std::string status=team_known?"塔顶"+
           std::string(team_view.up=="RED_UP"?"红上":team_view.up=="BLUE_UP"?"蓝上":"双色上")+" · 视觉判定，未核分":
           current_known?"当前完整实测 · 仅预览":
           completion_ok?"条件补全 · 非完整实测":
-          history_ok?"当前未确认 · 历史 "+std::to_string((age+now_ns-evidence_stamp)/1000000LL)+"ms":
+          history_ok?"历史方向："+label(semantic)+" · 非当前确认":
           structure_confirmed?"三层尺寸已实测 · 翻转方向未定":!gravity_ok?"重力参考无效 · 方向未知":hint.state;
         veto(semantic_state=="HELD"&&!age_valid,"SEMANTIC_EXPIRED");
         veto(completion_ok,"CONDITIONAL_COMPLETION_NOT_AUTHORIZED");
         panel_result_status=status;
-        const std::string team_context=team_known?
-          std::string(task_target=="RED_UP"?"本队：红队":"本队：蓝队")+" · "+field(evidence,"tower_display_type"):
-          hint.context;
-        p(609,team_context,team_known?"Team "+team_view.team+" / "+field(evidence,"tower_display_type"):team_context,14,{185,190,195});
+        const auto debug_code=field(evidence,"tower_debug_code","--");
+        const std::string team_context="本队："+team_name+" · 塔型："+debug_code+
+          (team_known?" · 归属："+std::string(team_view.owner=="RED"?"红队":team_view.owner=="BLUE"?"蓝队":"无"):
+           " · 归属待查");
+        panel_context=team_context;
+        p(609,team_context,"Team "+std::string(red_team?"RED":blue_team?"BLUE":"UNSET")+" / "+debug_code+
+          (team_known?" / owner "+team_view.owner:" / owner unknown"),15,{185,190,195});
         p(633,panel_result_label,team_known?nvwa::towerTeamLabel(team_view,false):panel_result_label,team_known?20:23,(current_known||(!completion_ok&&history_ok))?cv::Scalar(230,240,245):cv::Scalar(80,210,255));
         p(654,status,status,14,panel_result_current?cv::Scalar(110,220,110):cv::Scalar(80,210,255));
         if(node->experimental())p(676,"B 切换融合/实验  D 深度  A 平面  Q 退出","B fusion/exp D depth A planes Q quit",15);
