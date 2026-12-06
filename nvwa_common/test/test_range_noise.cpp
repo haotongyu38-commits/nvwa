@@ -14,6 +14,8 @@
 #include <nvwa_common/range_noise.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/preview_front_face.hpp>
+#include <nvwa_common/span_lattice.hpp>
+#include <nvwa_common/span_lattice_cubes.hpp>
 #include <opencv2/calib3d.hpp>
 #include <cassert>
 #include <cmath>
@@ -274,6 +276,74 @@ static void faceSizeTestCarriesTheMaskBoundaryRim(){
   assert(near_reason=="EDGE_LENGTH");
 }
 
+static void spanLatticeReadsTheMergedFaces(){
+  // Recorded merged instances at 2.5-3.2 m: no depth step across the seam, so
+  // only the measured extents can say how many blocks the face holds.
+  const auto row=fitSpanLattice(.683,.341);
+  assert(row&&row->cells()==2&&std::abs(row->edge-.35)<1e-9&&row->nx==2&&row->ny==1);
+  const auto stack=fitSpanLattice(.194,.414);
+  assert(stack&&stack->cells()==2&&std::abs(stack->edge-.20)<1e-9&&stack->nx==1&&stack->ny==2);
+  const auto big=fitSpanLattice(.692,.360);
+  assert(big&&big->cells()==2&&std::abs(big->edge-.35)<1e-9);
+  // A single block is the normal path, never a lattice.
+  assert(!fitSpanLattice(.200,.200));
+  assert(!fitSpanLattice(.350,.350));
+  assert(!fitSpanLattice(.206,.225));
+  // ~390 mm square: one 200 mm block whose outline took in a neighbour face.
+  // It must not become four blocks, which is the reading that would fabricate.
+  assert(!fitSpanLattice(.390,.390));
+  assert(!fitSpanLattice(.400,.400));
+  // 504 mm fits no integer count of either edge: refuse rather than guess.
+  assert(!fitSpanLattice(.504,.350));
+  assert(!fitSpanLattice(.000,.300));
+  // A tolerance that could reach the 200/350 midpoint is refused outright.
+  assert(!fitSpanLattice(.300,.300,.076));
+}
+
+static void spanCellsSplitATwoHighStack(){
+  // One mask, one flat face, no depth step: two 200 mm blocks stacked, measured
+  // 194 x 414 mm at 3 m.
+  const double y0=-.207;
+  MeasuredCuboid m;
+  PlaneFit plane;plane.normal=Eigen::Vector3d(0,0,1);plane.offset=3.0;plane.rmse=.011;
+  m.planes.push_back(plane);
+  FaceOutline f;
+  f.corners={Eigen::Vector3d(-.097,y0,3.0),Eigen::Vector3d(.097,y0,3.0),
+             Eigen::Vector3d(.097,y0+.414,3.0),Eigen::Vector3d(-.097,y0+.414,3.0)};
+  f.side_supported={true,true,true,true};f.corner_supported={true,true,true,true};
+  f.plane_index=0;
+  m.outlines.push_back(f);
+  std::vector<Eigen::Vector3d> cloud;
+  for(int i=0;i<20;++i)for(int j=0;j<42;++j)
+    cloud.emplace_back(-.097+ .194*i/19., y0+.414*j/41., 3.0);
+  const auto cells=spanLatticeCubes(m,cloud);
+  assert(cells.size()==2);
+  for(const auto& c:cells){
+    assert(c.inferred);
+    assert(c.size_status==CadSizeStatus::NOT_MEASURED);
+    assert(std::abs(c.edge-.200)<1e-9);
+    assert(std::abs(c.center.z()-3.10)<1e-6);      // the face, one half edge deep
+    assert(c.coverage>.95);
+  }
+  const double gap=(cells[0].center-cells[1].center).norm();
+  assert(std::abs(gap-.207)<.002);                 // one cell apart, in y only
+  // Half of the face missing: the empty cell must refuse the whole reading.
+  std::vector<Eigen::Vector3d> half;
+  for(int i=0;i<20;++i)for(int j=0;j<21;++j)
+    half.emplace_back(-.097+ .194*i/19., y0+.207*j/20., 3.0);
+  assert(spanLatticeCubes(m,half).empty());
+  // A single 200 mm block is the normal path and must never split.
+  FaceOutline one=f;
+  one.corners={Eigen::Vector3d(-.100,y0,3.0),Eigen::Vector3d(.100,y0,3.0),
+               Eigen::Vector3d(.100,y0+.200,3.0),Eigen::Vector3d(-.100,y0+.200,3.0)};
+  m.outlines={one};
+  std::vector<Eigen::Vector3d> single;
+  for(int i=0;i<20;++i)for(int j=0;j<20;++j)
+    single.emplace_back(-.100+.200*i/19., y0+.200*j/19., 3.0);
+  assert(spanLatticeCubes(m,single).empty());
+}
+
+
 int main(){
   rangeTable();
   farMultiFaceIsAcceptedIfTheFaceExplainsItsOwnSupport();
@@ -281,6 +351,8 @@ int main(){
   farOutlineSupportFollowsTheBand();
   farFaceIsNotRejectedForItsOwnSamplingNoise();
   faceSizeTestCarriesTheMaskBoundaryRim();
+  spanLatticeReadsTheMergedFaces();
+  spanCellsSplitATwoHighStack();
   std::puts("range_noise ok");
   return 0;
 }

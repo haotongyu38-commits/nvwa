@@ -24,6 +24,7 @@
 #include <nvwa_common/preview_tower_pose.hpp>
 #include <nvwa_common/tower_pose_display_filter.hpp>
 #include <nvwa_common/preview_front_face.hpp>
+#include <nvwa_common/span_lattice_cubes.hpp>
 #include <nvwa_common/preview_dual_face.hpp>
 #include <nvwa_common/preview_geometry_kalman.hpp>
 #include <tf2_ros/buffer.h>
@@ -2690,6 +2691,14 @@ private:
         }
         cad_box_valid=cad_box_valid&&cad_box[2]>cad_box[0]&&cad_box[3]>cad_box[1];
       }
+      // A measured face longer than one CAD block cannot be one block: where the
+      // extents are a unique two-cell lattice of 200 mm or 350 mm the merged
+      // masks recorded at 1.5-3.2 m resolve into two blocks with one seam and no
+      // depth step to split them. The cells are INFERRED, never verified, and
+      // only fill the slot the ladder left empty.
+      std::vector<nvwa::LocalCube> span_cells;
+      if(!cube&&!inferred)span_cells=nvwa::spanLatticeCubes(measured,points);
+      if(!span_cells.empty())add(evidence,"span_lattice_cells",std::to_string(span_cells.size()));
       weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,use_display_pose?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0,display_cube&&display_cube->pose_rejected});
       weighted.back().span_quality=span_quality;
       weighted.back().current_raw_mask=hint.source=="RAW_MASK";
@@ -2818,7 +2827,23 @@ private:
       add(evidence,"fused_candidate_uv",fused_pixels);
       add(evidence,"corner_pose_weight",supported_pairs?cv::format("%.2f",pose_weight_sum/supported_pairs):"--");
       // Exactly one class label per measured instance, drawn after temporal consensus.
+      const size_t primary_row=task.status.size();
       task.status.push_back(std::move(evidence));
+      for(size_t k=0;k<span_cells.size();++k){
+        auto row=task.status[primary_row];
+        add(row,"span_lattice","INFERRED");
+        add(row,"span_lattice_cell",std::to_string(k)+"/"+std::to_string(span_cells.size()));
+        auto cell_observation=observation;
+        cell_observation.center={span_cells[k].center.x(),span_cells[k].center.y(),span_cells[k].center.z()};
+        cell_observation.has_center=true;cell_observation.edge=span_cells[k].edge;
+        weighted.push_back({task.status.size(),cell_observation,direction,red_angle,
+          std::optional<nvwa::LocalCube>(span_cells[k]),true,si,red_axis,pi,supported_faces,
+          display_box,pure_front_color,std::array<double,4>{{0.,0.,0.,0.}},false,false,
+          std::optional<nvwa::LocalCube>(span_cells[k]),0,false});
+        weighted.back().span_quality=0.;
+        weighted.back().current_raw_mask=false;
+        task.status.push_back(std::move(row));
+      }
       const bool conflict=top&&veto_top;
       if(conflict)++top_conflicts;
       for(const auto& e:measured.edges){
