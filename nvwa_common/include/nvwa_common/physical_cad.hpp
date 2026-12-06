@@ -42,6 +42,7 @@ inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
   if(!(noise_band>0.))noise_band=rangeDepthBand(medianDepth(cloud));
   const double surface_outer=rangeSupportWidth(noise_band,.025);
   const double surface_band=rangeSupportWidth(noise_band,.018);
+  const double size_tol=rangeSizeTolerance(noise_band);
   for(const auto& f:m.outlines){
     if(!supportedFace(f))continue;
     Eigen::Vector3d a=f.corners[1]-f.corners[0],b=f.corners[3]-f.corners[0];
@@ -57,11 +58,11 @@ inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
     if(n.dot(fc)>0)n=-n;
     if(std::abs(n.dot(fc.normalized()))<.22)continue;
     bool inferred=false;
-    if(!(nearSize(an,edge)&&nearSize(bn,edge))){
+    if(!(nearSize(an,edge,size_tol)&&nearSize(bn,edge,size_tol))){
       if(!partial||std::abs(n.dot(up))>.30)continue;
       const bool av=std::abs(x.dot(up))>.90,bv=std::abs(y.dot(up))>.90;
       const double height=av?an:bn,width=av?bn:an;
-      if(av==bv||!nearSize(width,edge)||height<.06||height>edge+.02)continue;
+      if(av==bv||!nearSize(width,edge,size_tol)||height<.06||height>edge+.02)continue;
       const Eigen::Vector3d vertical=av?x:y;
       const Eigen::Vector3d vup=vertical.dot(up)>0?vertical:Eigen::Vector3d(-vertical);
       double hi=-INFINITY;for(const auto& pt:f.corners)hi=std::max(hi,pt.dot(vup));

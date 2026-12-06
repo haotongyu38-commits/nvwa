@@ -231,12 +231,56 @@ static void farFaceIsNotRejectedForItsOwnSamplingNoise(){
   assert(!split.cube);
 }
 
+static void faceSizeTestCarriesTheMaskBoundaryRim(){
+  // The accepted far rows measure 206 mm for a 200 mm face, the refused ones
+  // 224-230 mm at the same distance: the difference is the segmentation
+  // boundary, not the block. The size test therefore has to include the rim.
+  assert(rangeSizeTolerance(.006)==.025);          // near range, bit-identical
+  assert(rangeSizeTolerance(.010)==.025);
+  assert(rangeSizeTolerance(.024)>rangeSizeTolerance(.020));
+  assert(rangeSizeTolerance(.024)<.075);           // must not confuse 200 with 350
+  const auto k=identityK();
+  const cv::Mat d=cv::Mat::zeros(1,5,CV_64F);
+  // A 200 mm face with a mask boundary that over-reaches by 15 mm a side.
+  auto face=[&](double z){
+    std::vector<Eigen::Vector3d> p;
+    for(int i=0;i<=10;++i)for(int j=0;j<=10;++j)
+      p.emplace_back(-.10+.02*i,-.10+.02*j,z+((i+j)%2?.010:-.010));
+    return p;
+  };
+  auto quad=[&](double z){
+    std::vector<cv::Point2d> q;
+    for(const auto& c:{std::array<double,2>{{-.115,-.115}},std::array<double,2>{{.115,-.115}},
+                       std::array<double,2>{{.115,.115}},std::array<double,2>{{-.115,.115}}})
+      q.emplace_back(k.at<double>(0,0)*c[0]/z+k.at<double>(0,2),
+                     k.at<double>(1,1)*c[1]/z+k.at<double>(1,2));
+    return q;
+  };
+  auto cuboid=[&](double z){
+    PlaneFit plane;plane.normal=Eigen::Vector3d(0,0,-1);plane.offset=z;
+    plane.rmse=z>1.5?.012:.004;                 // the near-range plane limit is 6 mm
+    for(size_t i=0;i<121;++i)plane.inliers.push_back(i);
+    MeasuredCuboid m;m.plane_count=1;m.planes.push_back(plane);m.single_face=plane;
+    return m;
+  };
+  // 3 m: the same 200 mm face with the same 230 mm boundary is accepted now.
+  std::string far_reason;
+  const auto far=previewFrontQuadCube(cuboid(3.),face(3.),.20,quad(3.),k,d,true,&far_reason);
+  assert(far&&far_reason=="OK"&&std::abs(far->edge-.20)<1e-9);
+  // 0.9 m: the boundary rim is 3 mm, under the flat near-range gate, so the
+  // identical over-reach is still refused.
+  std::string near_reason;
+  assert(!previewFrontQuadCube(cuboid(.9),face(.9),.20,quad(.9),k,d,true,&near_reason));
+  assert(near_reason=="EDGE_LENGTH");
+}
+
 int main(){
   rangeTable();
   farMultiFaceIsAcceptedIfTheFaceExplainsItsOwnSupport();
   singleFaceCloudIsUnchanged();
   farOutlineSupportFollowsTheBand();
   farFaceIsNotRejectedForItsOwnSamplingNoise();
+  faceSizeTestCarriesTheMaskBoundaryRim();
   std::puts("range_noise ok");
   return 0;
 }

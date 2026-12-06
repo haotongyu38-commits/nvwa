@@ -37,15 +37,27 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
       if(!std::isfinite(z)||z<.15||z>4.)return fail("DEPTH_RANGE");
       f.corners[i]=ray*z;
     }
+    // The quad came from a segmentation boundary, so its extent carries the
+    // boundary's pixel uncertainty. The tolerance is the historical 25 mm below
+    // the 10 mm band and adds the rim above it, still far from the 75 mm gap
+    // between the two CAD edges.
+    const double size_tol=rangeSizeTolerance(depth_band,.025,K.at<double>(0,0));
+    const double closure_tol=.020+rangeBoundaryRim(depth_band,K.at<double>(0,0));
     for(size_t i=0;i<4;++i)
-      if(!nearSize((f.corners[(i+1)%4]-f.corners[i]).norm(),edge,.025))valid=false;
+      if(!nearSize((f.corners[(i+1)%4]-f.corners[i]).norm(),edge,size_tol))valid=false;
     if(!valid)return fail("EDGE_LENGTH");
     const Eigen::Vector3d u=f.corners[1]-f.corners[0],v=f.corners[3]-f.corners[0];
     if(std::abs(u.normalized().dot(v.normalized()))>.08||
-       (f.corners[2]-f.corners[1]-v).norm()>.020)return fail("ORTHO");
+       (f.corners[2]-f.corners[1]-v).norm()>closure_tol)return fail("ORTHO");
     const Eigen::Vector3d x=u.normalized(),y=v.normalized();
     const Eigen::Vector3d fc=faceCenter(f);
-    const double tol=mask_boundary?std::clamp(edge*.10,.020,.026):.020;
+    // Lateral support tolerances are the near-range constants plus the same
+    // boundary rim: asking for 20-35 mm of edge/corner support at 3 m while the
+    // boundary itself is uncertain by 9 mm made a 15 mm over-reaching mask fail
+    // every far face. Below the 10 mm band the rim is zero, so nothing moves.
+    const double rim=depth_band>.010?rangeBoundaryRim(depth_band,K.at<double>(0,0)):0.;
+    const double tol=(mask_boundary?std::clamp(edge*.10,.020,.026):.020)+rim;
+    const double corner_radius=.035+rim;
     std::array<std::array<bool,5>,4> bins{};
     std::array<bool,16> interior{};
     size_t good=0,in_band=0;
@@ -82,10 +94,10 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     for(size_t i=0;i<4;++i)f.side_supported[i]=std::count(bins[i].begin(),bins[i].end(),true)>=4;
     if(!std::all_of(f.side_supported.begin(),f.side_supported.end(),[](bool b){return b;}))return fail("SIDE_SUPPORT");
     for(size_t i=0;i<4;++i)f.corner_supported[i]=std::count_if(cloud.begin(),cloud.end(),[&](const auto& pt){
-      if(depth_band<=.010)return (pt-f.corners[i]).norm()<=.035;
+      if(depth_band<=.010)return (pt-f.corners[i]).norm()<=corner_radius;
       const double normal=signedDistance(plane,pt);
       return std::abs(normal)<=depth_band&&
-        (pt-normal*plane.normal-f.corners[i]).norm()<=.035;
+        (pt-normal*plane.normal-f.corners[i]).norm()<=corner_radius;
     })>=2;
     if(std::count(f.corner_supported.begin(),f.corner_supported.end(),true)<2)return fail("CORNER_SUPPORT");
     if(depth_band>.010){
