@@ -25,14 +25,16 @@ static void rangeTable(){
   // Identical to the previous fixed constants over the whole near range.
   assert(rangeDepthBand(.30)==.006);
   assert(rangeDepthBand(1.00)==.006);
-  assert(rangeDepthBand(1.37)==.006);
+  assert(rangeDepthBand(1.36)==.006);        // crossover is at ~1.369 m
+  assert(rangeDepthBand(1.3692)==.006);
+  assert(rangeDepthBand(1.38)>.006);
   assert(std::abs(rangeDepthBand(2.50)-.020)<1e-9);
   assert(rangeDepthBand(3.00)==.024);
   assert(rangeDepthBand(6.00)==.024);      // saturates
   assert(rangeDepthBand(-1.)==.006);       // degenerate input
   assert(rangeDepthBand(0.)==.006);
   double last=0.;
-  for(double z:.3;z<=4.5;z+=.05){          // monotone non-decreasing
+  for(double z=.3;z<=4.5;z+=.05){          // monotone non-decreasing
     const double b=rangeDepthBand(z);
     assert(b>=last-1e-12&&b>=.006&&b<=.024);
     last=b;
@@ -67,7 +69,8 @@ static std::vector<Eigen::Vector3d> farTwoFaceCloud(double edge,double z){
   for(int i=0;i<=10;++i)for(int j=0;j<=10;++j){
     const double x=-h+edge*i/10.,y=-h+edge*j/10.;
     p.emplace_back(x,y,z);
-    p.emplace_back(h,y,z+x);
+    // The perpendicular face spans the same depth as the cube, not behind it.
+    p.emplace_back(h,y,z+(x+h));
   }
   return p;
 }
@@ -79,7 +82,9 @@ static void farMultiFaceIsAcceptedIfTheFaceExplainsItsOwnSupport(){
   const auto k=identityK();
   const cv::Mat d=cv::Mat::zeros(1,5,CV_64F);
   PlaneFit plane;plane.normal=Eigen::Vector3d(0,0,-1);plane.offset=z;plane.rmse=.004;
-  for(size_t i=0;i<cloud.size();++i)if(std::abs(cloud[i].z()-z)<1e-9)plane.inliers.push_back(i);
+  // Front-face samples were pushed first in each pair, so even indices are the
+  // face the square is fitted to and odd indices are the perpendicular face.
+  for(size_t i=0;i<cloud.size();i+=2)plane.inliers.push_back(i);
   assert(plane.inliers.size()==121);
   MeasuredCuboid m;m.plane_count=1;m.planes.push_back(plane);m.single_face=plane;
   const double h=edge*.5;
@@ -99,7 +104,7 @@ static void farMultiFaceIsAcceptedIfTheFaceExplainsItsOwnSupport(){
   assert(cube->coverage>.78);
   // A coplanar sliver of a much wider mask must still be refused.
   std::vector<Eigen::Vector3d> wide=cloud;
-  for(int i=0;i<600;++i)wide.emplace_back(1.0-1.4*i/600.,0.,z);
+  for(int i=0;i<600;++i)wide.emplace_back(1.0-1.4*i/600.,0.,z+.10);
   assert(121.0/wide.size()<.30);
   std::string sliver_reason;
   assert(!previewFrontQuadCube(m,wide,edge,quad,k,d,true,&sliver_reason));

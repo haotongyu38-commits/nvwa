@@ -2233,6 +2233,14 @@ private:
         else if(size.outline_m>.40||size.supported_span_m>.40)a.geom_fail_reason="SIZE_VETO";
         else if(far_mask.reason=="NOT_ELIGIBLE"&&
                 (b.x1<5||b.y1<5||b.x2>im.width-5||b.y2>im.height-5))a.geom_fail_reason="CLIPPED";
+        // A unique geometric predicate is more useful than NO_CAD. These are the
+        // shared support and size gates that also decide near-range acceptance.
+        else if(far_mask.reason=="PLANE_SUPPORT_LOW"||far_mask.reason=="MASK_DOMINANCE"||
+                far_mask.reason=="CLOUD_COVERAGE"||far_mask.reason=="SIDE_SUPPORT"||
+                far_mask.reason=="INTERIOR_SUPPORT"||far_mask.reason=="CORNER_SUPPORT"||
+                far_mask.reason=="EDGE_LENGTH"||far_mask.reason=="ORTHO"||
+                far_mask.reason=="RAY_GRAZING"||far_mask.reason=="NO_VERIFIED_SQUARE"||
+                far_mask.reason=="NO_PLANE")a.geom_fail_reason=far_mask.reason;
       }
       // Snapshot the current original raw-mask evidence only, with no
       // changes to the legacy estimate or any subsequent decision.
