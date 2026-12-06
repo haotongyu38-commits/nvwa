@@ -1554,6 +1554,17 @@ private:
         report("size_veto_reason",size.rejects_top?size.reason:size.outline_m>.26?"OUTLINE_GT_260MM":size.supported_span_m>.26?"SUPPORTED_SPAN_GT_260MM":"BASE_350_FIT");
         report("result","SIZE_VETO");++top_rejected_size;continue;}
       auto fit=nvwa::fitLocalCube(measured,cloud,.20,false,up);
+      // A Pose ROI that spans several visible faces of one block never reaches
+      // the 88 % single-plane dominance required for `single_face`, which
+      // silently disabled both verifiers below. Offer the best measured plane
+      // instead: the verifiers still enforce face support, the 200/350 size
+      // conflict veto and the competing-350 rule, so nothing is certified that
+      // the near path would not also accept.
+      std::optional<nvwa::MeasuredCuboid> posed_face;
+      if(!measured.single_face&&!measured.planes.empty()){
+        posed_face=measured;posed_face->single_face=measured.planes.front();
+      }
+      const auto& face_cuboid=posed_face?*posed_face:measured;
       if(!fit&&measured.plane_count>=2&&recoveryBudget()){
         // Current RGB material silhouette inside Pose ROI; not the holey
         // depth-generated mask and not a rectangle filled by the detector.
@@ -1576,13 +1587,13 @@ private:
       // Same metric face validator used by the normal Seg path, but use
       // current ordered Pose points when Seg is absent. Never trust the
       // network class alone; competing 350mm fits veto the candidate.
-      if(!fit&&measured.single_face&&p.keypoints.size()==8&&recoveryBudget()){
+      if(!fit&&face_cuboid.single_face&&p.keypoints.size()==8&&recoveryBudget()){
         std::array<nvwa::TowerPoseKeypoint,8> kp{};
         for(size_t k=0;k<8;++k)kp[k]={p.keypoints[k].x,p.keypoints[k].y,p.keypoints[k].confidence};
         try{
           std::string rt,rb;
-          auto t=nvwa::previewFrontFaceCube(measured,cloud,.20,kp,K,D,int(im.width),int(im.height),&rt);
-          auto b=nvwa::previewFrontFaceCube(measured,cloud,.35,kp,K,D,int(im.width),int(im.height),&rb);
+          auto t=nvwa::previewFrontFaceCube(face_cuboid,cloud,.20,kp,K,D,int(im.width),int(im.height),&rt);
+          auto b=nvwa::previewFrontFaceCube(face_cuboid,cloud,.35,kp,K,D,int(im.width),int(im.height),&rb);
           report("face_200",rt);report("face_350",rb);
           if(t&&!b)fit=t;
         }catch(const cv::Exception&){}
@@ -1592,7 +1603,7 @@ private:
       // pixels, never a synthetic fourth keypoint or the detector rectangle.
       // Pad the search ROI only; the verifier rejects silhouettes touching
       // that ROI and competing 350 mm evidence still vetoes a recovery.
-      if(!fit&&measured.single_face&&recoveryBudget()){
+      if(!fit&&face_cuboid.single_face&&recoveryBudget()){
         ++top_mask_attempted;
         const int pad=std::clamp(int(std::ceil(.08*std::max(x1-x0,y1-y0))),6,16);
         const int px0=std::max(1,x0-pad),py0=std::max(1,y0-pad);
@@ -1626,10 +1637,17 @@ private:
                nvwa::fitLocalCube(ex_measured,ex_cloud,.35,false,up)){
               ++top_mask_veto;
             }else if(recoveryBudget()){
+              // Same relaxation on the refined mask cloud: one plane is enough
+              // to carry the square, the support and size gates still decide.
+              std::optional<nvwa::MeasuredCuboid> ex_posed;
+              if(!ex_measured.single_face&&!ex_measured.planes.empty()){
+                ex_posed=ex_measured;ex_posed->single_face=ex_measured.planes.front();
+              }
+              const auto& ex_face=ex_posed?*ex_posed:ex_measured;
               try{
                 std::string rt,rb;
-                auto t=nvwa::previewFrontQuadCube(ex_measured,ex_cloud,.20,quad,K,D,true,&rt);
-                auto b=nvwa::previewFrontQuadCube(ex_measured,ex_cloud,.35,quad,K,D,true,&rb);
+                auto t=nvwa::previewFrontQuadCube(ex_face,ex_cloud,.20,quad,K,D,true,&rt);
+                auto b=nvwa::previewFrontQuadCube(ex_face,ex_cloud,.35,quad,K,D,true,&rb);
                 report("mask_200",rt);report("mask_350",rb);
                 if(b)++top_mask_veto;
                 if(t&&!b&&recoveryBudget()){

@@ -107,7 +107,7 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
 inline std::optional<LocalCube> previewFrontFaceCube(const MeasuredCuboid& m,
     const std::vector<Eigen::Vector3d>& cloud,double edge,
     const std::array<TowerPoseKeypoint,8>& kp,const cv::Mat& K,const cv::Mat& D,
-    int width,int height,std::string* reason=nullptr){
+    int width,int height,std::string* reason=nullptr,double plane_rms_limit=-1.){
   const auto fail=[&](const char* why)->std::optional<LocalCube>{if(reason)*reason=why;return std::nullopt;};
   if(!m.single_face)return fail("NO_FACE");
   if(cloud.size()<80)return fail("POINTS_LOW");
@@ -115,7 +115,10 @@ inline std::optional<LocalCube> previewFrontFaceCube(const MeasuredCuboid& m,
   if(std::abs(edge-.35)>.001&&std::abs(edge-.20)>.001)return fail("EDGE_UNSUPPORTED");
   const auto& plane=*m.single_face;
   if(std::abs(plane.normal.z())<.65)return fail("PLANE_GRAZING");
-  if(plane.rmse>.006)return fail("PLANE_RMSE");
+  // A negative limit selects the range-aware plane residual acceptance; the
+  // near-range constant is reproduced exactly, the grazing gate is unchanged.
+  if(!(plane_rms_limit>0.))plane_rms_limit=rangePlaneRmsFromBand(rangeDepthBand(medianDepth(cloud)));
+  if(plane.rmse>plane_rms_limit)return fail("PLANE_RMSE");
   constexpr int faces[6][4]={{0,1,2,3},{4,5,6,7},{0,1,5,4},{1,2,6,5},{2,3,7,6},{3,0,4,7}};
   std::optional<LocalCube> best;
   std::string failures;
@@ -128,7 +131,8 @@ inline std::optional<LocalCube> previewFrontFaceCube(const MeasuredCuboid& m,
     }
     if(pixels.size()!=4)continue;
     std::string why;
-    auto cube=previewFrontQuadCube(m,cloud,edge,pixels,K,D,false,reason?&why:nullptr);
+    auto cube=previewFrontQuadCube(m,cloud,edge,pixels,K,D,false,reason?&why:nullptr,
+      plane_rms_limit);
     if(!cube){if(reason){if(!failures.empty())failures+="|";failures+=why;}continue;}
     if(best&&(best->center-cube->center).norm()>.025)return fail("AMBIGUOUS_FACE");
     if(!best||cube->coverage>best->coverage)best=cube;
