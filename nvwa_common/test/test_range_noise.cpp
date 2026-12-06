@@ -1,0 +1,196 @@
+// Range-aware depth noise tolerances and the per-face support rule they feed.
+//
+// The far-range capture of 2026-12-06 showed every far-mask attempt rejected as
+// NOT_DOMINANT: the plane explained only 25-45 % of the mask, yet the near path
+// produces its CADs with a plane covering 27 % of the mask. Nothing about a
+// face requires it to dominate a mask that legitimately holds two or three of
+// them, so the quad path now asks the square to explain the FACE's own support
+// (with at least 30 % of the mask still explained by that plane), and the
+// tolerances that are pure depth noise follow the measured range instead of
+// staying at the 6/10 mm constants that only hold near the robot.
+//
+// The fixed near-range constants are reproduced exactly at or below ~1.37 m, so
+// this file also pins that near-range acceptance did not move.
+#include <nvwa_common/range_noise.hpp>
+#include <nvwa_common/measured_cuboid_edges.hpp>
+#include <nvwa_common/preview_front_face.hpp>
+#include <opencv2/calib3d.hpp>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+
+using namespace nvwa;
+
+static void rangeTable(){
+  // Identical to the previous fixed constants over the whole near range.
+  assert(rangeDepthBand(.30)==.006);
+  assert(rangeDepthBand(1.00)==.006);
+  assert(rangeDepthBand(1.37)==.006);
+  assert(std::abs(rangeDepthBand(2.50)-.020)<1e-9);
+  assert(rangeDepthBand(3.00)==.024);
+  assert(rangeDepthBand(6.00)==.024);      // saturates
+  assert(rangeDepthBand(-1.)==.006);       // degenerate input
+  assert(rangeDepthBand(0.)==.006);
+  double last=0.;
+  for(double z:.3;z<=4.5;z+=.05){          // monotone non-decreasing
+    const double b=rangeDepthBand(z);
+    assert(b>=last-1e-12&&b>=.006&&b<=.024);
+    last=b;
+  }
+  // Plane residual acceptance keeps the historical 6 mm up to the 10 mm band.
+  assert(rangePlaneRmsFromBand(.006)==.006);
+  assert(rangePlaneRmsFromBand(.010)==.006);
+  assert(std::abs(rangePlaneRmsFromBand(.020)-.012)<1e-9);
+  assert(rangePlaneRmsFromBand(.024)==.012);
+  // Support widths never shrink below their near-range baseline.
+  assert(rangeSupportWidth(.006,.025)==.025);
+  assert(rangeSupportWidth(.020,.035)==.035);
+  assert(rangeSupportWidth(.040,.025)==.040);
+  std::vector<Eigen::Vector3d> mixed{{0,0,2.4},{0,0,2.6},{0,0,2.5}};
+  assert(std::abs(medianDepth(mixed)-2.5)<.02);
+  assert(medianDepth({})<0.);
+}
+
+static cv::Mat identityK(){
+  cv::Mat k=cv::Mat::zeros(3,3,CV_64F);
+  k.at<double>(0,0)=635.;k.at<double>(1,1)=635.;
+  k.at<double>(0,2)=640.;k.at<double>(1,2)=360.;k.at<double>(2,2)=1.;
+  return k;
+}
+
+static std::vector<Eigen::Vector3d> farTwoFaceCloud(double edge,double z){
+  // Front face on z, plus a perpendicular side face sharing the +x seam, so the
+  // cloud looks like what the segmenter hands over at 1.5-3 m: one object, more
+  // than one visible face.
+  std::vector<Eigen::Vector3d> p;
+  const double h=edge*.5;
+  for(int i=0;i<=10;++i)for(int j=0;j<=10;++j){
+    const double x=-h+edge*i/10.,y=-h+edge*j/10.;
+    p.emplace_back(x,y,z);
+    p.emplace_back(h,y,z+x);
+  }
+  return p;
+}
+
+static void farMultiFaceIsAcceptedIfTheFaceExplainsItsOwnSupport(){
+  const double edge=.20,z=2.5;
+  const auto cloud=farTwoFaceCloud(edge,z);
+  assert(cloud.size()==242);
+  const auto k=identityK();
+  const cv::Mat d=cv::Mat::zeros(1,5,CV_64F);
+  PlaneFit plane;plane.normal=Eigen::Vector3d(0,0,-1);plane.offset=z;plane.rmse=.004;
+  for(size_t i=0;i<cloud.size();++i)if(std::abs(cloud[i].z()-z)<1e-9)plane.inliers.push_back(i);
+  assert(plane.inliers.size()==121);
+  MeasuredCuboid m;m.plane_count=1;m.planes.push_back(plane);m.single_face=plane;
+  const double h=edge*.5;
+  std::vector<cv::Point2d> quad;
+  for(const auto& c:{std::array<double,2>{{-h,-h}},std::array<double,2>{{h,-h}},
+                     std::array<double,2>{{h,h}},std::array<double,2>{{-h,h}}})
+    quad.emplace_back(k.at<double>(0,0)*c[0]/z+k.at<double>(0,2),
+                      k.at<double>(1,1)*c[1]/z+k.at<double>(1,2));
+  // The old rule demanded this single square explain 85 % of the whole mask.
+  // Here it explains 50 %, which is what the near-range CADs look like too.
+  assert(121.0/cloud.size()<.85);
+  std::string reason;
+  const auto cube=previewFrontQuadCube(m,cloud,edge,quad,k,d,true,&reason);
+  assert(cube&&reason=="OK");
+  assert(std::abs(cube->edge-edge)<1e-9);
+  assert(std::abs(cube->center.z()-(z+h))<.03);
+  assert(cube->coverage>.78);
+  // A coplanar sliver of a much wider mask must still be refused.
+  std::vector<Eigen::Vector3d> wide=cloud;
+  for(int i=0;i<600;++i)wide.emplace_back(1.0-1.4*i/600.,0.,z);
+  assert(121.0/wide.size()<.30);
+  std::string sliver_reason;
+  assert(!previewFrontQuadCube(m,wide,edge,quad,k,d,true,&sliver_reason));
+  assert(sliver_reason=="MASK_DOMINANCE");
+}
+
+static void singleFaceCloudIsUnchanged(){
+  // One face filling the mask: the new denominator reduces to the old one, so
+  // the historical near-range decision cannot move.
+  const double edge=.20,z=.90;
+  const auto cloud=[]{
+    std::vector<Eigen::Vector3d> p;
+    p.reserve(121);
+    for(int i=0;i<=10;++i)for(int j=0;j<=10;++j)
+      p.emplace_back(-.1+.02*i,-.1+.02*j,.90);
+    return p;
+  }();
+  const auto k=identityK();
+  const cv::Mat d=cv::Mat::zeros(1,5,CV_64F);
+  PlaneFit plane;plane.normal=Eigen::Vector3d(0,0,-1);plane.offset=z;plane.rmse=.003;
+  for(size_t i=0;i<cloud.size();++i)plane.inliers.push_back(i);
+  MeasuredCuboid m;m.plane_count=1;m.planes.push_back(plane);m.single_face=plane;
+  std::vector<cv::Point2d> quad;
+  for(const auto& c:{std::array<double,2>{{-.1,-.1}},std::array<double,2>{{.1,-.1}},
+                     std::array<double,2>{{.1,.1}},std::array<double,2>{{-.1,.1}}})
+    quad.emplace_back(k.at<double>(0,0)*c[0]/z+k.at<double>(0,2),
+                      k.at<double>(1,1)*c[1]/z+k.at<double>(1,2));
+  std::string auto_reason,explicit_reason;
+  const auto a=previewFrontQuadCube(m,cloud,edge,quad,k,d,true,&auto_reason);
+  const auto b=previewFrontQuadCube(m,cloud,edge,quad,k,d,true,&explicit_reason,.006,.010);
+  assert(bool(a)==bool(b));
+  assert(auto_reason==explicit_reason);
+  assert(bool(a)&&auto_reason=="OK");
+  assert((a->center-b->center).norm()<1e-9);
+  // The plane tolerance itself is never loosened by the range model alone:
+  // a 9 mm residual plane is refused at 0.9 m with either selection.
+  MeasuredCuboid bad=m;bad.single_face=plane;bad.single_face->rmse=.009;
+  assert(!previewFrontQuadCube(bad,cloud,edge,quad,k,d,true,nullptr));
+  assert(!previewFrontQuadCube(bad,cloud,edge,quad,k,d,true,nullptr,.006,.010));
+}
+
+static void farOutlineSupportFollowsTheBand(){
+  // A 350 mm front face seen at 2.6 m with 8 mm normal noise: the 6 mm RANSAC
+  // band keeps only a slice of the face, the range-aware band keeps the face.
+  const double edge=.35,z=2.6;
+  std::vector<Eigen::Vector3d> cloud;
+  unsigned state=12345u;
+  const auto next=[&]{
+    state=state*1664525u+1013904223u;
+    return double(state>>8)/double(1u<<24)-.5;
+  };
+  for(int i=0;i<=13;++i)for(int j=0;j<=13;++j)
+    cloud.emplace_back(-edge*.5+edge*i/13.,-edge*.5+edge*j/13.,z+.016*next());
+  const auto narrow=measureVisibleEdges(cloud,.006);
+  const auto wide=measureVisibleEdges(cloud);
+  assert(rangeDepthBand(z)>.015);                 // the band really widened
+  assert(!narrow.planes.empty()&&!wide.planes.empty());
+  assert(wide.planes.front().inliers.size()>narrow.planes.front().inliers.size());
+  const auto sides=[](const MeasuredCuboid& m){
+    int best=0;
+    for(const auto& f:m.outlines)
+      best=std::max(best,int(std::count(f.side_supported.begin(),f.side_supported.end(),true)));
+    return best;
+  };
+  const auto corners=[](const MeasuredCuboid& m){
+    int best=0;
+    for(const auto& f:m.outlines)
+      best=std::max(best,int(std::count(f.corner_supported.begin(),f.corner_supported.end(),true)));
+    return best;
+  };
+  assert(sides(wide)>=sides(narrow));
+  assert(corners(wide)>=corners(narrow));
+  // Near range must be untouched: the band equals the historical constant.
+  std::vector<Eigen::Vector3d> near_cloud;
+  for(int i=0;i<=13;++i)for(int j=0;j<=13;++j)
+    near_cloud.emplace_back(-edge*.5+edge*i/13.,-edge*.5+edge*j/13.,.80+.016*next());
+  const auto a=measureVisibleEdges(near_cloud);
+  const auto b=measureVisibleEdges(near_cloud,.006);
+  assert(a.plane_count==b.plane_count&&a.outlines.size()==b.outlines.size());
+  for(size_t i=0;i<a.outlines.size();++i){
+    assert(a.outlines[i].side_supported==b.outlines[i].side_supported);
+    assert(a.outlines[i].corner_supported==b.outlines[i].corner_supported);
+    assert((a.outlines[i].corners[0]-b.outlines[i].corners[0]).norm()<1e-12);
+  }
+}
+
+int main(){
+  rangeTable();
+  farMultiFaceIsAcceptedIfTheFaceExplainsItsOwnSupport();
+  singleFaceCloudIsUnchanged();
+  farOutlineSupportFollowsTheBand();
+  std::puts("range_noise ok");
+  return 0;
+}

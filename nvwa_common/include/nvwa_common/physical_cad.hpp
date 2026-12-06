@@ -3,6 +3,7 @@
 #include <Eigen/Eigenvalues>
 #include <utility>
 #include <nvwa_common/physical_preview_rules.hpp>
+#include <nvwa_common/range_noise.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/geometry.hpp>
 #include <nvwa_common/layer_geometry.hpp>
@@ -31,10 +32,16 @@ inline bool supportedFace(const FaceOutline& f){
 }
 // Independent CAD proposal from observed face dimensions. Validate against
 // the same depth cloud; never turn a nominal vertex into a measured point.
+// Only the depth noise tolerances follow the measured range; the 78 % CAD
+// surface coverage, the size acceptance and every support predicate stay as
+// they are, so near-range acceptance does not move.
 inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
     const std::vector<Eigen::Vector3d>& cloud,double edge,bool partial,
-    const Eigen::Vector3d& up){
+    const Eigen::Vector3d& up,double noise_band=-1.){
   std::optional<LocalCube> best;
+  if(!(noise_band>0.))noise_band=rangeDepthBand(medianDepth(cloud));
+  const double surface_outer=rangeSupportWidth(noise_band,.025);
+  const double surface_band=rangeSupportWidth(noise_band,.018);
   for(const auto& f:m.outlines){
     if(!supportedFace(f))continue;
     Eigen::Vector3d a=f.corners[1]-f.corners[0],b=f.corners[3]-f.corners[0];
@@ -76,7 +83,8 @@ inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
     size_t good=0;
     for(const auto& pt:cloud){
       const Eigen::Vector3d d=(q.axes.transpose()*(pt-q.center)).cwiseAbs();
-      if(d.maxCoeff()<=edge*.5+.025&&std::abs(d.maxCoeff()-edge*.5)<=.018)++good;
+      if(d.maxCoeff()<=edge*.5+surface_outer&&
+         std::abs(d.maxCoeff()-edge*.5)<=surface_band)++good;
     }
     if(cloud.size()<80)continue;
     q.coverage=double(good)/cloud.size();

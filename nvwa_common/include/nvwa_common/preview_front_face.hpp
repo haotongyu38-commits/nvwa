@@ -1,6 +1,7 @@
 #pragma once
 #include <nvwa_common/physical_cad.hpp>
 #include <nvwa_common/preview_tower_pose.hpp>
+#include <nvwa_common/range_noise.hpp>
 #include <opencv2/imgproc.hpp>
 namespace nvwa {
 // Shared metric verification for a four-corner RGB face proposal. Corners
@@ -9,8 +10,12 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     const std::vector<Eigen::Vector3d>& cloud,double edge,
     const std::vector<cv::Point2d>& pixels,const cv::Mat& K,const cv::Mat& D,
     bool mask_boundary=false,std::string* reason=nullptr,
-    double plane_rms_limit=.006,double depth_band=.010){
+    double plane_rms_limit=-1.,double depth_band=-1.){
   const auto fail=[&](const char* why)->std::optional<LocalCube>{if(reason)*reason=why;return std::nullopt;};
+  // A negative limit selects the range-aware default. The fixed near-range
+  // constants are reproduced exactly, so near-range acceptance does not move.
+  if(!(depth_band>0.))depth_band=rangeSupportWidth(rangeDepthBand(medianDepth(cloud)),.010);
+  if(!(plane_rms_limit>0.))plane_rms_limit=rangePlaneRmsFromBand(depth_band);
   if(!m.single_face)return fail("NO_FACE");
   if(pixels.size()!=4)return fail("QUAD_COUNT");
   if(cloud.size()<80)return fail("POINTS_LOW");
@@ -43,9 +48,10 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     const double tol=mask_boundary?std::clamp(edge*.10,.020,.026):.020;
     std::array<std::array<bool,5>,4> bins{};
     std::array<bool,16> interior{};
-    size_t good=0;
+    size_t good=0,in_band=0;
     for(const auto& pt:cloud){
       if(std::abs(signedDistance(plane,pt))>depth_band)continue;
+      ++in_band;
       // For the bounded far-mask caller, separate normal-axis sensor noise
       // from tangential boundary support. Legacy callers remain unchanged.
       const Eigen::Vector3d support_pt=depth_band>.010?
@@ -64,7 +70,14 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
         if(t>=0&&t<=1&&(q-t*s).norm()<=tol)bins[i][std::min(4,int(t*5))]=true;
       }
     }
-    if(good<.85*cloud.size())return fail("CLOUD_COVERAGE");
+    // The square must explain the face's own supported points. For a mask that
+    // holds a single face this is exactly the previous whole-cloud test; for a
+    // mask that legitimately shows two or three faces it no longer requires one
+    // face to dominate the mask, which is the standard the working near-range
+    // planes already satisfy. A stray coplanar sliver is still rejected.
+    if(in_band<80)return fail("PLANE_SUPPORT_LOW");
+    if(good<.85*double(in_band))return fail("CLOUD_COVERAGE");
+    if(double(in_band)<.30*double(cloud.size()))return fail("MASK_DOMINANCE");
     if(std::count(interior.begin(),interior.end(),true)<14)return fail("INTERIOR_SUPPORT");
     for(size_t i=0;i<4;++i)f.side_supported[i]=std::count(bins[i].begin(),bins[i].end(),true)>=4;
     if(!std::all_of(f.side_supported.begin(),f.side_supported.end(),[](bool b){return b;}))return fail("SIDE_SUPPORT");
@@ -250,7 +263,11 @@ inline FarMaskCubeResult previewFarMaskCube(
   out.plane_hits=n;out.plane_hits_available=true;
   out.inlier_fraction=double(n)/cloud.size();
   out.rms_m=n?std::sqrt(sum/n):1.;
-  if(n<80||out.inlier_fraction<.85){out.reason="NOT_DOMINANT";return out;}
+  // An absolute support floor only: whether this plane may carry a square is
+  // decided by the shared support and size gates below, which the working
+  // near-range path also uses. A per-mask dominance ratio is not a property of
+  // a face and rejected every far multi-face view.
+  if(n<80){out.reason="NOT_DOMINANT";return out;}
   if(out.rms_m>rms_limit||!std::isfinite(out.rms_m)){out.reason="PLANE_RMS";return out;}
   if(std::abs(plane->normal.z())<.45){out.reason="PLANE_GRAZING";return out;}
   plane->rmse=out.rms_m;

@@ -1,5 +1,6 @@
 #pragma once
 #include <nvwa_common/plane_geometry.hpp>
+#include <nvwa_common/range_noise.hpp>
 #include <array>
 #include <string>
 
@@ -76,14 +77,18 @@ inline double recoverSupportedOutlineTail(
 // every drawn side. Occlusion can still produce a rectangular subset: never
 // use these estimates alone to certify dimensions or physical corner identity.
 inline std::optional<FaceOutline> fitVisibleOutline(
-    const std::vector<Eigen::Vector3d>& points,const std::vector<PlaneFit>& planes,size_t index) {
+    const std::vector<Eigen::Vector3d>& points,const std::vector<PlaneFit>& planes,size_t index,
+    double noise_band=-1.) {
   const auto& p=planes[index];
-  if(p.inliers.size()<50||p.rmse>.006)return std::nullopt;
+  // Noise tolerances follow the measured range; the predicates below do not.
+  if(!(noise_band>0.))noise_band=rangeDepthBand(medianDepth(points));
+  const double rms_limit=rangePlaneRmsFromBand(noise_band);
+  if(p.inliers.size()<50||p.rmse>rms_limit)return std::nullopt;
   const Eigen::Vector3d origin=points[p.inliers.front()]-
     signedDistance(p,points[p.inliers.front()])*p.normal;
   Eigen::Vector3d u=p.normal.unitOrthogonal(),v=p.normal.cross(u).normalized();
   bool anchored=false;
-  for(size_t j=0;j<planes.size();++j)if(j!=index&&planes[j].rmse<=.006&&
+  for(size_t j=0;j<planes.size();++j)if(j!=index&&planes[j].rmse<=rms_limit&&
     std::abs(p.normal.dot(planes[j].normal))<.15){
     u=p.normal.cross(planes[j].normal).normalized();v=p.normal.cross(u).normalized();
     anchored=true;break;
@@ -119,7 +124,7 @@ inline std::optional<FaceOutline> fitVisibleOutline(
   const double y1=recoverSupportedOutlineTail(xy,ys,trim,1,true,qx0,qx1,result.recovered_tail[3]);
   const double w=x1-x0,h=y1-y0;
   if(w<.045||h<.045||w>.8||h>.8)return std::nullopt;
-  const double tol=std::clamp(std::min(w,h)*.09,.008,.022);
+  const double tol=rangeSupportWidth(noise_band,std::clamp(std::min(w,h)*.09,.008,.022));
   const std::array<Eigen::Vector2d,4> q{{{x0,y0},{x1,y0},{x1,y1},{x0,y1}}};
   result.untrimmed_width_m=xs.back()-xs.front();
   result.untrimmed_height_m=ys.back()-ys.front();
@@ -146,26 +151,33 @@ inline std::optional<FaceOutline> fitVisibleOutline(
 }
 // Bounded RANSAC; two perpendicular, independently supported faces are enough
 // for a measured edge. No class-dependent CAD dimensions enter the fit.
-inline MeasuredCuboid measureVisibleEdges(const std::vector<Eigen::Vector3d>& points){
+inline MeasuredCuboid measureVisibleEdges(const std::vector<Eigen::Vector3d>& points,
+    double noise_band=-1.){
   MeasuredCuboid out;
   if(points.size()<80||points.size()>1600)return out;
-  const auto planes=extractPlanes(points,3,.006,40,120);
+  // Only the depth noise tolerances follow the measured range. The plane
+  // count, the dominance fractions and every support predicate stay fixed, so
+  // near-range acceptance is unchanged (the band is exactly 6 mm there).
+  if(!(noise_band>0.))noise_band=rangeDepthBand(medianDepth(points));
+  const double rms_limit=rangePlaneRmsFromBand(noise_band);
+  const double seam_support=rangeSupportWidth(noise_band,.035);
+  const auto planes=extractPlanes(points,3,noise_band,40,120);
   out.plane_count=planes.size();
   out.planes=planes;
   // A small residual RANSAC patch is not an additional object face.
   // Keep all measured planes/edges intact; permit the existing bounded
   // frontal fallback if one plane really dominates the original cloud.
   if(!planes.empty()&&planes.front().inliers.size()>=80&&
-     planes.front().inliers.size()>=.88*points.size()&&planes.front().rmse<=.006)
+     planes.front().inliers.size()>=.88*points.size()&&planes.front().rmse<=rms_limit)
     out.single_face=planes.front();
   else if(planes.size()==1&&planes.front().inliers.size()>=80&&
-     planes.front().inliers.size()>=.80*points.size()&&planes.front().rmse<=.006)
+     planes.front().inliers.size()>=.80*points.size()&&planes.front().rmse<=rms_limit)
     out.single_face=planes.front();
   for(size_t i=0;i<planes.size();++i)
-    if(auto outline=fitVisibleOutline(points,planes,i))out.outlines.push_back(*outline);
+    if(auto outline=fitVisibleOutline(points,planes,i,noise_band))out.outlines.push_back(*outline);
   for(size_t i=0;i<planes.size();++i)for(size_t j=i+1;j<planes.size();++j){
     const auto& a=planes[i];const auto& b=planes[j];
-    if(a.rmse>.006||b.rmse>.006||std::abs(a.normal.dot(b.normal))>.15)continue;
+    if(a.rmse>rms_limit||b.rmse>rms_limit||std::abs(a.normal.dot(b.normal))>.15)continue;
     auto line=planeIntersection(a,b,.9);if(!line)continue;
     // The two faces must both support the intersection nearby, and over
     // a common interval. Quantiles reduce the influence of isolated outliers.
@@ -174,7 +186,7 @@ inline MeasuredCuboid measureVisibleEdges(const std::vector<Eigen::Vector3d>& po
       for(size_t k:p.inliers){
         const auto d=points[k]-line->point;
         const double q=d.dot(line->direction);
-        if((d-q*line->direction).norm()<=.035)t.push_back(q);
+        if((d-q*line->direction).norm()<=seam_support)t.push_back(q);
       }
       std::sort(t.begin(),t.end());return t;
     };
@@ -196,20 +208,23 @@ inline MeasuredCuboid measureVisibleEdges(const std::vector<Eigen::Vector3d>& po
     out.edges.push_back({line->point+lo*line->direction,line->point+hi*line->direction,i,j});
     out.longest_m=std::max(out.longest_m,hi-lo);
     // Two supported face boundaries must independently agree near an end
-    // of the measured seam. No extrapolation beyond 35 mm of support.
+    // of the measured seam. No extrapolation beyond the supported strip.
+    const double corner_agree=rangeSupportWidth(noise_band,.025);
     for(const auto& fa:out.outlines)if(fa.plane_index==i)
       for(const auto& fb:out.outlines)if(fb.plane_index==j)
         for(size_t ca=0;ca<4;++ca)if(fa.corner_supported[ca])
           for(size_t cb=0;cb<4;++cb)if(fb.corner_supported[cb]){
             const Eigen::Vector3d pa=fa.corners[ca],pb=fb.corners[cb];
-            if((pa-pb).norm()>.025)continue;
+            if((pa-pb).norm()>corner_agree)continue;
             const Eigen::Vector3d mid=(pa+pb)*.5;
             const double q=(mid-line->point).dot(line->direction);
             const Eigen::Vector3d v=line->point+q*line->direction;
-            if((mid-v).norm()>.018||std::min(std::abs(q-lo),std::abs(q-hi))>.035)continue;
-            if((pa-v).norm()>.025||(pb-v).norm()>.025)continue;
+            if((mid-v).norm()>std::max(.018,noise_band)||
+               std::min(std::abs(q-lo),std::abs(q-hi))>seam_support)continue;
+            if((pa-v).norm()>corner_agree||(pb-v).norm()>corner_agree)continue;
             if(std::none_of(out.edge_corners.begin(),out.edge_corners.end(),
-              [&](const auto& old){return (old-v).norm()<.02;}))out.edge_corners.push_back(v);
+              [&](const auto& old){return (old-v).norm()<std::max(.02,noise_band);}))
+              out.edge_corners.push_back(v);
           }
   }
   // Conservative diagnostic threshold: observed support > 240 mm is
@@ -220,13 +235,14 @@ inline MeasuredCuboid measureVisibleEdges(const std::vector<Eigen::Vector3d>& po
     for(size_t k=j+1;k<planes.size();++k){
       const auto& a=planes[i];const auto& b=planes[j];const auto& c=planes[k];
       if(std::abs(a.normal.dot(b.normal))>.15||std::abs(a.normal.dot(c.normal))>.15||
-         std::abs(b.normal.dot(c.normal))>.15||a.rmse>.006||b.rmse>.006||c.rmse>.006)continue;
+         std::abs(b.normal.dot(c.normal))>.15||
+         a.rmse>rms_limit||b.rmse>rms_limit||c.rmse>rms_limit)continue;
       ++out.orthogonal_triples;
       Eigen::Matrix3d A;A.row(0)=a.normal.transpose();A.row(1)=b.normal.transpose();A.row(2)=c.normal.transpose();
       if(std::abs(A.determinant())<.85)continue;
       const Eigen::Vector3d rhs(-a.offset,-b.offset,-c.offset);
       const Eigen::Vector3d p=A.colPivHouseholderQr().solve(rhs);
-      if(!p.allFinite()||p.z()<=.1||(A*p-rhs).norm()>.008)continue;
+      if(!p.allFinite()||p.z()<=.1||(A*p-rhs).norm()>std::max(.008,noise_band))continue;
       bool near=true;
       for(size_t f:{i,j,k}){
         size_t n=0;
