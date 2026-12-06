@@ -2700,6 +2700,34 @@ private:
       std::vector<nvwa::LocalCube> span_cells;
       if(!cube&&!inferred)span_cells=nvwa::spanLatticeCubes(measured,points);
       if(span_cells.empty()&&!far_mask.cells.empty())span_cells=far_mask.cells;
+      // B54_GEOMETRY_CLOUD_AUDIT=1 makes one frame replayable offline: the exact
+      // sampled cloud the ladder judged, the face it measured, the planes it fit
+      // and what it finally produced. Without the cloud a capture can only be
+      // counted, never re-run, and every gate has to be guessed at.
+      {
+        const char* geom_audit=std::getenv("B54_GEOMETRY_CLOUD_AUDIT");
+        if(geom_audit&&std::string(geom_audit)=="1"){
+          std::string xyz;xyz.reserve(points.size()*36);
+          for(const auto& q:points)xyz+=cv::format("%.6f,%.6f,%.6f;",q.x(),q.y(),q.z());
+          add(evidence,"geom_cloud_xyz_m",xyz);
+          add(evidence,"geom_cloud_n",std::to_string(points.size()));
+          add(evidence,"geom_bbox",cv::format("%d,%d,%d,%d",b.x1,b.y1,b.x2,b.y2));
+          add(evidence,"geom_source",hint.source);
+          add(evidence,"geom_cube",cube?cv::format("%.4f,%.4f,%.4f,%.4f",cube->center.x(),cube->center.y(),cube->center.z(),cube->edge):"NONE");
+          for(size_t k=0;k<measured.planes.size();++k){
+            const auto& pl=measured.planes[k];
+            add(evidence,"geom_plane_"+std::to_string(k),cv::format("%.5f,%.5f,%.5f,%.5f,%.4f,%zu",
+              pl.normal.x(),pl.normal.y(),pl.normal.z(),pl.offset,pl.rmse,pl.inliers.size()));
+          }
+          for(size_t k=0;k<measured.outlines.size();++k){
+            const auto& fa=measured.outlines[k];std::string c;
+            for(size_t j=0;j<4;++j)
+              c+=cv::format("%.5f,%.5f,%.5f,%d,%d;",fa.corners[j].x(),fa.corners[j].y(),fa.corners[j].z(),
+                int(fa.side_supported[j]),int(fa.corner_supported[j]));
+            add(evidence,"geom_outline_"+std::to_string(k),std::to_string(fa.plane_index)+":"+c);
+          }
+        }
+      }
       if(!span_cells.empty())add(evidence,"span_lattice_cells",std::to_string(span_cells.size()));
       weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,use_display_pose?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0,display_cube&&display_cube->pose_rejected});
       weighted.back().span_quality=span_quality;
