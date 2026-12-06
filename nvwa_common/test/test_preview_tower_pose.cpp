@@ -125,8 +125,55 @@ int main(){
     cv::convexHull(poly,hull);cv::Mat m2=cv::Mat::zeros(720,1280,CV_8UC1);cv::fillConvexPoly(m2,hull,cv::Scalar(255));
     const auto result=previewDualFaceCube(mm,pts,.20,m2,1.,1.,K,D,&why);
     assert(result&&(result->center-truth.center).norm()<.02);
+    // T2: independently supported perpendicular planes cover the mask
+    // jointly. Parallel patches, duplicate point indices and insufficient
+    // support cannot satisfy the compatible plane union.
+    {
+      MeasuredCuboid support;
+      PlaneFit a,b,c;
+      a.normal=Eigen::Vector3d::UnitZ();b.normal=Eigen::Vector3d::UnitX();
+      c.normal=Eigen::Vector3d::UnitY();a.rmse=b.rmse=c.rmse=.003;
+      for(size_t i=0;i<60;++i)a.inliers.push_back(i);
+      for(size_t i=40;i<100;++i)b.inliers.push_back(i);
+      for(size_t i=100;i<140;++i)c.inliers.push_back(i);
+      support.planes={a,b};
+      assert(farCompatiblePlaneHits(support,140,0,1)==100);
+      support.planes.push_back(c);
+      assert(farCompatiblePlaneHits(support,140,0,1)==140);
+      support.planes[1].normal=Eigen::Vector3d::UnitZ();
+      assert(farCompatiblePlaneHits(support,140,0,1)==0);
+      support.planes[1]=b;support.planes[2].rmse=.020;
+      assert(farCompatiblePlaneHits(support,140,0,1)==100);
+    }
     assert(!previewDualFaceCube(mm,pts,.35,m2,1.,1.,K,D,&why));
     m2.setTo(0);assert(!previewDualFaceCube(mm,pts,.20,m2,1.,1.,K,D,&why));
+  }
+
+  // Far two-face fixture: no single dominant plane; genuine full shared
+  // seam, native mask, unchanged whole-cloud geometry and size checks.
+  for(double e:{.20,.35}){
+    LocalCube truth;truth.edge=e;truth.center=Eigen::Vector3d(0,0,2.8);
+    truth.axes=Eigen::AngleAxisd(.65,Eigen::Vector3d::UnitY()).toRotationMatrix();
+    std::vector<Eigen::Vector3d> pts;
+    for(int i=0;i<22;++i)for(int j=0;j<22;++j){
+      const double x=e*(i/21.-.5),y=e*(j/21.-.5);
+      pts.push_back(truth.center+truth.axes*Eigen::Vector3d(x,y,-e*.5));
+      pts.push_back(truth.center+truth.axes*Eigen::Vector3d(e*.5,y,x));
+    }
+    const auto mm=measureVisibleEdges(pts);
+    std::vector<cv::Point3d> xyz;for(const auto& p:truth.vertices())xyz.emplace_back(p.x(),p.y(),p.z());
+    std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+    std::vector<cv::Point> poly,hull;for(auto p:uv)poly.emplace_back(cvRound(p.x),cvRound(p.y));
+    cv::convexHull(poly,hull);cv::Mat mask=cv::Mat::zeros(720,1280,CV_8UC1);
+    cv::fillConvexPoly(mask,hull,cv::Scalar(255));
+    auto roi=cv::boundingRect(hull);roi.x-=5;roi.y-=5;roi.width+=10;roi.height+=10;
+    auto far=previewFarMaskCube(pts,mask,K,D,roi,false,&mm);
+    assert(far.cube&&far.multi_recovered&&far.compatible_fraction>=.80);
+    assert(std::abs(far.cube->edge-e)<1e-8&&far.cube->size_status==CadSizeStatus::NOT_MEASURED);
+    assert((far.cube->center-truth.center).norm()<.025);
+    if(e<.25)assert(!previewFarMaskCube(pts,mask,K,D,roi,true,&mm).cube);
+    auto parallel=mm;for(auto& p:parallel.planes)p.normal=Eigen::Vector3d::UnitZ();
+    assert(!previewFarMaskCube(pts,mask,K,D,roi,false,&parallel).cube);
   }
 
   // Original resolution color edge: shifted low-resolution mask seed.

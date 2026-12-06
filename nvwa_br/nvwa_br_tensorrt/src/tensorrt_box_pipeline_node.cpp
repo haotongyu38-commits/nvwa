@@ -2131,7 +2131,7 @@ private:
           const int lx=std::max(0,x0-4),ly=std::max(0,y0-4);
           const int rx=std::min(int(im.width),x1+4),ry=std::min(int(im.height),y1+4);
           try{
-            far_mask=nvwa::previewFarMaskCube(points,full_mask,K,D,cv::Rect(lx,ly,rx-lx,ry-ly),size.rejects_top);
+            far_mask=nvwa::previewFarMaskCube(points,full_mask,K,D,cv::Rect(lx,ly,rx-lx,ry-ly),size.rejects_top,&measured);
             if(far_mask.cube&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
               if(far_mask.cube->edge<.25)top_cube=far_mask.cube;else base_cube=far_mask.cube;
               far_mask_recovery=true;++far_mask_recovered;
@@ -2491,6 +2491,12 @@ private:
       add(evidence,"far_mask_band_mm",cv::format("%.2f",1000.*far_mask.band_m));
       add(evidence,"far_mask_rms_mm",cv::format("%.2f",1000.*far_mask.rms_m));
       add(evidence,"far_mask_inlier_fraction",cv::format("%.4f",far_mask.inlier_fraction));
+      add(evidence,"far_mask_multi_reason",far_mask.multi_reason);
+      add(evidence,"far_mask_multi_350",far_mask.multi_base_reason);
+      add(evidence,"far_mask_multi_200",far_mask.multi_top_reason);
+      add(evidence,"far_mask_multi_compatible_hits",std::to_string(far_mask.compatible_hits));
+      add(evidence,"far_mask_multi_compatible_fraction",cv::format("%.6f",far_mask.compatible_fraction));
+      add(evidence,"far_mask_multi_recovered",far_mask_recovery&&far_mask.multi_recovered?"true":"false");
       add(evidence,"dual_face_recovery",dual_recovery?"true":"false");
       add(evidence,"dual_face_350",dual350);add(evidence,"dual_face_200",dual200);
       add(evidence,"front_face_recovery",front_recovery||front_mask_recovery?"true":"false");

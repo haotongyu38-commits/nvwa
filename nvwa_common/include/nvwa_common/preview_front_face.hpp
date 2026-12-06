@@ -1,5 +1,6 @@
 #pragma once
 #include <nvwa_common/physical_cad.hpp>
+#include <nvwa_common/preview_dual_face.hpp>
 #include <nvwa_common/preview_tower_pose.hpp>
 #include <opencv2/imgproc.hpp>
 namespace nvwa {
@@ -219,10 +220,42 @@ struct FarMaskCubeResult {
   // T1 telemetry only. Input is the already mask-filtered sampled cloud.
   size_t mask_cloud_points=0,plane_hits=0;
   bool plane_hits_available=false;
+  size_t compatible_hits=0;
+  double compatible_fraction=0.;
+  std::string multi_reason="NOT_ATTEMPTED",multi_base_reason="--",multi_top_reason="--";
+  bool multi_recovered=false;
 };
+// Count the union of independently supported, approximately orthogonal
+// planes. Do not sum duplicate inliers or accept arbitrary parallel
+// patches as separate cube faces. Keep the complete mask cloud denominator.
+inline size_t farCompatiblePlaneHits(const MeasuredCuboid& m,size_t count,
+                                      size_t first,size_t second){
+  if(first>=m.planes.size()||second>=m.planes.size()||first==second)return 0;
+  const auto& a=m.planes[first];const auto& b=m.planes[second];
+  const auto valid=[](const PlaneFit& p){
+    return p.normal.allFinite()&&std::isfinite(p.rmse)&&p.rmse<=.006&&
+      std::abs(p.normal.norm()-1.)<.001&&p.inliers.size()>=40;
+  };
+  if(!valid(a)||!valid(b)||std::abs(a.normal.dot(b.normal))>.10)return 0;
+  std::vector<bool> hits(count,false);
+  for(const auto* p:{&a,&b})for(size_t i:p->inliers)if(i<count)hits[i]=true;
+  const auto base=std::count(hits.begin(),hits.end(),true);
+  size_t best=size_t(base);
+  for(size_t k=0;k<m.planes.size();++k){
+    if(k==first||k==second)continue;
+    const auto& c=m.planes[k];
+    if(!valid(c)||std::abs(a.normal.dot(c.normal))>.10||
+       std::abs(b.normal.dot(c.normal))>.10)continue;
+    auto combined=hits;
+    for(size_t i:c.inliers)if(i<count)combined[i]=true;
+    best=std::max(best,size_t(std::count(combined.begin(),combined.end(),true)));
+  }
+  return best;
+}
 inline FarMaskCubeResult previewFarMaskCube(
     const std::vector<Eigen::Vector3d>& cloud,const cv::Mat& native_mask,
-    const cv::Mat& K,const cv::Mat& D,const cv::Rect& roi,bool reject_top){
+    const cv::Mat& K,const cv::Mat& D,const cv::Rect& roi,bool reject_top,
+    const MeasuredCuboid* measured=nullptr){
   FarMaskCubeResult out;
   out.mask_cloud_points=cloud.size();
   if(cloud.size()<80||cloud.size()>1600){out.reason="POINT_COUNT";return out;}
@@ -250,7 +283,34 @@ inline FarMaskCubeResult previewFarMaskCube(
   out.plane_hits=n;out.plane_hits_available=true;
   out.inlier_fraction=double(n)/cloud.size();
   out.rms_m=n?std::sqrt(sum/n):1.;
-  if(n<80||out.inlier_fraction<.85){out.reason="NOT_DOMINANT";return out;}
+  if(n<80||out.inlier_fraction<.85){
+    out.reason="NOT_DOMINANT";
+    // T2: do not lower the old single-face gate. If the actual instance
+    // has multiple compatible faces, use the existing independent
+    // seam/span + raw-cloud + silhouette verification at native resolution.
+    if(!measured){out.multi_reason="NO_PLANE_SET";return out;}
+    if(cloud.size()<120){out.multi_reason="MASK_POINTS_LOW";return out;}
+    MeasuredCuboid supported=*measured;
+    supported.edges.clear();
+    for(const auto& seam:measured->edges){
+      const size_t hits=farCompatiblePlaneHits(*measured,cloud.size(),seam.first,seam.second);
+      out.compatible_hits=std::max(out.compatible_hits,hits);
+      if(double(hits)/cloud.size()>=.80)supported.edges.push_back(seam);
+    }
+    out.compatible_fraction=double(out.compatible_hits)/cloud.size();
+    if(supported.edges.empty()){out.multi_reason="NO_SUPPORTED_COMPATIBLE_SEAM";return out;}
+    cv::Mat localK=K.clone();
+    localK.at<double>(0,2)-=roi.x;localK.at<double>(1,2)-=roi.y;
+    const auto mask=native_mask(roi);
+    auto base=previewDualFaceCube(supported,cloud,.35,mask,1.,1.,localK,D,&out.multi_base_reason);
+    auto top=reject_top?std::optional<LocalCube>{}:
+      previewDualFaceCube(supported,cloud,.20,mask,1.,1.,localK,D,&out.multi_top_reason);
+    if(reject_top)out.multi_top_reason="SIZE_VETO";
+    if(bool(base)==bool(top)){out.multi_reason=base?"AMBIGUOUS_SIZE":"NO_VERIFIED_DUAL_CAD";return out;}
+    out.cube=base?base:top;
+    out.cube->size_status=CadSizeStatus::NOT_MEASURED;
+    out.multi_recovered=true;out.multi_reason="OK";out.reason="OK";return out;
+  }
   if(out.rms_m>rms_limit||!std::isfinite(out.rms_m)){out.reason="PLANE_RMS";return out;}
   if(std::abs(plane->normal.z())<.45){out.reason="PLANE_GRAZING";return out;}
   plane->rmse=out.rms_m;
