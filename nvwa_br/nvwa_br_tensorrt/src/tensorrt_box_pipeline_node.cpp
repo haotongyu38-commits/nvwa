@@ -844,7 +844,36 @@ private:
     nvwa::PhysicalSamplingAudit sampling;
     std::string source="RAW_MASK",stage="NOT_REACHED",reason="NOT_REACHED";
     int fit_input=-1;
+    // T1: final decision for each geometry Seg index, independent of shadow.
+    bool attempted=false,plane_measured=false,cad_available=false;
+    size_t plane_max_hits=0,plane_total_hits=0;
+    std::string geom_fail_reason="NOT_REACHED",far_reason="NOT_REACHED";
+    size_t far_mask_points=0,far_plane_hits=0;
+    bool far_plane_hits_available=false;
   };
+  static void addGeometryAuditFields(Status& row,const B123SamplingEvidence& a){
+    add(row,"geom_fail_reason",a.geom_fail_reason);
+    add(row,"geom_attempted",a.attempted?"true":"false");
+    add(row,"geom_plane_measured",a.plane_measured?"true":"false");
+    add(row,"geom_cad_available",a.cad_available?"true":"false");
+    add(row,"geom_stage",a.stage);add(row,"geom_mask_source",a.source);
+    const auto count=[&](int n){return a.sampling.available?std::to_string(n):std::string("--");};
+    add(row,"geom_sample_probes",count(a.sampling.probes));
+    add(row,"geom_mask_probes",count(a.sampling.mask));
+    add(row,"geom_mask_raw_valid",count(a.sampling.raw_valid));
+    add(row,"geom_mask_eroded_valid",count(a.sampling.eroded_valid));
+    add(row,"geom_mask_sampled",count(a.sampling.actual));
+    add(row,"geom_fit_input",a.fit_input>=0?std::to_string(a.fit_input):"--");
+    add(row,"geom_plane_max_hits",a.plane_measured?std::to_string(a.plane_max_hits):"--");
+    add(row,"geom_plane_total_hits",a.plane_measured?std::to_string(a.plane_total_hits):"--");
+    add(row,"geom_plane_max_fraction",a.plane_measured&&a.fit_input>0?
+      cv::format("%.6f",double(a.plane_max_hits)/a.fit_input):"--");
+    add(row,"geom_far_reason",a.far_reason);
+    add(row,"geom_far_n_mask",a.far_mask_points?std::to_string(a.far_mask_points):"--");
+    add(row,"geom_far_n_plane",a.far_plane_hits_available?std::to_string(a.far_plane_hits):"--");
+    add(row,"geom_far_fraction",a.far_plane_hits_available&&a.far_mask_points?
+      cv::format("%.6f",double(a.far_plane_hits)/a.far_mask_points):"--");
+  }
   struct B123ShadowJob {
     std::shared_ptr<const Job> job;
     std::vector<B123LegacyEvidence> legacy;
@@ -1875,7 +1904,8 @@ private:
       for(size_t i=0;i<ranked.size();++i)order[i]=original_order[ranked[i]];
       add(task.status[0],"geometry_fair_max_debt",std::to_string(geometry_fair_.maxDebt()));
     }else for(size_t i=primary_count;i<segs.size();++i)order.push_back(i);
-    if(b123_shadow_){
+    {
+      // Always record T1 decisions, even when experimental shadow is off.
       b123_sampling.resize(segs.size());
       for(size_t i:order){
         auto& a=b123_sampling[i];a.source=hints[i].source;
@@ -1887,7 +1917,10 @@ private:
     for(size_t si:order){
       const auto& inst=job.seg_frame.instances[si];
       auto note=[&](const char* stage,const char* reason){
-        if(si<b123_sampling.size()){b123_sampling[si].stage=stage;b123_sampling[si].reason=reason;}
+        if(si<b123_sampling.size()){
+          auto& a=b123_sampling[si];a.stage=stage;a.reason=reason;
+          a.geom_fail_reason=std::string(reason)=="TIME_BUDGET"?"BUDGET":reason;
+        }
       };
       if(si<merged_seg.size()&&merged_seg[si]){note("SKIPPED","MERGED_OR_DUPLICATE");++merged_skipped;continue;}
       // Prefer all visible instances in ordinary scenes; bound worst-case
@@ -1903,6 +1936,7 @@ private:
       if(x1<=x0||y1<=y0){note("SKIPPED","EMPTY_ROI");++invalid_candidate;continue;}
       if(processed>=8||(processed>0&&steadyNs()-work_start>24000000LL)){note("SKIPPED","TIME_BUDGET");++budget_skipped;if(phase==0)deferred[si]=true;continue;}
       ++processed;
+      b123_sampling[si].attempted=true;
       cv::Mat full_mask(int(im.height),int(im.width),CV_8UC1,
         const_cast<uint8_t*>(inst.mask.data())),small_mask;
       cv::resize(full_mask,small_mask,color_clean.size(),0,0,cv::INTER_NEAREST);
@@ -1912,8 +1946,12 @@ private:
       const auto& hint=hints[si];
       auto sampling=hint.sampling;
       const auto samples=hint.measured?hint.samples:sample(inst,0,&sampling);
-      if(si<b123_sampling.size())b123_sampling[si].sampling=sampling;
-      if(samples.size()<80||samples.size()>1600){note("SAMPLED",samples.size()<80?"POINTS_LOW":"POINTS_HIGH");add(task.status[0],"geometry_seg_reject_"+std::to_string(si),std::string(samples.size()<80?"POINTS_LOW":"POINTS_HIGH")+":"+std::to_string(samples.size()));++depth_insufficient;continue;}
+      if(si<b123_sampling.size()){
+        b123_sampling[si].sampling=sampling;b123_sampling[si].fit_input=int(samples.size());
+      }
+      if(samples.size()<80||samples.size()>1600){note("SAMPLED",samples.size()<80?"POINTS_LOW":"POINTS_HIGH");
+        b123_sampling[si].geom_fail_reason=samples.empty()?"SAMPLE_EMPTY":
+          std::string(samples.size()<80?"POINTS_LOW:":"POINTS_HIGH:")+std::to_string(samples.size());add(task.status[0],"geometry_seg_reject_"+std::to_string(si),std::string(samples.size()<80?"POINTS_LOW":"POINTS_HIGH")+":"+std::to_string(samples.size()));++depth_insufficient;continue;}
       if(si<b123_sampling.size())b123_sampling[si].fit_input=int(samples.size());
       const auto points=nvwa::physicalCloud(samples);
       std::vector<double> zs;zs.reserve(samples.size());
@@ -1921,6 +1959,11 @@ private:
       const auto measured=hint.measured?*hint.measured:nvwa::measureVisibleEdges(points);
       if(!measured.plane_count){note("FITTED","NO_PLANE");add(task.status[0],"geometry_seg_reject_"+std::to_string(si),"NO_PLANE");++no_plane;continue;}
       note("FITTED","PLANE_AVAILABLE");
+      b123_sampling[si].plane_measured=true;
+      for(const auto& p:measured.planes){
+        b123_sampling[si].plane_max_hits=std::max(b123_sampling[si].plane_max_hits,p.inliers.size());
+        b123_sampling[si].plane_total_hits+=p.inliers.size();
+      }
       // Copy only the original dominant plane and its raw observed outline.
       // No size, class, PnP or refined CAD prior enters the experimental span.
       if(b123_edge_shadow_&&si<b123_legacy.size()&&hint.source=="RAW_MASK"&&!hint.inferred&&
@@ -2172,6 +2215,25 @@ private:
       }
       auto cube=base_cube?base_cube:top_cube;
       note("CAD",cube?"CAD_AVAILABLE":"NO_CAD");
+      {
+        auto& a=b123_sampling[si];a.cad_available=bool(cube);
+        a.far_reason=far_mask.reason;a.far_mask_points=far_mask.mask_cloud_points;
+        a.far_plane_hits=far_mask.plane_hits;a.far_plane_hits_available=far_mask.plane_hits_available;
+        if(cube)a.geom_fail_reason="OK";
+        else if(far_mask.reason=="NOT_DOMINANT")a.geom_fail_reason="NOT_DOMINANT";
+        else if(far_mask.reason=="PLANE_RMS")a.geom_fail_reason="PLANE_RMS";
+        else if(far_mask.reason=="BUDGET"||far_mask.reason=="RESULT_EXPIRED")a.geom_fail_reason="BUDGET";
+        else if(far_mask.reason=="AMBIGUOUS_SIZE")a.geom_fail_reason="AMBIGUOUS_SIZE";
+        else if(far_mask.reason=="MASK_CLIPPED")a.geom_fail_reason="CLIPPED";
+        else if(far_mask.reason=="MASK_QUAD_FAIL"||far_mask.reason=="MASK_AREA"||
+                far_mask.reason=="MASK_IOU"||far_mask.reason=="MASK_CONCAVITY"||
+                far_mask.reason=="MASK_EMPTY")a.geom_fail_reason="NO_QUAD";
+        // NO_CAD is honest for the legacy paths with no unique terminal
+        // predicate; detailed per-path rejection fields are retained below.
+        else if(size.outline_m>.40||size.supported_span_m>.40)a.geom_fail_reason="SIZE_VETO";
+        else if(far_mask.reason=="NOT_ELIGIBLE"&&
+                (b.x1<5||b.y1<5||b.x2>im.width-5||b.y2>im.height-5))a.geom_fail_reason="CLIPPED";
+      }
       // Snapshot the current original raw-mask evidence only, with no
       // changes to the legacy estimate or any subsequent decision.
       if(si<b123_legacy.size()&&hint.source=="RAW_MASK"&&!hint.inferred){
@@ -2346,6 +2408,7 @@ private:
       Status evidence;evidence.name="b53/instance/"+std::to_string(si);
       evidence.hardware_id=im.header.frame_id;evidence.level=Status::OK;
       evidence.message="GEOMETRY_CANDIDATE";
+      addGeometryAuditFields(evidence,b123_sampling[si]);
       add(evidence,"seg_class",std::to_string(b.class_id));
       add(evidence,"pose_class",std::to_string(pose_class));
       add(evidence,"source",recovery?(pi>=0?"POSE+RGBD":"RGBD_ONLY"):(pi>=0?"POSE+SEG+DEPTH":"SEG+DEPTH"));
@@ -3112,13 +3175,53 @@ private:
         // Capture the original Seg count before the existing recovery path
         // appends synthetic masks. Only those original masks enter shadow.
         std::vector<B123LegacyEvidence> b123_legacy(b123_shadow_?r.job->seg_frame.instances.size():0);
-        std::vector<B123SamplingEvidence> b123_sampling(b123_legacy.size());
+        std::vector<B123SamplingEvidence> b123_sampling(r.job->seg_frame.instances.size());
         const bool display_kf=display_kalman_enabled_;
         add(task.status[0],"display_kalman_enabled",display_kf?"true":"false");
         geometry_display_kalman_.begin(r.job->stamp_ns);
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
           association,rejected,measured_ok,weighted,track_pose,reference.world,gravity_valid,gravity_up,border_requests,b123_legacy,b123_sampling);
-        for(auto& a:b123_sampling)if(a.reason=="NOT_REACHED")a.reason=detail;
+        b123_sampling.resize(r.job->seg_frame.instances.size());
+        for(auto& a:b123_sampling)if(a.reason=="NOT_REACHED"){
+          a.reason=detail;
+          a.geom_fail_reason=detail.rfind("D ",0)==0?"FRAME_"+detail.substr(2):"FRAME_NOT_REACHED";
+          a.stage="FRAME_SKIPPED";
+        }
+        // Three non-overlapping denominators: candidate admission, plane
+        // measurement, and CAD. Legacy geometry_measured means plane, NOT CAD.
+        size_t audit_attempted=0,audit_measured=0,audit_cad=0,audit_preplane=0,audit_skipped=0,audit_no_cad=0;
+        std::map<std::string,size_t> before_plane,after_plane,not_attempted;
+        for(const auto& a:b123_sampling){
+          if(!a.attempted){++audit_skipped;++not_attempted[a.geom_fail_reason];continue;}
+          ++audit_attempted;
+          if(!a.plane_measured){++audit_preplane;++before_plane[a.geom_fail_reason];continue;}
+          ++audit_measured;
+          if(a.cad_available)++audit_cad;
+          else {++audit_no_cad;++after_plane[a.geom_fail_reason];}
+        }
+        auto& geometry_summary=task.status[0];
+        add(geometry_summary,"geom_audit_schema","T1_V1");
+        add(geometry_summary,"geom_audit_candidates",std::to_string(b123_sampling.size()));
+        add(geometry_summary,"geom_audit_attempted",std::to_string(audit_attempted));
+        add(geometry_summary,"geom_audit_plane_measured",std::to_string(audit_measured));
+        add(geometry_summary,"geom_audit_cad_available",std::to_string(audit_cad));
+        add(geometry_summary,"geom_audit_preplane_failed",std::to_string(audit_preplane));
+        add(geometry_summary,"geom_audit_postplane_failed",std::to_string(audit_no_cad));
+        add(geometry_summary,"geom_audit_skipped",std::to_string(audit_skipped));
+        for(const auto& x:before_plane)add(geometry_summary,"geom_preplane_fail_"+x.first,std::to_string(x.second));
+        for(const auto& x:after_plane)add(geometry_summary,"geom_postplane_fail_"+x.first,std::to_string(x.second));
+        for(const auto& x:not_attempted)add(geometry_summary,"geom_skipped_"+x.first,std::to_string(x.second));
+        const auto audit_field=[&](const char* key)->std::string{
+          for(const auto& v:geometry_summary.values)if(v.key==key)return v.value;
+          return {};
+        };
+        const auto legacy_attempted=audit_field("geometry_attempted");
+        const auto legacy_measured=audit_field("geometry_measured");
+        const bool closed=audit_attempted==audit_measured+audit_preplane&&
+          audit_measured==audit_cad+audit_no_cad&&b123_sampling.size()==audit_attempted+audit_skipped&&
+          (legacy_attempted.empty()||legacy_attempted=="--"||legacy_attempted==std::to_string(audit_attempted))&&
+          (legacy_measured.empty()||legacy_measured=="--"||legacy_measured==std::to_string(audit_measured));
+        add(geometry_summary,"geom_audit_closed",closed?"true":"false");
         geometry_display_kalman_.finish();
         add(task.status[0],"geometry",detail);
         // Same-acquisition TOP duplicates must not create two physical
@@ -3255,6 +3358,7 @@ private:
           add(e,"fusion_reason","NO_GEOMETRY");add(e,"up","UNKNOWN");
           add(e,"top_candidate",pc==2||sc==2?"true":"false");
           add(e,"orientation_reason","NO_GEOMETRY");
+          addGeometryAuditFields(e,b123_sampling[j]);
           task.status.push_back(std::move(e));
         }
         for(size_t i=0;i<r.job->pose_boxes.size();++i){
@@ -5286,6 +5390,16 @@ private:
             add(meta,"seg_count",std::to_string(r.job->seg_frame.instances.size()));
             add(meta,"width",std::to_string(im.width));add(meta,"height",std::to_string(im.height));
             trace.status.push_back(std::move(meta));
+            // Authoritative per-index ledger, including merged/duplicate
+            // rows not represented by b53/instance. No shadow dependency.
+            for(size_t i=0;i<b123_sampling.size();++i){
+              Status row;row.name="b54/trace/geometry_audit";
+              add(row,"sequence",std::to_string(r.job->sequence));
+              add(row,"index",std::to_string(i));
+              add(row,"seg_class",std::to_string(r.job->seg_frame.instances[i].box.class_id));
+              addGeometryAuditFields(row,b123_sampling[i]);
+              trace.status.push_back(std::move(row));
+            }
             for(size_t i=0;i<r.job->pose_boxes.size();++i){
               const auto& p=r.job->pose_boxes[i];Status row;row.name="b54/trace/geometry_pose_input";
               add(row,"index",std::to_string(i));add(row,"class",std::to_string(p.class_id));add(row,"score",std::to_string(p.score));
