@@ -89,12 +89,16 @@ def main(paths):
                     ledger.setdefault(key, data)
             elif topic == PREVIEW:
                 head = {k: v for k, v in rows[0].get("values", [])}
+                fx = 0.0
+                for field in str(head.get("size_audit_intrinsics", "")).split():
+                    if field.startswith("fx="):
+                        fx = num(field[3:], 0.0) or 0.0
                 for row in rows[1:]:
                     if not row.get("name", "").startswith("b53/instance/"):
                         continue
                     data = {k: v for k, v in row.get("values", [])}
                     key = (head.get("sequence"), row.get("name"))
-                    preview.setdefault(key, data)
+                    preview.setdefault(key, (data, fx))
     reasons = Counter()
     by_reason = defaultdict(lambda: defaultdict(list))
     stages = Counter()
@@ -126,8 +130,10 @@ def main(paths):
         totals = defaultdict(Counter)
         dist_reasons = defaultdict(Counter)
         far_frac = defaultdict(list)
-        for data in preview.values():
-            b = bucket(num(data.get("size_audit_median_z_m")))
+        wide = defaultdict(Counter)
+        for data, fx in preview.values():
+            z = num(data.get("size_audit_median_z_m"))
+            b = bucket(z)
             totals[b]["n"] += 1
             edge = data.get("cad_edge_mm")
             if edge is not None and edge not in CAD_ABSENT:
@@ -139,6 +145,15 @@ def main(paths):
                 why = "CAD" if edge is not None and edge not in CAD_ABSENT \
                     else data.get("far_mask_reason") or "?"
             dist_reasons[b][why] += 1
+            box = data.get("bbox", "")
+            if fx > 0.0 and z and len(box.split(",")) == 4:
+                x0, _, x1, _ = [int(v) for v in box.split(",")]
+                implied = (x1 - x0) / fx * z
+                wide[why]["n"] += 1
+                if implied > 0.45:
+                    wide[why]["gt045"] += 1
+                if implied > 0.80:
+                    wide[why]["gt080"] += 1
             hits, mask = num(data.get("geom_far_n_plane")), num(data.get("geom_far_n_mask"))
             if hits is not None and mask:
                 far_frac[b].append(hits / mask)
@@ -155,6 +170,13 @@ def main(paths):
         for b, values in far_frac.items():
             if values:
                 print(f"far plane hits / mask points {b}: {stats(values)}")
+        print("\nimplied mask width from bbox and measured depth (>0.45 m is wider"
+              " than any block, so the mask holds several):")
+        for why, c in sorted(wide.items(), key=lambda kv: -kv[1]["n"]):
+            if c["n"] < 20:
+                continue
+            print(f"  {why:16s} n={c['n']:4d}  >0.45m {100.0 * c['gt045'] / c['n']:5.1f}%"
+                  f"  >0.80m {100.0 * c['gt080'] / c['n']:5.1f}%")
     return 0
 
 

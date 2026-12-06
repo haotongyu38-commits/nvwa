@@ -114,3 +114,45 @@ CLIPPED 里 maxfrac p90 = 0.98——一个大平面覆盖整个掩码（整面�
 | 全程 | T1 台账闭合 | errors 0 | 保持 0 |
 
 一次新采集、同机位、同动作验证，`scripts/b123_far_stats.py` 与 `scripts/b123_t1_check.py` 都必须贴出来。
+
+---
+
+## 实现记录（`2e60af9` + `b471b34`，构建 `b471b34`）
+
+已落地的两项，都不是"放宽阈值"，而是把远远程不该有的固定假设换成随距离的量：
+
+1. **`range_noise.hpp`（新）**：`band = clamp(.0032·z², .006, .024)`，`rms_limit` 由 band 派生。
+   **关键不变式：z ≤ 1.369 m 时 band 恰为 6 mm**，所以近景验收逐位不变；单元测试把这条钉住了。
+2. **随 band 走的是纯噪声容差**：RANSAC band、平面残差接受、轮廓支撑带 `tol`、角点半径、接缝
+   支撑半径、三面交点残差，以及 `fitLocalCube` 的表面覆盖带。**没动的**：平面数、88 %/80 % 主导
+   比例、`supportedFace` 的 3 边/2 角、78 % 覆盖、25 mm 尺寸门、`reject_top`。
+3. **四边形路径改成"面解释自己"**：`in_band ≥ 80`、`good ≥ .85·in_band`、`in_band ≥ .30·云`。
+   单面掩码时等价于旧的 `good ≥ .85·云`（近景不变），多面掩码时不再要求一个面霸占整个掩码——
+   这正是近景 `OK` 行一直在做的事（平面只占掩码 27 % 仍出 CAD）。
+4. **远景回退去掉 `.85` 比例门**，只保留绝对支撑下限（`n ≥ 80`），是否放行交给上面那套共用判据。
+5. **台账不再把远景各种拒绝塌缩成 `NO_CAD`**：`PLANE_SUPPORT_LOW / MASK_DOMINANCE / CLOUD_COVERAGE /
+   SIDE_SUPPORT / INTERIOR_SUPPORT / CORNER_SUPPORT / EDGE_LENGTH / ORTHO / RAY_GRAZING /
+   NO_VERIFIED_SQUARE / NO_PLANE` 直接落盘。
+
+测试：`nvwa_common` 95/95、`nvwa_br_tensorrt` 6/6 通过，新增 `nvwa_range_noise_tests` 覆盖
+band 表、近景无操作证明、多面接受、共面薄片拒绝、远景轮廓支撑方向性。
+
+**未验证**：以上只有单元测试与录像统计，没有一次真实相机采集；远景到底能到多少，必须靠下一轮
+同机位采集的 `scripts/b123_far_stats.py` + `scripts/b123_t1_check.py` 判定。
+
+## 还剩什么不可能靠容差解决
+
+`scripts/b123_far_stats.py` 现在会按 `bbox / fx × median_z` 反推掩码真实宽度：
+
+```
+implied mask width (>0.45 m 超过任何一块, >0.80 m 说明掩码里是好几块)
+  CLIPPED        n=116  >0.45m 87.1%   >0.80m 62.1%
+  SIZE_VETO      n= 80  >0.45m 98.8%   >0.80m 23.8%
+  NOT_DOMINANT   n=344  >0.45m 54.9%   >0.80m  6.1%
+  OK             n=104  >0.45m 67.3%   >0.80m  0.0%
+```
+
+也就是说：`NOT_DOMINANT` 里约一半是"一个块、多个面"（本轮改动直接针对它），而 `CLIPPED` 里
+62 % 是**一个掩码装着好几个块**——这类实例的平面是塔正面一整面墙，任何平面/轮廓阈值都不该放行它。
+它需要 F2（按平面区域切掩码）或 F3（单块尺寸贴边时报告 `OUT_OF_FRAME` 提示后退/俯仰），
+本轮没有做，也不应该用放宽阈值来假装解决。
