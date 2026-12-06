@@ -12,7 +12,7 @@ namespace nvwa {
 // letting empty space become a block.
 inline std::vector<LocalCube> spanCellsFromFace(const FaceOutline& f,
     const PlaneFit& plane,const std::vector<Eigen::Vector3d>& cloud,
-    double tolerance=.012,double band=.010){
+    double under=.025,double over=.045,double band=.010){
   std::vector<LocalCube> out;
   if(cloud.size()<80||!(band>0.))return out;
   const Eigen::Vector3d origin=f.corners[0];
@@ -20,7 +20,7 @@ inline std::vector<LocalCube> spanCellsFromFace(const FaceOutline& f,
   const double an=ex.norm(),bn=ey.norm();
   if(!(an>.05&&bn>.05))return out;
   ex/=an;ey/=bn;
-  const auto lattice=fitSpanLattice(an,bn,tolerance);
+  const auto lattice=fitSpanLattice(an,bn,under,over);
   if(!lattice)return out;
   Eigen::Vector3d n=plane.normal.normalized();
   if(n.dot(origin)>0.)n=-n;                       // face the camera
@@ -62,12 +62,12 @@ inline std::vector<LocalCube> spanCellsFromFace(const FaceOutline& f,
 // support predicate here would reject exactly the readings this exists for. The
 // plane's own inliers and the per-cell grid are the evidence instead.
 inline std::vector<LocalCube> spanLatticeCubes(const MeasuredCuboid& measured,
-    const std::vector<Eigen::Vector3d>& cloud,double tolerance=.012,double band=.010){
+    const std::vector<Eigen::Vector3d>& cloud,double under=.025,double over=.045,double band=.010){
   if(cloud.size()<80)return {};
   for(const auto& f:measured.outlines){
     if(f.plane_index>=measured.planes.size())continue;
     if(measured.planes[f.plane_index].inliers.size()<80)continue;
-    auto cells=spanCellsFromFace(f,measured.planes[f.plane_index],cloud,tolerance,band);
+    auto cells=spanCellsFromFace(f,measured.planes[f.plane_index],cloud,under,over,band);
     if(!cells.empty())return cells;               // one merged face per instance
   }
   return {};

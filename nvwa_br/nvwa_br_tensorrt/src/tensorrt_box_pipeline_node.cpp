@@ -2137,7 +2137,8 @@ private:
       // plane fit, after earlier geometry has had its normal opportunity.
       nvwa::FarMaskCubeResult far_mask;
       bool far_mask_recovery=false;
-      if(!base_cube&&!top_cube&&far_mask_enabled&&hint.source=="RAW_MASK"&&!hint.inferred&&
+      if(!base_cube&&!top_cube&&far_mask_enabled&&
+         (hint.source=="RAW_MASK"||hint.source=="SEG+DEPTH")&&!hint.inferred&&
          size.outline_m<=.40&&size.supported_span_m<=.40&&
          b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5){
         auto mid=zs;std::nth_element(mid.begin(),mid.begin()+mid.size()/2,mid.end());

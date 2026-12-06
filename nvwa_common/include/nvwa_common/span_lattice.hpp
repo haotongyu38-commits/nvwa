@@ -29,19 +29,25 @@ struct SpanLattice {
 // `tolerance` is the per-cell acceptance. It is deliberately tighter than the
 // silhouette size tolerance: the boundary rim bias is already inside `width`
 // and `height`, and a loose cell test turns one block into four.
+// `under` and `over` are one-sided on purpose: a measured face is biased large,
+// because the mask takes in part of the block's own side face and the boundary
+// rim, and never biased small. The recorded near-range failures are 233 x 201
+// and 241 x 197 mm for a 200 mm block, i.e. 33-41 mm over and nothing under.
 inline std::optional<SpanLattice> fitSpanLattice(double width,double height,
-    double tolerance=.012){
+    double under=.025,double over=.045){
   if(!(std::isfinite(width)&&std::isfinite(height))||!(width>0.)||!(height>0.)||
-     !std::isfinite(tolerance)||!(tolerance>0.)||tolerance>=.075)return std::nullopt;
-  // Shorter than the largest block plus its tolerance can still be one block.
-  if(std::max(width,height)<=.35+tolerance)return std::nullopt;
+     !std::isfinite(under)||!std::isfinite(over)||!(under>0.)||!(over>0.)||
+     under+over>=.075)return std::nullopt;
+  // Shorter than the largest block plus its over-measurement can be one block.
+  if(std::max(width,height)<=.35+over)return std::nullopt;
   std::optional<SpanLattice> best;
   int matches=0;
   for(const double edge:{.35,.20}){
     for(const int nx:{2,1})for(const int ny:{2,1}){
       if(nx*ny!=2)continue;             // one block, or a 2x2 face, is not this
       const double cx=width/nx,cy=height/ny;
-      if(std::abs(cx-edge)>tolerance||std::abs(cy-edge)>tolerance)continue;
+      const auto fits=[](double c,double e,double u,double o){return c>=e-u&&c<=e+o;};
+      if(!fits(cx,edge,under,over)||!fits(cy,edge,under,over))continue;
       ++matches;
       if(!best)best=SpanLattice{edge,nx,ny,cx,cy};
     }

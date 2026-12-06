@@ -246,22 +246,22 @@ static void faceSizeTestCarriesTheMaskBoundaryRim(){
   // A 200 mm face with a mask boundary that over-reaches by 15 mm a side.
   auto face=[&](double z){
     std::vector<Eigen::Vector3d> p;
-    for(int i=0;i<=10;++i)for(int j=0;j<=10;++j)
-      p.emplace_back(-.10+.02*i,-.10+.02*j,z+((i+j)%2?.010:-.010));
+    for(int i=0;i<=30;++i)for(int j=0;j<=30;++j)
+      p.emplace_back(-.10+.20*i/30.,-.10+.20*j/30.,z+((i+j)%2?.008:-.008));
     return p;
   };
-  auto quad=[&](double z){
+  auto quad=[&](double z,double half=.115){
     std::vector<cv::Point2d> q;
-    for(const auto& c:{std::array<double,2>{{-.115,-.115}},std::array<double,2>{{.115,-.115}},
-                       std::array<double,2>{{.115,.115}},std::array<double,2>{{-.115,.115}}})
-      q.emplace_back(k.at<double>(0,0)*c[0]/z+k.at<double>(0,2),
-                     k.at<double>(1,1)*c[1]/z+k.at<double>(1,2));
+    for(const auto& c:{std::array<double,2>{{-1.,-1.}},std::array<double,2>{{1.,-1.}},
+                       std::array<double,2>{{1.,1.}},std::array<double,2>{{-1.,1.}}})
+      q.emplace_back(k.at<double>(0,0)*c[0]*half/z+k.at<double>(0,2),
+                     k.at<double>(1,1)*c[1]*half/z+k.at<double>(1,2));
     return q;
   };
   auto cuboid=[&](double z){
     PlaneFit plane;plane.normal=Eigen::Vector3d(0,0,-1);plane.offset=z;
     plane.rmse=z>1.5?.012:.004;                 // the near-range plane limit is 6 mm
-    for(size_t i=0;i<121;++i)plane.inliers.push_back(i);
+    for(size_t i=0;i<961;++i)plane.inliers.push_back(i);
     MeasuredCuboid m;m.plane_count=1;m.planes.push_back(plane);m.single_face=plane;
     return m;
   };
@@ -269,11 +269,18 @@ static void faceSizeTestCarriesTheMaskBoundaryRim(){
   std::string far_reason;
   const auto far=previewFrontQuadCube(cuboid(3.),face(3.),.20,quad(3.),k,d,true,&far_reason);
   assert(far&&far_reason=="OK"&&std::abs(far->edge-.20)<1e-9);
-  // 0.9 m: the boundary rim is 3 mm, under the flat near-range gate, so the
-  // identical over-reach is still refused.
+  // The over-measurement is a property of the mask, not of the distance, so the
+  // same 230 mm boundary is accepted at 0.9 m as well.
   std::string near_reason;
-  assert(!previewFrontQuadCube(cuboid(.9),face(.9),.20,quad(.9),k,d,true,&near_reason));
-  assert(near_reason=="EDGE_LENGTH");
+  const auto near=previewFrontQuadCube(cuboid(.9),face(.9),.20,quad(.9),k,d,true,&near_reason);
+  assert(near&&near_reason=="OK");
+  // A 250 mm boundary is past the one-sided window and is still refused, and the
+  // window can never reach the 275 mm midpoint between the two CAD edges.
+  std::string wide_reason;
+  assert(!previewFrontQuadCube(cuboid(.9),face(.9),.20,quad(.9,.125),k,d,true,&wide_reason));
+  assert(wide_reason=="EDGE_LENGTH");
+  assert(0.20+rangeSizeTolerance(.006,.045)<.275);
+  assert(0.35-rangeSizeTolerance(.006,.025)>.275);
 }
 
 static void spanLatticeReadsTheMergedFaces(){
@@ -289,15 +296,18 @@ static void spanLatticeReadsTheMergedFaces(){
   assert(!fitSpanLattice(.200,.200));
   assert(!fitSpanLattice(.350,.350));
   assert(!fitSpanLattice(.206,.225));
-  // ~390 mm square: one 200 mm block whose outline took in a neighbour face.
-  // It must not become four blocks, which is the reading that would fabricate.
-  assert(!fitSpanLattice(.390,.390));
-  assert(!fitSpanLattice(.400,.400));
+  // A single block measured large: 233 x 201 mm for a 200 mm block. One cell is
+  // excluded, and no two-cell reading fits, so it stays a normal single path.
+  assert(!fitSpanLattice(.233,.201));
+  assert(!fitSpanLattice(.381,.345));
+  // Two 350s seen obliquely: 390 wide, 733 tall.
+  const auto oblique=fitSpanLattice(.390,.733);
+  assert(oblique&&oblique->cells()==2&&oblique->ny==2);
   // 504 mm fits no integer count of either edge: refuse rather than guess.
   assert(!fitSpanLattice(.504,.350));
   assert(!fitSpanLattice(.000,.300));
-  // A tolerance that could reach the 200/350 midpoint is refused outright.
-  assert(!fitSpanLattice(.300,.300,.076));
+  // A window that could reach the 200/350 midpoint is refused outright.
+  assert(!fitSpanLattice(.300,.300,.05,.076));
 }
 
 static void spanCellsSplitATwoHighStack(){

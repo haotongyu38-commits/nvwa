@@ -44,9 +44,18 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     // the 10 mm band and adds the rim above it, still far from the 75 mm gap
     // between the two CAD edges.
     const double size_tol=rangeSizeTolerance(depth_band,.025,K.at<double>(0,0));
+    // A mask boundary is biased large: it takes in part of the block's own side
+    // face as well as its pixel rim, and it is never biased small. The recorded
+    // failures are 233 x 201 mm for a 200 mm block. Under-measurement keeps the
+    // historical 25 mm, over-measurement gets 45 mm, and 200+45 stays far below
+    // the 75 mm gap to the 350 mm edge, so the two sizes cannot be confused.
+    const double size_hi=rangeSizeTolerance(depth_band,.045,K.at<double>(0,0));
     const double closure_tol=.020+rangeBoundaryRim(depth_band,K.at<double>(0,0));
-    for(size_t i=0;i<4;++i)
-      if(!nearSize((f.corners[(i+1)%4]-f.corners[i]).norm(),edge,size_tol))valid=false;
+    for(size_t i=0;i<4;++i){
+      const double len=(f.corners[(i+1)%4]-f.corners[i]).norm();
+      if(mask_boundary){if(len<edge-size_tol||len>edge+size_hi)valid=false;}
+      else if(!nearSize(len,edge,size_tol))valid=false;
+    }
     if(!valid)return fail("EDGE_LENGTH");
     const Eigen::Vector3d u=f.corners[1]-f.corners[0],v=f.corners[3]-f.corners[0];
     if(std::abs(u.normalized().dot(v.normalized()))>.08||
@@ -314,8 +323,8 @@ inline FarMaskCubeResult previewFarMaskCube(
     // A verified quad whose extents are a two-cell CAD lattice is two blocks in
     // one mask: no depth step splits them, so the extents are the only reading.
     if(!base&&!top)
-      out.cells=spanCellsFromFace(faced,*plane,cloud,
-        .012+rangeBoundaryRim(out.band_m,K.at<double>(0,0)),out.band_m);
+      out.cells=spanCellsFromFace(faced,*plane,cloud,.025,
+        .045+rangeBoundaryRim(out.band_m,K.at<double>(0,0)),out.band_m);
     return out;
   }
   out.cube=base?base:top;

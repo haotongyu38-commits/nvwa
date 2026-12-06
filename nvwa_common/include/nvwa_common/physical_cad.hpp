@@ -42,7 +42,12 @@ inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
   if(!(noise_band>0.))noise_band=rangeDepthBand(medianDepth(cloud));
   const double surface_outer=rangeSupportWidth(noise_band,.025);
   const double surface_band=rangeSupportWidth(noise_band,.018);
-  const double size_tol=rangeSizeTolerance(noise_band);
+  // One-sided: a measured face is biased large because the mask takes in part of
+  // the block's own side face and its pixel rim, and never biased small. Kept
+  // below the 275 mm midpoint between the 200 and 350 mm edges.
+  const double size_tol=rangeSizeTolerance(noise_band,.025);
+  const double size_over=rangeSizeTolerance(noise_band,.045);
+  const auto fits=[&](double v,double e){return v>=e-size_tol&&v<=e+size_over;};
   for(const auto& f:m.outlines){
     if(!supportedFace(f))continue;
     Eigen::Vector3d a=f.corners[1]-f.corners[0],b=f.corners[3]-f.corners[0];
@@ -58,11 +63,11 @@ inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
     if(n.dot(fc)>0)n=-n;
     if(std::abs(n.dot(fc.normalized()))<.22)continue;
     bool inferred=false;
-    if(!(nearSize(an,edge,size_tol)&&nearSize(bn,edge,size_tol))){
+    if(!(fits(an,edge)&&fits(bn,edge))){
       if(!partial||std::abs(n.dot(up))>.30)continue;
       const bool av=std::abs(x.dot(up))>.90,bv=std::abs(y.dot(up))>.90;
       const double height=av?an:bn,width=av?bn:an;
-      if(av==bv||!nearSize(width,edge,size_tol)||height<.06||height>edge+.02)continue;
+      if(av==bv||!fits(width,edge)||height<.06||height>edge+.02)continue;
       const Eigen::Vector3d vertical=av?x:y;
       const Eigen::Vector3d vup=vertical.dot(up)>0?vertical:Eigen::Vector3d(-vertical);
       double hi=-INFINITY;for(const auto& pt:f.corners)hi=std::max(hi,pt.dot(vup));
