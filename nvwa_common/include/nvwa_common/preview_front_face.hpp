@@ -8,7 +8,8 @@ namespace nvwa {
 inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     const std::vector<Eigen::Vector3d>& cloud,double edge,
     const std::vector<cv::Point2d>& pixels,const cv::Mat& K,const cv::Mat& D,
-    bool mask_boundary=false,std::string* reason=nullptr){
+    bool mask_boundary=false,std::string* reason=nullptr,
+    double plane_rms_limit=.006,double depth_band=.010){
   const auto fail=[&](const char* why)->std::optional<LocalCube>{if(reason)*reason=why;return std::nullopt;};
   if(!m.single_face)return fail("NO_FACE");
   if(pixels.size()!=4)return fail("QUAD_COUNT");
@@ -19,7 +20,7 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
   // The independent mask boundary may be oblique; indexed Pose retains
   // .65. All ray, size, plane residual and cloud support gates remain.
   if(std::abs(plane.normal.z())<(mask_boundary?.45:.65))return fail("PLANE_GRAZING");
-  if(plane.rmse>.006)return fail("PLANE_RMSE");
+  if(!std::isfinite(plane.rmse)||plane.rmse>plane_rms_limit)return fail("PLANE_RMSE");
     std::vector<cv::Point2d> rays;
     cv::undistortPoints(pixels,rays,K,D);
     FaceOutline f;bool valid=true;
@@ -44,8 +45,12 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     std::array<bool,16> interior{};
     size_t good=0;
     for(const auto& pt:cloud){
-      if(std::abs(signedDistance(plane,pt))>.010)continue;
-      const Eigen::Vector3d d=pt-fc;
+      if(std::abs(signedDistance(plane,pt))>depth_band)continue;
+      // For the bounded far-mask caller, separate normal-axis sensor noise
+      // from tangential boundary support. Legacy callers remain unchanged.
+      const Eigen::Vector3d support_pt=depth_band>.010?
+        Eigen::Vector3d(pt-signedDistance(plane,pt)*plane.normal):pt;
+      const Eigen::Vector3d d=support_pt-fc;
       const double a=d.dot(x),b=d.dot(y),h=edge*.5;
       if(std::abs(a)>h+tol||std::abs(b)>h+tol)continue;
       ++good;
@@ -54,7 +59,7 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
         interior[i*4+j]=true;
       }
       for(size_t i=0;i<4;++i){
-        const Eigen::Vector3d s=f.corners[(i+1)%4]-f.corners[i],q=pt-f.corners[i];
+        const Eigen::Vector3d s=f.corners[(i+1)%4]-f.corners[i],q=support_pt-f.corners[i];
         const double t=q.dot(s)/s.squaredNorm();
         if(t>=0&&t<=1&&(q-t*s).norm()<=tol)bins[i][std::min(4,int(t*5))]=true;
       }
@@ -64,9 +69,16 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     for(size_t i=0;i<4;++i)f.side_supported[i]=std::count(bins[i].begin(),bins[i].end(),true)>=4;
     if(!std::all_of(f.side_supported.begin(),f.side_supported.end(),[](bool b){return b;}))return fail("SIDE_SUPPORT");
     for(size_t i=0;i<4;++i)f.corner_supported[i]=std::count_if(cloud.begin(),cloud.end(),[&](const auto& pt){
-      return (pt-f.corners[i]).norm()<=.035;
+      if(depth_band<=.010)return (pt-f.corners[i]).norm()<=.035;
+      const double normal=signedDistance(plane,pt);
+      return std::abs(normal)<=depth_band&&
+        (pt-normal*plane.normal-f.corners[i]).norm()<=.035;
     })>=2;
     if(std::count(f.corner_supported.begin(),f.corner_supported.end(),true)<2)return fail("CORNER_SUPPORT");
+    if(depth_band>.010){
+      f.untrimmed_width_m=.5*((f.corners[1]-f.corners[0]).norm()+(f.corners[2]-f.corners[3]).norm());
+      f.untrimmed_height_m=.5*((f.corners[3]-f.corners[0]).norm()+(f.corners[2]-f.corners[1]).norm());
+    }
     MeasuredCuboid supported;supported.plane_count=1;supported.outlines.push_back(f);
     auto cube=fitLocalCube(supported,cloud,edge,false,Eigen::Vector3d(0,-1,0));
     if(!cube)return fail("CAD_FIT");
@@ -154,10 +166,10 @@ inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double 
 // Recover a square in metric plane coordinates, never an image-space
 // bounding rectangle. Retain the independent mask IoU and depth gates.
 inline std::vector<cv::Point2d> previewRectifiedMaskQuad(const MeasuredCuboid& m,
-    const cv::Mat& mask,double sx,double sy,const cv::Mat& K,const cv::Mat& D){
+    const cv::Mat& mask,double sx,double sy,const cv::Mat& K,const cv::Mat& D,double plane_rms_limit=.006){
   if(!m.single_face||mask.empty()||mask.type()!=CV_8UC1||sx<=0||sy<=0)return {};
   const auto& plane=*m.single_face;
-  if(std::abs(plane.normal.z())<.45||plane.rmse>.006)return {};
+  if(std::abs(plane.normal.z())<.45||!std::isfinite(plane.rmse)||plane.rmse>plane_rms_limit)return {};
   std::vector<std::vector<cv::Point>> contours;
   cv::findContours(mask.clone(),contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
   if(contours.empty())return {};
@@ -194,6 +206,72 @@ inline std::vector<cv::Point2d> previewRectifiedMaskQuad(const MeasuredCuboid& m
   cv::compare(mask,0,binary,cv::CMP_GT);cv::bitwise_and(predicted,binary,inter);
   const int both=cv::countNonZero(inter),total=cv::countNonZero(predicted)+cv::countNonZero(binary)-both;
   return total>0&&double(both)/total>=.91?out:std::vector<cv::Point2d>{};
+}
+
+// Independent far-range fallback. The original native RGB mask supplies
+// the boundary, not a nominal square. Refit one dominant current plane
+// with bounded range-dependent normal noise; retain raw-cloud CAD coverage,
+// size tolerance, four-side and interior support, and near-range path.
+struct FarMaskCubeResult {
+  std::optional<LocalCube> cube;
+  std::string reason="NOT_ATTEMPTED",base_reason="--",top_reason="--",quad_reason="--";
+  double distance_m=0.,band_m=0.,rms_m=0.,inlier_fraction=0.;
+};
+inline FarMaskCubeResult previewFarMaskCube(
+    const std::vector<Eigen::Vector3d>& cloud,const cv::Mat& native_mask,
+    const cv::Mat& K,const cv::Mat& D,const cv::Rect& roi,bool reject_top){
+  FarMaskCubeResult out;
+  if(cloud.size()<80||cloud.size()>1600){out.reason="POINT_COUNT";return out;}
+  std::vector<double> zs;zs.reserve(cloud.size());
+  for(const auto& p:cloud){if(!p.allFinite()){out.reason="NONFINITE";return out;}zs.push_back(p.z());}
+  std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());out.distance_m=zs[zs.size()/2];
+  if(out.distance_m<1.5||out.distance_m>4.){out.reason="RANGE";return out;}
+  if(native_mask.empty()||native_mask.type()!=CV_8UC1||K.empty()||K.type()!=CV_64F||
+     roi.x<0||roi.y<0||roi.width<1||roi.height<1||
+     roi.br().x>native_mask.cols||roi.br().y>native_mask.rows){out.reason="ROI";return out;}
+  // RANSAC normal residual grows approximately with range squared for
+  // stereo depth. This is an initial bounded engineering noise model,
+  // not a calibrated sensor uncertainty or a relaxed physical size gate.
+  out.band_m=std::clamp(.0032*out.distance_m*out.distance_m,.010,.024);
+  const double rms_limit=std::min(.012,out.band_m*.70);
+  auto plane=ransacPlane(cloud,out.band_m,80,100,43);
+  if(!plane){out.reason="NO_PLANE";return out;}
+  // Re-evaluate membership against the REFINED plane, not the original
+  // RANSAC sample. Background/second surfaces remain in the denominator.
+  size_t n=0;double sum=0.;
+  for(const auto& p:cloud){
+    const double e=signedDistance(*plane,p);
+    if(std::abs(e)<=out.band_m){++n;sum+=e*e;}
+  }
+  out.inlier_fraction=double(n)/cloud.size();
+  out.rms_m=n?std::sqrt(sum/n):1.;
+  if(n<80||out.inlier_fraction<.85){out.reason="NOT_DOMINANT";return out;}
+  if(out.rms_m>rms_limit||!std::isfinite(out.rms_m)){out.reason="PLANE_RMS";return out;}
+  if(std::abs(plane->normal.z())<.45){out.reason="PLANE_GRAZING";return out;}
+  plane->rmse=out.rms_m;
+  MeasuredCuboid m;m.single_face=*plane;
+  // Native mask ROI avoids losing the TOP boundary in the 640x360 debug
+  // image. Principal point is translated consistently with the crop.
+  cv::Mat localK=K.clone();
+  localK.at<double>(0,2)-=roi.x;localK.at<double>(1,2)-=roi.y;
+  const cv::Mat mask=native_mask(roi);
+  auto quad=previewFrontMaskQuad(mask,1.,1.,&out.quad_reason);
+  if(quad.empty()&&out.quad_reason!="MASK_CLIPPED"){
+    quad=previewRectifiedMaskQuad(m,mask,1.,1.,localK,D,rms_limit);
+    if(!quad.empty())out.quad_reason="RECTIFIED_OK";
+  }
+  if(quad.empty()){out.reason=out.quad_reason;return out;}
+  // Each size is tested independently against the SAME observed rays.
+  auto base=previewFrontQuadCube(m,cloud,.35,quad,localK,D,true,&out.base_reason,rms_limit,out.band_m);
+  auto top=reject_top?std::optional<LocalCube>{}:
+    previewFrontQuadCube(m,cloud,.20,quad,localK,D,true,&out.top_reason,rms_limit,out.band_m);
+  if(reject_top)out.top_reason="SIZE_VETO";
+  if(bool(base)==bool(top)){out.reason=base?"AMBIGUOUS_SIZE":"NO_VERIFIED_SQUARE";return out;}
+  out.cube=base?base:top;
+  // The dimensions are obtained from mask rays on the measured plane,
+  // not direct measured corners. Preserve this provenance in downstream logs.
+  out.cube->size_status=CadSizeStatus::NOT_MEASURED;
+  out.reason="OK";return out;
 }
 
 // Refine a certified Seg boundary proposal in the ORIGINAL color grid.

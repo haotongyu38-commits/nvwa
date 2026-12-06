@@ -252,7 +252,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
     if(a.current!=b.current)return a.current>b.current;
     return a.id.size()!=b.id.size()?a.id.size()<b.id.size():a.id<b.id;
   });
-  [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V3";
+  [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V4";
   if(evidence&&field(evidence,"tower_card_schema")!=card_schema){
     put("塔卡协议不匹配",24,80,27,amber);
     put("请重新编译 B123 推理节点",24,125,20,white);
@@ -726,7 +726,7 @@ int main(int argc,char** argv){
   rclcpp::executors::SingleThreadedExecutor ex;ex.add_node(node);
   std::thread spin([&]{ex.spin();});
   try{
-    const std::string win="MEIC - B123_TOWER_CARDS_V3";cv::namedWindow(win,cv::WINDOW_NORMAL);cv::resizeWindow(win,1120,720);
+    const std::string win="MEIC - B123_TOWER_CARDS_V4";cv::namedWindow(win,cv::WINDOW_NORMAL);cv::resizeWindow(win,1120,720);
     cv::Mat old,blank(360,640,CV_8UC3,cv::Scalar(12,18,24)),upper=blank.clone(),lower=blank.clone(),panel;
     Diag::ConstSharedPtr snapshot_task;
     std::deque<FlowFrame> flow_frames;

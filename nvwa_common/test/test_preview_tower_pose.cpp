@@ -8,6 +8,31 @@ using namespace nvwa;
 int main(){
   const cv::Mat K=(cv::Mat_<double>(3,3)<<650,0,640,0,650,360,0,0,1);
   const cv::Mat D=cv::Mat::zeros(1,5,CV_64F);
+  // Far stereo noise: same physical sizes, measured native silhouettes,
+  // neither missing corners nor nominal dimensions filled by the solver.
+  for(double e:{.20,.35})for(double z:{2.5,3.0}){
+    std::vector<Eigen::Vector3d> pts;
+    for(int y=0;y<25;++y)for(int x=0;x<25;++x){
+      const double u=e*(x/24.-.5),v=e*(y/24.-.5);
+      const double dz=((x+y)%2?1.:-1.)*.011;
+      pts.emplace_back(u*(z+dz)/z,v*(z+dz)/z,z+dz);
+    }
+    cv::Mat native=cv::Mat::zeros(720,1280,CV_8UC1);
+    const int half=cvRound(650*e*.5/z);
+    cv::rectangle(native,cv::Point(640-half,360-half),cv::Point(640+half,360+half),cv::Scalar(1),cv::FILLED);
+    const cv::Rect roi(640-half-5,360-half-5,2*half+11,2*half+11);
+    const auto far=previewFarMaskCube(pts,native,K,D,roi,false);
+    assert(far.cube&&far.reason=="OK"&&std::abs(far.cube->edge-e)<1e-8);
+    assert((far.cube->center-Eigen::Vector3d(0,0,z+e*.5)).norm()<.025);
+    assert(far.cube->coverage>=.78&&far.cube->size_status==CadSizeStatus::NOT_MEASURED);
+    if(e<.25)assert(!previewFarMaskCube(pts,native,K,D,roi,true).cube);
+    auto dirty=pts;
+    for(size_t i=0;i<200;++i)dirty[i].z()+=.10;
+    assert(!previewFarMaskCube(dirty,native,K,D,roi,false).cube);
+    auto clipped=native.clone();
+    cv::rectangle(clipped,cv::Point(640,360-half),cv::Point(640+half,360+half),cv::Scalar(0),cv::FILLED);
+    assert(!previewFarMaskCube(pts,clipped,K,D,roi,false).cube);
+  }
   Eigen::Matrix3d R;R<<1,0,0,0,0,-1,0,1,0;
   const Eigen::Vector3d center(.10,.10,1.2);
   constexpr double edge=.35;

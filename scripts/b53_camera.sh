@@ -55,7 +55,7 @@ if [[ "${B54_LIVE:-0}" == 1 ]]; then
   test -x "$prefix/lib/nvwa_br_tensorrt/br_b54_live" || { echo "[B54] C++ viewer missing. Build B54 first." >&2; exit 1; }
   if [[ -n "${B123_REQUIRED_PREFIX:-}" ]]; then
     [[ "$(realpath "$prefix")" == "$B123_REQUIRED_PREFIX" ]] &&
-      LC_ALL=C grep -aFq B123_TOWER_CARDS_V3 "$prefix/lib/nvwa_br_tensorrt/br_b54_live" || {
+      LC_ALL=C grep -aFq B123_TOWER_CARDS_V4 "$prefix/lib/nvwa_br_tensorrt/br_b54_live" || {
       echo "[B123] Refusing stale/wrong viewer after overlay setup: $prefix" >&2; exit 2;
     }
     echo "[B123] Viewer: $(realpath "$prefix/lib/nvwa_br_tensorrt/br_b54_live")"

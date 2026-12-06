@@ -1339,6 +1339,9 @@ private:
     size_t processed=0,edges=0,corners=0,top_conflicts=0,outline_edges=0,outline_corners=0;
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
+    size_t far_mask_attempts=0,far_mask_recovered=0;
+    const char* far_mask_env=std::getenv("B123_FAR_MASK");
+    const bool far_mask_enabled=!far_mask_env||std::string(far_mask_env)!="0";
     size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
     size_t ordered_top_attempts=0,ordered_top_extra_attempts=0,ordered_top_refined=0;
@@ -2067,6 +2070,32 @@ private:
           }
         }catch(const cv::Exception&){mask_quad="CV_EXCEPTION";}
       }
+      // Legacy near/valid CAD is never overwritten. Far recovery uses the
+      // unmodified native instance mask, current raw points and an independent
+      // plane fit, after earlier geometry has had its normal opportunity.
+      nvwa::FarMaskCubeResult far_mask;
+      bool far_mask_recovery=false;
+      if(!base_cube&&!top_cube&&far_mask_enabled&&hint.source=="RAW_MASK"&&!hint.inferred&&
+         size.outline_m<=.40&&size.supported_span_m<=.40&&
+         b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5){
+        auto mid=zs;std::nth_element(mid.begin(),mid.begin()+mid.size()/2,mid.end());
+        far_mask.distance_m=mid[mid.size()/2];
+        if(far_mask.distance_m<1.5)far_mask.reason="NEAR_LEGACY";
+        else if(far_mask_attempts>=3||!fresh(job.stamp_ns)||steadyNs()-work_start>=21000000LL)
+          far_mask.reason="BUDGET";
+        else{
+          ++far_mask_attempts;
+          const int lx=std::max(0,x0-4),ly=std::max(0,y0-4);
+          const int rx=std::min(int(im.width),x1+4),ry=std::min(int(im.height),y1+4);
+          try{
+            far_mask=nvwa::previewFarMaskCube(points,full_mask,K,D,cv::Rect(lx,ly,rx-lx,ry-ly),size.rejects_top);
+            if(far_mask.cube&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+              if(far_mask.cube->edge<.25)top_cube=far_mask.cube;else base_cube=far_mask.cube;
+              far_mask_recovery=true;++far_mask_recovered;
+            }else if(far_mask.cube)far_mask.reason="RESULT_EXPIRED";
+          }catch(const cv::Exception&){far_mask.reason="CV_EXCEPTION";}
+        }
+      }else far_mask.reason=!far_mask_enabled?"DISABLED":base_cube||top_cube?"LEGACY_CAD_AVAILABLE":"NOT_ELIGIBLE";
       if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
       std::optional<nvwa::NearTopRefinement> near_top;
       // Tight local correction, not a recovery or classification path.
@@ -2104,7 +2133,7 @@ private:
         if(!q.inferred&&q.center.allFinite()){
           a.pre_ordered_mm=cv::Vec3d(q.center.x()*1000.,q.center.y()*1000.,q.center.z()*1000.);
           a.pre_ordered_source=joint_top?"JOINT_TOP":near_top?"NEAR_TOP":front_recovery?"POSE_FRONT":
-            front_rgb_recovery?"RGB_FRONT":front_mask_recovery?"MASK_FRONT":dual_recovery?"DUAL_FACE":"DEPTH_FIT";
+            front_rgb_recovery?"RGB_FRONT":far_mask_recovery?"FAR_MASK_DEPTH":front_mask_recovery?"MASK_FRONT":dual_recovery?"DUAL_FACE":"DEPTH_FIT";
         }
       }
       std::optional<nvwa::OrderedCadRefinement> ordered_fit;
@@ -2157,7 +2186,7 @@ private:
           audit.legacy_pose_index=pi;
           audit.source=ordered_fit?"ORDERED_KEYPOINT_REFINED":joint_top?"JOINT_TOP":
             near_top?"NEAR_TOP":front_recovery?"POSE_FRONT":front_rgb_recovery?"RGB_FRONT":
-            front_mask_recovery?"MASK_FRONT":dual_recovery?"DUAL_FACE":"DEPTH_FIT";
+            far_mask_recovery?"FAR_MASK_DEPTH":front_mask_recovery?"MASK_FRONT":dual_recovery?"DUAL_FACE":"DEPTH_FIT";
           // Conservative even if a different association supplied the points.
           audit.used_pose_front=front_recovery;audit.used_ordered=bool(ordered_fit);
           audit.dependency=ordered_fit||front_recovery?"SHARED_OR_POSSIBLY_SHARED":
@@ -2390,7 +2419,15 @@ private:
       }
       for(size_t j=0;j<measured.edges.size();++j)
         add(evidence,"size_audit_seam_mm_"+std::to_string(j),cv::format("%.3f",1000.*measured.edges[j].length()));
-      add(evidence,"physical_source",dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
+      add(evidence,"physical_source",far_mask_recovery?"FAR_MASK_DEPTH":dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
+      add(evidence,"far_mask_recovery",far_mask_recovery?"true":"false");
+      add(evidence,"far_mask_reason",far_mask.reason);
+      add(evidence,"far_mask_350",far_mask.base_reason);add(evidence,"far_mask_200",far_mask.top_reason);
+      add(evidence,"far_mask_quad",far_mask.quad_reason);
+      add(evidence,"far_mask_distance_m",cv::format("%.3f",far_mask.distance_m));
+      add(evidence,"far_mask_band_mm",cv::format("%.2f",1000.*far_mask.band_m));
+      add(evidence,"far_mask_rms_mm",cv::format("%.2f",1000.*far_mask.rms_m));
+      add(evidence,"far_mask_inlier_fraction",cv::format("%.4f",far_mask.inlier_fraction));
       add(evidence,"dual_face_recovery",dual_recovery?"true":"false");
       add(evidence,"dual_face_350",dual350);add(evidence,"dual_face_200",dual200);
       add(evidence,"front_face_recovery",front_recovery||front_mask_recovery?"true":"false");
@@ -2739,6 +2776,8 @@ private:
     add(task.status[0],"front_face_recovered",std::to_string(front_recovered));
     add(task.status[0],"front_mask_attempts",std::to_string(front_mask_attempts));
     add(task.status[0],"front_mask_recovered",std::to_string(front_mask_recovered));
+    add(task.status[0],"far_mask_attempts",std::to_string(far_mask_attempts));
+    add(task.status[0],"far_mask_recovered",std::to_string(far_mask_recovered));
     add(task.status[0],"adaptive_depth_retries",std::to_string(adaptive_depth_retries));
     add(task.status[0],"dual_face_attempts",std::to_string(dual_attempts));
     add(task.status[0],"dual_face_recovered",std::to_string(dual_recovered));
@@ -4558,7 +4597,7 @@ private:
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
         add(task.status[0],"tower_debug_team",flip_target_=="RED_UP"?"RED":flip_target_=="BLUE_UP"?"BLUE":"UNKNOWN");
         std::string debug_tower_codes;
-        [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V3";
+        [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V4";
         add(task.status[0],"tower_card_schema",card_schema);
         size_t debug_tower_row=0;
         for(const auto& t:shown_towers){
