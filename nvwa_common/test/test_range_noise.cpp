@@ -303,6 +303,10 @@ static void spanLatticeReadsTheMergedFaces(){
   // Two 350s seen obliquely: 390 wide, 733 tall.
   const auto oblique=fitSpanLattice(.390,.733);
   assert(oblique&&oblique->cells()==2&&oblique->ny==2);
+  // Two by two of 350s, recorded at 692x674: four cells.
+  const auto quad4=fitSpanLattice(.692,.674);
+  assert(quad4&&quad4->cells()==4&&std::abs(quad4->edge-.35)<1e-9);
+
   // 504 mm fits no integer count of either edge: refuse rather than guess.
   assert(!fitSpanLattice(.504,.350));
   assert(!fitSpanLattice(.000,.300));
@@ -315,7 +319,8 @@ static void spanCellsSplitATwoHighStack(){
   // 194 x 414 mm at 3 m.
   const double y0=-.207;
   MeasuredCuboid m;
-  PlaneFit plane;plane.normal=Eigen::Vector3d(0,0,1);plane.offset=3.0;plane.rmse=.011;
+  // The plane convention is n.x + offset = 0, so a face at z = 3 m has offset -3.
+  PlaneFit plane;plane.normal=Eigen::Vector3d(0,0,1);plane.offset=-3.0;plane.rmse=.011;
   m.planes.push_back(plane);
   FaceOutline f;
   f.corners={Eigen::Vector3d(-.097,y0,3.0),Eigen::Vector3d(.097,y0,3.0),
@@ -337,12 +342,37 @@ static void spanCellsSplitATwoHighStack(){
     assert(c.coverage>.95);
   }
   const double gap=(cells[0].center-cells[1].center).norm();
-  assert(std::abs(gap-.207)<.002);                 // one cell apart, in y only
+  assert(std::abs(gap-.200)<.002);                 // one CAD edge apart, in y only
   // Half of the face missing: the empty cell must refuse the whole reading.
   std::vector<Eigen::Vector3d> half;
   for(int i=0;i<20;++i)for(int j=0;j<21;++j)
     half.emplace_back(-.097+ .194*i/19., y0+.207*j/20., 3.0);
   assert(spanLatticeCubes(m,half).empty());
+  // Recorded merged faces: two 350s beside an 87 mm strip of a neighbour, and a
+  // 2x2 of 350s. The strip may be left unexplained; a whole block of shortfall
+  // may not, or a single 350 would become two.
+  auto tiled=[&](double w,double h){
+    MeasuredCuboid n;PlaneFit p2;p2.normal=Eigen::Vector3d(0,0,1);p2.offset=-3.0;n.planes.push_back(p2);
+    FaceOutline g;
+    g.corners={Eigen::Vector3d(-w/2,y0,3.0),Eigen::Vector3d(w/2,y0,3.0),
+               Eigen::Vector3d(w/2,y0+h,3.0),Eigen::Vector3d(-w/2,y0+h,3.0)};
+    g.side_supported={true,true,true,true};g.corner_supported={true,true,true,true};
+    g.plane_index=0;n.outlines.push_back(g);
+    std::vector<Eigen::Vector3d> c2;
+    for(int i=0;i<40;++i)for(int j=0;j<40;++j)
+      c2.emplace_back(-w/2+w*i/39.,y0+h*j/39.,3.0);
+    for(size_t i=0;i<c2.size();++i)n.planes[0].inliers.push_back(i);
+    return spanLatticeCubes(n,c2);
+  };
+  const auto staircase=tiled(.688,.437);
+  assert(staircase.size()==2&&std::abs(staircase[0].edge-.35)<1e-9);
+  const auto wall4=tiled(.692,.674);
+  assert(wall4.size()==4&&std::abs(wall4[0].edge-.35)<1e-9);
+  // The readings that must never happen: a single block becoming two or four.
+  assert(tiled(.350,.350).empty());
+  assert(tiled(.200,.200).empty());
+  assert(tiled(.400,.400).empty());
+  assert(tiled(.504,.350).empty());
   // A single 200 mm block is the normal path and must never split.
   FaceOutline one=f;
   one.corners={Eigen::Vector3d(-.100,y0,3.0),Eigen::Vector3d(.100,y0,3.0),

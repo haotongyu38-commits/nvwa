@@ -42,9 +42,16 @@ inline std::optional<SpanLattice> fitSpanLattice(double width,double height,
   if(std::max(width,height)<=.35+over)return std::nullopt;
   std::optional<SpanLattice> best;
   int matches=0;
+  // A 2x2 reading needs a face at least two blocks long in BOTH axes. Below that
+  // floor it was measured on 156 instances of which 89 already produced a
+  // correct single cube: that is one block whose outline took in a neighbour,
+  // not four blocks. Recorded 2x2 readings are 692x674 and 699x700 mm.
+  const bool wide=width>=.65&&height>=.65;
   for(const double edge:{.35,.20}){
     for(const int nx:{2,1})for(const int ny:{2,1}){
-      if(nx*ny!=2)continue;             // one block, or a 2x2 face, is not this
+      const int cells=nx*ny;
+      if(cells==4&&!wide)continue;
+      if(cells<2||cells>4)continue;
       const double cx=width/nx,cy=height/ny;
       const auto fits=[](double c,double e,double u,double o){return c>=e-u&&c<=e+o;};
       if(!fits(cx,edge,under,over)||!fits(cy,edge,under,over))continue;
