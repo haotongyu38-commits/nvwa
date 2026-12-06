@@ -2,6 +2,7 @@
 #include <nvwa_common/physical_cad.hpp>
 #include <nvwa_common/preview_tower_pose.hpp>
 #include <nvwa_common/range_noise.hpp>
+#include <nvwa_common/span_lattice_cubes.hpp>
 #include <opencv2/imgproc.hpp>
 namespace nvwa {
 // Shared metric verification for a four-corner RGB face proposal. Corners
@@ -10,7 +11,7 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     const std::vector<Eigen::Vector3d>& cloud,double edge,
     const std::vector<cv::Point2d>& pixels,const cv::Mat& K,const cv::Mat& D,
     bool mask_boundary=false,std::string* reason=nullptr,
-    double plane_rms_limit=-1.,double depth_band=-1.){
+    double plane_rms_limit=-1.,double depth_band=-1.,FaceOutline* face_out=nullptr){
   const auto fail=[&](const char* why)->std::optional<LocalCube>{if(reason)*reason=why;return std::nullopt;};
   // A negative limit selects the range-aware default. The fixed near-range
   // constants are reproduced exactly, so near-range acceptance does not move.
@@ -37,6 +38,7 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
       if(!std::isfinite(z)||z<.15||z>4.)return fail("DEPTH_RANGE");
       f.corners[i]=ray*z;
     }
+    if(face_out)*face_out=f;
     // The quad came from a segmentation boundary, so its extent carries the
     // boundary's pixel uncertainty. The tolerance is the historical 25 mm below
     // the 10 mm band and adds the rim above it, still far from the 75 mm gap
@@ -243,6 +245,8 @@ inline std::vector<cv::Point2d> previewRectifiedMaskQuad(const MeasuredCuboid& m
 // size tolerance, four-side and interior support, and near-range path.
 struct FarMaskCubeResult {
   std::optional<LocalCube> cube;
+  // Two-cell readings of a face the size gates refuse: inferred, never verified.
+  std::vector<LocalCube> cells;
   std::string reason="NOT_ATTEMPTED",base_reason="--",top_reason="--",quad_reason="--";
   double distance_m=0.,band_m=0.,rms_m=0.,inlier_fraction=0.;
   // T1 telemetry only. Input is the already mask-filtered sampled cloud.
@@ -300,11 +304,20 @@ inline FarMaskCubeResult previewFarMaskCube(
   }
   if(quad.empty()){out.reason=out.quad_reason;return out;}
   // Each size is tested independently against the SAME observed rays.
-  auto base=previewFrontQuadCube(m,cloud,.35,quad,localK,D,true,&out.base_reason,rms_limit,out.band_m);
+  FaceOutline faced;
+  auto base=previewFrontQuadCube(m,cloud,.35,quad,localK,D,true,&out.base_reason,rms_limit,out.band_m,&faced);
   auto top=reject_top?std::optional<LocalCube>{}:
-    previewFrontQuadCube(m,cloud,.20,quad,localK,D,true,&out.top_reason,rms_limit,out.band_m);
+    previewFrontQuadCube(m,cloud,.20,quad,localK,D,true,&out.top_reason,rms_limit,out.band_m,&faced);
   if(reject_top)out.top_reason="SIZE_VETO";
-  if(bool(base)==bool(top)){out.reason=base?"AMBIGUOUS_SIZE":"NO_VERIFIED_SQUARE";return out;}
+  if(bool(base)==bool(top)){
+    out.reason=base?"AMBIGUOUS_SIZE":"NO_VERIFIED_SQUARE";
+    // A verified quad whose extents are a two-cell CAD lattice is two blocks in
+    // one mask: no depth step splits them, so the extents are the only reading.
+    if(!base&&!top)
+      out.cells=spanCellsFromFace(faced,*plane,cloud,
+        .012+rangeBoundaryRim(out.band_m,K.at<double>(0,0)),out.band_m);
+    return out;
+  }
   out.cube=base?base:top;
   // The dimensions are obtained from mask rays on the measured plane,
   // not direct measured corners. Preserve this provenance in downstream logs.

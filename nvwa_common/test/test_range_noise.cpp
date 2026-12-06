@@ -316,6 +316,7 @@ static void spanCellsSplitATwoHighStack(){
   std::vector<Eigen::Vector3d> cloud;
   for(int i=0;i<20;++i)for(int j=0;j<42;++j)
     cloud.emplace_back(-.097+ .194*i/19., y0+.414*j/41., 3.0);
+  for(size_t i=0;i<cloud.size();++i)m.planes[0].inliers.push_back(i);  // a real plane fit
   const auto cells=spanLatticeCubes(m,cloud);
   assert(cells.size()==2);
   for(const auto& c:cells){

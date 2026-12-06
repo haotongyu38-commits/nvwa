@@ -2024,7 +2024,7 @@ private:
       bool front_recovery=false,front_mask_recovery=false,front_rgb_recovery=false,dual_recovery=false;
       std::string dual350="NOT_ATTEMPTED",dual200="NOT_ATTEMPTED";
       if(!base_cube&&!top_cube&&measured.plane_count>=2&&hint.source=="RAW_MASK"&&
-         size.outline_m<=.40&&size.supported_span_m<=.40&&dual_attempts<2&&
+         size.outline_m<=.78&&size.supported_span_m<=.78&&dual_attempts<2&&
          fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL){
         ++dual_attempts;
         try{
@@ -2143,7 +2143,7 @@ private:
         auto mid=zs;std::nth_element(mid.begin(),mid.begin()+mid.size()/2,mid.end());
         far_mask.distance_m=mid[mid.size()/2];
         if(far_mask.distance_m<1.5)far_mask.reason="NEAR_LEGACY";
-        else if(far_mask_attempts>=3||!fresh(job.stamp_ns)||steadyNs()-work_start>=21000000LL)
+        else if(far_mask_attempts>=6||!fresh(job.stamp_ns)||steadyNs()-work_start>=21000000LL)
           far_mask.reason="BUDGET";
         else{
           ++far_mask_attempts;
@@ -2698,6 +2698,7 @@ private:
       // only fill the slot the ladder left empty.
       std::vector<nvwa::LocalCube> span_cells;
       if(!cube&&!inferred)span_cells=nvwa::spanLatticeCubes(measured,points);
+      if(span_cells.empty()&&!far_mask.cells.empty())span_cells=far_mask.cells;
       if(!span_cells.empty())add(evidence,"span_lattice_cells",std::to_string(span_cells.size()));
       weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,use_display_pose?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0,display_cube&&display_cube->pose_rejected});
       weighted.back().span_quality=span_quality;
