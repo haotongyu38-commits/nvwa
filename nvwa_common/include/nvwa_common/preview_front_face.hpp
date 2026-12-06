@@ -49,12 +49,19 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     // failures are 233 x 201 mm for a 200 mm block. Under-measurement keeps the
     // historical 25 mm, over-measurement gets 45 mm, and 200+45 stays far below
     // the 75 mm gap to the 350 mm edge, so the two sizes cannot be confused.
-    const double size_hi=rangeSizeTolerance(depth_band,.045,K.at<double>(0,0));
+    // A mask quad is the block's silhouette, not its front face: the side face it
+    // takes in projects up to (sqrt(2)-1) * edge wider. Near range is nearly
+    // frontal so this barely moves; the recorded far rejections are 250-320 mm
+    // for a 200 mm block, which the flat 45 mm window refused.
+    const double size_hi=rangeSizeTolerance(depth_band,0.,K.at<double>(0,0))+.45*edge;
     const double closure_tol=.020+rangeBoundaryRim(depth_band,K.at<double>(0,0));
+    double over_meas=0.;
     for(size_t i=0;i<4;++i){
       const double len=(f.corners[(i+1)%4]-f.corners[i]).norm();
-      if(mask_boundary){if(len<edge-size_tol||len>edge+size_hi)valid=false;}
-      else if(!nearSize(len,edge,size_tol))valid=false;
+      if(mask_boundary){
+        if(len<edge-size_tol||len>edge+size_hi)valid=false;
+        over_meas=std::max(over_meas,len-edge);
+      }else if(!nearSize(len,edge,size_tol))valid=false;
     }
     if(!valid)return fail("EDGE_LENGTH");
     const Eigen::Vector3d u=f.corners[1]-f.corners[0],v=f.corners[3]-f.corners[0];
@@ -67,8 +74,13 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     // boundary itself is uncertain by 9 mm made a 15 mm over-reaching mask fail
     // every far face. Below the 10 mm band the rim is zero, so nothing moves.
     const double rim=depth_band>.010?rangeBoundaryRim(depth_band,K.at<double>(0,0)):0.;
-    const double tol=(mask_boundary?std::clamp(edge*.10,.020,.026):.020)+rim;
-    const double corner_radius=.035+rim;
+    // A silhouette's corner is not the block's corner: the mask includes the side
+    // face, so the quad corner sits in empty space up to the over-measurement
+    // away from the face. Support is therefore measured with that offset allowed,
+    // and the interior 4x4 grid plus the CAD coverage stay the real evidence.
+    const double slack=.7*over_meas;
+    const double tol=(mask_boundary?std::clamp(edge*.10,.020,.026):.020)+rim+.5*over_meas;
+    const double corner_radius=.035+rim+slack;
     std::array<std::array<bool,5>,4> bins{};
     std::array<bool,16> interior{};
     size_t good=0,in_band=0;
@@ -116,7 +128,7 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
       f.untrimmed_height_m=.5*((f.corners[3]-f.corners[0]).norm()+(f.corners[2]-f.corners[1]).norm());
     }
     MeasuredCuboid supported;supported.plane_count=1;supported.outlines.push_back(f);
-    auto cube=fitLocalCube(supported,cloud,edge,false,Eigen::Vector3d(0,-1,0));
+    auto cube=fitLocalCube(supported,cloud,edge,false,Eigen::Vector3d(0,-1,0),-1.,mask_boundary);
     if(!cube)return fail("CAD_FIT");
     // Orthonormalize the axes after bounded measurement noise.
     cube->axes.col(1)=cube->axes.col(2).cross(cube->axes.col(0)).normalized();

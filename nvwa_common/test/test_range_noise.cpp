@@ -274,13 +274,15 @@ static void faceSizeTestCarriesTheMaskBoundaryRim(){
   std::string near_reason;
   const auto near=previewFrontQuadCube(cuboid(.9),face(.9),.20,quad(.9),k,d,true,&near_reason);
   assert(near&&near_reason=="OK");
-  // A 250 mm boundary is past the one-sided window and is still refused, and the
-  // window can never reach the 275 mm midpoint between the two CAD edges.
+  // A silhouette takes in the block's side face, so 230 and 250 mm both belong to
+  // a 200 mm block. 320 mm belongs to neither size and is still refused, and the
+  // two windows stay disjoint.
+  std::string wider_reason;
+  assert(previewFrontQuadCube(cuboid(.9),face(.9),.20,quad(.9,.125),k,d,true,&wider_reason));
   std::string wide_reason;
-  assert(!previewFrontQuadCube(cuboid(.9),face(.9),.20,quad(.9,.125),k,d,true,&wide_reason));
+  assert(!previewFrontQuadCube(cuboid(.9),face(.9),.20,quad(.9,.16),k,d,true,&wide_reason));
   assert(wide_reason=="EDGE_LENGTH");
-  assert(0.20+rangeSizeTolerance(.006,.045)<.275);
-  assert(0.35-rangeSizeTolerance(.006,.025)>.275);
+  assert(.20*1.45<.35-rangeSizeTolerance(.006,.025));
 }
 
 static void spanLatticeReadsTheMergedFaces(){

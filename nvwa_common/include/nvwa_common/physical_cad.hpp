@@ -37,7 +37,7 @@ inline bool supportedFace(const FaceOutline& f){
 // they are, so near-range acceptance does not move.
 inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
     const std::vector<Eigen::Vector3d>& cloud,double edge,bool partial,
-    const Eigen::Vector3d& up,double noise_band=-1.){
+    const Eigen::Vector3d& up,double noise_band=-1.,bool silhouette=false){
   std::optional<LocalCube> best;
   if(!(noise_band>0.))noise_band=rangeDepthBand(medianDepth(cloud));
   const double surface_outer=rangeSupportWidth(noise_band,.025);
@@ -46,7 +46,13 @@ inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
   // the block's own side face and its pixel rim, and never biased small. Kept
   // below the 275 mm midpoint between the 200 and 350 mm edges.
   const double size_tol=rangeSizeTolerance(noise_band,.025);
-  const double size_over=rangeSizeTolerance(noise_band,.045);
+  // A mask quad is a SILHOUETTE, not a front face: it takes in the block's own
+  // side face, whose projected width is e*sin(theta) on top of e*cos(theta), so
+  // it can exceed the edge by 41% at 45 deg of yaw. Recorded far rejections
+  // measure 250-320 mm for a 200 mm block and 428-495 mm for a 350 mm block.
+  // The two windows stay disjoint: 200*1.45 = 290 < 350-25 = 325.
+  const double size_over=silhouette?
+    rangeSizeTolerance(noise_band,0.)+ .45*edge:rangeSizeTolerance(noise_band,.045);
   const auto fits=[&](double v,double e){return v>=e-size_tol&&v<=e+size_over;};
   for(const auto& f:m.outlines){
     if(!supportedFace(f))continue;
