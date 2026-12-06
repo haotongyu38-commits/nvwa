@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""B123 far-range geometry funnel from a recorded capture session.
+"""B123 geometry funnel for far range: authoritative ledger plus distance split.
 
-Reports, per measured distance bucket: how many instances produced a CAD, and
-why the far-range fallback (previewFarMaskCube) did not. Reads the same
-b53_task_preview rows as scripts/b123_track_birth_stats.py; no images needed.
+Two sources, never mixed:
+
+* `/br/diagnostics/b54_trace` row `b54/trace/geometry_audit` (T1 ledger) is the
+  authoritative per-candidate accounting: one row per final geometry Seg index
+  per completed acquisition, keyed by sequence + index.
+* `/br/diagnostics/b53_task_preview` instance rows are throttled but carry the
+  measured distance, so they are used only for the distance cross-tab.
 
 Usage: b123_far_stats.py debug/b54/last_valid.jsonl.gz [...]
 """
@@ -12,26 +16,21 @@ import json
 import sys
 from collections import Counter, defaultdict
 
+TRACE = "/br/diagnostics/b54_trace"
 PREVIEW = "/br/diagnostics/b53_task_preview"
 CAD_ABSENT = ("--", "", "0", "0.0", "-1")
 
 
-def frames(path):
+def records(path):
     with gzip.open(path, "rt", errors="replace") as f:
         for line in f:
-            if "b53_task_preview" not in line:
+            if "b54_trace" not in line and "b53_task_preview" not in line:
                 continue
             try:
                 record = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if record.get("topic") != PREVIEW:
-                continue
-            rows = record.get("rows") or []
-            if not rows:
-                continue
-            head = {k: v for k, v in rows[0].get("values", [])}
-            yield head, rows[1:]
+            yield record
 
 
 def num(text, default=None):
@@ -52,76 +51,110 @@ def bucket(distance):
     return ">=2.5m"
 
 
+def stats(values, places=2):
+    if not values:
+        return "n=0"
+    values = sorted(values)
+    pick = lambda p: values[min(len(values) - 1, int(p * len(values)))]
+    fmt = f"{{:.{places}f}}"
+    return (f"n={len(values)} p10={fmt.format(pick(.1))} p50={fmt.format(pick(.5))} "
+            f"p90={fmt.format(pick(.9))} max={fmt.format(values[-1])}")
+
+
 def main(paths):
     if not paths:
         print(__doc__, file=sys.stderr)
         return 2
-    totals = defaultdict(Counter)
-    far_reason = Counter()
-    far_inlier = defaultdict(list)
-    face_gate = Counter()
-    frames_n = 0
-    attempted = measured = skipped = 0
-    far_attempts = far_recovered = 0
+    ledger = {}
+    preview = {}
+    frames = 0
     for path in paths:
-        for head, rows in frames(path):
-            frames_n += 1
-            for key, target in (("geometry_attempted", "attempted"),
-                                ("geometry_measured", "measured"),
-                                ("geometry_budget_skipped", "skipped"),
-                                ("far_mask_attempts", "far_attempts"),
-                                ("far_mask_recovered", "far_recovered")):
-                value = int(num(head.get(key, "0"), 0))
-                if target == "attempted":
-                    attempted += value
-                elif target == "measured":
-                    measured += value
-                elif target == "skipped":
-                    skipped += value
-                elif target == "far_attempts":
-                    far_attempts += value
-                else:
-                    far_recovered += value
-            for row in rows:
-                if not row.get("name", "").startswith("b53/instance/"):
+        for record in records(path):
+            topic = record.get("topic")
+            rows = record.get("rows") or []
+            if not rows:
+                continue
+            if topic == TRACE:
+                geometry = next((dict(r.get("values", [])) for r in rows
+                                 if r.get("name") == "b54/trace/geometry"), None)
+                if geometry is None:
                     continue
-                data = {k: v for k, v in row.get("values", [])}
-                distance = num(data.get("size_audit_median_z_m"))
-                b = bucket(distance)
-                stats = totals[b]
-                stats["n"] += 1
-                edge = data.get("cad_edge_mm")
-                if edge is not None and edge not in CAD_ABSENT:
-                    stats["cad"] += 1
-                if data.get("size_audit_clipped") == "true":
-                    stats["clipped"] += 1
-                reason = data.get("far_mask_reason", "")
-                if reason:
-                    far_reason[reason] += 1
-                    if reason == "NOT_DOMINANT":
-                        value = num(data.get("far_mask_inlier_fraction"))
-                        if value is not None:
-                            far_inlier[b].append(value)
-                face_gate[data.get("front_face_gate", "?")] += 1
-    print(f"frames={frames_n} geometry attempted={attempted} measured={measured} "
-          f"budget_skipped={skipped}")
-    print(f"far_mask attempts={far_attempts} recovered={far_recovered}")
-    print("\nby measured distance (unknown = no depth sample, so no geometry row):")
-    for b in ("<1.5m", "1.5-2.5m", ">=2.5m", "unknown"):
-        s = totals[b]
-        if not s["n"]:
+                frames += 1
+                sequence = geometry.get("sequence")
+                for row in rows:
+                    if row.get("name") != "b54/trace/geometry_audit":
+                        continue
+                    data = {k: v for k, v in row.get("values", [])}
+                    key = (record.get("stamp_ns"), sequence, data.get("index"))
+                    ledger.setdefault(key, data)
+            elif topic == PREVIEW:
+                head = {k: v for k, v in rows[0].get("values", [])}
+                for row in rows[1:]:
+                    if not row.get("name", "").startswith("b53/instance/"):
+                        continue
+                    data = {k: v for k, v in row.get("values", [])}
+                    key = (head.get("sequence"), row.get("name"))
+                    preview.setdefault(key, data)
+    reasons = Counter()
+    by_reason = defaultdict(lambda: defaultdict(list))
+    stages = Counter()
+    for data in ledger.values():
+        why = data.get("geom_fail_reason") or "?"
+        reasons[why] += 1
+        stages[data.get("geom_stage", "?")] += 1
+        by_reason[why]["maxfrac"].append(num(data.get("geom_plane_max_fraction"), -1.0))
+        hits, total = num(data.get("geom_plane_max_hits")), num(data.get("geom_plane_total_hits"))
+        if hits and total:
+            by_reason[why]["share"].append(hits / total)
+        sampled = num(data.get("geom_mask_sampled"))
+        if sampled:
+            by_reason[why]["sampled"].append(sampled)
+    total = sum(reasons.values())
+    print(f"acquisitions={frames} ledger_candidates={total}")
+    for why, count in reasons.most_common():
+        print(f"  {why:16s} {count:5d}  {100.0 * count / max(1, total):5.1f}%")
+    print("\nstage:", dict(stages.most_common(6)))
+    print("\nper terminal reason (plane evidence, measured rows only):")
+    for why, c in sorted(by_reason.items(), key=lambda kv: -len(kv[1]["maxfrac"])):
+        if len(c["maxfrac"]) < 20:
             continue
-        print(f"  {b:9s} instances={s['n']:5d}  CAD={s['cad']:5d} "
-              f"({100.0 * s['cad'] / s['n']:5.1f}%)  clipped={s['clipped']:4d}")
-    print("\nfar_mask_reason:", dict(far_reason.most_common(8)))
-    print("front_face_gate:", dict(face_gate.most_common(6)))
-    for b, values in far_inlier.items():
-        if not values:
-            continue
-        values.sort()
-        pick = lambda p: values[min(len(values) - 1, int(p * len(values)))]
-        print(f"inlier_fraction {b}: n={len(values)} p50={pick(.5):.2f} "
-              f"p90={pick(.9):.2f} max={values[-1]:.2f}")
+        fractions = [v for v in c["maxfrac"] if v >= 0]
+        print(f"  {why:16s} plane_max_fraction {stats(fractions)}")
+        print(f"  {'':16s} max/total hits     {stats(c['share'])}")
+        print(f"  {'':16s} mask_sampled       {stats(c['sampled'], 0)}")
+    if preview:
+        totals = defaultdict(Counter)
+        dist_reasons = defaultdict(Counter)
+        far_frac = defaultdict(list)
+        for data in preview.values():
+            b = bucket(num(data.get("size_audit_median_z_m")))
+            totals[b]["n"] += 1
+            edge = data.get("cad_edge_mm")
+            if edge is not None and edge not in CAD_ABSENT:
+                totals[b]["cad"] += 1
+            if data.get("size_audit_clipped") == "true":
+                totals[b]["clipped"] += 1
+            why = data.get("geom_fail_reason")
+            if why is None:
+                why = "CAD" if edge is not None and edge not in CAD_ABSENT \
+                    else data.get("far_mask_reason") or "?"
+            dist_reasons[b][why] += 1
+            hits, mask = num(data.get("geom_far_n_plane")), num(data.get("geom_far_n_mask"))
+            if hits is not None and mask:
+                far_frac[b].append(hits / mask)
+        print("\nterminal reason by measured distance (preview rows, deduplicated):")
+        for b in ("<1.5m", "1.5-2.5m", ">=2.5m", "unknown"):
+            s = totals[b]
+            if not s["n"]:
+                continue
+            print(f"  {b:9s} instances={s['n']:5d}  CAD={s['cad']:5d} "
+                  f"({100.0 * s['cad'] / s['n']:5.1f}%)  clipped={s['clipped']:4d}")
+            print("            " + ", ".join(
+                f"{k}={v}({100.0 * v / s['n']:.0f}%)"
+                for k, v in dist_reasons[b].most_common(6)))
+        for b, values in far_frac.items():
+            if values:
+                print(f"far plane hits / mask points {b}: {stats(values)}")
     return 0
 
 
