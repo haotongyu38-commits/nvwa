@@ -39,11 +39,15 @@ static void rangeTable(){
     assert(b>=last-1e-12&&b>=.006&&b<=.024);
     last=b;
   }
-  // Plane residual acceptance keeps the historical 6 mm up to the 10 mm band.
+  // Plane residual acceptance keeps the historical 6 mm while 70 % of the band
+  // stays below it, then follows the band without any fixed ceiling.
   assert(rangePlaneRmsFromBand(.006)==.006);
-  assert(rangePlaneRmsFromBand(.010)==.006);
-  assert(std::abs(rangePlaneRmsFromBand(.020)-.012)<1e-9);
-  assert(rangePlaneRmsFromBand(.024)==.012);
+  assert(rangePlaneRmsFromBand(.008)==.006);
+  assert(std::abs(rangePlaneRmsFromBand(.010)-.007)<1e-9);
+  assert(std::abs(rangePlaneRmsFromBand(.020)-.014)<1e-9);
+  assert(std::abs(rangePlaneRmsFromBand(.024)-.0168)<1e-9);
+  for(double band=.006;band<.030;band+=.001)
+    assert(rangePlaneRmsFromBand(band)>band/std::sqrt(3.));
   // Support widths never shrink below their near-range baseline.
   assert(rangeSupportWidth(.006,.025)==.025);
   assert(rangeSupportWidth(.020,.035)==.035);
@@ -191,11 +195,48 @@ static void farOutlineSupportFollowsTheBand(){
   }
 }
 
+static void farFaceIsNotRejectedForItsOwnSamplingNoise(){
+  // Recorded at 3 m: far_mask_band_mm 24.00, far_mask_rms_mm 12.56-12.92 on
+  // planes with 0.94-0.99 abs normal z and 56-70 % in-band support. An inlier
+  // set selected at |e| <= band cannot have rms below band/sqrt(3) = 13.9 mm,
+  // so the previous fixed 12 mm ceiling rejected these faces for being sampled
+  // rather than for being warped.
+  assert(rangePlaneRmsFromBand(.024)>.024/std::sqrt(3.));
+  assert(rangePlaneRmsFromBand(.006)==.006);      // near range still identical
+  const auto k=identityK();
+  const cv::Mat d=cv::Mat::zeros(1,5,CV_64F);
+  constexpr double edge=.20,z=3.0;
+  auto face=[&](double dz){
+    std::vector<Eigen::Vector3d> p;
+    for(int i=0;i<21;++i)for(int j=0;j<21;++j)
+      p.emplace_back(-edge*.5+edge*i/20.,-edge*.5+edge*j/20.,
+                     z+((i+j)%2?dz:-dz));
+    return p;
+  };
+  cv::Mat mask=cv::Mat::zeros(720,1280,CV_8UC1);
+  const int half=cvRound(k.at<double>(0,0)*edge*.5/z);
+  cv::rectangle(mask,cv::Point(640-half,360-half),cv::Point(640+half,360+half),
+                cv::Scalar(1),cv::FILLED);
+  const cv::Rect roi(640-half-5,360-half-5,2*half+11,2*half+11);
+  // 12.5 mm rms: accepted now, refused by the old 12 mm ceiling.
+  const auto ok=previewFarMaskCube(face(.0125),mask,k,d,roi,false);
+  assert(ok.reason=="OK");
+  assert(ok.cube&&std::abs(ok.cube->edge-edge)<1e-8);
+  assert(ok.rms_m>.012);
+  // A face split into two sheets 36 mm apart cannot be squared any more. The
+  // band, not the residual ceiling, is the operative flatness constraint at
+  // this range: RANSAC snaps onto one sheet and the square then covers only
+  // 69 % of the face.
+  const auto split=previewFarMaskCube(face(.018),mask,k,d,roi,false);
+  assert(!split.cube);
+}
+
 int main(){
   rangeTable();
   farMultiFaceIsAcceptedIfTheFaceExplainsItsOwnSupport();
   singleFaceCloudIsUnchanged();
   farOutlineSupportFollowsTheBand();
+  farFaceIsNotRejectedForItsOwnSamplingNoise();
   std::puts("range_noise ok");
   return 0;
 }

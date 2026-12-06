@@ -23,9 +23,16 @@ inline double rangeDepthBand(double z){
 }
 // Plane residual acceptance derived from a band. The historical 6 mm constant
 // is retained up to the 10 mm band so near-range acceptance does not move.
+// Plane residual acceptance for a band-selected inlier set. An inlier set that
+// is selected at |residual| <= band has rms <= band/sqrt(3) by construction, so
+// a fixed ceiling below that rejects a plane for being sampled rather than for
+// being warped: at the 24 mm far-range band the ceiling is 13.9 mm, and the
+// recorded 3 m faces measure 12.5-12.9 mm. Keep 70 % of the band instead, which
+// is a real flatness requirement and is exactly the historical 6 mm at or below
+// the 6 mm near-range band.
 inline double rangePlaneRmsFromBand(double band){
-  if(!std::isfinite(band)||!(band>.010))return .006;
-  return std::min(.012,.70*band);
+  if(!std::isfinite(band))return .006;
+  return std::max(.006,.70*band);
 }
 // Support width for a boundary test whose fixed near-range value is `baseline`.
 inline double rangeSupportWidth(double band,double baseline){

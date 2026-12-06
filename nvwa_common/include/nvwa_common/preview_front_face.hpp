@@ -254,7 +254,7 @@ inline FarMaskCubeResult previewFarMaskCube(
   // stereo depth. This is an initial bounded engineering noise model,
   // not a calibrated sensor uncertainty or a relaxed physical size gate.
   out.band_m=std::clamp(.0032*out.distance_m*out.distance_m,.010,.024);
-  const double rms_limit=std::min(.012,out.band_m*.70);
+  const double rms_limit=rangePlaneRmsFromBand(out.band_m);
   auto plane=ransacPlane(cloud,out.band_m,80,100,43);
   if(!plane){out.reason="NO_PLANE";return out;}
   // Re-evaluate membership against the REFINED plane, not the original
