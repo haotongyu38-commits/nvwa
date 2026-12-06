@@ -216,11 +216,15 @@ struct FarMaskCubeResult {
   std::optional<LocalCube> cube;
   std::string reason="NOT_ATTEMPTED",base_reason="--",top_reason="--",quad_reason="--";
   double distance_m=0.,band_m=0.,rms_m=0.,inlier_fraction=0.;
+  // T1 telemetry only. Input is the already mask-filtered sampled cloud.
+  size_t mask_cloud_points=0,plane_hits=0;
+  bool plane_hits_available=false;
 };
 inline FarMaskCubeResult previewFarMaskCube(
     const std::vector<Eigen::Vector3d>& cloud,const cv::Mat& native_mask,
     const cv::Mat& K,const cv::Mat& D,const cv::Rect& roi,bool reject_top){
   FarMaskCubeResult out;
+  out.mask_cloud_points=cloud.size();
   if(cloud.size()<80||cloud.size()>1600){out.reason="POINT_COUNT";return out;}
   std::vector<double> zs;zs.reserve(cloud.size());
   for(const auto& p:cloud){if(!p.allFinite()){out.reason="NONFINITE";return out;}zs.push_back(p.z());}
@@ -243,6 +247,7 @@ inline FarMaskCubeResult previewFarMaskCube(
     const double e=signedDistance(*plane,p);
     if(std::abs(e)<=out.band_m){++n;sum+=e*e;}
   }
+  out.plane_hits=n;out.plane_hits_available=true;
   out.inlier_fraction=double(n)/cloud.size();
   out.rms_m=n?std::sqrt(sum/n):1.;
   if(n<80||out.inlier_fraction<.85){out.reason="NOT_DOMINANT";return out;}
