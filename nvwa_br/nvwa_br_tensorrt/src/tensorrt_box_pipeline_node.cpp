@@ -1396,6 +1396,8 @@ private:
     size_t metric_rect_attempts=0,metric_rect_supported=0,metric_rect_drawn=0;
     const char* metric_rect_env=std::getenv("B128_METRIC_RECT");
     const std::string metric_rect_mode=metric_rect_env?metric_rect_env:"off";
+    const bool metric_rect_enabled=observation_mode_=="r9_three_models"&&
+      (metric_rect_mode=="shadow"||metric_rect_mode=="preview");
     const char* far_mask_env=std::getenv("B123_FAR_MASK");
     const bool far_mask_enabled=!far_mask_env||std::string(far_mask_env)!="0";
     size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
@@ -2151,7 +2153,8 @@ private:
         auto mid=zs;std::nth_element(mid.begin(),mid.begin()+mid.size()/2,mid.end());
         far_mask.distance_m=mid[mid.size()/2];
         if(far_mask.distance_m<1.5)far_mask.reason="NEAR_LEGACY";
-        else if(far_mask_attempts>=3||!fresh(job.stamp_ns)||steadyNs()-work_start>=21000000LL)
+        else if(std::string(nvwa::b128RecoveryBudget(metric_rect_enabled,false,far_mask_attempts,
+          metric_rect_attempts,fresh(job.stamp_ns),steadyNs()-work_start))!="OK")
           far_mask.reason="BUDGET";
         else{
           ++far_mask_attempts;
@@ -2169,13 +2172,20 @@ private:
       if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
       nvwa::B128MetricRect metric_rect;
       bool metric_rect_preview=false;
-      metric_rect.reason="DISABLED_OR_INELIGIBLE";
-      if((metric_rect_mode=="shadow"||metric_rect_mode=="preview")&&
-         !base_cube&&!top_cube&&hint.source=="RAW_MASK"&&!hint.inferred&&
-         size.outline_m<=.40&&size.supported_span_m<=.40&&
-         b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5){
-        if(metric_rect_attempts>=2||!fresh(job.stamp_ns)||steadyNs()-work_start>=18000000LL)
-          metric_rect.reason="BUDGET";
+      std::string metric_rect_budget="NOT_CHECKED";
+      // Compute current depth median before admission, not after consuming
+      // a far-recovery attempt. zs is reused later for the same median.
+      if(metric_rect_enabled){
+        std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
+        metric_rect.z=zs[zs.size()/2];
+      }
+      metric_rect.reason=nvwa::b128MetricSkip(metric_rect_enabled,bool(base_cube)||bool(top_cube),
+        hint.source=="RAW_MASK"&&!hint.inferred,size.outline_m,size.supported_span_m,
+        b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5,metric_rect.z);
+      if(metric_rect.reason=="ELIGIBLE"){
+        metric_rect_budget=nvwa::b128RecoveryBudget(true,true,far_mask_attempts,
+          metric_rect_attempts,fresh(job.stamp_ns),steadyNs()-work_start);
+        if(metric_rect_budget!="OK")metric_rect.reason="BUDGET";
         else{
           ++metric_rect_attempts;
           try{
@@ -2243,8 +2253,9 @@ private:
         ordered_top_attempts==0&&ordered_attempts==2;
       if(base_cube||top_cube){
         const auto& seed=base_cube?*base_cube:*top_cube;
-        if(pi<0||!job.pose_ok||size_t(pi)>=job.pose_boxes.size())ordered_gate="NO_ASSOCIATED_POSE";
-        else if(metric_rect_preview||hints[si].inferred||hints[si].source!="RAW_MASK")ordered_gate="NON_INDEPENDENT_MASK";
+        if(metric_rect_preview)ordered_gate="NON_INDEPENDENT_MASK";
+        else if(pi<0||!job.pose_ok||size_t(pi)>=job.pose_boxes.size())ordered_gate="NO_ASSOCIATED_POSE";
+        else if(hints[si].inferred||hints[si].source!="RAW_MASK")ordered_gate="NON_INDEPENDENT_MASK";
         else if((seed.edge<.25)!=(pose_class==2))ordered_gate="CLASS_MISMATCH";
         else if(ordered_attempts>=2&&!ordered_extra)ordered_gate="ATTEMPT_BUDGET";
         else if(!fresh(job.stamp_ns)||steadyNs()-work_start>=18000000LL)ordered_gate="TIME_BUDGET";
@@ -2544,6 +2555,11 @@ private:
       add(evidence,"b128_metric_rect_wh_mm",cv::format("%.1f,%.1f",metric_rect.width*1000.,metric_rect.height*1000.));
       add(evidence,"b128_metric_rect_support",cv::format("%d,%d,%d",metric_rect.sides,metric_rect.corners,metric_rect.interior));
       add(evidence,"b128_metric_rect_plane_fraction",std::to_string(metric_rect.plane_fraction));
+      add(evidence,"b128_metric_rect_selected_plane_fraction",std::to_string(metric_rect.selected_plane_fraction));
+      add(evidence,"b128_metric_rect_selected_plane",std::to_string(metric_rect.selected_plane));
+      add(evidence,"b128_metric_rect_plane_rms_m",std::to_string(metric_rect.plane_rms));
+      add(evidence,"b128_metric_rect_plane_tests",std::to_string(metric_rect.plane_tests));
+      add(evidence,"b128_metric_rect_budget",metric_rect_budget);
       add(evidence,"b128_metric_rect_cloud_coverage",std::to_string(metric_rect.cloud_coverage));
       add(evidence,"b128_metric_rect_mask_iou",std::to_string(metric_rect.mask_iou));
       add(evidence,"b128_metric_rect_mask_coverage",std::to_string(metric_rect.mask_coverage));
@@ -2905,6 +2921,7 @@ private:
     add(task.status[0],"far_mask_attempts",std::to_string(far_mask_attempts));
     add(task.status[0],"far_mask_recovered",std::to_string(far_mask_recovered));
     add(task.status[0],"b128_metric_rect_attempts",std::to_string(metric_rect_attempts));
+    add(task.status[0],"b128_recovery_attempts_total",std::to_string(far_mask_attempts+metric_rect_attempts));
     add(task.status[0],"b128_metric_rect_supported",std::to_string(metric_rect_supported));
     add(task.status[0],"b128_metric_rect_drawn",std::to_string(metric_rect_drawn));
     add(task.status[0],"adaptive_depth_retries",std::to_string(adaptive_depth_retries));

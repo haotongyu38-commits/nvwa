@@ -35,3 +35,29 @@ CTest locally. Full ROS2 build, replay, and hardware tests not executed
 remotely. Record controlled same-scene off/shadow/preview if needed;
 inspect the newly proposed boxes before considering any change to
 verification. No claim of measured accuracy based on inferred outputs.
+
+## V2 gate and diagnostics repair
+Capture 2b753ec: 579 frames / 1874 b53 instance rows, 578 frames with
+zero supported; one frame missing metric fields. 972 combined skips,
+43 missing fields, 187 pre-call BUDGET, 672 actual calls including 81
+DISTANCE returns, leaving 591 far validation calls. 443 PLANE_SUPPORT,
+110 METRIC_SIZE, 15 NO_SUPPORTED_RECT, 14 METRIC_EXTENT, 9 RECT_SUPPORT.
+Original reason and plane fraction were overwritten in the plane/size
+loop; these counts cannot establish which exact residual gate failed.
+New: max examined fraction, selected plane fraction/RMS, deepest failed
+stage, separate PLANE_RMS, 20% support (80 samples unchanged). TOP
+admission upper 265mm, not 310mm implied by .55*200; BASE upper 542.5mm.
+Temporary lower TOP rim is the existing depth band, not a new noise
+curve: range_noise.hpp and local 2b753ec are absent on remote. Unify with
+that local helper after its signatures are available. Upper bounds only
+admit hypotheses; all cloud/side/corner/mask gates remain unchanged.
+Metric distance prechecked; separate five skip reasons and distance.
+Experiment shares 4 total attempts with far-mask, old far-mask cap 3
+retained, 21ms common admission deadline; existing 24ms completion check
+unchanged. Far-mask retains precedence; count budget may still bind;
+shared budget also counts far-mask calls at 1.5-2m, so check near recovery
+regression. OFF path retains old far-mask cap and deadline. R9 only;
+ordered gate always NON_INDEPENDENT_MASK for accepted metric proposals.
+Inferred-only filtering before tower assembly remains required. Do not
+claim successful hardware or complete tower detection from this change.
+Tests added to existing fixture. Full CTest needs local ROS2/OpenCV/Eigen.
