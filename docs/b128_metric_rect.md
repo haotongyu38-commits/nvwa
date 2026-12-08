@@ -86,3 +86,31 @@ narrow corner anchor to preserve extents; separate unit fixtures verify
 missing non-ground edge, interior and corner rejection, +X-normal plane
 orientation at the support gate only. All outputs still inferred and
 NOT_MEASURED. Full CTest and hardware replay are not executed remotely.
+
+## V4: support and coverage semantics (local capture 88e0e74)
+642 task frames, 1925 b53/instance records, 924 b54/inferred_display
+records. 639 frames report 0 metric support, one reports 1, two omit the
+field. The sole accepted preview (seq340, z2.764m, 200mm, 189.5x243.5mm,
+mask IoU .850123, old surface coverage .887446) is inferred_display,
+geometry_use DISPLAY_ONLY. b53 RECT_SUPPORT: 128, exactly 3 sides 66,
+lowest-side miss 2/66, other 64/66. V3 ground direction gate removed;
+actual occlusion cause is not proven. 110 b53 CLOUD_COVERAGE refusals,
+median .6858665; 54 have 4 sides and 4 corners (46 also have 16/16 interior).
+131 METRIC_SIZE; 46 inside nominal 151–265mm both axes all with top veto.
+Only preview: test both nominal sizes regardless of veto input; preserve
+caller size veto, inferred/NOT_MEASURED, ordered gate and existing
+inferred-only isolation. No semantic or verified output authority change.
+V4 selected-plane extent cover >=.90, interior incompatible point fraction
+<=.05; keep old all-cloud surface ratio in b128_metric_rect_surface_coverage
+as audit, not a gate. b128_metric_rect_cloud_coverage now means plane cover,
+not directly comparable with V3. No other threshold or budget changed.
+New fields b128_metric_rect_plane_cover, b128_metric_rect_foreign,
+b128_metric_rect_surface_coverage, b128_metric_rect_top_veto_input.
+Unit fixtures updated to allow one missing edge of any direction and
+outline-veto TOP preview; test external spill and internal incompatible
+points. Old test expecting all outside clutter rejection is intentionally
+replaced, while empty/merged silhouette, RMS, size, near-distance tests
+remain. Tests require local C++ OpenCV/Eigen and ROS2 build; not run here.
+No claim of detection accuracy or hardware validation. D1–D9 are targets,
+not predictions. Count preview support in both diagnostic namespaces;
+compare CAD with separate inferred counts and same-scene denominators.

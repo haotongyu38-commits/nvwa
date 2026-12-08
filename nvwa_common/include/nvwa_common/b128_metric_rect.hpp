@@ -53,15 +53,18 @@ struct B128MetricRect {
   std::string reason="NO_SUPPORTED_RECT";
   double z=0., width=0., height=0., plane_fraction=0., mask_iou=0.;
   double mask_coverage=0., cloud_coverage=0.;
+  // V4: cloud_coverage is the new selected-plane metric. Preserve the
+  // historical all-cloud surface metric separately for cross-version audits.
+  double plane_cover=0.,foreign_fraction=0.,surface_coverage=0.;
   double selected_plane_fraction=0.,plane_rms=0.;
   int selected_plane=-1;
   size_t plane_tests=0;
   int sides=0,corners=0,interior=0;
   int ground_side=-1,side_mask=0;
 };
-// V3: optical +Y is down under the current level-camera assumption.
-// A missing lower boundary may be due to contact or occlusion; this is
-// a testable preview hypothesis, not evidence that contact occurred.
+// V4: optical +Y down remains a diagnostic, not an acceptance gate.
+// V3 contact-edge hypothesis failed (2/66 in the rejected 3-side subset).
+// Allow one missing side in any direction; do not assert why it is absent.
 // Side order must match the sampling loop: -x,+x,-y,+y.
 inline bool b128MetricContactSupport(B128MetricRect& candidate,
     const Eigen::Vector3d& fc,const Eigen::Vector3d& x,const Eigen::Vector3d& y,double half,
@@ -71,18 +74,16 @@ inline bool b128MetricContactSupport(B128MetricRect& candidate,
     fc-half*x,fc+half*x,fc-half*y,fc+half*y};
   int ground=0;double gy=side_mid[0].y();
   for(int k=1;k<4;++k)if(side_mid[k].y()>gy){gy=side_mid[k].y();ground=k;}
-  int unsupported=-1;
   candidate.sides=0;candidate.side_mask=0;
   for(int k=0;k<4;++k){
     if(std::count(sides[k].begin(),sides[k].end(),true)>=4){
       ++candidate.sides;candidate.side_mask|=1<<k;
-    }else unsupported=k;
+    }
   }
   candidate.corners=std::count_if(corners.begin(),corners.end(),[](int n){return n>=2;});
   candidate.interior=std::count(interior.begin(),interior.end(),true);
   candidate.ground_side=ground;
-  return candidate.sides>=3&&(unsupported<0||unsupported==ground)&&
-    candidate.corners>=3&&candidate.interior>=12;
+  return candidate.sides>=3&&candidate.corners>=3&&candidate.interior>=12;
 }
 // Unlike the perspective image quad, this fits the rectangle in metric
 // coordinates of an actually observed plane. Its hypotheses are tested
@@ -93,6 +94,9 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
     const std::vector<Eigen::Vector3d>& cloud,const cv::Mat& mask,
     const cv::Mat& K,const cv::Mat& D,bool veto_top){
   B128MetricRect out;
+  // The measured-size veto remains active in the caller and all verified
+  // paths. Only this inferred preview may test a competing 200mm hypothesis.
+  (void)veto_top;
   if(cloud.size()<80||cloud.size()>1600||mask.empty()||
      mask.type()!=CV_8UC1||mask.cols>4096||mask.rows>4096||K.empty()){
     out.reason="INVALID_INPUT";return out;
@@ -179,7 +183,6 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
     const double a0=(l+r)*.5,b0=(t+b)*.5;
     for(double edge:{.20,.35}){
       B128MetricRect candidate=trial;
-      if(edge<.25&&veto_top)continue;
       if(!b128MetricSizeAllowed(trial.width,trial.height,edge,band)){
         record(candidate,"METRIC_SIZE",3);continue;
       }
@@ -219,14 +222,27 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
       q.size_raw_width_m=candidate.width;q.size_raw_height_m=candidate.height;
       q.size_corner_support=candidate.corners;q.size_side_support=candidate.sides;
       q.inferred=true; // experimental display only, never tower evidence
-      size_t good=0;
+      // V4: selected-plane extent support plus incompatible interior points.
+      // Outside spill is tolerated by this preview gate, but the unchanged
+      // full-mask silhouette gate still has to pass. This is not a certified
+      // surface fit. Retain V3's surface coverage for diagnosis.
+      size_t plane_in=0;
+      for(const auto& p:uv)
+        if(std::abs(p.x()-a0)<=half+side_tol&&std::abs(p.y()-b0)<=half+side_tol)++plane_in;
+      const double plane_cover=double(plane_in)/double(std::max<size_t>(1,uv.size()));
+      size_t foreign=0,good=0;
       for(const auto& pt:cloud){
         const Eigen::Vector3d d=(q.axes.transpose()*(pt-q.center)).cwiseAbs();
-        // Range-dependent residual, but not a range-dependent object size.
-        if(d.maxCoeff()<=half+.025&&std::abs(d.maxCoeff()-half)<=band)++good;
+        const double extent=d.maxCoeff();
+        if(extent<half-.5*band)++foreign;
+        if(extent<=half+.025&&std::abs(extent-half)<=band)++good;
       }
-      q.coverage=double(good)/cloud.size();candidate.cloud_coverage=q.coverage;
-      if(q.coverage<.85){record(candidate,"CLOUD_COVERAGE",6);continue;}
+      const double foreign_frac=double(foreign)/double(std::max<size_t>(1,cloud.size()));
+      q.coverage=plane_cover;candidate.cloud_coverage=plane_cover;
+      candidate.plane_cover=plane_cover;
+      candidate.foreign_fraction=foreign_frac;
+      candidate.surface_coverage=double(good)/cloud.size();
+      if(plane_cover<.90||foreign_frac>.05){record(candidate,"CLOUD_COVERAGE",6);continue;}
       std::vector<cv::Point3d> xyz;
       for(const auto& pt:q.vertices()){
         if(!pt.allFinite()||pt.z()<.15)break;

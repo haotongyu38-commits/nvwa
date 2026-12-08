@@ -15,7 +15,7 @@ static void contactSupportFixtures(){
   assert(b128MetricContactSupport(a,center,x,y,.175,sides,corners,interior));
   assert(a.sides==3&&a.ground_side==3&&a.side_mask==7&&a.corners==3);
   sides[3].fill(true);sides[2].fill(false);
-  assert(!b128MetricContactSupport(a,center,x,y,.175,sides,corners,interior));
+  assert(b128MetricContactSupport(a,center,x,y,.175,sides,corners,interior));
   assert(a.ground_side==3&&a.side_mask==11);
   sides[2].fill(true);sides[3].fill(false);
   interior.fill(false);for(int i=0;i<4;++i)interior[i]=true;
@@ -65,7 +65,7 @@ static void contactCloudFixtures(const cv::Mat& K,const cv::Mat& D){
   assert(lower.sides==3&&lower.ground_side>=0&&
     (lower.side_mask^(1<<lower.ground_side))==15);
   assert(lower.corners>=3&&lower.interior>=12);
-  assert(upper.reason=="RECT_SUPPORT"&&!upper.cube&&upper.sides==3);
+  assert(upper.cube&&upper.cube->inferred&&upper.sides==3);
   assert(upper.ground_side>=0&&(upper.side_mask&(1<<upper.ground_side)));
 }
 int main(){
@@ -132,11 +132,28 @@ int main(){
     assert(!b128MetricRect(m,cloud,cv::Mat::zeros(mask.size(),mask.type()),K,D,false).cube);
     cv::Mat merged=mask.clone();cv::rectangle(merged,{700,300},{850,420},cv::Scalar(1),cv::FILLED);
     assert(!b128MetricRect(m,cloud,merged,K,D,false).cube);
-    if(edge<.25)assert(!b128MetricRect(m,cloud,mask,K,D,true).cube);
+    // Independent nominal-size PREVIEW may test TOP despite outline veto.
+    // Original veto is still used by the caller's semantic pipeline.
+    auto veto_preview=b128MetricRect(m,cloud,mask,K,D,true);
+    assert(veto_preview.cube&&veto_preview.cube->inferred&&
+      veto_preview.cube->size_status==CadSizeStatus::NOT_MEASURED);
+    assert(std::abs(veto_preview.cube->edge-edge)<.001);
     auto near=cloud;for(auto& q:near)q.z()-=1.;
     assert(!b128MetricRect(m,near,mask,K,D,false).cube);
-    auto bad=cloud;for(size_t i=0;i<bad.size()/2;++i)bad[i].z()+=.30;
-    assert(!b128MetricRect(m,bad,mask,K,D,false).cube);
+    // External spill is no longer a surface-coverage veto; use points
+    // away from the selected plane and outside the solid candidate.
+    auto spill=cloud;
+    for(int i=0;i<180;++i)spill.emplace_back(.65+.001*i,0.,z+.30);
+    const auto recovered=b128MetricRect(m,spill,mask,K,D,false);
+    assert(recovered.cube&&recovered.cube->inferred);
+    assert(recovered.plane_cover>=.90&&recovered.foreign_fraction<=.05);
+    assert(recovered.surface_coverage<.85);
+    // Strictly internal points are incompatible with the solid hypothesis.
+    auto foreign=cloud;
+    for(int i=0;i<40;++i)foreign.emplace_back(.001*(i%5),.001*(i/5),z+h);
+    const auto rejected=b128MetricRect(m,foreign,mask,K,D,false);
+    assert(!rejected.cube&&rejected.reason=="CLOUD_COVERAGE");
+    assert(rejected.plane_cover>=.90&&rejected.foreign_fraction>.05);
   }
   std::cout<<"PASS B128 metric-plane rectangle preview fixtures\n";
 }

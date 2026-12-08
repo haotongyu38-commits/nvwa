@@ -2601,6 +2601,10 @@ private:
       add(evidence,"b128_metric_rect_plane_tests",std::to_string(metric_rect.plane_tests));
       add(evidence,"b128_metric_rect_budget",metric_rect_budget);
       add(evidence,"b128_metric_rect_cloud_coverage",std::to_string(metric_rect.cloud_coverage));
+      add(evidence,"b128_metric_rect_plane_cover",std::to_string(metric_rect.plane_cover));
+      add(evidence,"b128_metric_rect_foreign",std::to_string(metric_rect.foreign_fraction));
+      add(evidence,"b128_metric_rect_surface_coverage",std::to_string(metric_rect.surface_coverage));
+      add(evidence,"b128_metric_rect_top_veto_input",size.rejects_top?"true":"false");
       add(evidence,"b128_metric_rect_mask_iou",std::to_string(metric_rect.mask_iou));
       add(evidence,"b128_metric_rect_mask_coverage",std::to_string(metric_rect.mask_coverage));
       add(evidence,"far_mask_reason",far_mask.reason);
