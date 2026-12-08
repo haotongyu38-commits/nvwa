@@ -61,3 +61,28 @@ ordered gate always NON_INDEPENDENT_MASK for accepted metric proposals.
 Inferred-only filtering before tower assembly remains required. Do not
 claim successful hardware or complete tower detection from this change.
 Tests added to existing fixture. Full CTest needs local ROS2/OpenCV/Eigen.
+
+## V3: contact-edge support hypothesis
+V2 capture 90777b6: 547 frames, 1626 b53/instance rows; 291 RECT_SUPPORT
+(145 with >=3 sides, >=3 corners, >=12 interior; 43 four-sided and 102
+three-sided). 848 b54/inferred_display rows are a separate diagnostic
+namespace (176 RECT_SUPPORT). Zero metric previews. Missing-edge direction
+was not recorded, so contact is an unverified hypothesis, not a diagnosis.
+98 b53 METRIC_SIZE widths min/median/mean/max 157.5/213.85/235.28/390.6mm;
+heights 178.6/244.25/243.32/361.9mm. 40 are within 150–265mm on both axes,
+all have TOP veto (21 supported span, 19 multi-plane outline). No size or
+veto change. Only support gate: >=3 sides, if exactly one missing it must
+be the lowest optical-Y side, >=3 corners, >=12 interior. Preserve all
+existing final cloud, silhouette, RMS, dimension, and timing gates.
+Support field now sides,corners,interior,ground_side,side_mask. Bits 0–3
+are -x,+x,-y,+y in rectangle coordinates. For exactly 3 sides, the missing
+bit is 15 XOR side_mask. C3 denominator: all rows with exactly three sides
+and a valid ground_side, not only accepted previews; report b53 and
+inferred_display separately. The field describes the selected/deepest
+hypothesis, not all plane/size trials. Optical +Y down assumes level camera;
+no claim of world gravity or actual ground contact. If <70% match, revert
+V3 support rule and analyze masks. Full synthetic cloud fixtures retain a
+narrow corner anchor to preserve extents; separate unit fixtures verify
+missing non-ground edge, interior and corner rejection, +X-normal plane
+orientation at the support gate only. All outputs still inferred and
+NOT_MEASURED. Full CTest and hardware replay are not executed remotely.

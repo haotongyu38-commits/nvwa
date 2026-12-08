@@ -57,7 +57,33 @@ struct B128MetricRect {
   int selected_plane=-1;
   size_t plane_tests=0;
   int sides=0,corners=0,interior=0;
+  int ground_side=-1,side_mask=0;
 };
+// V3: optical +Y is down under the current level-camera assumption.
+// A missing lower boundary may be due to contact or occlusion; this is
+// a testable preview hypothesis, not evidence that contact occurred.
+// Side order must match the sampling loop: -x,+x,-y,+y.
+inline bool b128MetricContactSupport(B128MetricRect& candidate,
+    const Eigen::Vector3d& fc,const Eigen::Vector3d& x,const Eigen::Vector3d& y,double half,
+    const std::array<std::array<bool,5>,4>& sides,const std::array<int,4>& corners,
+    const std::array<bool,16>& interior){
+  const std::array<Eigen::Vector3d,4> side_mid{
+    fc-half*x,fc+half*x,fc-half*y,fc+half*y};
+  int ground=0;double gy=side_mid[0].y();
+  for(int k=1;k<4;++k)if(side_mid[k].y()>gy){gy=side_mid[k].y();ground=k;}
+  int unsupported=-1;
+  candidate.sides=0;candidate.side_mask=0;
+  for(int k=0;k<4;++k){
+    if(std::count(sides[k].begin(),sides[k].end(),true)>=4){
+      ++candidate.sides;candidate.side_mask|=1<<k;
+    }else unsupported=k;
+  }
+  candidate.corners=std::count_if(corners.begin(),corners.end(),[](int n){return n>=2;});
+  candidate.interior=std::count(interior.begin(),interior.end(),true);
+  candidate.ground_side=ground;
+  return candidate.sides>=3&&(unsupported<0||unsupported==ground)&&
+    candidate.corners>=3&&candidate.interior>=12;
+}
 // Unlike the perspective image quad, this fits the rectangle in metric
 // coordinates of an actually observed plane. Its hypotheses are tested
 // against the full native instance silhouette AND all current cloud points.
@@ -180,14 +206,10 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
           if(std::hypot(a-ca,b-cb)<=.035)++corners[j];
         }
       }
-      candidate.sides=0;for(const auto& side:sides)
-        candidate.sides+=std::count(side.begin(),side.end(),true)>=4;
-      candidate.corners=std::count_if(corners.begin(),corners.end(),[](int n){return n>=2;});
-      candidate.interior=std::count(interior.begin(),interior.end(),true);
-      if(candidate.sides!=4||candidate.corners!=4||candidate.interior<12){
+      const Eigen::Vector3d fc=origin+a0*x+b0*y;
+      if(!b128MetricContactSupport(candidate,fc,x,y,half,sides,corners,interior)){
         record(candidate,"RECT_SUPPORT",4);continue;
       }
-      const Eigen::Vector3d fc=origin+a0*x+b0*y;
       if(!fc.allFinite()||fc.z()<.15||n.dot(fc.normalized())>-.20){
         record(candidate,"FACE_DIRECTION",5);continue;
       }
