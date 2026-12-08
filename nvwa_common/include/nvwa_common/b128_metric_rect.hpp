@@ -5,16 +5,57 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <vector>
 
 namespace nvwa {
+// These are candidate-admission windows, not certified dimensions.
+// The local range_noise.hpp is not yet on the remote integration base.
+// Use the existing range band as a temporary TOP lower-bound rim;
+// do not add another depth-noise curve. Keep TOP upper at the explicitly
+// requested 265mm rather than .20+.55*.20 (which is actually 310mm).
+inline bool b128MetricSizeAllowed(double width,double height,double edge,double band){
+  if(!std::isfinite(width)||!std::isfinite(height)||!std::isfinite(band)||band<0.)return false;
+  const bool top=std::abs(edge-.20)<.001;
+  if(!top&&std::abs(edge-.35)>=.001)return false;
+  const double lo=top? .20-.025-std::clamp(band,0.,.024):.35-.025;
+  const double hi=top?.265:.35+ .55*.35;
+  return width>=lo&&height>=lo&&width<=hi&&height<=hi;
+}
+inline bool b128MetricPlaneSupport(size_t hits,size_t total){
+  return total>0&&hits>=80&&double(hits)/total>=.20;
+}
+inline const char* b128MetricSkip(bool enabled,bool has_cube,bool raw,
+    double outline,double span,bool border_ok,double z){
+  if(!enabled)return "DISABLED";
+  if(has_cube)return "SKIP_HAS_CUBE";
+  if(!raw)return "SKIP_SOURCE";
+  if(!std::isfinite(outline)||outline>.40)return "SKIP_OUTLINE";
+  if(!std::isfinite(span)||span>.40)return "SKIP_SPAN";
+  if(!border_ok)return "SKIP_BORDER";
+  if(!std::isfinite(z)||z<2.||z>4.)return "SKIP_DISTANCE";
+  return "ELIGIBLE";
+}
+// Shared far recovery budget when the experiment is enabled. Preserve
+// the original far-mask cap (3), and its behavior when the experiment is off.
+inline const char* b128RecoveryBudget(bool enabled,bool metric,size_t far_count,
+    size_t metric_count,bool fresh,int64_t elapsed_ns){
+  if(!fresh||elapsed_ns>=21000000LL)return "TIME";
+  if(enabled&&(far_count+metric_count>=4))return "SHARED_COUNT";
+  if(!metric&&far_count>=3)return "FAR_COUNT";
+  if(metric&&metric_count>=4)return "METRIC_COUNT";
+  return "OK";
+}
 struct B128MetricRect {
   std::optional<LocalCube> cube;
   std::string reason="NO_SUPPORTED_RECT";
   double z=0., width=0., height=0., plane_fraction=0., mask_iou=0.;
   double mask_coverage=0., cloud_coverage=0.;
+  double selected_plane_fraction=0.,plane_rms=0.;
+  int selected_plane=-1;
+  size_t plane_tests=0;
   int sides=0,corners=0,interior=0;
 };
 // Unlike the perspective image quad, this fits the rectangle in metric
@@ -48,16 +89,31 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
   }
   std::optional<B128MetricRect> best;
   bool ambiguous=false;
+  double max_fraction=0.;
+  size_t plane_tests=0;
+  int deepest=-1;
+  B128MetricRect failure=out;
+  auto record=[&](const B128MetricRect& trial,const char* why,int stage){
+    // A later unsupported size/plane cannot erase a deeper failure.
+    if(stage>deepest||(stage==deepest&&trial.selected_plane_fraction>failure.selected_plane_fraction)){
+      failure=trial;failure.reason=why;deepest=stage;
+    }
+  };
   // At most three existing measured planes. No extra RANSAC loop.
   for(size_t i=0;i<std::min<size_t>(3,measured.planes.size());++i){
     const auto& plane=measured.planes[i];
-    if(plane.inliers.size()<40||!plane.normal.allFinite()||
-       std::abs(plane.normal.norm()-1.)>.01||!std::isfinite(plane.offset)||
-       !std::isfinite(plane.rmse)||plane.rmse>.012)continue;
+    B128MetricRect trial;trial.z=out.z;trial.selected_plane=int(i);
+    ++plane_tests;
+    if(plane.inliers.size()<40){record(trial,"PLANE_SUPPORT",0);continue;}
+    if(!plane.normal.allFinite()||std::abs(plane.normal.norm()-1.)>.01||
+       !std::isfinite(plane.offset)){record(trial,"PLANE_INVALID",0);continue;}
+    if(!std::isfinite(plane.rmse)||plane.rmse>.012){
+      trial.plane_rms=plane.rmse;record(trial,"PLANE_RMS",1);continue;
+    }
     Eigen::Vector3d n=plane.normal;
     const Eigen::Vector3d origin=-plane.offset*n;
     if(n.dot(origin)>0)n=-n;
-    if(std::abs(n.z())<.35)continue;
+    if(std::abs(n.z())<.35){record(trial,"PLANE_GRAZING",0);continue;}
     const Eigen::Vector3d u=n.unitOrthogonal(),v=n.cross(u).normalized();
     std::vector<cv::Point2f> xy;xy.reserve(cloud.size());
     double residual=0.;
@@ -67,10 +123,14 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
       const Eigen::Vector3d q=p-origin;
       xy.emplace_back(float(q.dot(u)),float(q.dot(v)));residual+=d*d;
     }
-    out.plane_fraction=double(xy.size())/cloud.size();
-    if(xy.size()<80||out.plane_fraction<.35||
-       std::sqrt(residual/xy.size())>std::min(.012,.70*band)){
-      out.reason="PLANE_SUPPORT";continue;
+    trial.selected_plane_fraction=double(xy.size())/cloud.size();
+    max_fraction=std::max(max_fraction,trial.selected_plane_fraction);
+    trial.plane_rms=xy.empty()?0.:std::sqrt(residual/xy.size());
+    if(!b128MetricPlaneSupport(xy.size(),cloud.size())){
+      record(trial,"PLANE_SUPPORT",0);continue;
+    }
+    if(trial.plane_rms>std::min(.012,.70*band)){
+      record(trial,"PLANE_RMS",1);continue;
     }
     const auto rr=cv::minAreaRect(xy);
     const double theta=rr.angle*3.14159265358979323846/180.;
@@ -85,15 +145,17 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
     std::sort(xx.begin(),xx.end());std::sort(yy.begin(),yy.end());
     const size_t trim=xx.size()/100;
     const double l=xx[trim],r=xx[xx.size()-1-trim],t=yy[trim],b=yy[yy.size()-1-trim];
-    out.width=r-l;out.height=b-t;
-    if(out.width<.15||out.height<.15||out.width>.40||out.height>.40){
-      out.reason="METRIC_EXTENT";continue;
+    trial.width=r-l;trial.height=b-t;
+    if(trial.width<.15||trial.height<.15||
+       trial.width>.35+.55*.35||trial.height>.35+.55*.35){
+      record(trial,"METRIC_EXTENT",2);continue;
     }
     const double a0=(l+r)*.5,b0=(t+b)*.5;
     for(double edge:{.20,.35}){
+      B128MetricRect candidate=trial;
       if(edge<.25&&veto_top)continue;
-      if(std::abs(out.width-edge)>.035||std::abs(out.height-edge)>.035){
-        out.reason="METRIC_SIZE";continue;
+      if(!b128MetricSizeAllowed(trial.width,trial.height,edge,band)){
+        record(candidate,"METRIC_SIZE",3);continue;
       }
       const double half=edge*.5;
       std::array<std::array<bool,5>,4> sides{};
@@ -118,22 +180,22 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
           if(std::hypot(a-ca,b-cb)<=.035)++corners[j];
         }
       }
-      out.sides=0;for(const auto& side:sides)
-        out.sides+=std::count(side.begin(),side.end(),true)>=4;
-      out.corners=std::count_if(corners.begin(),corners.end(),[](int n){return n>=2;});
-      out.interior=std::count(interior.begin(),interior.end(),true);
-      if(out.sides!=4||out.corners!=4||out.interior<12){
-        out.reason="RECT_SUPPORT";continue;
+      candidate.sides=0;for(const auto& side:sides)
+        candidate.sides+=std::count(side.begin(),side.end(),true)>=4;
+      candidate.corners=std::count_if(corners.begin(),corners.end(),[](int n){return n>=2;});
+      candidate.interior=std::count(interior.begin(),interior.end(),true);
+      if(candidate.sides!=4||candidate.corners!=4||candidate.interior<12){
+        record(candidate,"RECT_SUPPORT",4);continue;
       }
       const Eigen::Vector3d fc=origin+a0*x+b0*y;
       if(!fc.allFinite()||fc.z()<.15||n.dot(fc.normalized())>-.20){
-        out.reason="FACE_DIRECTION";continue;
+        record(candidate,"FACE_DIRECTION",5);continue;
       }
       LocalCube q;q.edge=edge;q.center=fc-half*n;
       q.axes.col(0)=x;q.axes.col(1)=y;q.axes.col(2)=x.cross(y).normalized();
       q.size_status=CadSizeStatus::NOT_MEASURED;
-      q.size_raw_width_m=out.width;q.size_raw_height_m=out.height;
-      q.size_corner_support=out.corners;q.size_side_support=out.sides;
+      q.size_raw_width_m=candidate.width;q.size_raw_height_m=candidate.height;
+      q.size_corner_support=candidate.corners;q.size_side_support=candidate.sides;
       q.inferred=true; // experimental display only, never tower evidence
       size_t good=0;
       for(const auto& pt:cloud){
@@ -141,14 +203,14 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
         // Range-dependent residual, but not a range-dependent object size.
         if(d.maxCoeff()<=half+.025&&std::abs(d.maxCoeff()-half)<=band)++good;
       }
-      q.coverage=double(good)/cloud.size();out.cloud_coverage=q.coverage;
-      if(q.coverage<.85){out.reason="CLOUD_COVERAGE";continue;}
+      q.coverage=double(good)/cloud.size();candidate.cloud_coverage=q.coverage;
+      if(q.coverage<.85){record(candidate,"CLOUD_COVERAGE",6);continue;}
       std::vector<cv::Point3d> xyz;
       for(const auto& pt:q.vertices()){
         if(!pt.allFinite()||pt.z()<.15)break;
         xyz.emplace_back(pt.x(),pt.y(),pt.z());
       }
-      if(xyz.size()!=8){out.reason="PROJECTION";continue;}
+      if(xyz.size()!=8){record(candidate,"PROJECTION",7);continue;}
       std::vector<cv::Point2d> px;
       cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,px);
       std::vector<cv::Point> poly,hull;
@@ -157,28 +219,30 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
            pt.x<5||pt.y<5||pt.x>=mask.cols-5||pt.y>=mask.rows-5)break;
         poly.emplace_back(cvRound(pt.x),cvRound(pt.y));
       }
-      if(poly.size()!=8){out.reason="PROJECTED_CLIP";continue;}
+      if(poly.size()!=8){record(candidate,"PROJECTED_CLIP",8);continue;}
       cv::convexHull(poly,hull);
       const cv::Rect roi=bounds|cv::boundingRect(hull);
-      if(roi.area()>250000){out.reason="PROJECTED_AREA";continue;}
+      if(roi.area()>250000){record(candidate,"PROJECTED_AREA",9);continue;}
       for(auto& pt:hull)pt-=roi.tl();
       cv::Mat silhouette=cv::Mat::zeros(roi.size(),CV_8UC1),binary,overlap;
       cv::fillConvexPoly(silhouette,hull,cv::Scalar(255));
       cv::compare(mask(roi),0,binary,cv::CMP_GT);
       cv::bitwise_and(silhouette,binary,overlap);
       const int hit=cv::countNonZero(overlap),area=cv::countNonZero(silhouette);
-      out.mask_coverage=double(hit)/mask_area;
-      out.mask_iou=double(hit)/std::max(1,area+mask_area-hit);
-      if(!area||out.mask_coverage<.90||double(hit)/area<.85||out.mask_iou<.82){
-        out.reason="SILHOUETTE";continue;
+      candidate.mask_coverage=double(hit)/mask_area;
+      candidate.mask_iou=double(hit)/std::max(1,area+mask_area-hit);
+      if(!area||candidate.mask_coverage<.90||double(hit)/area<.85||candidate.mask_iou<.82){
+        record(candidate,"SILHOUETTE",10);continue;
       }
-      B128MetricRect accepted=out;accepted.cube=q;accepted.reason="PREVIEW_SUPPORTED";
+      B128MetricRect accepted=candidate;accepted.cube=q;accepted.reason="PREVIEW_SUPPORTED";
       if(best&&(std::abs(best->cube->edge-edge)>.001||
           (best->cube->center-q.center).norm()>.04))ambiguous=true;
       if(!best||accepted.mask_iou>best->mask_iou)best=accepted;
     }
   }
-  if(ambiguous){out.reason="AMBIGUOUS_RECT";return out;}
-  return best?*best:out;
+  B128MetricRect result=best?*best:failure;
+  result.plane_fraction=max_fraction;result.plane_tests=plane_tests;
+  if(ambiguous){result.cube.reset();result.reason="AMBIGUOUS_RECT";}
+  return result;
 }
 } // namespace nvwa

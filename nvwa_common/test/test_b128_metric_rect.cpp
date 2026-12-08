@@ -3,6 +3,32 @@
 #include <iostream>
 using namespace nvwa;
 int main(){
+  // Admission boundaries, not a claim of a certified 244mm TOP.
+  assert(b128MetricPlaneSupport(80,400));
+  assert(!b128MetricPlaneSupport(80,401));
+  assert(!b128MetricPlaneSupport(79,200));
+  assert(b128MetricSizeAllowed(.244,.229,.20,.020));
+  assert(!b128MetricSizeAllowed(.266,.229,.20,.020));
+  assert(b128MetricSizeAllowed(.35,.50,.35,.020));
+  assert(!b128MetricSizeAllowed(.30,.35,.35,.020));
+  assert(!b128MetricSizeAllowed(.35,.543,.35,.020));
+  auto eq=[](const char* a,const char* b){return std::string(a)==b;};
+  assert(eq(b128MetricSkip(false,false,true,0.,0.,true,2.5),"DISABLED"));
+  assert(eq(b128MetricSkip(true,true,true,0.,0.,true,2.5),"SKIP_HAS_CUBE"));
+  assert(eq(b128MetricSkip(true,false,false,0.,0.,true,2.5),"SKIP_SOURCE"));
+  assert(eq(b128MetricSkip(true,false,true,.41,0.,true,2.5),"SKIP_OUTLINE"));
+  assert(eq(b128MetricSkip(true,false,true,0.,.41,true,2.5),"SKIP_SPAN"));
+  assert(eq(b128MetricSkip(true,false,true,0.,0.,false,2.5),"SKIP_BORDER"));
+  assert(eq(b128MetricSkip(true,false,true,0.,0.,true,1.99),"SKIP_DISTANCE"));
+  assert(eq(b128MetricSkip(true,false,true,0.,0.,true,2.),"ELIGIBLE"));
+  for(size_t count=0;count<4;++count)
+    assert(eq(b128RecoveryBudget(true,true,0,count,true,20000000LL),"OK"));
+  assert(eq(b128RecoveryBudget(true,true,2,2,true,0),"SHARED_COUNT"));
+  assert(eq(b128RecoveryBudget(true,false,2,2,true,0),"SHARED_COUNT"));
+  assert(eq(b128RecoveryBudget(true,false,3,0,true,0),"FAR_COUNT"));
+  assert(eq(b128RecoveryBudget(true,true,0,0,true,21000000LL),"TIME"));
+  assert(eq(b128RecoveryBudget(true,true,0,0,false,0),"TIME"));
+  assert(eq(b128RecoveryBudget(false,false,2,2,true,0),"OK"));
   const cv::Mat K=(cv::Mat_<double>(3,3)<<900.,0.,640.,0.,900.,360.,0.,0.,1.);
   const cv::Mat D;
   for(double edge:{.20,.35}){
@@ -28,6 +54,13 @@ int main(){
     assert(r.cube&&r.cube->inferred&&r.cube->size_status==CadSizeStatus::NOT_MEASURED);
     assert(std::abs(r.cube->edge-edge)<.001&&(r.cube->center-gt.center).norm()<.02);
     assert(r.mask_iou>=.82&&r.cloud_coverage>=.85);
+    assert(r.plane_fraction>.99&&r.selected_plane_fraction>.99);
+    // Later weak plane cannot erase the maximum or accepted evidence.
+    auto multi=m;auto weak=plane;weak.offset=z+.10;multi.planes.push_back(weak);
+    auto multi_r=b128MetricRect(multi,cloud,mask,K,D,false);
+    assert(multi_r.cube&&multi_r.plane_fraction>.99&&multi_r.selected_plane==0);
+    auto rms_bad=m;rms_bad.planes[0].rmse=.020;
+    assert(b128MetricRect(rms_bad,cloud,mask,K,D,false).reason=="PLANE_RMS");
     assert(!b128MetricRect(m,cloud,cv::Mat::zeros(mask.size(),mask.type()),K,D,false).cube);
     cv::Mat merged=mask.clone();cv::rectangle(merged,{700,300},{850,420},cv::Scalar(1),cv::FILLED);
     assert(!b128MetricRect(m,cloud,merged,K,D,false).cube);
