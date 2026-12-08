@@ -145,6 +145,96 @@ def config(path):
     from b54_bringup_config import read
     return read(str(path))
 
+class RecordingPreview:
+    """Display only: never modify the ROS messages written to the dataset."""
+    title = "NVWA RGB-D Recorder"
+    def __init__(self, dataset, fps):
+        import cv2
+        import numpy as np
+        self.cv2, self.np = cv2, np
+        self.dataset, self.fps = dataset, fps
+        self.latest = None
+        self.last_arrival = None
+        self.first_arrival = None
+        self.drawn_count = -1
+        self.last_draw = 0.
+        cv2.namedWindow(self.title, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(self.title, 1280, 480)
+
+    def update(self, rgb, depth, info):
+        # Keep references only to the most recently SAVED synchronized pair.
+        self.latest = (rgb, depth, info)
+        self.last_arrival = time.monotonic()
+        if self.first_arrival is None:
+            self.first_arrival = self.last_arrival
+
+    def poll(self, count, counters):
+        cv2, np = self.cv2, self.np
+        now = time.monotonic()
+        if count != self.drawn_count or now-self.last_draw >= .25:
+            canvas = np.zeros((480,1280,3), dtype=np.uint8)
+            if self.latest is not None:
+                rgb, depth, info = self.latest
+                # Respect ROS row padding; input messages remain untouched.
+                color = np.frombuffer(rgb.data, dtype=np.uint8).reshape(-1)[:rgb.step*rgb.height]
+                color = color.reshape(rgb.height,rgb.step)[:,:rgb.width*3].reshape(rgb.height,rgb.width,3)
+                if rgb.encoding == "rgb8":
+                    color = cv2.cvtColor(color, cv2.COLOR_RGB2BGR)
+                dtype = np.dtype("<u2" if depth.encoding == "16UC1" else "<f4")
+                z = np.ndarray((depth.height,depth.width), dtype=dtype,
+                               buffer=depth.data,strides=(depth.step,dtype.itemsize))
+                meters = z.astype(np.float32)
+                if depth.encoding == "16UC1":
+                    meters *= .001
+                valid = np.isfinite(meters) & (meters > 0.)
+                # Fixed scale, so the depth colours remain comparable as
+                # the camera moves. Black is invalid, not zero metres.
+                scaled = np.zeros(meters.shape,dtype=np.uint8)
+                scaled[valid] = (255*np.clip(meters[valid]/4.,0.,1.)).astype(np.uint8)
+                coloured = cv2.applyColorMap(scaled,cv2.COLORMAP_TURBO)
+                coloured[~valid] = 0
+                canvas[48:408,:640] = cv2.resize(color,(640,360),interpolation=cv2.INTER_AREA)
+                canvas[48:408,640:] = cv2.resize(coloured,(640,360),interpolation=cv2.INTER_NEAREST)
+                cx,cy = depth.width//2,depth.height//2
+                patch = meters[max(0,cy-5):cy+6,max(0,cx-5):cx+6]
+                samples = patch[np.isfinite(patch)&(patch>0)]
+                distance = f"{float(np.median(samples)):.2f} m" if samples.size else "N/A"
+                for x in (320,960):
+                    cv2.drawMarker(canvas,(x,228),(255,255,255),cv2.MARKER_CROSS,16,1)
+                elapsed = max(0., self.last_arrival-self.first_arrival)
+                status = "REC" if now-self.last_arrival < 1. else "WAITING FOR NEW PAIR"
+                cv2.putText(canvas,f"RGB {rgb.width}x{rgb.height}",(12,70),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1,cv2.LINE_AA)
+                cv2.putText(canvas,"Aligned depth 0-4 m",(652,70),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1,cv2.LINE_AA)
+                cv2.putText(canvas,f"Center depth: {distance}  |  RGB-D skew: {(stamp(depth)-stamp(rgb))/1e6:+.2f} ms",
+                            (12,435),cv2.FONT_HERSHEY_SIMPLEX,.6,(230,230,230),1,cv2.LINE_AA)
+            else:
+                elapsed=0.
+                status="WAITING FOR SYNCHRONIZED RGB-D"
+                cv2.putText(canvas,"Waiting for camera / matched RGB-D frames ...",(30,225),cv2.FONT_HERSHEY_SIMPLEX,.8,(230,230,230),2,cv2.LINE_AA)
+            active=status=="REC"
+            cv2.circle(canvas,(20,23),7,(0,0,255) if active else (0,180,255),-1)
+            cv2.putText(canvas,f"{status} | {self.dataset[:38]} | {count} frames | {elapsed:.1f}s | target {self.fps} FPS",
+                        (37,30),cv2.FONT_HERSHEY_SIMPLEX,.65,(240,240,240),1,cv2.LINE_AA)
+            cv2.putText(canvas,f"Q / ESC / close window: stop and save   |   unpaired: {counters['unpaired_or_invalid']}   |   RGB queue evicted: {counters['queue_evicted_0']}",
+                        (12,465),cv2.FONT_HERSHEY_SIMPLEX,.55,(220,220,220),1,cv2.LINE_AA)
+            cv2.imshow(self.title,canvas)
+            self.drawn_count=count
+            self.last_draw=now
+        key=cv2.waitKey(1)&0xff
+        if key in (ord("q"),ord("Q"),27):
+            return False
+        try:
+            return cv2.getWindowProperty(self.title,cv2.WND_PROP_VISIBLE)>=1
+        except cv2.error:
+            return False
+
+    def close(self):
+        try:
+            self.cv2.destroyWindow(self.title)
+        except self.cv2.error:
+            pass
+
+
 def record(a):
     if a.fps < 1 or a.fps > 30 or a.seconds < 0 or not math.isfinite(a.seconds):
         die("fps 1..30, seconds >=0 required")
@@ -156,6 +246,17 @@ def record(a):
     cfg = config(cfgpath)
     if int(cfg["ROS_DOMAIN_ID"]) == int(os.environ.get("B128_REPLAY_DOMAIN", "88")):
         die("Replay domain must differ from configured live domain")
+    # Fail before creating a partial dataset if the desktop is unavailable.
+    # --headless remains an explicit alternative for SSH recordings.
+    preview=None
+    if not a.headless:
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            die("No desktop display; run locally or pass --headless")
+        try:
+            import cv2
+            import numpy
+        except ImportError as e:
+            die(f"System Python OpenCV/NumPy required for preview: {e}; use --headless if needed")
     tmp.mkdir(parents=True)
     (tmp/"camera.yaml").write_bytes(cfgpath.read_bytes())
     db = sqlite3.connect(tmp/"frames.sqlite3")
@@ -200,6 +301,8 @@ def record(a):
                            (count,t,stamp(d),stamp(k),rgb.header.frame_id,*blobs))
                 count += 1
                 last=t
+                if preview is not None:
+                    preview.update(rgb,d,k)
                 if count%10==0:
                     db.commit()
                 if count%100==0:
@@ -213,6 +316,9 @@ def record(a):
                 continue
             break
     try:
+        if not a.headless:
+            preview=RecordingPreview(a.dataset,a.fps)
+            preview.poll(count,counters)
         ensure_empty(rclpy,node)
         subs = [node.create_subscription(typ, topic, lambda m,i=i:on_msg(i,m),qos)
                 for i,(typ,topic) in enumerate(zip(types,TOPICS))]
@@ -223,13 +329,16 @@ def record(a):
                      "rgb_camera.color_profile:="+cfg["B53_COLOR_PROFILE"],
                      "depth_module.depth_profile:="+cfg["B53_DEPTH_PROFILE"]],
                     tmp/"camera.log",os.environ.copy())
-        print(f"Recording into {tmp}; move camera through near/far/occlusion/background. Ctrl+C stops.",flush=True)
+        print(f"Recording into {tmp}; move camera through near/far/occlusion/background. Q/Esc in preview or Ctrl+C stops.",flush=True)
         start=time.monotonic()
         first_wall=None
         while True:
             child_ok(proc,tmp/"camera.log")
             rclpy.spin_once(node,timeout_sec=.05)
             drain()
+            if preview is not None and not preview.poll(count,counters):
+                clean=True
+                break
             if count and first_wall is None:
                 first_wall=time.monotonic()
             if not count and time.monotonic()-start>40:
@@ -240,6 +349,8 @@ def record(a):
     except KeyboardInterrupt:
         clean=True
     finally:
+        if preview is not None:
+            preview.close()
         stop(proc)
         db.commit()
         db.close()
@@ -516,6 +627,7 @@ def main():
     p=sub.add_parser("record");p.add_argument("dataset",type=token)
     p.add_argument("--fps",type=int,default=10)
     p.add_argument("--seconds",type=float,default=0)
+    p.add_argument("--headless",action="store_true",help="record without the RGB-D preview window")
     p.add_argument("--config",default=str(ROOT/"configs/bringup/b56_r9.yaml"))
     p=sub.add_parser("replay");p.add_argument("dataset",type=token)
     p.add_argument("--label",type=token);p.add_argument("--timeout",type=float,default=8.)
