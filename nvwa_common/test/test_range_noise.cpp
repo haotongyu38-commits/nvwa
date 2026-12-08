@@ -279,10 +279,14 @@ static void faceSizeTestCarriesTheMaskBoundaryRim(){
   // two windows stay disjoint.
   std::string wider_reason;
   assert(previewFrontQuadCube(cuboid(.9),face(.9),.20,quad(.9,.125),k,d,true,&wider_reason));
+  // 310 mm is the far edge of the 200 mm window (1.55 x 200) and is accepted:
+  // the recorded gap faces measure 298-325 mm with a 209-247 mm depth face.
+  std::string gap_reason;
+  assert(previewFrontQuadCube(cuboid(.9),face(.9),.20,quad(.9,.155),k,d,true,&gap_reason));
   std::string wide_reason;
   assert(!previewFrontQuadCube(cuboid(.9),face(.9),.20,quad(.9,.16),k,d,true,&wide_reason));
   assert(wide_reason=="EDGE_LENGTH");
-  assert(.20*1.45<.35-rangeSizeTolerance(.006,.025));
+  assert(.20*1.55<.35-rangeSizeTolerance(.006,.025));   // 310 < 325
 }
 
 static void spanLatticeReadsTheMergedFaces(){

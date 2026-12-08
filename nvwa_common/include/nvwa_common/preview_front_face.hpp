@@ -53,7 +53,11 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     // takes in projects up to (sqrt(2)-1) * edge wider. Near range is nearly
     // frontal so this barely moves; the recorded far rejections are 250-320 mm
     // for a 200 mm block, which the flat 45 mm window refused.
-    const double size_hi=rangeSizeTolerance(depth_band,0.,K.at<double>(0,0))+.45*edge;
+    // .55 rather than the geometric 1.41 limit: the recorded 298-325 mm gap held
+    // faces whose depth extent is 209-247 mm, i.e. 200 mm blocks whose mask also
+    // took in a neighbour. 1.55*200 = 310 stays below 350-25 = 325, so the two
+    // sizes remain separable, and the CAD coverage test decides inside the window.
+    const double size_hi=rangeSizeTolerance(depth_band,0.,K.at<double>(0,0))+.55*edge;
     const double closure_tol=.020+rangeBoundaryRim(depth_band,K.at<double>(0,0));
     double over_meas=0.;
     for(size_t i=0;i<4;++i){

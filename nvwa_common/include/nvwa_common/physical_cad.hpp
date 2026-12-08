@@ -52,7 +52,7 @@ inline std::optional<LocalCube> fitLocalCube(const MeasuredCuboid& m,
   // measure 250-320 mm for a 200 mm block and 428-495 mm for a 350 mm block.
   // The two windows stay disjoint: 200*1.45 = 290 < 350-25 = 325.
   const double size_over=silhouette?
-    rangeSizeTolerance(noise_band,0.)+ .45*edge:rangeSizeTolerance(noise_band,.045);
+    rangeSizeTolerance(noise_band,0.)+ .55*edge:rangeSizeTolerance(noise_band,.045);
   const auto fits=[&](double v,double e){return v>=e-size_tol&&v<=e+size_over;};
   for(const auto& f:m.outlines){
     if(!supportedFace(f))continue;
