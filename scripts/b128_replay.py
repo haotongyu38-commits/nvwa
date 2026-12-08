@@ -608,7 +608,7 @@ def replay(a):
         while not (all(p.get_subscription_count()>=1 for p in pubs) and
                    clock.get_subscription_count()>=1 and node.count_publishers(TRACE)>=1 and
                    node.count_publishers("/br/diagnostics/box_pipeline_stats")>=1 and
-                   ack_sub.get_publisher_count()>=1):
+                   node.count_publishers(REPLAY_ACK)>=1):
             child_ok(proc,dest/"pipeline.log")
             if time.monotonic()>deadline:die("Pipeline discovery timeout; inspect pipeline.log")
             rclpy.spin_once(node,timeout_sec=.1)
