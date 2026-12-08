@@ -1,4 +1,5 @@
 #include <nvwa_common/b128_metric_rect.hpp>
+#include <nvwa_common/b129_surface_audit.hpp>
 #include <cassert>
 #include <iostream>
 using namespace nvwa;
@@ -68,7 +69,28 @@ static void contactCloudFixtures(const cv::Mat& K,const cv::Mat& D){
   assert(upper.cube&&upper.cube->inferred&&upper.sides==3);
   assert(upper.ground_side>=0&&(upper.side_mask&(1<<upper.ground_side)));
 }
+static void surfaceAuditFixtures(){
+  std::vector<Eigen::Vector3d> cloud{{0,0,1.9},{.1,0,2.},{0,0,2.04},{0,0,1.96},{.3,0,2.}};
+  MeasuredCuboid m;PlaneFit a,b;
+  a.normal=Eigen::Vector3d::UnitZ();a.inliers={0,2};
+  b.normal=Eigen::Vector3d::UnitX();b.inliers={1,3};
+  m.planes={a,b};m.edges.push_back({Eigen::Vector3d(0,0,2),Eigen::Vector3d(0,.2,2),0,1});
+  B128MetricRect r;LocalCube q;q.center=Eigen::Vector3d(0,0,2);q.edge=.20;
+  r.audit_volume=q;r.audit_band=.01;
+  auto audit=b129SurfaceAudit(m,cloud,r);
+  assert(audit.ownership_valid&&audit.volume_available&&audit.n==2&&audit.total==5);
+  assert(audit.counts[0]==2&&audit.counts[1]==2&&audit.counts[3]==1);
+  assert(audit.foreign[0]==1&&audit.foreign[1]==1&&audit.foreign[3]==0);
+  assert(std::abs(audit.foreign_total-.4)<1e-9);
+  assert(std::abs(audit.angles[0]-90.)<1e-9&&std::abs(audit.edge_mm[0]-200.)<1e-9);
+  assert(std::isnan(audit.angles[1])&&std::isnan(audit.edge_mm[1]));
+  assert(audit.foreign_front_back[0]==1&&audit.foreign_front_back[1]==1);
+  r.audit_volume.reset();assert(!b129SurfaceAudit(m,cloud,r).volume_available);
+  r.audit_volume=q;m.planes[1].inliers.push_back(0);
+  assert(!b129SurfaceAudit(m,cloud,r).ownership_valid&&!b129SurfaceAudit(m,cloud,r).volume_available);
+}
 int main(){
+  surfaceAuditFixtures();
   contactSupportFixtures();
   // Admission boundaries, not a claim of a certified 244mm TOP.
   assert(b128MetricPlaneSupport(80,400));
@@ -128,6 +150,12 @@ int main(){
     cv::convexHull(poly,hull);
     cv::Mat mask=cv::Mat::zeros(720,1280,CV_8UC1);cv::fillConvexPoly(mask,hull,cv::Scalar(1));
     auto r=b128MetricRect(m,cloud,mask,K,D,false);
+    const auto observed=b128MetricRect(m,cloud,mask,K,D,false,true);
+    assert(observed.reason==r.reason&&bool(observed.cube)==bool(r.cube));
+    assert(observed.mask_iou==r.mask_iou&&observed.foreign_fraction==r.foreign_fraction);
+    assert(observed.audit_volume&&!r.audit_volume);
+    const auto surface=b129SurfaceAudit(m,cloud,observed);
+    assert(surface.volume_available&&std::abs(surface.foreign_total-observed.foreign_fraction)<1e-12);
     assert(r.cube&&r.cube->inferred&&r.cube->size_status==CadSizeStatus::NOT_MEASURED);
     assert(std::abs(r.cube->edge-edge)<.001&&(r.cube->center-gt.center).norm()<.02);
     assert(r.mask_iou>=.82&&r.cloud_coverage>=.85);

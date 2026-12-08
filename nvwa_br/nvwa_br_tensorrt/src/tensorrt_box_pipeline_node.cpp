@@ -3,6 +3,7 @@
 #include "trt_roi_pose_runtime.hpp"
 #include <nvwa_common/zoom128_tiles.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
+#include <nvwa_common/b129_surface_audit.hpp>
 #include "preview_shm.hpp"
 #include "b54_raw_preview_producer.hpp"
 #include "b54_aux_worker.hpp"
@@ -2239,6 +2240,8 @@ private:
       }else far_mask.reason=!far_mask_enabled?"DISABLED":base_cube||top_cube?"LEGACY_CAD_AVAILABLE":"NOT_ELIGIBLE";
       if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
       nvwa::B128MetricRect metric_rect;
+      // W0 uses the existing audit switch; enabled in offline replay.
+      const bool surface_audit_enabled=jitter_audit_enabled_&&metric_rect_enabled;
       bool metric_rect_preview=false;
       std::string metric_rect_budget="NOT_CHECKED";
       // Compute current depth median before admission, not after consuming
@@ -2257,7 +2260,7 @@ private:
         else{
           ++metric_rect_attempts;
           try{
-            metric_rect=nvwa::b128MetricRect(measured,points,full_mask,K,D,size.rejects_top);
+            metric_rect=nvwa::b128MetricRect(measured,points,full_mask,K,D,size.rejects_top,surface_audit_enabled);
             if(metric_rect.cube&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
               ++metric_rect_supported;
               if(metric_rect_mode=="preview"){
@@ -2645,6 +2648,44 @@ private:
       add(evidence,"b128_metric_rect_top_veto_input",size.rejects_top?"true":"false");
       add(evidence,"b128_metric_rect_mask_iou",std::to_string(metric_rect.mask_iou));
       add(evidence,"b128_metric_rect_mask_coverage",std::to_string(metric_rect.mask_coverage));
+      if(surface_audit_enabled){
+        const auto audit=nvwa::b129SurfaceAudit(measured,points,metric_rect);
+        auto scalar=[](double v){return std::isfinite(v)?cv::format("%.6f",v):std::string("--");};
+        auto list=[&](const auto& values,size_t count){
+          std::string result;
+          for(size_t k=0;k<count;++k){if(k)result+=",";result+=scalar(values[k]);}
+          return result;
+        };
+        const auto ratio=[](size_t a,size_t b){
+          return b?double(a)/b:std::numeric_limits<double>::quiet_NaN();
+        };
+        std::array<double,3> shares{},foreign_ratios{};
+        for(size_t k=0;k<3;++k){
+          shares[k]=k<audit.n?ratio(audit.counts[k],audit.total):std::numeric_limits<double>::quiet_NaN();
+          foreign_ratios[k]=audit.volume_available&&k<audit.n?ratio(audit.foreign[k],audit.counts[k]):
+            std::numeric_limits<double>::quiet_NaN();
+          add(evidence,"surface_share_"+std::to_string(k),scalar(shares[k]));
+        }
+        add(evidence,"surface_n",std::to_string(audit.n));
+        add(evidence,"surface_shares",list(shares,3));
+        add(evidence,"surface_counts",list(audit.counts,4));
+        add(evidence,"surface_unassigned_share",scalar(ratio(audit.counts[3],audit.total)));
+        add(evidence,"surface_ownership_valid",audit.ownership_valid?"true":"false");
+        add(evidence,"surface_volume_available",audit.volume_available?"true":"false");
+        add(evidence,"foreign_by_surface",list(foreign_ratios,3));
+        add(evidence,"foreign_by_surface_counts",audit.volume_available?list(audit.foreign,4):"--");
+        add(evidence,"foreign_unassigned",audit.volume_available?scalar(ratio(audit.foreign[3],audit.counts[3])):"--");
+        add(evidence,"foreign_roi_recomputed",scalar(audit.foreign_total));
+        add(evidence,"foreign_roi_delta",audit.volume_available?scalar(audit.foreign_total-metric_rect.foreign_fraction):"--");
+        add(evidence,"foreign_candidate_edge_mm",audit.volume_available?scalar(metric_rect.audit_volume->edge*1000.):"--");
+        add(evidence,"foreign_selected_surface",audit.volume_available?std::to_string(metric_rect.selected_plane):"--");
+        add(evidence,"foreign_nearest_face_counts",audit.volume_available?list(audit.foreign_face,6):"--");
+        add(evidence,"foreign_front_back_counts",audit.volume_available?list(audit.foreign_front_back,2):"--");
+        add(evidence,"plane_angle_deg",list(audit.angles,3));
+        add(evidence,"edge_len_mm",list(audit.edge_mm,3));
+        add(evidence,"mask_erode_removed",sampling.available&&sampling.raw_valid>0&&sampling.raw_valid>=sampling.eroded_valid?
+          scalar(double(sampling.raw_valid-sampling.eroded_valid)/sampling.raw_valid):"--");
+      }
       add(evidence,"far_mask_reason",far_mask.reason);
       add(evidence,"far_mask_350",far_mask.base_reason);add(evidence,"far_mask_200",far_mask.top_reason);
       add(evidence,"far_mask_quad",far_mask.quad_reason);

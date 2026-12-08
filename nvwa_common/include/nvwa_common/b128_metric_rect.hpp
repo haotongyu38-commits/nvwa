@@ -64,6 +64,10 @@ struct B128MetricRect {
   size_t plane_tests=0;
   int sides=0,corners=0,interior=0;
   int ground_side=-1,side_mask=0;
+  // W0: diagnostic-only snapshot of the exact candidate tested at CLOUD_COVERAGE.
+  // A rejected hypothesis is NOT a usable cube and must never escape as one.
+  std::optional<LocalCube> audit_volume;
+  double audit_band=0.;
 };
 // V4: optical +Y down remains a diagnostic, not an acceptance gate.
 // V3 contact-edge hypothesis failed (2/66 in the rejected 3-side subset).
@@ -95,7 +99,7 @@ inline bool b128MetricContactSupport(B128MetricRect& candidate,
 // The caller must keep these initial experimental results preview-only.
 inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
     const std::vector<Eigen::Vector3d>& cloud,const cv::Mat& mask,
-    const cv::Mat& K,const cv::Mat& D,bool veto_top){
+    const cv::Mat& K,const cv::Mat& D,bool veto_top,bool surface_audit=false){
   B128MetricRect out;
   // The measured-size veto remains active in the caller and all verified
   // paths. Only this inferred preview may test a competing 200mm hypothesis.
@@ -245,6 +249,7 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
       candidate.plane_cover=plane_cover;
       candidate.foreign_fraction=foreign_frac;
       candidate.surface_coverage=double(good)/cloud.size();
+      if(surface_audit){candidate.audit_volume=q;candidate.audit_band=band;}
       if(plane_cover<.90||foreign_frac>.05){record(candidate,"CLOUD_COVERAGE",6);continue;}
       std::vector<cv::Point3d> xyz;
       for(const auto& pt:q.vertices()){
