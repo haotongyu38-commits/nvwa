@@ -93,3 +93,15 @@ Dependency-free unit fixtures: `/usr/bin/python3 scripts/test_b128_replay.py`.
 The report streams frame diagnostics rather than retaining all full trace
 rows in memory. The effective B53/B54/B56/B121/B123/B128 environment is
 recorded for comparison. No test execution is claimed here.
+
+## Recording preview (desktop)
+Recording now opens a live RGB / aligned-depth side-by-side window by default.
+It displays the latest saved synchronized acquisition (not an unrelated live
+frame), saved frame count, elapsed time, target FPS, central depth estimate,
+RGB-depth stamp difference, unpaired/evicted counters, and a stale-pair warning.
+Press Q, Esc, close the window, or Ctrl+C to finalize. Zero-frame recordings
+are not valid. The display uses system Python OpenCV/NumPy; no inference is
+launched, and preview pixels never replace the original lossless messages.
+For SSH or no display, explicitly pass --headless. Center depth is a local
+median of an 11x11 patch, not a measured tower distance. This window is not
+an algorithm overlay and no MP4 is produced. Runtime GUI not tested remotely.
