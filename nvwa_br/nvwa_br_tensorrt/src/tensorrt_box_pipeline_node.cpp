@@ -4,6 +4,8 @@
 #include <nvwa_common/zoom128_tiles.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
 #include <nvwa_common/b129_surface_audit.hpp>
+#include <nvwa_common/b129_recovery_order.hpp>
+#include <functional>
 #include "preview_shm.hpp"
 #include "b54_raw_preview_producer.hpp"
 #include "b54_aux_worker.hpp"
@@ -1434,10 +1436,18 @@ private:
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
     size_t far_mask_attempts=0,far_mask_recovered=0;
     size_t metric_rect_attempts=0,metric_rect_supported=0,metric_rect_drawn=0;
+    size_t recovery_near_attempts=0,recovery_mid_attempts=0,recovery_far_attempts=0;
+    size_t recovery_count_rejected=0,recovery_time_rejected=0,recovery_candidates=0;
+    size_t recovery_candidates_attempted=0,recovery_candidates_unattempted=0;
+    int recovery_reserved_index=-1;
+    bool recovery_reserved_attempted=false;
+    std::string recovery_order_z_m,recovery_order_indices,recovery_order_paths;
     const char* metric_rect_env=std::getenv("B128_METRIC_RECT");
     const std::string metric_rect_mode=metric_rect_env?metric_rect_env:"off";
     const bool metric_rect_enabled=observation_mode_=="r9_three_models"&&
       (metric_rect_mode=="shadow"||metric_rect_mode=="preview");
+    // Preserve the existing non-experimental path when metric recovery is off.
+    const bool recovery_queue_enabled=metric_rect_enabled;
     // W0 is an opt-in diagnostic; keep performance runs and live operation
     // free of per-instance surface ledger construction by default.
     const char* surface_audit_env=std::getenv("B129_SURFACE_AUDIT");
@@ -2007,6 +2017,97 @@ private:
         a.stage=hints[i].measured?"PREPASS":"NOT_SAMPLED";
       }
     }
+    // P2 separates legacy measurement/fit from shared recovery and final
+    // evidence construction. All retained input belongs to this acquisition;
+    // there is no refit, historical cloud or change to instance association.
+    struct RecoveryWork {
+      size_t si=0,plane_hits=0;
+      double z=0.;
+      nvwa::PreviewSizeEvidence size;
+      std::vector<nvwa::PhysicalSample> samples;
+      std::vector<Eigen::Vector3d> points;
+      std::vector<double> zs;
+      nvwa::MeasuredCuboid measured;
+      cv::Mat full_mask,small_mask;
+      cv::Rect roi;
+      std::optional<nvwa::LocalCube> base_cube,top_cube;
+      nvwa::FarMaskCubeResult far_mask;
+      nvwa::B128MetricRect metric_rect;
+      bool far_mask_recovery=false,metric_rect_preview=false;
+      bool far_pending=false,metric_pending=false,reserved=false,reserved_attempted=false;
+      std::string far_budget="NOT_CHECKED",metric_rect_budget="NOT_CHECKED",attempt_order;
+    };
+    std::vector<std::shared_ptr<RecoveryWork>> recovery_work;
+    std::vector<std::function<void()>> finalize_work;
+    std::vector<nvwa::B129RecoveryRank> recovery_ranks;
+    const auto recovery_budget=[&](const RecoveryWork& w,bool metric)->std::string{
+      if(!recovery_queue_enabled){
+        if(!fresh(job.stamp_ns)||steadyNs()-work_start>=21000000LL)return "TIME";
+        return far_mask_attempts>=6?"FAR_COUNT":"OK";
+      }
+      const std::string budget=nvwa::b128RecoveryBudget(true,metric,far_mask_attempts,
+        metric_rect_attempts,fresh(job.stamp_ns),steadyNs()-work_start);
+      if(budget!="OK")return budget;
+      return nvwa::b129NearQuota(w.z,recovery_near_attempts);
+    };
+    const auto record_attempt=[&](RecoveryWork& w,const char* path){
+      if(w.z<1.5)++recovery_near_attempts;
+      else if(w.z<2.)++recovery_mid_attempts;
+      else ++recovery_far_attempts;
+      if(w.reserved){w.reserved_attempted=true;recovery_reserved_attempted=true;}
+      const auto ordinal=std::to_string(far_mask_attempts+metric_rect_attempts);
+      if(!w.attempt_order.empty())w.attempt_order+=",";
+      w.attempt_order+=ordinal+":"+path;
+      if(!recovery_order_z_m.empty()){recovery_order_z_m+=",";recovery_order_indices+=",";recovery_order_paths+=",";}
+      recovery_order_z_m+=cv::format("%.6f",w.z);
+      recovery_order_indices+=std::to_string(w.si);
+      recovery_order_paths+=path;
+    };
+    const auto record_denial=[&](const std::string& why){
+      if(why=="TIME")++recovery_time_rejected;else ++recovery_count_rejected;
+    };
+    const auto run_far=[&](RecoveryWork& w)->bool{
+      if(!w.far_pending)return false;
+      w.far_pending=false;
+      w.far_budget=recovery_budget(w,false);
+      if(w.far_budget!="OK"){
+        w.far_mask.reason="BUDGET";record_denial(w.far_budget);return false;
+      }
+      ++far_mask_attempts;record_attempt(w,"FAR_MASK");
+      try{
+        w.far_mask=nvwa::previewFarMaskCube(w.points,w.full_mask,K,D,w.roi,w.size.rejects_top);
+        if(w.far_mask.cube&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+          if(w.far_mask.cube->edge<.25)w.top_cube=w.far_mask.cube;else w.base_cube=w.far_mask.cube;
+          w.far_mask_recovery=true;++far_mask_recovered;
+          if(w.metric_pending){
+            w.metric_pending=false;w.metric_rect.reason="SKIP_HAS_CUBE";
+          }
+        }else if(w.far_mask.cube)w.far_mask.reason="RESULT_EXPIRED";
+      }catch(const cv::Exception&){w.far_mask.reason="CV_EXCEPTION";}
+      return true;
+    };
+    const auto run_metric=[&](RecoveryWork& w)->bool{
+      if(!w.metric_pending)return false;
+      w.metric_pending=false;
+      if(w.base_cube||w.top_cube){w.metric_rect.reason="SKIP_HAS_CUBE";return false;}
+      w.metric_rect_budget=recovery_budget(w,true);
+      if(w.metric_rect_budget!="OK"){
+        w.metric_rect.reason="BUDGET";record_denial(w.metric_rect_budget);return false;
+      }
+      ++metric_rect_attempts;record_attempt(w,"METRIC_RECT");
+      try{
+        w.metric_rect=nvwa::b128MetricRect(w.measured,w.points,w.full_mask,K,D,w.size.rejects_top,surface_audit_enabled);
+        if(w.metric_rect.cube&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+          ++metric_rect_supported;
+          if(metric_rect_mode=="preview"){
+            if(w.metric_rect.cube->edge<.25)w.top_cube=w.metric_rect.cube;
+            else w.base_cube=w.metric_rect.cube;
+            w.metric_rect_preview=true;++metric_rect_drawn;
+          }
+        }else if(w.metric_rect.cube)w.metric_rect.reason="RESULT_EXPIRED";
+      }catch(const cv::Exception&){w.metric_rect.reason="CV_EXCEPTION";}
+      return true;
+    };
     // Limit the debug work per frame. No depth processing in GPU workers.
     for(size_t si:order){
       const auto& inst=job.seg_frame.instances[si];
@@ -2039,7 +2140,7 @@ private:
       // measured geometry, rather than running RANSAC twice per mask.
       const auto& hint=hints[si];
       auto sampling=hint.sampling;
-      const auto samples=hint.measured?hint.samples:sample(inst,0,&sampling);
+      auto samples=hint.measured?hint.samples:sample(inst,0,&sampling);
       if(si<b123_sampling.size()){
         b123_sampling[si].sampling=sampling;b123_sampling[si].fit_input=int(samples.size());
       }
@@ -2047,10 +2148,10 @@ private:
         b123_sampling[si].geom_fail_reason=samples.empty()?"SAMPLE_EMPTY":
           std::string(samples.size()<80?"POINTS_LOW:":"POINTS_HIGH:")+std::to_string(samples.size());add(task.status[0],"geometry_seg_reject_"+std::to_string(si),std::string(samples.size()<80?"POINTS_LOW":"POINTS_HIGH")+":"+std::to_string(samples.size()));++depth_insufficient;continue;}
       if(si<b123_sampling.size())b123_sampling[si].fit_input=int(samples.size());
-      const auto points=nvwa::physicalCloud(samples);
+      auto points=nvwa::physicalCloud(samples);
       std::vector<double> zs;zs.reserve(samples.size());
       for(const auto& q:samples)zs.push_back(q.point.z());
-      const auto measured=hint.measured?*hint.measured:nvwa::measureVisibleEdges(points);
+      auto measured=hint.measured?*hint.measured:nvwa::measureVisibleEdges(points);
       if(!measured.plane_count){note("FITTED","NO_PLANE");add(task.status[0],"geometry_seg_reject_"+std::to_string(si),"NO_PLANE");++no_plane;continue;}
       note("FITTED","PLANE_AVAILABLE");
       b123_sampling[si].plane_measured=true;
@@ -2210,75 +2311,51 @@ private:
           }
         }catch(const cv::Exception&){mask_quad="CV_EXCEPTION";}
       }
-      // Legacy near/valid CAD is never overwritten. Far recovery uses the
-      // unmodified native instance mask, current raw points and an independent
-      // plane fit, after earlier geometry has had its normal opportunity.
-      nvwa::FarMaskCubeResult far_mask;
-      bool far_mask_recovery=false;
-      if(!base_cube&&!top_cube&&far_mask_enabled&&
+      auto w=std::make_shared<RecoveryWork>();
+      w->si=si;w->size=size;w->plane_hits=b123_sampling[si].plane_max_hits;
+      std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
+      w->z=zs[zs.size()/2];
+      w->samples=std::move(samples);w->points=std::move(points);
+      w->measured=std::move(measured);w->zs=std::move(zs);
+      w->full_mask=full_mask;w->small_mask=small_mask;
+      w->base_cube=std::move(base_cube);w->top_cube=std::move(top_cube);
+      const int lx=std::max(0,x0-4),ly=std::max(0,y0-4);
+      const int rx=std::min(int(im.width),x1+4),ry=std::min(int(im.height),y1+4);
+      w->roi=cv::Rect(lx,ly,rx-lx,ry-ly);
+      const bool border_ok=b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5;
+      if(!w->base_cube&&!w->top_cube&&far_mask_enabled&&
          (hint.source=="RAW_MASK"||hint.source=="SEG+DEPTH")&&!hint.inferred&&
-         // .78 rather than .40: a merged row of three or four blocks measures
-         // 640-800 mm and used to be excluded from the very path that exists to
-         // split it. The far path's own gates still decide.
-         size.outline_m<=.78&&size.supported_span_m<=.78&&
-         b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5){
-        auto mid=zs;std::nth_element(mid.begin(),mid.begin()+mid.size()/2,mid.end());
-        far_mask.distance_m=mid[mid.size()/2];
-        if(far_mask.distance_m<1.5)far_mask.reason="NEAR_LEGACY";
-        else if(metric_rect_enabled ?
-          (std::string(nvwa::b128RecoveryBudget(
-            true,false,far_mask_attempts,metric_rect_attempts,
-            fresh(job.stamp_ns),steadyNs()-work_start))!="OK") :
-          (far_mask_attempts>=6||!fresh(job.stamp_ns)||
-           steadyNs()-work_start>=21000000LL))
-          far_mask.reason="BUDGET";
-        else{
-          ++far_mask_attempts;
-          const int lx=std::max(0,x0-4),ly=std::max(0,y0-4);
-          const int rx=std::min(int(im.width),x1+4),ry=std::min(int(im.height),y1+4);
-          try{
-            far_mask=nvwa::previewFarMaskCube(points,full_mask,K,D,cv::Rect(lx,ly,rx-lx,ry-ly),size.rejects_top);
-            if(far_mask.cube&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
-              if(far_mask.cube->edge<.25)top_cube=far_mask.cube;else base_cube=far_mask.cube;
-              far_mask_recovery=true;++far_mask_recovered;
-            }else if(far_mask.cube)far_mask.reason="RESULT_EXPIRED";
-          }catch(const cv::Exception&){far_mask.reason="CV_EXCEPTION";}
-        }
-      }else far_mask.reason=!far_mask_enabled?"DISABLED":base_cube||top_cube?"LEGACY_CAD_AVAILABLE":"NOT_ELIGIBLE";
-      if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
-      nvwa::B128MetricRect metric_rect;
-       bool metric_rect_preview=false;
-      std::string metric_rect_budget="NOT_CHECKED";
-      // Compute current depth median before admission, not after consuming
-      // a far-recovery attempt. zs is reused later for the same median.
-      if(metric_rect_enabled){
-        std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
-        metric_rect.z=zs[zs.size()/2];
-      }
-      metric_rect.reason=nvwa::b128MetricSkip(metric_rect_enabled,bool(base_cube)||bool(top_cube),
-        hint.source=="RAW_MASK"&&!hint.inferred,size.outline_m,size.supported_span_m,
-        b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5,metric_rect.z);
-      if(metric_rect.reason=="ELIGIBLE"){
-        metric_rect_budget=nvwa::b128RecoveryBudget(true,true,far_mask_attempts,
-          metric_rect_attempts,fresh(job.stamp_ns),steadyNs()-work_start);
-        if(metric_rect_budget!="OK")metric_rect.reason="BUDGET";
-        else{
-          ++metric_rect_attempts;
-          try{
-            metric_rect=nvwa::b128MetricRect(measured,points,full_mask,K,D,size.rejects_top,surface_audit_enabled);
-            if(metric_rect.cube&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
-              ++metric_rect_supported;
-              if(metric_rect_mode=="preview"){
-                // Inferred result follows the existing inferred-only display
-                // channel; it never contributes an authenticated tower slot.
-                if(metric_rect.cube->edge<.25)top_cube=metric_rect.cube;
-                else base_cube=metric_rect.cube;
-                metric_rect_preview=true;++metric_rect_drawn;
-              }
-            }else if(metric_rect.cube)metric_rect.reason="RESULT_EXPIRED";
-          }catch(const cv::Exception&){metric_rect.reason="CV_EXCEPTION";}
-        }
-      }
+         size.outline_m<=.78&&size.supported_span_m<=.78&&border_ok){
+        w->far_mask.distance_m=w->z;
+        if(w->z<1.5)w->far_mask.reason="NEAR_LEGACY";
+        else{w->far_pending=true;w->far_mask.reason="ELIGIBLE";}
+      }else w->far_mask.reason=!far_mask_enabled?"DISABLED":
+        w->base_cube||w->top_cube?"LEGACY_CAD_AVAILABLE":"NOT_ELIGIBLE";
+      if(w->base_cube&&w->top_cube){w->base_cube.reset();w->top_cube.reset();}
+      w->metric_rect.z=metric_rect_enabled?w->z:0.;
+      w->metric_rect.reason=nvwa::b128MetricSkip(metric_rect_enabled,bool(w->base_cube)||bool(w->top_cube),
+        hint.source=="RAW_MASK"&&!hint.inferred,size.outline_m,size.supported_span_m,border_ok,w->metric_rect.z);
+      w->metric_pending=w->metric_rect.reason=="ELIGIBLE";
+      // Capture per-instance state by value; the shared work object owns
+      // the cloud and results until this phase is finalized in original order.
+      auto finalize=[&,w,si,sampling,pi,pose_class,recovery,original_material,
+          front_recovery,front_mask_recovery,front_rgb_recovery,dual_recovery,
+          dual350,dual200,face350,face200,mask_quad,mask350,mask200,rgb350,rgb200,rgb_quad,
+          face_gate,mask_gate](){
+      const auto& inst=job.seg_frame.instances[si];
+      const auto& b=inst.box;const auto& hint=hints[si];
+      const auto& samples=w->samples;const auto& points=w->points;
+      const auto& measured=w->measured;auto& zs=w->zs;
+      const auto& size=w->size;const auto& full_mask=w->full_mask;
+      const auto& small_mask=w->small_mask;
+      auto& base_cube=w->base_cube;auto& top_cube=w->top_cube;
+      const auto& far_mask=w->far_mask;const auto& metric_rect=w->metric_rect;
+      const bool far_mask_recovery=w->far_mask_recovery,metric_rect_preview=w->metric_rect_preview;
+      const auto& metric_rect_budget=w->metric_rect_budget;
+      int material=original_material;
+      auto note=[&](const char* stage,const char* reason){
+        auto& a=b123_sampling[si];a.stage=stage;a.reason=reason;a.geom_fail_reason=reason;
+      };
       std::optional<nvwa::NearTopRefinement> near_top;
       // Tight local correction, not a recovery or classification path.
       // Existing BASE and invalid / far TOP hypotheses are untouched.
@@ -2646,6 +2723,13 @@ private:
       add(evidence,"b128_metric_rect_plane_rms_m",std::to_string(metric_rect.plane_rms));
       add(evidence,"b128_metric_rect_plane_tests",std::to_string(metric_rect.plane_tests));
       add(evidence,"b128_metric_rect_budget",metric_rect_budget);
+      add(evidence,"recovery_candidate_index",std::to_string(si));
+      add(evidence,"recovery_quota_band",nvwa::b129RecoveryBand(w->z));
+      add(evidence,"recovery_reserved",w->reserved?"true":"false");
+      add(evidence,"recovery_reserved_attempted",w->reserved_attempted?"true":"false");
+      add(evidence,"recovery_attempt_order",w->attempt_order);
+      add(evidence,"recovery_candidate_attempted",w->attempt_order.empty()?"false":"true");
+      add(evidence,"recovery_far_budget",w->far_budget);
       add(evidence,"b128_metric_rect_cloud_coverage",std::to_string(metric_rect.cloud_coverage));
       add(evidence,"b128_metric_rect_plane_cover",std::to_string(metric_rect.plane_cover));
       add(evidence,"b128_metric_rect_foreign",std::to_string(metric_rect.foreign_fraction));
@@ -2881,7 +2965,8 @@ private:
       // only fill the slot the ladder left empty.
       std::vector<nvwa::LocalCube> span_cells;
       if(!cube&&!inferred)span_cells=nvwa::spanLatticeCubes(measured,points);
-      if(span_cells.empty()&&!far_mask.cells.empty())span_cells=far_mask.cells;
+      // Never emit a second inferred lattice from a recovered single cube.
+      if((!recovery_queue_enabled||!cube)&&span_cells.empty()&&!far_mask.cells.empty())span_cells=far_mask.cells;
       // B54_GEOMETRY_CLOUD_AUDIT=1 makes one frame replayable offline: the exact
       // sampled cloud the ladder judged, the face it measured, the planes it fit
       // and what it finally produced. Without the cloud a capture can only be
@@ -3081,7 +3166,44 @@ private:
         const cv::Point at(int(b.x1*sx),std::min(display.rows-24,int(b.y2*sy)));
         overlayText(display,"尺寸否决塔顶","TOP REJECTED: SIZE",at,.4,white);
       }
+      }; // finalize: original evidence/render path
+      if(!recovery_queue_enabled){
+        run_far(*w);run_metric(*w);finalize();
+      }else{
+        if(w->far_pending||w->metric_pending){
+          recovery_ranks.push_back({recovery_work.size(),w->z,w->plane_hits});
+          ++recovery_candidates;
+        }
+        recovery_work.push_back(std::move(w));
+        finalize_work.emplace_back(std::move(finalize));
+      }
     }
+      if(recovery_queue_enabled){
+        const auto ranked=nvwa::b129RecoveryOrder(recovery_ranks,false);
+        // A reserved slot is an actual first opportunity, not a larger budget.
+        // The original deadline can still deny it; report that honestly.
+        if(recovery_reserved_index<0&&!ranked.empty()&&ranked.front().z>=2.){
+          auto& w=*recovery_work[ranked.front().index];
+          w.reserved=true;recovery_reserved_index=int(w.si);
+        }
+        // First round: one actual attempt per candidate, farthest first.
+        // If FAR_COUNT denies one path, an eligible metric path may still run.
+        for(const auto& rank:ranked){
+          auto& w=*recovery_work[rank.index];
+          if(!run_far(w))run_metric(w);
+        }
+        // Second round: remaining paths ordered by measured support.
+        // No new attempts after the original count/time gates close.
+        for(const auto& rank:nvwa::b129RecoveryOrder(recovery_ranks,true)){
+          auto& w=*recovery_work[rank.index];
+          run_metric(w);
+        }
+        for(const auto& rank:ranked){
+          if(recovery_work[rank.index]->attempt_order.empty())++recovery_candidates_unattempted;
+          else ++recovery_candidates_attempted;
+        }
+        for(auto& finish:finalize_work)finish();
+      }
       if(phase==0){std::vector<bool> debt;for(auto i:original_order)debt.push_back(deferred[i]);geometry_fair_.finish(debt);}
     } // primary and optional recovery phases
     add(task.status[0],"display_kalman_cubes",std::to_string(display_filtered_cubes));
@@ -3106,6 +3228,20 @@ private:
     add(task.status[0],"far_mask_recovered",std::to_string(far_mask_recovered));
     add(task.status[0],"b128_metric_rect_attempts",std::to_string(metric_rect_attempts));
     add(task.status[0],"b128_recovery_attempts_total",std::to_string(far_mask_attempts+metric_rect_attempts));
+    add(task.status[0],"recovery_queue_enabled",recovery_queue_enabled?"true":"false");
+    add(task.status[0],"recovery_candidate_count",std::to_string(recovery_candidates));
+    add(task.status[0],"recovery_candidates_attempted",std::to_string(recovery_candidates_attempted));
+    add(task.status[0],"recovery_candidates_unattempted",std::to_string(recovery_candidates_unattempted));
+    add(task.status[0],"recovery_order_z_m",recovery_order_z_m);
+    add(task.status[0],"recovery_order_indices",recovery_order_indices);
+    add(task.status[0],"recovery_order_paths",recovery_order_paths);
+    add(task.status[0],"recovery_reserved",recovery_reserved_index>=0?"true":"false");
+    add(task.status[0],"recovery_reserved_index",std::to_string(recovery_reserved_index));
+    add(task.status[0],"recovery_reserved_attempted",recovery_reserved_attempted?"true":"false");
+    add(task.status[0],"recovery_quota_band",std::to_string(recovery_near_attempts)+","+
+      std::to_string(recovery_mid_attempts)+","+std::to_string(recovery_far_attempts));
+    add(task.status[0],"recovery_budget_count_rejected",std::to_string(recovery_count_rejected));
+    add(task.status[0],"recovery_budget_time_rejected",std::to_string(recovery_time_rejected));
     add(task.status[0],"b129_surface_audit_enabled",surface_audit_enabled?"true":"false");
     add(task.status[0],"b129_surface_audit_rows",std::to_string(surface_audit_rows));
     add(task.status[0],"b129_surface_audit_emit_ms",std::to_string(double(surface_audit_emit_ns)*1e-6));
