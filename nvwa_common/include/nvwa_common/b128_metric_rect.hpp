@@ -35,7 +35,10 @@ inline const char* b128MetricSkip(bool enabled,bool has_cube,bool raw,
   if(!std::isfinite(outline)||outline>.40)return "SKIP_OUTLINE";
   if(!std::isfinite(span)||span>.40)return "SKIP_SPAN";
   if(!border_ok)return "SKIP_BORDER";
-  if(!std::isfinite(z)||z<2.||z>4.)return "SKIP_DISTANCE";
+  // B129 P1: distance is a physical admission limit, not a proxy for
+  // whether the perspective quad gate is reliable. All evidence gates
+  // below remain unchanged; this path remains inferred/display-only.
+  if(!std::isfinite(z)||z<.60||z>4.)return "SKIP_DISTANCE";
   return "ELIGIBLE";
 }
 // Shared far recovery budget when the experiment is enabled. Preserve
@@ -108,7 +111,7 @@ inline B128MetricRect b128MetricRect(const MeasuredCuboid& measured,
   }
   std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
   out.z=zs[zs.size()/2];
-  if(out.z<2.||out.z>4.){out.reason="DISTANCE";return out;}
+  if(out.z<.60||out.z>4.){out.reason="DISTANCE";return out;}
   const double band=std::clamp(.0032*out.z*out.z,.010,.024);
   const double side_tol=std::clamp(.014+.5*band,.020,.027);
   const auto bounds=cv::boundingRect(mask);
