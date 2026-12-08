@@ -214,11 +214,11 @@ public:
       replay_ack_pub_=create_publisher<Array>("/br/diagnostics/b128_replay_ack",rclcpp::QoS(16).reliable());
       // Confirm the actual node clock, not merely receipt of a /clock DDS sample.
       // Publish only on tick changes, and never run this timer in live mode.
-      replay_clock_timer_=create_wall_timer(std::chrono::milliseconds(2),[this,last=int64_t{0}]() mutable {
+      replay_clock_timer_=create_wall_timer(std::chrono::milliseconds(2),[this]{
         const auto tick=now().nanoseconds();
-        if(tick>0&&tick!=last&&replay_ack_pub_->get_subscription_count()>0){
+        if(tick>0&&tick!=replay_last_clock_ack_ns_&&replay_ack_pub_->get_subscription_count()>0){
           publishReplayAck("clock",tick,"");
-          last=tick;
+          replay_last_clock_ack_ns_=tick;
         }
       });
     }
@@ -6655,6 +6655,8 @@ private:
   rclcpp::TimerBase::SharedPtr stats_timer_;
   rclcpp::Publisher<Array>::SharedPtr replay_ack_pub_;
   rclcpp::TimerBase::SharedPtr replay_clock_timer_;
+  // Accessed only by the timer in the default mutually exclusive group.
+  int64_t replay_last_clock_ack_ns_=0;
 };
 
 #ifdef B53_COMPONENT_BUILD

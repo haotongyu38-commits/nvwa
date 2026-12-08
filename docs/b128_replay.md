@@ -151,3 +151,17 @@ files remain comparable; no recorded input or model cache format is changed.
 Wall-clock budgets are unchanged; different CPU/GPU scheduling or tracker
 wall-clock time can still affect results. Rebuild required. Verify against the
 same dataset before attributing output differences to algorithm changes.
+
+## Automated bottleneck report
+Humble timer compatibility: the replay clock timer uses a non-mutable lambda
+and a node-owned last-ack timestamp. No live behavior changed.
+Every completed replay now generates bottlenecks.md, bottlenecks.json and
+instance_diagnostics.csv. Existing complete runs can be analyzed without
+replaying or rebuilding: bash scripts/b128_replay.sh analyze benchmark_v2 V4_final.
+Reports distinguish ordinary instances, inferred display and the independent
+geometry audit ledger; rank measured failure reasons within each family;
+list per-distance counts, frame IDs, bounding boxes, raw support evidence,
+latency percentiles and slowest frames. They propose investigation directions,
+not automatically relaxed thresholds or accuracy claims. Stage durations may
+overlap; missing measurements are omitted. Analysis is outside replay timing.
+Run python3 scripts/test_b128_replay_analysis.py for a dependency-free fixture.
