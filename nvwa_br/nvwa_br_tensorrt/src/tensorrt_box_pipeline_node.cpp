@@ -2591,7 +2591,9 @@ private:
       add(evidence,"b128_metric_rect_preview",metric_rect_preview?"true":"false");
       add(evidence,"b128_metric_rect_z",std::to_string(metric_rect.z));
       add(evidence,"b128_metric_rect_wh_mm",cv::format("%.1f,%.1f",metric_rect.width*1000.,metric_rect.height*1000.));
-      add(evidence,"b128_metric_rect_support",cv::format("%d,%d,%d",metric_rect.sides,metric_rect.corners,metric_rect.interior));
+      add(evidence,"b128_metric_rect_support",cv::format("%d,%d,%d,%d,%d",
+        metric_rect.sides,metric_rect.corners,metric_rect.interior,
+        metric_rect.ground_side,metric_rect.side_mask));
       add(evidence,"b128_metric_rect_plane_fraction",std::to_string(metric_rect.plane_fraction));
       add(evidence,"b128_metric_rect_selected_plane_fraction",std::to_string(metric_rect.selected_plane_fraction));
       add(evidence,"b128_metric_rect_selected_plane",std::to_string(metric_rect.selected_plane));

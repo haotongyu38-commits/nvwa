@@ -2,7 +2,74 @@
 #include <cassert>
 #include <iostream>
 using namespace nvwa;
+// Test the production gate independently of minAreaRect's extent fitting.
+// The helper only assumes optical +Y down, not a measured contact plane.
+static void contactSupportFixtures(){
+  const Eigen::Vector3d center(0.,0.,2.6),x=Eigen::Vector3d::UnitX(),y=Eigen::Vector3d::UnitY();
+  std::array<std::array<bool,5>,4> sides{};
+  for(auto& s:sides)s.fill(true);
+  std::array<int,4> corners{{2,2,2,0}};
+  std::array<bool,16> interior{};interior.fill(true);
+  B128MetricRect a;
+  sides[3].fill(false);
+  assert(b128MetricContactSupport(a,center,x,y,.175,sides,corners,interior));
+  assert(a.sides==3&&a.ground_side==3&&a.side_mask==7&&a.corners==3);
+  sides[3].fill(true);sides[2].fill(false);
+  assert(!b128MetricContactSupport(a,center,x,y,.175,sides,corners,interior));
+  assert(a.ground_side==3&&a.side_mask==11);
+  sides[2].fill(true);sides[3].fill(false);
+  interior.fill(false);for(int i=0;i<4;++i)interior[i]=true;
+  assert(!b128MetricContactSupport(a,center,x,y,.175,sides,corners,interior));
+  assert(a.interior==4);
+  interior.fill(true);corners={{2,0,0,0}};
+  assert(!b128MetricContactSupport(a,center,x,y,.175,sides,corners,interior));
+  assert(a.corners==1);
+  corners={{2,2,2,2}};sides[0].fill(false);
+  assert(!b128MetricContactSupport(a,center,x,y,.175,sides,corners,interior));
+  sides[0].fill(true);sides[3].fill(true);corners={{2,2,2,0}};
+  assert(b128MetricContactSupport(a,center,x,y,.175,sides,corners,interior));
+  // +X normal (Y cross Z), tested at support gate only: pure side plane
+  // would fail the unchanged upstream grazing gate.
+  const Eigen::Vector3d u=Eigen::Vector3d::UnitY(),v=Eigen::Vector3d::UnitZ();
+  sides[1].fill(false);
+  assert(b128MetricContactSupport(a,center,u,v,.175,sides,corners,interior));
+  assert(a.ground_side==1&&a.side_mask==13);
+  sides[1].fill(true);sides[0].fill(false);
+  assert(b128MetricContactSupport(a,center,-u,-v,.175,sides,corners,interior));
+  assert(a.ground_side==0&&a.side_mask==14);
+}
+static void contactCloudFixtures(const cv::Mat& K,const cv::Mat& D){
+  constexpr double edge=.35,h=edge*.5,z=2.6;
+  cv::Mat mask=cv::Mat::zeros(720,1280,CV_8UC1);
+  std::vector<cv::Point3d> face{{-h,-h,z},{h,-h,z},{h,h,z},{-h,h,z}};
+  std::vector<cv::Point2d> px;cv::projectPoints(face,cv::Vec3d(),cv::Vec3d(),K,D,px);
+  std::vector<cv::Point> poly;for(const auto& p:px)poly.emplace_back(cvRound(p.x),cvRound(p.y));
+  cv::fillConvexPoly(mask,poly,cv::Scalar(1));
+  auto run=[&](bool bottom){
+    std::vector<Eigen::Vector3d> cloud;
+    for(int i=0;i<=30;++i)for(int j=0;j<=30;++j){
+      const double a=-h+edge*i/30.,b=-h+edge*j/30.;
+      // Remove the contact/upper strip except a narrow left corner
+      // anchor. Removing all anchors changes minAreaRect's measured
+      // extent and would conflate the gate with rectangle fitting.
+      if((bottom?b:-b)>h-.050&&a>-h+.025)continue;
+      cloud.emplace_back(a,b,z);
+    }
+    MeasuredCuboid m;PlaneFit p;p.normal=-Eigen::Vector3d::UnitZ();
+    p.offset=z;p.rmse=0.;p.inliers.resize(cloud.size());
+    std::iota(p.inliers.begin(),p.inliers.end(),0);m.planes.push_back(p);
+    return b128MetricRect(m,cloud,mask,K,D,false);
+  };
+  const auto lower=run(true),upper=run(false);
+  assert(lower.cube&&lower.cube->inferred&&lower.cube->size_status==CadSizeStatus::NOT_MEASURED);
+  assert(lower.sides==3&&lower.ground_side>=0&&
+    (lower.side_mask^(1<<lower.ground_side))==15);
+  assert(lower.corners>=3&&lower.interior>=12);
+  assert(upper.reason=="RECT_SUPPORT"&&!upper.cube&&upper.sides==3);
+  assert(upper.ground_side>=0&&(upper.side_mask&(1<<upper.ground_side)));
+}
 int main(){
+  contactSupportFixtures();
   // Admission boundaries, not a claim of a certified 244mm TOP.
   assert(b128MetricPlaneSupport(80,400));
   assert(!b128MetricPlaneSupport(80,401));
@@ -31,6 +98,7 @@ int main(){
   assert(eq(b128RecoveryBudget(false,false,2,2,true,0),"OK"));
   const cv::Mat K=(cv::Mat_<double>(3,3)<<900.,0.,640.,0.,900.,360.,0.,0.,1.);
   const cv::Mat D;
+  contactCloudFixtures(K,D);
   for(double edge:{.20,.35}){
     const double z=2.6,h=edge*.5;
     const Eigen::Vector3d x(std::cos(.23),std::sin(.23),0.);
