@@ -1,0 +1,95 @@
+# B128 fixed RGB-D replay benchmark (v1)
+
+Purpose: stop changing camera position and scene for every geometry revision.
+This first implementation re-runs the actual installed R9 Detect, Seg,
+ROI and geometry pipeline, one recorded acquisition at a time. No camera
+is launched during replay. No C++ perception or existing build scripts
+are changed. It is a developer regression harness, not a motion launcher.
+
+## Record once
+
+Stop the live camera and BR pipeline first. Use ROS Humble and the existing
+RealSense driver overlay. From the dedicated worktree:
+
+```bash
+bash scripts/b128_replay.sh record benchmark_v1 --fps 10 --seconds 180
+```
+
+Or omit --seconds, stop with Ctrl+C. 10 FPS is the default to reduce disk
+use. Use --fps 30 for dense acquisition cadence (minimum 30ms retained
+interval, jitter can skip frames). Record known near/far distances, adjacent
+towers, moving camera, and empty background; preserve a distance/scene
+annotation separately for accuracy evaluation. No need to circle towers.
+Recorder uses a new isolated localhost DDS domain (88 by default), launches
+only the D455 driver, pairs raw RGB/registered depth/CameraInfo by original
+header frame and 12ms configured acquisition window. It keeps original
+CDR messages, compressed losslessly in SQLite, not video. Reports received,
+evicted, cadence and unpaired counts; only synchronized triples are inputs.
+No silent resampling of depth or calibration. Dataset is finalized only
+on normal duration completion or user Ctrl+C after recording valid frames.
+A failed/incomplete directory remains .partial; never reused automatically.
+Storage varies with image content; allow several GB for 3min/10FPS.
+
+Default storage ~/nvwa_replay/datasets/benchmark_v1/{frames.sqlite3,
+camera.yaml,manifest.json,camera.log}. Set B128_REPLAY_ROOT before both
+record/replay to put large data on another disk, e.g. /data/nvwa_replay.
+Keep the dataset immutable. No model files or datasets are committed.
+
+## Re-run any revision
+
+```bash
+bash scripts/b128_replay.sh build
+B128_METRIC_RECT=preview B128_ZOOM=off bash scripts/b128_replay.sh replay benchmark_v1 --label V4
+# After applying and building the next algorithm:
+B128_METRIC_RECT=preview B128_ZOOM=off bash scripts/b128_replay.sh replay benchmark_v1 --label V5
+bash scripts/b128_replay.sh compare benchmark_v1 V4 V5
+```
+
+Receipt validates installed binaries and clean tracked source. Uses recorded
+config (paths relative to the worktree), hashes all three engine files and
+records git revision, config and dataset hashes, relevant experiment flags.
+Override B128_METRIC_RECT=off/shadow/preview or B128_ZOOM for experiments.
+No ROS camera driver, controller, actuator or auxiliary inference launch in
+replay. ROS_LOCALHOST_ONLY=1, domain 88 (set B128_REPLAY_DOMAIN to an unused
+domain, never the live one). Existing nodes in the isolated graph cause
+failure. Stop any live GPU workload to avoid timing budget interference.
+
+Each step publishes /clock at the recorded latest acquisition stamp, then
+original CameraInfo, depth, and RGB CDR. Clock is held while processing.
+Wait for b54/trace/geometry with exactly the input RGB timestamp, then
+verify the original depth and info timestamp offsets and acquisition
+calibration. Missing/invalid ACK stops the run, not silently dropping
+inputs. Existing geometry wall-time budgets stay enabled. Replayed
+timestamps preserve inter-acquisition gaps, but simulated age does not
+measure real acquisition latency. Publication timing is serial, not
+equivalent to 30Hz live GPU contention. SensorDataQoS/clock behavior
+needs actual Humble integration validation.
+
+Run output ~/nvwa_replay/runs/benchmark_v1/V4/{run.json,pipeline.log,
+geometry.jsonl.gz,summary.json}. Incomplete runs cannot be compared.
+Compare checks dataset hashes and exact frame IDs/stamps, flags model
+changes, and reports non-inferred CAD and inferred preview separately by
+distance, reason histogram, wall timing, and full-metric display frames.
+These are counts/diagnostics, not labeled detection accuracy.
+Same inputs do not guarantee identical inference/timing due to wall budgets
+and scheduling. Repeat identical revision if needed to quantify variance.
+
+## Explicit limitations / next phase
+
+* Optical-local RGB-D only: no IMU/TF/odom capture or replay in v1;
+  use only with the current level-camera experiment (world-coordinate
+  tracking and actual gravity are not evaluated).
+* Full network inference re-runs on each frame. Raw inference caching,
+  geometry-only injection, synchronized comparison video and annotated
+  ground-truth evaluation are separate follow-up work, not implemented.
+* No physical hardware or ROS2 runtime verification performed by the
+  remote author. First record a short dataset (10–15 sec) and confirm
+  replay complete before collecting the full benchmark. The fixture must
+  be real RGB-D; old diagnostic logs cannot recreate the raw input.
+* Do not use simulation playback for movement, verified tower claims,
+  or real-time frame-age acceptance. Do not change live bringup scripts.
+
+Dependency-free unit fixtures: `/usr/bin/python3 scripts/test_b128_replay.py`.
+The report streams frame diagnostics rather than retaining all full trace
+rows in memory. The effective B53/B54/B56/B121/B123/B128 environment is
+recorded for comparison. No test execution is claimed here.
