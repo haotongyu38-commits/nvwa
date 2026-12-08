@@ -3,8 +3,15 @@
 set -eo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
+# A branch name is not evidence of a verified build; the receipt is. The build
+# branch stays the place builds are produced, and any other branch is accepted
+# only when the receipt already records its exact HEAD (the digest check and the
+# clean-tree check below still run on every use).
 if [[ "$(git branch --show-current)" != b123-audit ]]; then
-  echo "Run from the dedicated b123-audit checkout." >&2; exit 2
+  receipt_head="build/nvwa_br_tensorrt/b123_build_receipt"
+  if [[ ! -r "$receipt_head" || "$(head -n 1 "$receipt_head")" != "$(git rev-parse HEAD)" ]]; then
+    echo "Run from the dedicated b123-audit checkout, or from a branch at the verified build revision." >&2; exit 2
+  fi
 fi
 # Reject known conflicting underlays rather than silently mixing ABI types.
 for name in AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH LD_LIBRARY_PATH; do
