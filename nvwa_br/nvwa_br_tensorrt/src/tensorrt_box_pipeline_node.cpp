@@ -1438,6 +1438,13 @@ private:
     const std::string metric_rect_mode=metric_rect_env?metric_rect_env:"off";
     const bool metric_rect_enabled=observation_mode_=="r9_three_models"&&
       (metric_rect_mode=="shadow"||metric_rect_mode=="preview");
+    // W0 is an opt-in diagnostic; keep performance runs and live operation
+    // free of per-instance surface ledger construction by default.
+    const char* surface_audit_env=std::getenv("B129_SURFACE_AUDIT");
+    const bool surface_audit_enabled=jitter_audit_enabled_&&metric_rect_enabled&&
+      surface_audit_env&&std::string(surface_audit_env)=="1";
+    int64_t surface_audit_emit_ns=0;
+    size_t surface_audit_rows=0;
     const char* far_mask_env=std::getenv("B123_FAR_MASK");
     const bool far_mask_enabled=!far_mask_env||std::string(far_mask_env)!="0";
     size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
@@ -2240,9 +2247,7 @@ private:
       }else far_mask.reason=!far_mask_enabled?"DISABLED":base_cube||top_cube?"LEGACY_CAD_AVAILABLE":"NOT_ELIGIBLE";
       if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
       nvwa::B128MetricRect metric_rect;
-      // W0 uses the existing audit switch; enabled in offline replay.
-      const bool surface_audit_enabled=jitter_audit_enabled_&&metric_rect_enabled;
-      bool metric_rect_preview=false;
+       bool metric_rect_preview=false;
       std::string metric_rect_budget="NOT_CHECKED";
       // Compute current depth median before admission, not after consuming
       // a far-recovery attempt. zs is reused later for the same median.
@@ -2649,6 +2654,7 @@ private:
       add(evidence,"b128_metric_rect_mask_iou",std::to_string(metric_rect.mask_iou));
       add(evidence,"b128_metric_rect_mask_coverage",std::to_string(metric_rect.mask_coverage));
       if(surface_audit_enabled){
+        const auto audit_start=steadyNs();
         const auto audit=nvwa::b129SurfaceAudit(measured,points,metric_rect);
         auto scalar=[](double v){return std::isfinite(v)?cv::format("%.6f",v):std::string("--");};
         auto list=[&](const auto& values,size_t count){
@@ -2685,6 +2691,8 @@ private:
         add(evidence,"edge_len_mm",list(audit.edge_mm,3));
         add(evidence,"mask_erode_removed",sampling.available&&sampling.raw_valid>0&&sampling.raw_valid>=sampling.eroded_valid?
           scalar(double(sampling.raw_valid-sampling.eroded_valid)/sampling.raw_valid):"--");
+        surface_audit_emit_ns+=steadyNs()-audit_start;
+        ++surface_audit_rows;
       }
       add(evidence,"far_mask_reason",far_mask.reason);
       add(evidence,"far_mask_350",far_mask.base_reason);add(evidence,"far_mask_200",far_mask.top_reason);
@@ -3098,6 +3106,9 @@ private:
     add(task.status[0],"far_mask_recovered",std::to_string(far_mask_recovered));
     add(task.status[0],"b128_metric_rect_attempts",std::to_string(metric_rect_attempts));
     add(task.status[0],"b128_recovery_attempts_total",std::to_string(far_mask_attempts+metric_rect_attempts));
+    add(task.status[0],"b129_surface_audit_enabled",surface_audit_enabled?"true":"false");
+    add(task.status[0],"b129_surface_audit_rows",std::to_string(surface_audit_rows));
+    add(task.status[0],"b129_surface_audit_emit_ms",std::to_string(double(surface_audit_emit_ns)*1e-6));
     add(task.status[0],"b128_metric_rect_supported",std::to_string(metric_rect_supported));
     add(task.status[0],"b128_metric_rect_drawn",std::to_string(metric_rect_drawn));
     add(task.status[0],"adaptive_depth_retries",std::to_string(adaptive_depth_retries));
