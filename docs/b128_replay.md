@@ -105,3 +105,17 @@ launched, and preview pixels never replace the original lossless messages.
 For SSH or no display, explicitly pass --headless. Center depth is a local
 median of an 11x11 patch, not a measured tower distance. This window is not
 an algorithm overlay and no MP4 is produced. Runtime GUI not tested remotely.
+
+## Clock handshake and stalled-frame diagnostics
+Before each RGB submission the controller repeatedly publishes the exact
+recorded /clock tick until the existing pipeline wall-timer stats header
+confirms the same tick. This prevents racing startup or ROS clock delivery.
+The clock stays fixed for geometry processing. This deliberately adds up
+to roughly one second of wall wait per frame (stats timer period), not
+included in step_wall_ms. This is correctness-first offline replay, not
+real-time throughput. No freshness gate, geometry budget or data changed.
+last_checkpoint.json saves the current phase, expected/observed clock,
+latest task/trace stamps, trace row counts and pipeline counters. Failed
+runs remain incomplete: use a fresh --label to retry. Runtime verification
+requires the user's ROS environment; the prior frame-0 timeout alone
+cannot establish its cause.

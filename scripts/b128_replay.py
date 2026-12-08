@@ -503,16 +503,42 @@ def replay(a):
     results=[]
     trace_by_stamp={}
     waiting_stamp=None
+    last_stats={}
+    last_stats_stamp=None
+    trace_seen=collections.Counter()
+    last_trace_stamp=None
+    last_task_stamp=None
+    def on_stats(msg):
+        nonlocal last_stats,last_stats_stamp
+        last_stats_stamp=stamp(msg)
+        last_stats={v.key:v.value for row in msg.status for v in row.values}
+    def on_task(msg):
+        nonlocal last_task_stamp
+        last_task_stamp=stamp(msg)
     def on_trace(msg):
+        nonlocal last_trace_stamp
+        last_trace_stamp=stamp(msg)
+        for row in msg.status:
+            if row.name.startswith("b54/trace/"):
+                trace_seen[row.name]+=1
         if waiting_stamp is None or stamp(msg)!=waiting_stamp:
             return
         if any(s.name=="b54/trace/geometry" for s in msg.status):
             trace_by_stamp[waiting_stamp]=pack_trace(msg)
+    def checkpoint(stage, frame_id, rgb_stamp, clock_stamp):
+        detail={"stage":stage,"frame_id":frame_id,"rgb_stamp":rgb_stamp,
+                "expected_clock_stamp":clock_stamp,"node_clock_stamp":last_stats_stamp,
+                "last_trace_stamp":last_trace_stamp,"last_task_stamp":last_task_stamp,
+                "trace_counts":dict(trace_seen),"pipeline_stats":last_stats}
+        write_json(dest/"last_checkpoint.json",detail)
+        return detail
     try:
         ensure_empty(rclpy,node)
         pubs=[node.create_publisher(typ,topic,reliable) for typ,topic in zip(types,TOPICS)]
         clock=node.create_publisher(Clock,"/clock",reliable)
         sub=node.create_subscription(DiagnosticArray,TRACE,on_trace,qos)
+        stats_sub=node.create_subscription(DiagnosticArray,"/br/diagnostics/box_pipeline_stats",on_stats,qos)
+        task_sub=node.create_subscription(DiagnosticArray,"/br/diagnostics/b53_task_preview",on_task,qos)
         args=[str(exe),"--ros-args","-p","use_sim_time:=true",
               "-p","depth_preview:=true","-p","render_preview:=false","-p","publish_debug_image:=false",
               "-p","pose_engine_path:="+env["POSE_ENGINE"],"-p","seg_engine_path:="+env["SEG_ENGINE"],
@@ -523,7 +549,8 @@ def replay(a):
         proc=launch(args,dest/"pipeline.log",env)
         deadline=time.monotonic()+60
         while not (all(p.get_subscription_count()>=1 for p in pubs) and
-                   clock.get_subscription_count()>=1 and node.count_publishers(TRACE)>=1):
+                   clock.get_subscription_count()>=1 and node.count_publishers(TRACE)>=1 and
+                   node.count_publishers("/br/diagnostics/box_pipeline_stats")>=1):
             child_ok(proc,dest/"pipeline.log")
             if time.monotonic()>deadline:die("Pipeline discovery timeout; inspect pipeline.log")
             rclpy.spin_once(node,timeout_sec=.1)
@@ -541,8 +568,19 @@ def replay(a):
                 cm=Clock()
                 cm.clock.sec,cm.clock.nanosec=divmod(tick,10**9)
                 waiting_stamp=t
-                clock.publish(cm)
-                spin_for(rclpy,node,.035)
+                # The pipeline's existing wall-timer stats are stamped by
+                # its ROS clock. Confirm receipt of this exact simulation
+                # tick before submitting RGB. Never bypass freshness checks.
+                # Re-publish the SAME tick while waiting, not a moving clock.
+                deadline=time.monotonic()+max(5.,a.timeout)
+                while last_stats_stamp!=tick:
+                    child_ok(proc,dest/"pipeline.log")
+                    if time.monotonic()>deadline:
+                        checkpoint("CLOCK_NOT_ACKNOWLEDGED",i,t,tick)
+                        die(f"Frame {i}: pipeline did not acknowledge /clock {tick}; node clock={last_stats_stamp}; see last_checkpoint.json")
+                    clock.publish(cm)
+                    spin_for(rclpy,node,.10)
+                checkpoint("CLOCK_ACKNOWLEDGED",i,t,tick)
                 # Calibration then depth then image: avoid racing initial
                 # calibration epoch; trace sync fields are checked below.
                 pubs[2].publish(msgs[2])
@@ -555,7 +593,9 @@ def replay(a):
                 while t not in trace_by_stamp:
                     child_ok(proc,dest/"pipeline.log")
                     if time.monotonic()>deadline:
-                        die(f"Frame {i}, stamp {t}: geometry ACK timeout; incomplete run, no silent skip")
+                        detail=checkpoint("GEOMETRY_ACK_TIMEOUT",i,t,tick)
+                        print(json.dumps(detail,ensure_ascii=False,indent=2),file=sys.stderr)
+                        die(f"Frame {i}, stamp {t}: geometry ACK timeout; see last_checkpoint.json and pipeline.log; incomplete run, no silent skip")
                     rclpy.spin_once(node,timeout_sec=.02)
                 status=trace_by_stamp.pop(t)
                 wall_ms=(time.monotonic()-start)*1000
@@ -574,6 +614,7 @@ def replay(a):
                 # report reads this file at completion, not a full RGB buffer.
                 results.append({"frame_id":i,"stamp_ns":t})
                 waiting_stamp=None
+                checkpoint("GEOMETRY_ACKNOWLEDGED",i,t,tick)
                 if len(results)%100==0:
                     out.flush()
                     print(f"{len(results)}/{manifest['frames']} frames acknowledged",flush=True)
