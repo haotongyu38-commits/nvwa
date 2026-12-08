@@ -203,7 +203,15 @@ public:
     render_enabled_=render&&preview_output_enabled_;
     image_group_=create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     rclcpp::SubscriptionOptions opts;opts.callback_group=image_group_;
-    image_sub_=create_subscription<Image>(image_topic,rclcpp::SensorDataQoS().keep_last(1),
+    // Offline replay only: use reliable large-message delivery. Live
+    // RealSense subscriptions keep their original SensorDataQoS.
+    const bool replay_reliable=declare_parameter<bool>("replay_reliable_transport",false);
+    auto replay_qos=[&](size_t depth){
+      auto q=rclcpp::SensorDataQoS().keep_last(depth);
+      if(replay_reliable)q.reliable();
+      return q;
+    };
+    image_sub_=create_subscription<Image>(image_topic,replay_qos(1),
       [this](Image::ConstSharedPtr msg,const rclcpp::MessageInfo& info){
         if(info.get_rmw_message_info().from_intra_process)++intra_received_;
         onImage(std::move(msg));
@@ -261,14 +269,16 @@ public:
     jitter_audit_enabled_=declare_parameter<bool>("preview_jitter_audit",envFlag("B54_JITTER_AUDIT"));
     RCLCPP_INFO(get_logger(),"B54 preview: target=%s KF=%d rigid_depth=%d joint_top=%d jitter_audit=%d",
       flip_target_.c_str(),int(display_kalman_enabled_),int(rigid_depth_track_),int(joint_top_enabled_),int(jitter_audit_enabled_));
+    auto trace_qos=rclcpp::QoS(20).best_effort();
+    if(replay_reliable)trace_qos.reliable();
     if(jitter_audit_enabled_){
       jitter_pub_=create_publisher<Array>("/br/diagnostics/b54_jitter",rclcpp::QoS(20).best_effort());
-      trace_pub_=create_publisher<Array>("/br/diagnostics/b54_trace",rclcpp::QoS(20).best_effort());
+      trace_pub_=create_publisher<Array>("/br/diagnostics/b54_trace",trace_qos);
     }
     b123_shadow_=envFlag("B123_SHADOW");
     b123_edge_shadow_=b123_shadow_&&envFlag("B123_EDGE_SHADOW");
     if(b123_shadow_){
-      if(!trace_pub_)trace_pub_=create_publisher<Array>("/br/diagnostics/b54_trace",rclcpp::QoS(20).best_effort());
+      if(!trace_pub_)trace_pub_=create_publisher<Array>("/br/diagnostics/b54_trace",trace_qos);
       const char* order=std::getenv("B123_KPT_ORDER");
       const char* expected=std::getenv("B123_EXPECTED_ROI_SHA256");
       b123_expected_sha_=expected?expected:"";
@@ -290,14 +300,14 @@ public:
       rclcpp::SubscriptionOptions dopt;dopt.callback_group=depth_group_;
       auto depth_topic=declare_parameter<std::string>("aligned_depth_topic","/br/wrist/aligned_depth_to_color/image_raw");
       auto info_topic=declare_parameter<std::string>("color_info_topic","/br/wrist/color/camera_info");
-      depth_sub_=create_subscription<Image>(depth_topic,rclcpp::SensorDataQoS().keep_last(4),
+      depth_sub_=create_subscription<Image>(depth_topic,replay_qos(4),
         [this](Image::ConstSharedPtr m){
           std::lock_guard<std::mutex> l(depth_mutex_);
           const auto frame=m->header.frame_id;const auto stamp=stampNs(*m);
           if(stamp<calibration_since_ns_)return;
           depths_.insert(frame,stamp,std::move(m));
         },dopt);
-      info_sub_=create_subscription<sensor_msgs::msg::CameraInfo>(info_topic,rclcpp::SensorDataQoS().keep_last(4),
+      info_sub_=create_subscription<sensor_msgs::msg::CameraInfo>(info_topic,replay_qos(4),
         [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m){
           std::lock_guard<std::mutex> l(depth_mutex_);
           const auto frame=m->header.frame_id;

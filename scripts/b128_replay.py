@@ -492,6 +492,22 @@ def replay(a):
                 "clock":"recorded acquisition stamps; one frame at a time; NOT live latency",
                 "scope":"optical local, no IMU/TF; GPU/geometry wall budgets retained",
                 "expected_frames":manifest["frames"],"complete":False}
+    # Configure the same large-message transport in both processes BEFORE
+    # rclpy.init. The override is confined to this replay process tree.
+    # No global Fast DDS configuration or live camera changes.
+    rmw=os.environ.get("RMW_IMPLEMENTATION","") or "rmw_fastrtps_cpp"
+    os.environ["RMW_IMPLEMENTATION"]=rmw
+    env["RMW_IMPLEMENTATION"]=rmw
+    provenance["rmw_implementation"]=rmw
+    if rmw in ("rmw_fastrtps_cpp","rmw_fastrtps_dynamic_cpp"):
+        profile=ROOT/"configs/bringup/b128_replay_fastdds.xml"
+        if not profile.is_file():die("Missing replay transport profile")
+        if os.statvfs("/dev/shm").f_bavail*os.statvfs("/dev/shm").f_frsize < 160*1024*1024:
+            die("Replay Fast DDS requires at least 160 MiB free /dev/shm; stop unused applications")
+        for target in (os.environ,env):
+            target["FASTRTPS_DEFAULT_PROFILES_FILE"]=str(profile)
+            target["FASTDDS_DEFAULT_PROFILES_FILE"]=str(profile)
+        provenance["fastdds_profile_sha256"]=sha(profile)
     write_json(dest/"run.json",provenance)
     ros=ros_setup()
     rclpy,node,qos,reliable,types,DiagnosticArray,Clock,_,deserialize=ros
@@ -536,11 +552,12 @@ def replay(a):
         ensure_empty(rclpy,node)
         pubs=[node.create_publisher(typ,topic,reliable) for typ,topic in zip(types,TOPICS)]
         clock=node.create_publisher(Clock,"/clock",reliable)
-        sub=node.create_subscription(DiagnosticArray,TRACE,on_trace,qos)
+        sub=node.create_subscription(DiagnosticArray,TRACE,on_trace,reliable)
         stats_sub=node.create_subscription(DiagnosticArray,"/br/diagnostics/box_pipeline_stats",on_stats,qos)
         task_sub=node.create_subscription(DiagnosticArray,"/br/diagnostics/b53_task_preview",on_task,qos)
         args=[str(exe),"--ros-args","-p","use_sim_time:=true",
               "-p","depth_preview:=true","-p","render_preview:=false","-p","publish_debug_image:=false",
+              "-p","replay_reliable_transport:=true",
               "-p","pose_engine_path:="+env["POSE_ENGINE"],"-p","seg_engine_path:="+env["SEG_ENGINE"],
               "-p","pose_confidence:="+env["B53_POSE_CONFIDENCE"],"-p","seg_confidence:="+env["B53_SEG_CONFIDENCE"],
               "-p","preprocess_threads:="+env["B53_PREPROCESS_THREADS"],
@@ -554,6 +571,18 @@ def replay(a):
             child_ok(proc,dest/"pipeline.log")
             if time.monotonic()>deadline:die("Pipeline discovery timeout; inspect pipeline.log")
             rclpy.spin_once(node,timeout_sec=.1)
+        # Verify the actual vision endpoint, not just a discovery count.
+        # A reliable writer can match a best-effort reader, so explicitly
+        # reject stale binaries that still use the live QoS.
+        from rclpy.qos import ReliabilityPolicy
+        for topic in TOPICS:
+            endpoints=node.get_subscriptions_info_by_topic(topic)
+            vision=[e for e in endpoints if e.node_name=="br_tensorrt_box_pipeline"]
+            if not vision or any(e.qos_profile.reliability!=ReliabilityPolicy.RELIABLE for e in vision):
+                die(f"Expected reliable pipeline subscriber on {topic}; rebuild")
+        provenance["reliable_transport"]=True
+        write_json(dest/"run.json",provenance)
+        print("Replay reliable RGB-D and geometry trace endpoints ready",flush=True)
         with gzip.open(dest/"geometry.jsonl.gz","wt",encoding="utf-8") as out:
             for row in db.execute("SELECT * FROM frames ORDER BY id"):
                 i,t,dt,kt,frame,*blobs=row
@@ -589,6 +618,14 @@ def replay(a):
                 spin_for(rclpy,node,.015)
                 start=time.monotonic()
                 pubs[0].publish(msgs[0])
+                # Optional Humble patch-level API; never resend the same
+                # acquisition, since a second RGB callback would duplicate
+                # the pipeline work. The geometry ACK remains authoritative.
+                if hasattr(pubs[0],"wait_for_all_acked"):
+                    from rclpy.duration import Duration
+                    if not pubs[0].wait_for_all_acked(Duration(seconds=min(a.timeout,3.))):
+                        checkpoint("RGB_DDS_ACK_TIMEOUT",i,t,tick)
+                        die(f"Frame {i}: reliable RGB DDS delivery not acknowledged")
                 deadline=start+a.timeout
                 while t not in trace_by_stamp:
                     child_ok(proc,dest/"pipeline.log")
@@ -648,8 +685,8 @@ def compare(a):
     if ids(paths[0])!=ids(paths[1]):die("Frame identity mismatch")
     summaries=[read_json(p/"summary.json") for p in paths]
     print(f"Dataset {a.dataset}: identical {summaries[0]['frames']} acknowledged input frames")
-    for key in ("engine_sha256","flags","roi_expected_sha256","roi_order","effective_experiment_env"):
-        if ms[0][key]!=ms[1][key]:
+    for key in ("engine_sha256","flags","roi_expected_sha256","roi_order","effective_experiment_env","rmw_implementation","fastdds_profile_sha256","reliable_transport"):
+        if ms[0].get(key)!=ms[1].get(key):
             print(f"WARNING {key} differs; comparison includes that change.")
             if key=="flags":
                 print({k:(v,ms[1][key].get(k)) for k,v in ms[0][key].items() if v!=ms[1][key].get(k)})

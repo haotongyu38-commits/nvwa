@@ -119,3 +119,16 @@ latest task/trace stamps, trace row counts and pipeline counters. Failed
 runs remain incomplete: use a fresh --label to retry. Runtime verification
 requires the user's ROS environment; the prior frame-0 timeout alone
 cannot establish its cause.
+
+## Large-message delivery fix
+The V4_retry checkpoint showed correct simulation time, calibration epoch 1,
+input_frames_total=0, all inference/geometry counters 0. That places the
+failure before the RGB callback. It does not prove a particular DDS cause.
+Fast DDS 2.6 defaults to a 512 KiB SHM segment, which may drop multi-MiB
+images. Replay alone now uses a 64 MiB SHM profile (+ UDP discovery) on
+both participants and requests reliable RGB/depth/info and trace QoS via
+an opt-in C++ parameter. All live QoS defaults remain untouched. The
+controller checks the pipeline input endpoint QoS and optional DDS writer
+ack, then requires the original geometry ACK. No repeated RGB publication,
+no frame drops hidden. Existing recording needs no conversion. Rebuild
+required. Runtime behavior has not been tested in the user's ROS environment.
