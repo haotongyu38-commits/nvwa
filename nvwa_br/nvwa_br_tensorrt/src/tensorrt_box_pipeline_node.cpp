@@ -2,6 +2,7 @@
 #include "trt_seg_runtime.hpp"
 #include "trt_roi_pose_runtime.hpp"
 #include <nvwa_common/zoom128_tiles.hpp>
+#include <nvwa_common/b128_metric_rect.hpp>
 #include "preview_shm.hpp"
 #include "b54_raw_preview_producer.hpp"
 #include "b54_aux_worker.hpp"
@@ -1393,6 +1394,9 @@ private:
     size_t budget_skipped=0,expired_skipped=0,invalid_candidate=0,depth_insufficient=0,no_plane=0,merged_skipped=0;
     size_t edge_corners=0,triples=0,background=0,front_attempts=0,front_recovered=0,front_mask_attempts=0,front_mask_recovered=0,front_rgb_attempts=0,front_rgb_recovered=0;
     size_t far_mask_attempts=0,far_mask_recovered=0;
+    size_t metric_rect_attempts=0,metric_rect_supported=0,metric_rect_drawn=0;
+    const char* metric_rect_env=std::getenv("B128_METRIC_RECT");
+    const std::string metric_rect_mode=metric_rect_env?metric_rect_env:"off";
     const char* far_mask_env=std::getenv("B123_FAR_MASK");
     const bool far_mask_enabled=!far_mask_env||std::string(far_mask_env)!="0";
     size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
@@ -2189,6 +2193,32 @@ private:
         }
       }else far_mask.reason=!far_mask_enabled?"DISABLED":base_cube||top_cube?"LEGACY_CAD_AVAILABLE":"NOT_ELIGIBLE";
       if(base_cube&&top_cube){base_cube.reset();top_cube.reset();}
+      nvwa::B128MetricRect metric_rect;
+      bool metric_rect_preview=false;
+      metric_rect.reason="DISABLED_OR_INELIGIBLE";
+      if((metric_rect_mode=="shadow"||metric_rect_mode=="preview")&&
+         !base_cube&&!top_cube&&hint.source=="RAW_MASK"&&!hint.inferred&&
+         size.outline_m<=.40&&size.supported_span_m<=.40&&
+         b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5){
+        if(metric_rect_attempts>=2||!fresh(job.stamp_ns)||steadyNs()-work_start>=18000000LL)
+          metric_rect.reason="BUDGET";
+        else{
+          ++metric_rect_attempts;
+          try{
+            metric_rect=nvwa::b128MetricRect(measured,points,full_mask,K,D,size.rejects_top);
+            if(metric_rect.cube&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+              ++metric_rect_supported;
+              if(metric_rect_mode=="preview"){
+                // Inferred result follows the existing inferred-only display
+                // channel; it never contributes an authenticated tower slot.
+                if(metric_rect.cube->edge<.25)top_cube=metric_rect.cube;
+                else base_cube=metric_rect.cube;
+                metric_rect_preview=true;++metric_rect_drawn;
+              }
+            }else if(metric_rect.cube)metric_rect.reason="RESULT_EXPIRED";
+          }catch(const cv::Exception&){metric_rect.reason="CV_EXCEPTION";}
+        }
+      }
       std::optional<nvwa::NearTopRefinement> near_top;
       // Tight local correction, not a recovery or classification path.
       // Existing BASE and invalid / far TOP hypotheses are untouched.
@@ -2240,7 +2270,7 @@ private:
       if(base_cube||top_cube){
         const auto& seed=base_cube?*base_cube:*top_cube;
         if(pi<0||!job.pose_ok||size_t(pi)>=job.pose_boxes.size())ordered_gate="NO_ASSOCIATED_POSE";
-        else if(hints[si].inferred||hints[si].source!="RAW_MASK")ordered_gate="NON_INDEPENDENT_MASK";
+        else if(metric_rect_preview||hints[si].inferred||hints[si].source!="RAW_MASK")ordered_gate="NON_INDEPENDENT_MASK";
         else if((seed.edge<.25)!=(pose_class==2))ordered_gate="CLASS_MISMATCH";
         else if(ordered_attempts>=2&&!ordered_extra)ordered_gate="ATTEMPT_BUDGET";
         else if(!fresh(job.stamp_ns)||steadyNs()-work_start>=18000000LL)ordered_gate="TIME_BUDGET";
@@ -2539,8 +2569,18 @@ private:
       }
       for(size_t j=0;j<measured.edges.size();++j)
         add(evidence,"size_audit_seam_mm_"+std::to_string(j),cv::format("%.3f",1000.*measured.edges[j].length()));
-      add(evidence,"physical_source",far_mask_recovery?"FAR_MASK_DEPTH":dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
+      add(evidence,"physical_source",metric_rect_preview?"B128_METRIC_RECT_PREVIEW":far_mask_recovery?"FAR_MASK_DEPTH":dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
       add(evidence,"far_mask_recovery",far_mask_recovery?"true":"false");
+      add(evidence,"b128_metric_rect_mode",metric_rect_mode);
+      add(evidence,"b128_metric_rect_reason",metric_rect.reason);
+      add(evidence,"b128_metric_rect_preview",metric_rect_preview?"true":"false");
+      add(evidence,"b128_metric_rect_z",std::to_string(metric_rect.z));
+      add(evidence,"b128_metric_rect_wh_mm",cv::format("%.1f,%.1f",metric_rect.width*1000.,metric_rect.height*1000.));
+      add(evidence,"b128_metric_rect_support",cv::format("%d,%d,%d",metric_rect.sides,metric_rect.corners,metric_rect.interior));
+      add(evidence,"b128_metric_rect_plane_fraction",std::to_string(metric_rect.plane_fraction));
+      add(evidence,"b128_metric_rect_cloud_coverage",std::to_string(metric_rect.cloud_coverage));
+      add(evidence,"b128_metric_rect_mask_iou",std::to_string(metric_rect.mask_iou));
+      add(evidence,"b128_metric_rect_mask_coverage",std::to_string(metric_rect.mask_coverage));
       add(evidence,"far_mask_reason",far_mask.reason);
       add(evidence,"far_mask_350",far_mask.base_reason);add(evidence,"far_mask_200",far_mask.top_reason);
       add(evidence,"far_mask_quad",far_mask.quad_reason);
@@ -2951,6 +2991,9 @@ private:
     add(task.status[0],"front_mask_recovered",std::to_string(front_mask_recovered));
     add(task.status[0],"far_mask_attempts",std::to_string(far_mask_attempts));
     add(task.status[0],"far_mask_recovered",std::to_string(far_mask_recovered));
+    add(task.status[0],"b128_metric_rect_attempts",std::to_string(metric_rect_attempts));
+    add(task.status[0],"b128_metric_rect_supported",std::to_string(metric_rect_supported));
+    add(task.status[0],"b128_metric_rect_drawn",std::to_string(metric_rect_drawn));
     add(task.status[0],"adaptive_depth_retries",std::to_string(adaptive_depth_retries));
     add(task.status[0],"dual_face_attempts",std::to_string(dual_attempts));
     add(task.status[0],"dual_face_recovered",std::to_string(dual_recovered));

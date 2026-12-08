@@ -28,6 +28,11 @@ if(BUILD_TESTING)
   endforeach()
   # The color/geometry preview test uses OpenCV; register it in CTest
   # so the existing ROS2 CI actually runs its assertions.
+  add_executable(nvwa_b128_metric_rect_tests test/test_b128_metric_rect.cpp)
+  target_link_libraries(nvwa_b128_metric_rect_tests PRIVATE nvwa_common_core ${OpenCV_LIBS})
+  target_include_directories(nvwa_b128_metric_rect_tests PRIVATE ${OpenCV_INCLUDE_DIRS})
+  target_compile_options(nvwa_b128_metric_rect_tests PRIVATE -UNDEBUG)
+  add_test(NAME nvwa_b128_metric_rect_tests COMMAND nvwa_b128_metric_rect_tests)
   add_executable(nvwa_preview_instance_quality_tests test/test_preview_instance_quality.cpp)
   target_link_libraries(nvwa_preview_instance_quality_tests PRIVATE nvwa_common_core ${OpenCV_LIBS})
   target_include_directories(nvwa_preview_instance_quality_tests PRIVATE ${OpenCV_INCLUDE_DIRS})
