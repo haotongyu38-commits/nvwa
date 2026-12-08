@@ -726,6 +726,14 @@ def replay(a):
         provenance["geometry_sha256"]=sha(dest/"geometry.jsonl.gz")
         write_json(dest/"run.json",provenance)
         print(f"Complete replay: {dest}\n{json.dumps(report,ensure_ascii=False,indent=2)}")
+        # Reporting is a postprocessing pass, excluded from replay timing.
+        # A report error must not invalidate the successfully saved trace.
+        try:
+            from b128_replay_analysis import analyze_run
+            analysis=analyze_run(dest)
+            print(f"Bottlenecks: {dest/'bottlenecks.md'} | {len(analysis['priorities'])} observed reason categories",flush=True)
+        except Exception as exc:
+            print(f"Replay complete, analysis failed: {exc}; rerun scripts/b128_replay.sh analyze {a.dataset} {label}",file=sys.stderr)
     finally:
         stop(proc)
         db.close()
@@ -762,6 +770,12 @@ def compare(a):
     print("replay_timing",json.dumps(summaries[0].get("replay_timing")),"->",json.dumps(summaries[1].get("replay_timing")))
     print("Same frames, but instance counts can differ. No ground-truth accuracy or live latency claim.")
 
+def analyze_existing(a):
+    from b128_replay_analysis import analyze_run
+    dest=BASE/"runs"/a.dataset/a.label
+    analyze_run(dest)
+    print((dest/"bottlenecks.md").read_text(encoding="utf-8"))
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     sub=parser.add_subparsers(dest="action",required=True)
@@ -774,10 +788,11 @@ def main():
     p.add_argument("--label",type=token);p.add_argument("--timeout",type=float,default=8.)
     p=sub.add_parser("compare");p.add_argument("dataset",type=token)
     p.add_argument("before",type=token);p.add_argument("after",type=token)
+    p=sub.add_parser("analyze");p.add_argument("dataset",type=token);p.add_argument("label",type=token)
     a=parser.parse_args()
     if a.action=="replay" and (not math.isfinite(a.timeout) or a.timeout<=0):
         die("timeout must be positive")
-    {"record":record,"replay":replay,"compare":compare}[a.action](a)
+    {"record":record,"replay":replay,"compare":compare,"analyze":analyze_existing}[a.action](a)
 
 if __name__=="__main__":
     try:
