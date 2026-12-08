@@ -75,15 +75,25 @@ inline std::vector<LocalCube> spanCellsFromFace(const FaceOutline& f,
   // A block must be filled, not edged: 4x4 interior sub-cells, at least 14 of
   // them occupied. The seam strip of a neighbour cannot stand in for a block and
   // empty space never becomes one.
+  // A block must be filled, not edged. How filled cannot be a fixed count: at 3 m
+  // a block holds about twenty points and no sampling of twenty points fills
+  // fourteen of sixteen sub-cells, so a flat 14/16 refuses every far block for a
+  // reason that is about the sensor, not about the block. The requirement is
+  // therefore 75% of the occupancy an even fill of the same points would reach.
   const auto filled=[&](double cu,double cv){
     std::array<bool,16> hit{};
+    int inside=0;
     for(const auto& l:local){
       const double u=(l[0]-cu)/edge+.5,v=(l[1]-cv)/edge+.5;
       if(u<0.||u>1.||v<0.||v>1.)continue;
+      ++inside;
       hit[int(std::min(3.,v*4.)) * 4+int(std::min(3.,u*4.))]=true;
     }
+    if(inside<10)return false;
     int covered=0;for(int k=0;k<16;++k)if(hit[size_t(k)])++covered;
-    return covered>=14;
+    const double even=16.*(1.-std::exp(-inside/16.));
+    const int need=int(std::ceil(.75*std::min(16.,even)));
+    return covered>=need;
   };
   // The tiling may hug either edge of the measured face: an occluded neighbour
   // leaves the block against one side, and the seam is not observable.

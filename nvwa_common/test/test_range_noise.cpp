@@ -374,6 +374,23 @@ static void spanCellsSplitATwoHighStack(){
   assert(staircase.size()==2&&std::abs(staircase[0].edge-.35)<1e-9);
   const auto wall4=tiled(.692,.674);
   assert(wall4.size()==4&&std::abs(wall4[0].edge-.35)<1e-9);
+  // At 3 m a block holds about twenty points and no twenty points fill fourteen
+  // of sixteen sub-cells. The requirement follows the point count, so the same
+  // two-high stack still reads when the sampling is as sparse as the sensor is.
+  {
+    MeasuredCuboid n;PlaneFit p2;p2.normal=Eigen::Vector3d(0,0,1);p2.offset=-3.0;n.planes.push_back(p2);
+    FaceOutline g;
+    g.corners={Eigen::Vector3d(-.10,y0,3.0),Eigen::Vector3d(.10,y0,3.0),
+               Eigen::Vector3d(.10,y0+.40,3.0),Eigen::Vector3d(-.10,y0+.40,3.0)};
+    g.side_supported={true,true,true,true};g.corner_supported={true,true,true,true};
+    g.plane_index=0;n.outlines.push_back(g);
+    std::vector<Eigen::Vector3d> sparse;
+    for(int i=0;i<10;++i)for(int j=0;j<20;++j)      // 10 mm apart: ~20 points a block
+      sparse.emplace_back(-.10+.20*i/9.,y0+.40*j/19.,3.0);
+    for(size_t i=0;i<sparse.size();++i)n.planes[0].inliers.push_back(i);
+    const auto far=spanLatticeCubes(n,sparse);
+    assert(far.size()==2);
+  }
   // The readings that must never happen: a single block becoming two or four.
   assert(tiled(.350,.350).empty());
   assert(tiled(.200,.200).empty());
