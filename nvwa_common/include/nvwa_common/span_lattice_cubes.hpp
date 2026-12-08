@@ -53,9 +53,9 @@ inline std::vector<LocalCube> spanCellsFromFace(const FaceOutline& f,
   struct Candidate{double edge;int nx,ny;double score;};
   std::vector<Candidate> cands;
   for(const double e:{.35,.20}){
-    for(int nx=1;nx<=4;++nx)for(int ny=1;ny<=4;++ny){
+    for(int nx=1;nx<=5;++nx)for(int ny=1;ny<=5;++ny){
       const int cells=nx*ny;
-      if(cells<2||cells>4)continue;
+      if(cells<2||cells>16)continue;
       // Four blocks need a face at least two blocks long in both axes. Below
       // that floor it was measured on 156 instances of which 89 already produced
       // a correct single cube: one block whose outline took in a neighbour.
