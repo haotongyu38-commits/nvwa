@@ -206,6 +206,21 @@ public:
     // Offline replay only: use reliable large-message delivery. Live
     // RealSense subscriptions keep their original SensorDataQoS.
     const bool replay_reliable=declare_parameter<bool>("replay_reliable_transport",false);
+    const bool replay_fast_ack=declare_parameter<bool>("replay_fast_ack",false);
+    if(replay_fast_ack){
+      if(!replay_reliable||!get_parameter("use_sim_time").as_bool())
+        throw std::runtime_error("Replay fast ACK requires reliable transport and simulated time");
+      replay_ack_pub_=create_publisher<Array>("/br/diagnostics/b128_replay_ack",rclcpp::QoS(16).reliable());
+      // Confirm the actual node clock, not merely receipt of a /clock DDS sample.
+      // Publish only on tick changes, and never run this timer in live mode.
+      replay_clock_timer_=create_wall_timer(std::chrono::milliseconds(2),[this,last=int64_t{0}]() mutable {
+        const auto tick=now().nanoseconds();
+        if(tick>0&&tick!=last&&replay_ack_pub_->get_subscription_count()>0){
+          publishReplayAck("clock",tick,"");
+          last=tick;
+        }
+      });
+    }
     auto replay_qos=[&](size_t depth){
       auto q=rclcpp::SensorDataQoS().keep_last(depth);
       if(replay_reliable)q.reliable();
@@ -305,7 +320,8 @@ public:
           std::lock_guard<std::mutex> l(depth_mutex_);
           const auto frame=m->header.frame_id;const auto stamp=stampNs(*m);
           if(stamp<calibration_since_ns_)return;
-          depths_.insert(frame,stamp,std::move(m));
+          if(depths_.insert(frame,stamp,std::move(m))&&replay_ack_pub_)
+            publishReplayAck("depth",stamp,frame);
         },dopt);
       info_sub_=create_subscription<sensor_msgs::msg::CameraInfo>(info_topic,replay_qos(4),
         [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m){
@@ -328,7 +344,8 @@ public:
             latest_calibration_=m;calibration_epoch_->fetch_add(1);
           }
           latest_info_stamp_=stamp;
-          infos_.insert(frame,stamp,std::move(m));
+          if(infos_.insert(frame,stamp,std::move(m))&&replay_ack_pub_)
+            publishReplayAck("info",stamp,frame);
         },dopt);
     }
     const auto aux_config=b54aux::Config::env();
@@ -403,6 +420,12 @@ private:
     diagnostic_msgs::msg::KeyValue item;
     item.key=key;item.value=value;
     status.values.push_back(std::move(item));
+  }
+  void publishReplayAck(const char* stage,int64_t stamp,const std::string& frame){
+    Array ack;ack.header.stamp=rclcpp::Time(stamp,RCL_ROS_TIME);ack.header.frame_id=frame;
+    Status status;status.name=std::string("b128/replay/")+stage;status.level=Status::OK;
+    ack.status.push_back(std::move(status));
+    replay_ack_pub_->publish(ack);
   }
   void publishPoseStatus(const Image& image,uint8_t level,const std::string& reason,
                          uint32_t count,uint64_t sequence) {
@@ -6539,6 +6562,8 @@ private:
   std::unique_ptr<b54aux::Worker> aux_;
   std::atomic<uint64_t> preview_busy_{0},seg_no_subscriber_total_{0};
   rclcpp::TimerBase::SharedPtr stats_timer_;
+  rclcpp::Publisher<Array>::SharedPtr replay_ack_pub_;
+  rclcpp::TimerBase::SharedPtr replay_clock_timer_;
 };
 
 #ifdef B53_COMPONENT_BUILD

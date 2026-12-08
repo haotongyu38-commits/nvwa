@@ -22,6 +22,7 @@ TOPICS = ("/br/wrist/color/image_raw",
           "/br/wrist/aligned_depth_to_color/image_raw",
           "/br/wrist/color/camera_info")
 TRACE = "/br/diagnostics/b54_trace"
+REPLAY_ACK = "/br/diagnostics/b128_replay_ack"
 SCHEMA = "b128_rgbd_cdr_v1"
 FLAGS = {"B121_TRACKING": "1", "B123_SHADOW": "1", "B123_EDGE_SHADOW": "1",
          "B123_FAR_MASK": "1", "B128_ZOOM": "off", "B128_METRIC_RECT": "preview",
@@ -465,6 +466,7 @@ def summarize(results):
             "step_wall_ms":stats(wall),"note":"instance/frame counts, not accuracy; no ground truth"}
 
 def replay(a):
+    launch_start=time.monotonic()
     src=dataset_dir(a.dataset)
     manifest=read_json(src/"manifest.json")
     if manifest.get("schema")!=SCHEMA or manifest.get("complete") is not True:
@@ -536,6 +538,12 @@ def replay(a):
     trace_seen=collections.Counter()
     last_trace_stamp=None
     last_task_stamp=None
+    replay_acks={}
+    stage_times=collections.defaultdict(list)
+    def on_ack(msg):
+        for row in msg.status:
+            if row.name in ("b128/replay/clock","b128/replay/info","b128/replay/depth"):
+                replay_acks[row.name.rsplit("/",1)[1]]=(stamp(msg),msg.header.frame_id)
     def on_stats(msg):
         nonlocal last_stats,last_stats_stamp
         last_stats_stamp=stamp(msg)
@@ -555,21 +563,41 @@ def replay(a):
             trace_by_stamp[waiting_stamp]=pack_trace(msg)
     def checkpoint(stage, frame_id, rgb_stamp, clock_stamp):
         detail={"stage":stage,"frame_id":frame_id,"rgb_stamp":rgb_stamp,
-                "expected_clock_stamp":clock_stamp,"node_clock_stamp":last_stats_stamp,
+                "expected_clock_stamp":clock_stamp,"node_clock_stamp":replay_acks.get("clock",(last_stats_stamp,""))[0],
+                "last_replay_acks":replay_acks,"acknowledged_frames":len(results),
                 "last_trace_stamp":last_trace_stamp,"last_task_stamp":last_task_stamp,
                 "trace_counts":dict(trace_seen),"pipeline_stats":last_stats}
-        write_json(dest/"last_checkpoint.json",detail)
+        temporary=dest/"last_checkpoint.json.tmp"
+        write_json(temporary,detail)
+        temporary.replace(dest/"last_checkpoint.json")
         return detail
+    def await_ack(stage,expected,i,t,tick,retry=None):
+        start=time.monotonic()
+        deadline=start+max(5.,a.timeout)
+        retry_at=start+.1
+        while replay_acks.get(stage)!=expected:
+            child_ok(proc,dest/"pipeline.log")
+            now=time.monotonic()
+            if now>=deadline:
+                detail=checkpoint(stage.upper()+"_ACK_TIMEOUT",i,t,tick)
+                print(json.dumps(detail,ensure_ascii=False,indent=2),file=sys.stderr)
+                die(f"Frame {i}: {stage} ACK timeout, expected {expected}, observed {replay_acks.get(stage)}")
+            if retry is not None and now>=retry_at:
+                retry()
+                retry_at=now+.1
+            rclpy.spin_once(node,timeout_sec=min(.01,deadline-now))
+        return (time.monotonic()-start)*1000
     try:
         ensure_empty(rclpy,node)
         pubs=[node.create_publisher(typ,topic,reliable) for typ,topic in zip(types,TOPICS)]
         clock=node.create_publisher(Clock,"/clock",reliable)
         sub=node.create_subscription(DiagnosticArray,TRACE,on_trace,reliable)
+        ack_sub=node.create_subscription(DiagnosticArray,REPLAY_ACK,on_ack,reliable)
         stats_sub=node.create_subscription(DiagnosticArray,"/br/diagnostics/box_pipeline_stats",on_stats,qos)
         task_sub=node.create_subscription(DiagnosticArray,"/br/diagnostics/b53_task_preview",on_task,qos)
         args=[str(exe),"--ros-args","-p","use_sim_time:=true",
               "-p","depth_preview:=true","-p","render_preview:=false","-p","publish_debug_image:=false",
-              "-p","replay_reliable_transport:=true",
+              "-p","replay_reliable_transport:=true","-p","replay_fast_ack:=true",
               "-p","pose_engine_path:="+env["POSE_ENGINE"],"-p","seg_engine_path:="+env["SEG_ENGINE"],
               "-p","pose_confidence:="+env["B53_POSE_CONFIDENCE"],"-p","seg_confidence:="+env["B53_SEG_CONFIDENCE"],
               "-p","preprocess_threads:="+env["B53_PREPROCESS_THREADS"],
@@ -579,7 +607,8 @@ def replay(a):
         deadline=time.monotonic()+60
         while not (all(p.get_subscription_count()>=1 for p in pubs) and
                    clock.get_subscription_count()>=1 and node.count_publishers(TRACE)>=1 and
-                   node.count_publishers("/br/diagnostics/box_pipeline_stats")>=1):
+                   node.count_publishers("/br/diagnostics/box_pipeline_stats")>=1 and
+                   ack_sub.get_publisher_count()>=1):
             child_ok(proc,dest/"pipeline.log")
             if time.monotonic()>deadline:die("Pipeline discovery timeout; inspect pipeline.log")
             rclpy.spin_once(node,timeout_sec=.1)
@@ -593,10 +622,15 @@ def replay(a):
             if not vision or any(e.qos_profile.reliability!=ReliabilityPolicy.RELIABLE for e in vision):
                 die(f"Expected reliable pipeline subscriber on {topic}; rebuild")
         provenance["reliable_transport"]=True
+        provenance["handshake"]="clock_cache_ack_v2"
+        provenance["trace_gzip_level"]=1
         write_json(dest/"run.json",provenance)
-        print("Replay reliable RGB-D and geometry trace endpoints ready",flush=True)
-        with gzip.open(dest/"geometry.jsonl.gz","wt",encoding="utf-8") as out:
+        replay_start=time.monotonic()
+        progress_at=replay_start
+        print(f"Fast replay ready: {manifest['frames']} frames; clock/cache/geometry ACK; no fixed sleep",flush=True)
+        with gzip.open(dest/"geometry.jsonl.gz","wt",encoding="utf-8",compresslevel=1) as out:
             for row in db.execute("SELECT * FROM frames ORDER BY id"):
+                frame_start=time.monotonic()
                 i,t,dt,kt,frame,*blobs=row
                 child_ok(proc,dest/"pipeline.log")
                 if i!=len(results):die("Dataset frame IDs are not contiguous")
@@ -609,25 +643,21 @@ def replay(a):
                 cm=Clock()
                 cm.clock.sec,cm.clock.nanosec=divmod(tick,10**9)
                 waiting_stamp=t
-                # The pipeline's existing wall-timer stats are stamped by
-                # its ROS clock. Confirm receipt of this exact simulation
-                # tick before submitting RGB. Never bypass freshness checks.
-                # Re-publish the SAME tick while waiting, not a moving clock.
-                deadline=time.monotonic()+max(5.,a.timeout)
-                while last_stats_stamp!=tick:
-                    child_ok(proc,dest/"pipeline.log")
-                    if time.monotonic()>deadline:
-                        checkpoint("CLOCK_NOT_ACKNOWLEDGED",i,t,tick)
-                        die(f"Frame {i}: pipeline did not acknowledge /clock {tick}; node clock={last_stats_stamp}; see last_checkpoint.json")
-                    clock.publish(cm)
-                    spin_for(rclpy,node,.10)
-                checkpoint("CLOCK_ACKNOWLEDGED",i,t,tick)
-                # Calibration then depth then image: avoid racing initial
-                # calibration epoch; trace sync fields are checked below.
+                # Confirm exact simulated time, then the actual successful
+                # cache insertion of calibration and depth before sending RGB.
+                # Only /clock can be retried: never duplicate sensor input.
+                prep_start=time.monotonic()
+                clock.publish(cm)
+                clock_ms=await_ack("clock",(tick,""),i,t,tick,lambda:clock.publish(cm))
+                info_start=time.monotonic()
                 pubs[2].publish(msgs[2])
-                spin_for(rclpy,node,.015)
+                await_ack("info",(kt,frame),i,t,tick)
+                info_ms=(time.monotonic()-info_start)*1000
+                depth_start=time.monotonic()
                 pubs[1].publish(msgs[1])
-                spin_for(rclpy,node,.015)
+                await_ack("depth",(dt,frame),i,t,tick)
+                depth_ms=(time.monotonic()-depth_start)*1000
+                prep_ms=(time.monotonic()-prep_start)*1000
                 start=time.monotonic()
                 pubs[0].publish(msgs[0])
                 # Optional Humble patch-level API; never resend the same
@@ -657,20 +687,39 @@ def replay(a):
                     value=number(summary.get(key))
                     if value is None or abs(value-delta/1e6)>.011:
                         die(f"Frame {i}: wrong acquisition offset {key}={value} expected {delta/1e6}")
-                result={"frame_id":i,"stamp_ns":t,"frame":frame,"wall_ms":wall_ms,"status":status}
+                result={"frame_id":i,"stamp_ns":t,"frame":frame,"wall_ms":wall_ms,"status":status,
+                        "clock_ack_ms":clock_ms,"info_ack_ms":info_ms,"depth_ack_ms":depth_ms,
+                        "input_prepare_ms":prep_ms}
                 out.write(json.dumps(result,separators=(",",":"))+"\n")
                 # Keep only compact scalar metrics for long recordings? The
                 # report reads this file at completion, not a full RGB buffer.
                 results.append({"frame_id":i,"stamp_ns":t})
                 waiting_stamp=None
                 checkpoint("GEOMETRY_ACKNOWLEDGED",i,t,tick)
-                if len(results)%100==0:
+                for key,value in (("clock_ack_ms",clock_ms),("info_ack_ms",info_ms),
+                                  ("depth_ack_ms",depth_ms),("input_prepare_ms",prep_ms),
+                                  ("frame_cycle_ms",(time.monotonic()-frame_start)*1000)):
+                    stage_times[key].append(value)
+                now=time.monotonic()
+                n=len(results)
+                if n==1 or n==manifest["frames"] or now-progress_at>=1.:
                     out.flush()
-                    print(f"{len(results)}/{manifest['frames']} frames acknowledged",flush=True)
+                    elapsed=max(.001,now-replay_start)
+                    rate=n/elapsed
+                    eta=(manifest["frames"]-n)/rate
+                    print(f"{n}/{manifest['frames']} ({100*n/manifest['frames']:.1f}%) | {rate:.1f} fps | elapsed {elapsed:.1f}s | ETA {eta:.1f}s | prepare {prep_ms:.1f}ms | compute+ACK {wall_ms:.1f}ms",flush=True)
+                    progress_at=now
+        replay_elapsed=time.monotonic()-replay_start
         if len(results)!=manifest["frames"]:
             die("Frame count mismatch")
         with gzip.open(dest/"geometry.jsonl.gz","rt",encoding="utf-8") as fh:
             report=summarize(json.loads(line) for line in fh)
+        report["replay_timing"]={"startup_s":replay_start-launch_start,
+                                 "replay_loop_s":replay_elapsed,
+                                 "actual_replay_fps":len(results)/max(.001,replay_elapsed),
+                                 "stages":{k:{"mean":statistics.mean(v),
+                                              "p95":sorted(v)[max(0,math.ceil(.95*len(v))-1)],
+                                              "max":max(v)} for k,v in stage_times.items()}}
         write_json(dest/"summary.json",report)
         provenance["complete"]=True
         provenance["processed_frames"]=len(results)
@@ -709,6 +758,8 @@ def compare(a):
               ("ordinary_rows","noninferred_cad","inferred_rows","metric_preview")))
     for k in ("geometry_ms","step_wall_ms","metric_preview_frames","display_full_metric_frames","metric_reasons"):
         print(k, json.dumps(summaries[0][k]),"->",json.dumps(summaries[1][k]))
+    print("handshake",ms[0].get("handshake","legacy_stats_timer"),"->",ms[1].get("handshake","legacy_stats_timer"))
+    print("replay_timing",json.dumps(summaries[0].get("replay_timing")),"->",json.dumps(summaries[1].get("replay_timing")))
     print("Same frames, but instance counts can differ. No ground-truth accuracy or live latency claim.")
 
 def main():
