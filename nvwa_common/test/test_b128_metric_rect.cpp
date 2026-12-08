@@ -86,8 +86,15 @@ int main(){
   assert(eq(b128MetricSkip(true,false,true,.41,0.,true,2.5),"SKIP_OUTLINE"));
   assert(eq(b128MetricSkip(true,false,true,0.,.41,true,2.5),"SKIP_SPAN"));
   assert(eq(b128MetricSkip(true,false,true,0.,0.,false,2.5),"SKIP_BORDER"));
-  assert(eq(b128MetricSkip(true,false,true,0.,0.,true,1.99),"SKIP_DISTANCE"));
-  assert(eq(b128MetricSkip(true,false,true,0.,0.,true,2.),"ELIGIBLE"));
+  // P1 changes distance admission only, not the other skip priorities.
+  assert(eq(b128MetricSkip(true,false,true,0.,0.,true,.599),"SKIP_DISTANCE"));
+  for(double z:{.60,1.,1.5,1.99,2.,4.})
+    assert(eq(b128MetricSkip(true,false,true,0.,0.,true,z),"ELIGIBLE"));
+  assert(eq(b128MetricSkip(true,false,true,0.,0.,true,4.001),"SKIP_DISTANCE"));
+  assert(eq(b128MetricSkip(true,false,true,0.,0.,true,std::numeric_limits<double>::quiet_NaN()),"SKIP_DISTANCE"));
+  assert(eq(b128MetricSkip(true,false,true,.41,0.,true,1.5),"SKIP_OUTLINE"));
+  assert(eq(b128MetricSkip(true,false,true,0.,.41,true,1.5),"SKIP_SPAN"));
+  assert(eq(b128MetricSkip(true,false,true,0.,0.,false,1.5),"SKIP_BORDER"));
   for(size_t count=0;count<4;++count)
     assert(eq(b128RecoveryBudget(true,true,0,count,true,20000000LL),"OK"));
   assert(eq(b128RecoveryBudget(true,true,2,2,true,0),"SHARED_COUNT"));
@@ -99,8 +106,10 @@ int main(){
   const cv::Mat K=(cv::Mat_<double>(3,3)<<900.,0.,640.,0.,900.,360.,0.,0.,1.);
   const cv::Mat D;
   contactCloudFixtures(K,D);
-  for(double edge:{.20,.35}){
-    const double z=2.6,h=edge*.5;
+  // Reproject the same synthetic physical cube at near and far ranges.
+  // Moving only the cloud while keeping the far mask would test the wrong thing.
+  for(double z:{1.6,2.6})for(double edge:{.20,.35}){
+    const double h=edge*.5;
     const Eigen::Vector3d x(std::cos(.23),std::sin(.23),0.);
     const Eigen::Vector3d y(-std::sin(.23),std::cos(.23),0.);
     std::vector<Eigen::Vector3d> cloud;
@@ -138,8 +147,9 @@ int main(){
     assert(veto_preview.cube&&veto_preview.cube->inferred&&
       veto_preview.cube->size_status==CadSizeStatus::NOT_MEASURED);
     assert(std::abs(veto_preview.cube->edge-edge)<.001);
-    auto near=cloud;for(auto& q:near)q.z()-=1.;
-    assert(!b128MetricRect(m,near,mask,K,D,false).cube);
+    auto below_limit=cloud;for(auto& q:below_limit)q.z()-=z-.59;
+    const auto rejected_range=b128MetricRect(m,below_limit,mask,K,D,false);
+    assert(!rejected_range.cube&&rejected_range.reason=="DISTANCE");
     // External spill is no longer a surface-coverage veto; use points
     // away from the selected plane and outside the solid candidate.
     auto spill=cloud;
