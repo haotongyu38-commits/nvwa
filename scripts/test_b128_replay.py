@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Dependency-free replay harness unit fixtures (no ROS or hardware)."""
+import json
 import unittest
 from types import SimpleNamespace as NS
-from b128_replay import valid_triplet, interval, distance_bin, summarize
+from b128_replay import valid_triplet, interval, distance_bin, summarize, pack_trace, diagnostic_level
 
 def header(t, frame="wrist_optical"):
     sec, nano=divmod(t,10**9)
@@ -31,6 +32,21 @@ class ReplayTests(unittest.TestCase):
     def test_cadence(self):
         self.assertEqual(interval(10),100_000_000)
         self.assertEqual(interval(30),30_000_000)
+    def test_diagnostic_byte_json(self):
+        for severity in range(4):
+            for level in (bytes([severity]), bytearray([severity]), severity):
+                row = NS(name="b53/frame", message="DIAGNOSTIC_ONLY", level=level,
+                         values=[NS(key="sequence", value="1")])
+                encoded = json.dumps(pack_trace(NS(status=[row])))
+                self.assertEqual(json.loads(encoded)[0]["level"], severity)
+                self.assertEqual(json.loads(encoded)[0]["values"]["sequence"], "1")
+        with self.assertRaises(ValueError):
+            diagnostic_level(b"")
+        with self.assertRaises(ValueError):
+            diagnostic_level(b"ab")
+        with self.assertRaises(ValueError):
+            diagnostic_level(256)
+
     def test_summary(self):
         def row(name,**values):
             return {"name":name,"values":values}

@@ -405,8 +405,20 @@ def distance_bin(v):
         if lo<=d<hi:return name
     return "other"
 
+def diagnostic_level(value):
+    # ROS 2 DiagnosticStatus.level is declared as byte, not uint8.
+    # Humble's generated Python message represents it as a one-byte bytes.
+    # Preserve the numeric severity in JSON; also accept integer bindings.
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) != 1:
+            raise ValueError("DiagnosticStatus.level must contain exactly one byte")
+        return value[0]
+    if not isinstance(value, int) or not 0 <= value <= 255:
+        raise ValueError("Invalid DiagnosticStatus.level")
+    return value
+
 def pack_trace(msg):
-    return [{"name":s.name,"message":s.message,"level":s.level,
+    return [{"name":s.name,"message":s.message,"level":diagnostic_level(s.level),
              "values":{v.key:v.value for v in s.values}} for s in msg.status]
 
 def rows_for(result):
