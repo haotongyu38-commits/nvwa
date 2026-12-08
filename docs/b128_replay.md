@@ -132,3 +132,22 @@ controller checks the pipeline input endpoint QoS and optional DDS writer
 ack, then requires the original geometry ACK. No repeated RGB publication,
 no frame drops hidden. Existing recording needs no conversion. Rebuild
 required. Runtime behavior has not been tested in the user's ROS environment.
+
+## Fast full-pipeline replay (clock/cache ACK v2)
+The default replay now enables the opt-in replay_fast_ack parameter. A 2 ms
+wall timer publishes a small reliable acknowledgement of each changed ROS
+clock tick. Info and depth callbacks acknowledge only after successful cache
+insertion; the controller waits for their exact acquisition stamp and optical
+frame before sending RGB. This removes both the old one-second stats-timer
+wait and the two fixed 15 ms sleeps, without weakening freshness, calibration,
+reliable transport, or the final geometry ACK. One RGB is sent per dataset
+frame. Only the identical clock tick may be retried. Live mode defaults remain
+unchanged. Gzip compression level 1 is lossless, and checkpoints are atomically
+replaced. The terminal reports progress, FPS, elapsed time and ETA roughly
+once per second, plus a final timing breakdown in summary.json. Actual replay
+FPS includes the replay loop's decompression, preparation, inference, geometry,
+trace serialization and output; startup is separately measured. Older result
+files remain comparable; no recorded input or model cache format is changed.
+Wall-clock budgets are unchanged; different CPU/GPU scheduling or tracker
+wall-clock time can still affect results. Rebuild required. Verify against the
+same dataset before attributing output differences to algorithm changes.
