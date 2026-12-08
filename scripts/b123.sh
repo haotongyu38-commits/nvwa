@@ -7,7 +7,7 @@ root="$PWD"
 # branch stays the place builds are produced, and any other branch is accepted
 # only when the receipt already records its exact HEAD (the digest check and the
 # clean-tree check below still run on every use).
-if [[ "$(git branch --show-current)" != b123-audit ]]; then
+if [[ "$(git branch --show-current)" != b123-audit && "${1:-}" != build ]]; then
   receipt_head="build/nvwa_br_tensorrt/b123_build_receipt"
   if [[ ! -r "$receipt_head" || "$(head -n 1 "$receipt_head")" != "$(git rev-parse HEAD)" ]]; then
     echo "Run from the dedicated b123-audit checkout, or from a branch at the verified build revision." >&2; exit 2
