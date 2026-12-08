@@ -12,8 +12,13 @@ models:
   roi_pose_engine: models/b56/r9/r9_cube_kpt8_roi_fp16.engine
   pose_engine: models/b56/r9/r9_box_detect_cls_fp16.engine
   seg_engine: models/b56/r9/r9_box_instance_seg_fp16.engine
-  pose_confidence: 0.5
-  seg_confidence: 0.5
+  # A 200 mm block at 3 m is about 50 px wide. The detector will not score that
+  # at 0.5, so far range never produced a candidate at all: the far bucket of the
+  # 2026-12-08 18:40 capture is entirely whole-frame background masks. Detection
+  # confidence is a recall knob here, not the authority; the geometric ladder
+  # rejects what the detector lets through.
+  pose_confidence: 0.30
+  seg_confidence: 0.35
   preprocess_threads: 4
   max_frame_age_s: 0.25
 geometry:

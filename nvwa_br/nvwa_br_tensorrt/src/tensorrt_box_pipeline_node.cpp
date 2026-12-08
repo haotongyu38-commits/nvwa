@@ -2078,7 +2078,10 @@ private:
       // as independent evidence or touch an already valid CAD fit.
       const std::string mask_gate=gate(true);
       if(!base_cube&&!top_cube&&measured.single_face&&hints[si].source=="RAW_MASK"&&
-         size.outline_m<=.40&&size.supported_span_m<=.40&&
+         // .78 rather than .40: a merged row of three or four blocks measures
+         // 640-800 mm and used to be excluded from the very path that exists to
+         // split it. The far path's own gates still decide.
+         size.outline_m<=.78&&size.supported_span_m<=.78&&
          front_mask_attempts<2&&steadyNs()-work_start<21000000LL){
         ++front_mask_attempts;
         try{
@@ -2139,7 +2142,10 @@ private:
       bool far_mask_recovery=false;
       if(!base_cube&&!top_cube&&far_mask_enabled&&
          (hint.source=="RAW_MASK"||hint.source=="SEG+DEPTH")&&!hint.inferred&&
-         size.outline_m<=.40&&size.supported_span_m<=.40&&
+         // .78 rather than .40: a merged row of three or four blocks measures
+         // 640-800 mm and used to be excluded from the very path that exists to
+         // split it. The far path's own gates still decide.
+         size.outline_m<=.78&&size.supported_span_m<=.78&&
          b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5){
         auto mid=zs;std::nth_element(mid.begin(),mid.begin()+mid.size()/2,mid.end());
         far_mask.distance_m=mid[mid.size()/2];
