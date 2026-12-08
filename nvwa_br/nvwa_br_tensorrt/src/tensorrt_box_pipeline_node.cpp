@@ -128,6 +128,8 @@ class BoxPipeline final:public rclcpp::Node {
     std::vector<nvwa::SegInstance> zoom_seg;
     std::string zoom_pose_reason="NOT_SCHEDULED",zoom_seg_reason="NOT_SCHEDULED";
     size_t zoom_pose_raw=0,zoom_seg_raw=0,zoom_added=0,zoom_global_pose=0;
+    bool zoom_split_applied=false;
+    size_t zoom_publish_pose_count=0;
     double zoom_pre_ms=0.,zoom_pose_ms=0.,zoom_seg_ms=0.;
     double zoom_pose_wait=0.,zoom_seg_wait=0.;
     bool pose_ok=false,seg_ok=false;
@@ -770,7 +772,8 @@ private:
       std::vector<const nvwa::PoseBox*> valid;
       // Active additions are preview-only observations, not extra raw
       // keypoint wire messages (raw Seg was published by the Seg worker).
-      const size_t publish_count=job->zoom_added?job->zoom_global_pose:job->pose_boxes.size();
+      const size_t publish_count=job->zoom_split_applied?job->zoom_publish_pose_count:
+        job->zoom_added?job->zoom_global_pose:job->pose_boxes.size();
       for(size_t i=0;i<publish_count;++i)if(nvwa_trt::r9ValidCorners(job->pose_boxes[i])>=4)
         valid.push_back(&job->pose_boxes[i]);
       uint32_t index=0;
@@ -5959,7 +5962,8 @@ private:
   // changes to weights or confidence; keep global workers as owners.
   void prepareZoom(Job& job){
     const char* env=std::getenv("B128_ZOOM");
-    job.zoom_mode=env&&std::string(env)=="active"?2:env&&std::string(env)=="shadow"?1:0;
+    const std::string mode=env?env:"off";
+    job.zoom_mode=mode=="active"?2:mode=="shadow"?1:mode=="split"?3:mode=="split-shadow"?4:0;
     if(!job.zoom_mode||observation_mode_!="r9_three_models"||!collect_geometry_inputs_)return;
     if((job.sequence-1)%2)return;
     const auto& image=*job.image;
@@ -6049,6 +6053,88 @@ private:
     if(n<12)return false;
     return double(b.class_id==0?r:b.class_id==1?blue:r+blue)/n>=.40;
   }
+  struct ZoomSplitAudit {
+    std::string reason="NOT_REQUESTED";
+    size_t box_pairs=0,mask_tests=0,eligible=0;
+    int parent=-1,child_a=-1,child_b=-1,out_a=-1,out_b=-1;
+    nvwa::zoom128::SplitEvidence evidence;
+  };
+  // Separate experiment from the V1 append-only path. In split-shadow no
+  // observations change. In split, replace one well-supported BASE parent
+  // with two same-frame native masks; the raw Seg wire remains untouched.
+  void splitZoom(Job& job,const nvwa::PreviewFusion& assoc,
+      std::vector<std::string>& decisions,ZoomSplitAudit& audit,int64_t start){
+    using namespace nvwa::zoom128;
+    audit.reason="NO_SPLIT_PAIR";
+    const int w=int(job.image->width),h=int(job.image->height);
+    auto& global=job.seg_frame.instances;
+    struct Choice {size_t p,a,b,pa,pb;SplitEvidence e;};
+    std::optional<Choice> best;
+    bool budget=false;
+    for(size_t p=0;p<global.size()&&!budget;++p){
+      std::optional<Choice> unique;
+      bool ambiguous=false;
+      for(size_t a=0;a<job.zoom_seg.size()&&!budget;++a)for(size_t b=a+1;b<job.zoom_seg.size();++b){
+        if(!fresh(job.stamp_ns)||steadyNs()-start>=4000000LL||audit.mask_tests>=12){budget=true;break;}
+        if(assoc.seg_to_pose[a]<0||assoc.seg_to_pose[b]<0)continue;
+        const size_t pa=size_t(assoc.seg_to_pose[a]),pb=size_t(assoc.seg_to_pose[b]);
+        const auto& aa=job.zoom_seg[a];const auto& bb=job.zoom_seg[b];
+        if(pa==pb||job.zoom_pose[pa].class_id!=aa.box.class_id||
+           job.zoom_pose[pb].class_id!=bb.box.class_id||
+           !splitBoxes(global[p].box,aa.box,bb.box))continue;
+        ++audit.box_pairs;
+        // A second existing Seg may already describe either child. Never
+        // remove or duplicate that independent observation.
+        bool conflict=false;
+        for(size_t k=0;k<global.size();++k)if(k!=p&&
+            (conflicts(global[k].box,aa.box)||conflicts(global[k].box,bb.box)))conflict=true;
+        if(conflict)continue;
+        ++audit.mask_tests;
+        const auto e=splitMaskEvidence(global[p],aa,bb,w,h);
+        if(!e.valid||!zoomMaterial(*job.image,aa)||!zoomMaterial(*job.image,bb))continue;
+        ++audit.eligible;
+        if(unique){ambiguous=true;continue;}
+        unique=Choice{p,a,b,pa,pb,e};
+      }
+      if(unique&&!ambiguous&&(!best||unique->e.parent_coverage>best->e.parent_coverage))
+        best=unique;
+    }
+    // Fail closed on incomplete search; no partially considered ambiguity.
+    if(budget){audit.reason="SPLIT_SEARCH_BUDGET";return;}
+    if(!best){if(audit.box_pairs)audit.reason="MASK_OR_AMBIGUITY_REJECTED";return;}
+    const auto c=*best;
+    audit.parent=int(c.p);audit.child_a=int(c.a);audit.child_b=int(c.b);audit.evidence=c.e;
+    decisions[c.a]=decisions[c.b]="SPLIT_ELIGIBLE";
+    audit.reason="SHADOW_ELIGIBLE";
+    if(job.zoom_mode!=3)return;
+    if(global.size()>=32||job.pose_boxes.size()>98||
+       !fresh(job.stamp_ns)||steadyNs()-start>=4000000LL){audit.reason="SPLIT_COMMIT_BUDGET";return;}
+    // Drop only detector boxes conflicting with the two replacement children.
+    // If one such box also matches another independent Seg, abort rather
+    // than disturb that observation. Keep untouched global boxes first so
+    // only those can be published on the old raw keypoint wire.
+    std::vector<nvwa::PoseBox> poses;
+    poses.reserve(job.pose_boxes.size()+2);
+    const auto& a=job.zoom_seg[c.a].box;const auto& b=job.zoom_seg[c.b].box;
+    for(const auto& old:job.pose_boxes){
+      if(!conflicts(old,a)&&!conflicts(old,b)){poses.push_back(old);continue;}
+      for(size_t k=0;k<global.size();++k)if(k!=c.p&&conflicts(old,global[k].box)){
+        audit.reason="SHARED_GLOBAL_POSE";return;
+      }
+    }
+    const size_t publish_count=poses.size();
+    poses.push_back(job.zoom_pose[c.pa]);poses.push_back(job.zoom_pose[c.pb]);
+    std::vector<nvwa::SegInstance> segs;
+    segs.reserve(global.size()+1);
+    if(!fresh(job.stamp_ns)||steadyNs()-start>=4000000LL){audit.reason="SPLIT_COMMIT_BUDGET";return;}
+    // All allocations above; only allocation-free moves after this point.
+    for(size_t k=0;k<global.size();++k)if(k!=c.p)segs.push_back(std::move(global[k]));
+    audit.out_a=int(segs.size());segs.push_back(std::move(job.zoom_seg[c.a]));
+    audit.out_b=int(segs.size());segs.push_back(std::move(job.zoom_seg[c.b]));
+    job.pose_boxes.swap(poses);global.swap(segs);
+    job.zoom_publish_pose_count=publish_count;job.zoom_split_applied=true;
+    audit.reason="SPLIT_APPLIED";decisions[c.a]=decisions[c.b]="SPLIT_APPLIED";
+  }
   void finishZoom(Job& job){
     if(!job.zoom_mode)return;
     const auto start=steadyNs();
@@ -6057,11 +6143,16 @@ private:
     std::vector<std::string> decisions(job.zoom_seg.size(),"NO_UNIQUE_PAIR");
     std::vector<size_t> add_p,add_s;
     std::string merge_reason="NOT_SCHEDULED";
+    ZoomSplitAudit split;
+    if(job.zoom_mode>=3)split.reason="NOT_SCHEDULED";
     try{
       if(job.zoom_input&&job.pose_ok&&job.seg_ok&&fresh(job.stamp_ns)){
         merge_reason="OK";
         const auto assoc=nvwa::fusePreviewInstances(job.zoom_pose,job.zoom_seg,{}, {},
           int(job.image->width),int(job.image->height));
+        if(job.zoom_mode>=3){
+          splitZoom(job,assoc,decisions,split,start);
+        }else{
         for(size_t j=0;j<job.zoom_seg.size();++j){
           if(assoc.seg_to_pose[j]<0)continue;
           const size_t i=size_t(assoc.seg_to_pose[j]);
@@ -6093,13 +6184,25 @@ private:
             decisions[add_s[k]]="ADDED_PREVIEW";++job.zoom_added;
           }
         }
+        }
       }
     }catch(const std::exception&){merge_reason="MERGE_ERROR";}
     if(!trace_pub_)return;
     Array trace;trace.header=job.image->header;
     Status meta;meta.name="b128/zoom/frame";
-    add(meta,"schema","B128_ZOOM_V1");add(meta,"sequence",std::to_string(job.sequence));
-    add(meta,"mode",job.zoom_mode==2?"active":"shadow");
+    add(meta,"schema","B128_ZOOM_V2");add(meta,"sequence",std::to_string(job.sequence));
+    add(meta,"mode",job.zoom_mode==3?"split":job.zoom_mode==4?"split-shadow":job.zoom_mode==2?"active":"shadow");
+    add(meta,"split_reason",split.reason);
+    add(meta,"split_applied",job.zoom_split_applied?"true":"false");
+    add(meta,"split_box_pairs",std::to_string(split.box_pairs));add(meta,"split_mask_tests",std::to_string(split.mask_tests));
+    add(meta,"split_eligible",std::to_string(split.eligible));
+    add(meta,"split_parent",std::to_string(split.parent));
+    add(meta,"split_children",cv::format("%d,%d",split.child_a,split.child_b));
+    add(meta,"split_geometry_inputs",cv::format("%d,%d",split.out_a,split.out_b));
+    add(meta,"split_parent_coverage",std::to_string(split.evidence.parent_coverage));
+    add(meta,"split_a_inside",std::to_string(split.evidence.a_inside));
+    add(meta,"split_b_inside",std::to_string(split.evidence.b_inside));
+    add(meta,"split_sibling_overlap",std::to_string(split.evidence.sibling_overlap));
     const auto t=job.zoom_tile;add(meta,"tile",cv::format("%d,%d,%d,%d",t.x,t.y,t.w,t.h));
     if(job.zoom_input){
       add(meta,"scale",std::to_string(job.zoom_input->info.scale));
