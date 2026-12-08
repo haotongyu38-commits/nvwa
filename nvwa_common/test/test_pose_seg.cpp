@@ -1,8 +1,24 @@
+#include <nvwa_common/zoom128_tiles.hpp>
 #include <nvwa_common/pose_seg_association.hpp>
 #include <cassert>
 #include <iostream>
 using namespace nvwa;
 int main(){
+  {
+    using namespace nvwa::zoom128;
+    auto t=tileFor(1280,720,5);
+    assert(t.x==640&&t.y==240&&t.w==640&&t.h==480);
+    nvwa::SegInstance m;m.box.x1=20;m.box.y1=30;m.box.x2=40;m.box.y2=50;
+    m.box.class_id=2;m.box.score=.9f;m.mask.resize(size_t(t.w)*t.h,0);
+    for(int y=30;y<50;++y)for(int x=20;x<40;++x)m.mask[size_t(y)*t.w+x]=1;
+    auto clipped=m;clipped.mask[0]=1;assert(!liftMask(clipped,t,1280,720));
+    assert(liftMask(m,t,1280,720));
+    assert(m.box.x1==660&&m.box.y1==270&&m.mask[size_t(270)*1280+660]==1);
+    assert(std::count(m.mask.begin(),m.mask.end(),1)==400);
+    auto b=m.box;b.class_id=0;assert(conflicts(m.box,b));
+    b.x1+=20;b.x2+=20;assert(!conflicts(m.box,b));
+    for(unsigned i=0;i<6;++i){auto q=tileFor(1280,720,i);assert(q.x>=0&&q.y>=0&&q.x+q.w<=1280&&q.y+q.h<=720);}
+  }
   // Image 20x16, padded to 20x20, prototype 5x5; two classes and two masks.
   std::vector<float> raw={10,10,12,12,.9f,.1f,1,0};
   std::vector<float> proto(50,-1.f);

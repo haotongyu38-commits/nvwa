@@ -1,6 +1,7 @@
 #include "trt_runtime.hpp"
 #include "trt_seg_runtime.hpp"
 #include "trt_roi_pose_runtime.hpp"
+#include <nvwa_common/zoom128_tiles.hpp>
 #include "preview_shm.hpp"
 #include "b54_raw_preview_producer.hpp"
 #include "b54_aux_worker.hpp"
@@ -117,6 +118,17 @@ class BoxPipeline final:public rclcpp::Node {
     std::vector<std::string> b123_roi_stage;
     std::vector<nvwa_trt::R9Keypoints> b123_roi_audit;
     nvwa::SegFrame seg_frame;
+    // B128: same acquisition, separate worker-owned results. The existing
+    // pair mutex joins both workers before ROI observes these fields.
+    nvwa::zoom128::Tile zoom_tile;
+    std::shared_ptr<Letterboxed> zoom_input;
+    int zoom_mode=0;
+    std::vector<nvwa::PoseBox> zoom_pose;
+    std::vector<nvwa::SegInstance> zoom_seg;
+    std::string zoom_pose_reason="NOT_SCHEDULED",zoom_seg_reason="NOT_SCHEDULED";
+    size_t zoom_pose_raw=0,zoom_seg_raw=0,zoom_added=0,zoom_global_pose=0;
+    double zoom_pre_ms=0.,zoom_pose_ms=0.,zoom_seg_ms=0.;
+    double zoom_pose_wait=0.,zoom_seg_wait=0.;
     bool pose_ok=false,seg_ok=false;
     int roi_matched=0,roi_processed=0,roi_valid=0,roi_batches=0;
     double roi_ms=0.,roi_infer_ms=0.,roi_wait_ms=0.;
@@ -538,6 +550,7 @@ private:
         job->dispatched=std::chrono::steady_clock::now();
         job->rx_steady_ns=rx_steady;job->rx_ros_ns=rx_ros;
         job->dispatch_begin_ns=begin_ns;job->preprocess_end_ns=end_ns;
+        prepareZoom(*job);
         // The viewer receives only frames admitted to the paired Pose+Seg pipeline.
         if(debug_pub_)debug_pub_->publish(*job->image);
         {
@@ -579,6 +592,7 @@ private:
       }
       const auto worker_start=steadyNs();
       runPose(*job);
+      runZoomPose(*job);
       {
         std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
         pose_wall_latency_.record(worker_start,steadyNs());
@@ -605,6 +619,7 @@ private:
       }
       const auto worker_start=steadyNs();
       runSeg(*job);
+      runZoomSeg(*job);
       {
         std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
         seg_wall_latency_.record(worker_start,steadyNs());
@@ -677,6 +692,7 @@ private:
       if(!fresh(job->stamp_ns)){++roi_expired_;continue;}
       const auto begin=steadyNs();job->roi_begin_ns=begin;
       try{
+        finishZoom(*job);
         job->roi_reason=roi_engine_?"NO_MATCH":"DETECT_SEG_ONLY";
         if(roi_engine_&&job->pose_ok&&job->seg_ok){
           std::vector<bool> merged_seg,merged_pose;
@@ -751,7 +767,11 @@ private:
       // Keep wire format and acquisition header. Don't publish detector-only
       // boxes as keypoint observations. Sparse points remain confidence zero.
       std::vector<const nvwa::PoseBox*> valid;
-      for(const auto& box:job->pose_boxes)if(nvwa_trt::r9ValidCorners(box)>=4)valid.push_back(&box);
+      // Active additions are preview-only observations, not extra raw
+      // keypoint wire messages (raw Seg was published by the Seg worker).
+      const size_t publish_count=job->zoom_added?job->zoom_global_pose:job->pose_boxes.size();
+      for(size_t i=0;i<publish_count;++i)if(nvwa_trt::r9ValidCorners(job->pose_boxes[i])>=4)
+        valid.push_back(&job->pose_boxes[i]);
       uint32_t index=0;
       for(const auto* b:valid){
         Keypoints out;out.header=job->image->header;
@@ -5847,6 +5867,177 @@ private:
         RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"Preview: %s",e.what());
       }
     }
+  }
+  // B128_ZOOM=shadow/active, default off. No new GPU contexts, no
+  // changes to weights or confidence; keep global workers as owners.
+  void prepareZoom(Job& job){
+    const char* env=std::getenv("B128_ZOOM");
+    job.zoom_mode=env&&std::string(env)=="active"?2:env&&std::string(env)=="shadow"?1:0;
+    if(!job.zoom_mode||observation_mode_!="r9_three_models"||!collect_geometry_inputs_)return;
+    if((job.sequence-1)%2)return;
+    const auto& image=*job.image;
+    job.zoom_tile=nvwa::zoom128::tileFor(int(image.width),int(image.height),unsigned(((job.sequence-1)/2)%6));
+    const auto t=job.zoom_tile;
+    if(!t.w||!fresh(job.stamp_ns))return;
+    const auto start=steadyNs();
+    try{
+      Image crop;crop.header=image.header;crop.encoding=image.encoding;
+      crop.is_bigendian=image.is_bigendian;crop.width=t.w;crop.height=t.h;crop.step=3*t.w;
+      crop.data.resize(size_t(crop.step)*t.h);
+      for(int y=0;y<t.h;++y)std::memcpy(crop.data.data()+size_t(y)*crop.step,
+        image.data.data()+size_t(y+t.y)*image.step+3*t.x,crop.step);
+      job.zoom_input=std::make_shared<Letterboxed>(nvwa_trt::preprocess(crop,640,640));
+      job.zoom_pose_reason=job.zoom_seg_reason="PREPARED";
+    }catch(const std::exception&){job.zoom_pose_reason=job.zoom_seg_reason="PREPROCESS_ERROR";}
+    job.zoom_pre_ms=(steadyNs()-start)*1e-6;
+  }
+  void runZoomPose(Job& job){
+    if(!job.zoom_input)return;
+    const auto start=steadyNs();
+    try{
+      const auto left=max_age_ns_-(now().nanoseconds()-job.stamp_ns);
+      if(!job.pose_ok||left<12000000LL)job.zoom_pose_reason="GLOBAL_OR_AGE_GATE";
+      else{
+        const auto raw=pose_engine_->infer(job.zoom_input->chw,std::max<int64_t>(1,std::min<int64_t>(6,left/1000000LL)),
+          "/tmp/nvwa_gpu0.pose.inference.lock");
+        job.zoom_pose_wait=pose_engine_->last_gpu_wait_ms.load();
+        const nvwa::PoseTensorView view{raw.data(),pose_engine_->anchors,31,pose_engine_->channels_first};
+        auto boxes=nvwa::decodeYolo11Pose(view,job.zoom_input->info,float(pose_conf_),float(iou_),32,false);
+        job.zoom_pose_raw=boxes.size();
+        if(!fresh(job.stamp_ns))job.zoom_pose_reason="EXPIRED";
+        else{
+          for(auto b:boxes)if(nvwa::zoom128::interiorBox(b,job.zoom_tile))
+            job.zoom_pose.push_back(nvwa::zoom128::nativeBox(b,job.zoom_tile));
+          job.zoom_pose_reason=job.zoom_pose.empty()?"NO_INTERIOR_BOX":"OK";
+        }
+      }
+    }catch(const nvwa::GpuAdmissionTimeout&){job.zoom_pose_reason="GPU_ADMISSION_TIMEOUT";}
+     catch(const std::exception&){job.zoom_pose_reason="INFERENCE_ERROR";}
+    job.zoom_pose_ms=(steadyNs()-start)*1e-6;
+  }
+  void runZoomSeg(Job& job){
+    if(!job.zoom_input)return;
+    const auto start=steadyNs();
+    try{
+      const auto left=max_age_ns_-(now().nanoseconds()-job.stamp_ns);
+      if(!job.seg_ok||left<12000000LL)job.zoom_seg_reason="GLOBAL_OR_AGE_GATE";
+      else{
+        const auto raw=seg_engine_->infer(job.zoom_input->chw,std::max<int64_t>(1,std::min<int64_t>(6,left/1000000LL)),
+          "/tmp/nvwa_gpu0.seg.inference.lock");
+        job.zoom_seg_wait=seg_engine_->lastGpuWaitMs();
+        const auto t=job.zoom_tile;
+        auto result=seg_engine_->decode(raw,job.zoom_input->info,t.w,t.h,float(seg_conf_),float(iou_),nvwa::SegDecodePolicy::Preview);
+        job.zoom_seg_raw=result.instances.size();
+        if(!fresh(job.stamp_ns))job.zoom_seg_reason="EXPIRED";
+        else{
+          for(auto& inst:result.instances){
+            if(job.zoom_seg.size()>=8)break;
+            if(nvwa::zoom128::liftMask(inst,t,int(job.image->width),int(job.image->height)))
+              job.zoom_seg.push_back(std::move(inst));
+          }
+          job.zoom_seg_reason=job.zoom_seg.empty()?result.reason:"OK";
+        }
+      }
+    }catch(const nvwa::GpuAdmissionTimeout&){job.zoom_seg_reason="GPU_ADMISSION_TIMEOUT";}
+     catch(const std::exception&){job.zoom_seg_reason="INFERENCE_ERROR";}
+    job.zoom_seg_ms=(steadyNs()-start)*1e-6;
+  }
+  // Independent material prefilter for new pairs only; not certification.
+  static bool zoomMaterial(const Image& im,const nvwa::SegInstance& inst){
+    const int w=int(im.width),h=int(im.height);
+    const auto& b=inst.box;
+    const int x=std::max(0,int(std::floor(b.x1))),y=std::max(0,int(std::floor(b.y1)));
+    const cv::Rect roi(x,y,std::min(w,int(std::ceil(b.x2)))-x,std::min(h,int(std::ceil(b.y2)))-y);
+    if(roi.width<=0||roi.height<=0)return false;
+    cv::Mat rgb(h,w,CV_8UC3,const_cast<uint8_t*>(im.data.data()),im.step),hsv;
+    cv::cvtColor(rgb(roi),hsv,im.encoding=="rgb8"?cv::COLOR_RGB2HSV:cv::COLOR_BGR2HSV);
+    size_t n=0,r=0,blue=0;
+    for(int j=0;j<roi.height;j+=2)for(int i=0;i<roi.width;i+=2){
+      if(!inst.mask[size_t(j+y)*w+i+x])continue;
+      ++n;const auto v=hsv.at<cv::Vec3b>(j,i);
+      if(v[1]<55||v[2]<45)continue;
+      if(v[0]<=18||v[0]>=165)++r;
+      else if(v[0]>=90&&v[0]<=140)++blue;
+    }
+    if(n<12)return false;
+    return double(b.class_id==0?r:b.class_id==1?blue:r+blue)/n>=.40;
+  }
+  void finishZoom(Job& job){
+    if(!job.zoom_mode)return;
+    const auto start=steadyNs();
+    job.zoom_global_pose=job.pose_boxes.size();
+    const size_t global_seg=job.seg_frame.instances.size();
+    std::vector<std::string> decisions(job.zoom_seg.size(),"NO_UNIQUE_PAIR");
+    std::vector<size_t> add_p,add_s;
+    std::string merge_reason="NOT_SCHEDULED";
+    try{
+      if(job.zoom_input&&job.pose_ok&&job.seg_ok&&fresh(job.stamp_ns)){
+        merge_reason="OK";
+        const auto assoc=nvwa::fusePreviewInstances(job.zoom_pose,job.zoom_seg,{}, {},
+          int(job.image->width),int(job.image->height));
+        for(size_t j=0;j<job.zoom_seg.size();++j){
+          if(assoc.seg_to_pose[j]<0)continue;
+          const size_t i=size_t(assoc.seg_to_pose[j]);
+          const auto& inst=job.zoom_seg[j];const auto& pb=job.zoom_pose[i];
+          if(pb.class_id!=inst.box.class_id){decisions[j]="CLASS_CONFLICT";continue;}
+          const auto test=[&](const nvwa::PoseBox& old){
+            return nvwa::zoom128::conflicts(pb,old)||nvwa::zoom128::conflicts(inst.box,old);
+          };
+          bool conflict=false;
+          for(const auto& old:job.pose_boxes)if(test(old))conflict=true;
+          for(const auto& old:job.seg_frame.instances)if(test(old.box))conflict=true;
+          for(size_t k:add_s)if(test(job.zoom_seg[k].box))conflict=true;
+          if(conflict){decisions[j]="OVERLAP_GLOBAL_OR_ZOOM";continue;}
+          if(add_s.size()>=2||job.pose_boxes.size()+add_p.size()>=100||
+             global_seg+add_s.size()>=32||!fresh(job.stamp_ns)||steadyNs()-start>=4000000LL){
+            decisions[j]="MERGE_BUDGET";continue;
+          }
+          if(!zoomMaterial(*job.image,inst)){decisions[j]="MATERIAL_GATE";continue;}
+          add_p.push_back(i);add_s.push_back(j);decisions[j]="SHADOW_NOVEL";
+        }
+        if(job.zoom_mode==2&&!add_s.empty()&&fresh(job.stamp_ns)&&steadyNs()-start<4000000LL){
+          // Reserve both vectors first. If allocation fails, no semantic
+          // change. Moves of vector-backed masks are allocation-free.
+          job.pose_boxes.reserve(job.pose_boxes.size()+add_p.size());
+          job.seg_frame.instances.reserve(global_seg+add_s.size());
+          for(size_t k=0;k<add_s.size();++k){
+            job.pose_boxes.push_back(job.zoom_pose[add_p[k]]);
+            job.seg_frame.instances.push_back(std::move(job.zoom_seg[add_s[k]]));
+            decisions[add_s[k]]="ADDED_PREVIEW";++job.zoom_added;
+          }
+        }
+      }
+    }catch(const std::exception&){merge_reason="MERGE_ERROR";}
+    if(!trace_pub_)return;
+    Array trace;trace.header=job.image->header;
+    Status meta;meta.name="b128/zoom/frame";
+    add(meta,"schema","B128_ZOOM_V1");add(meta,"sequence",std::to_string(job.sequence));
+    add(meta,"mode",job.zoom_mode==2?"active":"shadow");
+    const auto t=job.zoom_tile;add(meta,"tile",cv::format("%d,%d,%d,%d",t.x,t.y,t.w,t.h));
+    if(job.zoom_input){
+      add(meta,"scale",std::to_string(job.zoom_input->info.scale));
+      add(meta,"padding",cv::format("%.2f,%.2f",job.zoom_input->info.pad_x,job.zoom_input->info.pad_y));
+    }
+    add(meta,"global_pose",std::to_string(job.zoom_global_pose));add(meta,"global_seg",std::to_string(global_seg));
+    add(meta,"pose_raw",std::to_string(job.zoom_pose_raw));add(meta,"seg_raw",std::to_string(job.zoom_seg_raw));
+    add(meta,"pose_kept",std::to_string(job.zoom_pose.size()));add(meta,"seg_kept",std::to_string(job.zoom_seg.size()));
+    add(meta,"pose_reason",job.zoom_pose_reason);add(meta,"seg_reason",job.zoom_seg_reason);add(meta,"merge_reason",merge_reason);
+    add(meta,"novel_pairs",std::to_string(add_s.size()));add(meta,"added",std::to_string(job.zoom_added));
+    add(meta,"preprocess_ms",std::to_string(job.zoom_pre_ms));add(meta,"detect_ms",std::to_string(job.zoom_pose_ms));
+    add(meta,"seg_ms",std::to_string(job.zoom_seg_ms));add(meta,"merge_ms",std::to_string((steadyNs()-start)*1e-6));
+    add(meta,"pose_gpu_wait_ms",std::to_string(job.zoom_pose_wait));add(meta,"seg_gpu_wait_ms",std::to_string(job.zoom_seg_wait));
+    add(meta,"age_ms",std::to_string((now().nanoseconds()-job.stamp_ns)*1e-6));
+    trace.status.push_back(std::move(meta));
+    const auto row=[&](const char* name,size_t i,const nvwa::PoseBox& b,const std::string& decision){
+      Status r;r.name=name;
+      add(r,"sequence",std::to_string(job.sequence));add(r,"index",std::to_string(i));
+      add(r,"class",std::to_string(b.class_id));add(r,"score",std::to_string(b.score));
+      add(r,"box",cv::format("%.2f,%.2f,%.2f,%.2f",b.x1,b.y1,b.x2,b.y2));add(r,"decision",decision);
+      trace.status.push_back(std::move(r));
+    };
+    for(size_t i=0;i<job.zoom_pose.size();++i)row("b128/zoom/pose",i,job.zoom_pose[i],"OBSERVED");
+    for(size_t i=0;i<job.zoom_seg.size();++i)row("b128/zoom/seg",i,job.zoom_seg[i].box,decisions[i]);
+    trace_pub_->publish(trace);
   }
   void runPose(Job& job) {
     const auto& image=*job.image;
