@@ -233,6 +233,11 @@ public:
         onImage(std::move(msg));
       },opts);
     depth_preview_=declare_parameter<bool>("depth_preview",false);
+    if(declare_parameter<bool>("replay_geometry_video",false)){
+      if(!replay_fast_ack||!depth_preview_||render_enabled_)
+        throw std::runtime_error("Replay geometry video requires fast replay with depth and no async renderer");
+      replay_geometry_pub_=create_publisher<Image>("/br/vision/debug/replay_geometry",rclcpp::QoS(1).reliable());
+    }
     // Keep the diagnostic decode policy identical with or without a window.
     collect_geometry_inputs_=render||depth_preview_||observation_mode_!="legacy";
     const auto envFlag=[](const char* key){const char* v=std::getenv(key);return v&&std::string(v)=="1";};
@@ -5713,6 +5718,23 @@ private:
         // No PnP result can reach any production object or filter.
         if(b123_shadow_)try{enqueueB123Shadow(r.job,std::move(b123_legacy),std::move(b123_sampling));}
         catch(const std::exception& e){RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"B123 enqueue: %s",e.what());}
+        // Export the EXACT completed geometry panel after task/trace decisions.
+        // No async render snapshot, no re-drawing, no live-mode traffic.
+        if(replay_geometry_pub_){
+          try{
+            if(r.base.empty()||r.base.type()!=CV_8UC3)throw std::runtime_error("Missing replay geometry panel");
+            auto image=std::make_unique<Image>();
+            image->header=im.header;image->width=r.base.cols;image->height=r.base.rows;
+            image->encoding="bgr8";image->is_bigendian=false;image->step=image->width*3;
+            image->data.resize(size_t(image->step)*image->height);
+            for(int y=0;y<r.base.rows;++y)
+              std::memcpy(image->data.data()+size_t(y)*image->step,r.base.ptr(y),image->step);
+            replay_geometry_pub_->publish(std::move(image));
+          }catch(const std::exception& e){
+            // Controller will fail its exact image ACK rather than fabricate a frame.
+            RCLCPP_ERROR(get_logger(),"Replay geometry image: %s",e.what());
+          }
+        }
       }catch(const std::exception& e){
         reset_consensus();++geometry_errors_;
         RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"Depth preview: %s",e.what());
@@ -6599,7 +6621,7 @@ private:
   rclcpp::Subscription<Image>::SharedPtr image_sub_;
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
-  rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_;
+  rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_,replay_geometry_pub_;
   bool render_enabled_=false,depth_preview_=false,level_assumed_=false,split_assumed_=false;
   bool rigid_depth_track_=false,joint_top_enabled_=false,display_kalman_enabled_=true,jitter_audit_enabled_=false;
   bool preview_output_enabled_=true,collect_geometry_inputs_=false;

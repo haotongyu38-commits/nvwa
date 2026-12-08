@@ -165,3 +165,26 @@ latency percentiles and slowest frames. They propose investigation directions,
 not automatically relaxed thresholds or accuracy claims. Stage durations may
 overlap; missing measurements are omitted. Analysis is outside replay timing.
 Run python3 scripts/test_b128_replay_analysis.py for a dependency-free fixture.
+
+## Optional synchronized replay video
+```bash
+B128_REPLAY_VIDEO=1 B128_METRIC_RECT=preview B128_ZOOM=off \\
+  bash scripts/b128_replay.sh replay benchmark_v2 --label P1_video
+```
+Default remains video off. The legacy publish_debug_image topic is raw RGB,
+not a rendered image; the asynchronous preview may pair different snapshot
+stamps. The dedicated replay_geometry_video parameter instead publishes the
+already drawn geometry panel (normally 640x360) after the actual completed
+geometry trace. The controller requires exactly the same stamp and optical
+frame before advancing. Left panel uses the original RGB and raw Pose/Seg
+trace boxes/keypoint indices; right panel is the unmodified native geometry
+panel with CAD, tower cards and inferred markers. No extra model invocation,
+no live renderer, no changes to gates. VideoWriter writes replay.mp4 with
+nominal dataset FPS (176 frames at 10 FPS = 17.6s); video_frames.csv retains
+actual capture timestamps, including gaps. The MP4 is visually lossy and is
+not an algorithm input. All frames are decoded once to verify count before
+renaming the partial MP4. Missing images or encoding failure fail the run;
+no duplicate or stale substitution. run.json/summary.json include video
+metadata and performance_comparable=false. compare suppresses timing
+comparisons with video runs. Use a separate label and run video-off for
+performance acceptance. Requires rebuild and system Python OpenCV mp4v.

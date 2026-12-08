@@ -188,6 +188,11 @@ def analyze_run(run_dir):
     with gzip.open(trace,"rt",encoding="utf-8") as fh:
         report=analyze(map(json.loads,fh),run_dir)
     if report["frames"]!=manifest["expected_frames"]:raise ValueError("Trace frame count mismatch")
+    report["performance_comparable"]=manifest.get("performance_comparable",not manifest.get("video_mode",False))
+    if not report["performance_comparable"]:
+        path=run_dir/"bottlenecks.md"
+        path.write_text("> 视频回放：耗时仅供诊断，不可用作性能验收或基线对比。\n\n"+path.read_text(encoding="utf-8"),encoding="utf-8")
+    (run_dir/"bottlenecks.json").write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
     return report
 
 if __name__=="__main__":

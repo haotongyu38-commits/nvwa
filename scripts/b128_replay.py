@@ -23,6 +23,7 @@ TOPICS = ("/br/wrist/color/image_raw",
           "/br/wrist/color/camera_info")
 TRACE = "/br/diagnostics/b54_trace"
 REPLAY_ACK = "/br/diagnostics/b128_replay_ack"
+VIDEO_TOPIC = "/br/vision/debug/replay_geometry"
 SCHEMA = "b128_rgbd_cdr_v1"
 FLAGS = {"B121_TRACKING": "1", "B123_SHADOW": "1", "B123_EDGE_SHADOW": "1",
          "B123_FAR_MASK": "1", "B128_ZOOM": "off", "B128_METRIC_RECT": "preview",
@@ -477,6 +478,10 @@ def replay(a):
     cfg=config(src/"camera.yaml")
     if int(cfg["ROS_DOMAIN_ID"])==int(os.environ.get("B128_REPLAY_DOMAIN","88")):
         die("Replay domain must differ from configured live domain")
+    video_flag=os.environ.get("B128_REPLAY_VIDEO","0")
+    if video_flag not in ("0","1"):die("B128_REPLAY_VIDEO must be 0 or 1")
+    video_enabled=video_flag=="1"
+    if video_enabled and not a.label:die("Video replay requires a separate explicit --label")
     label=a.label or commit[:8]
     dest=BASE/"runs"/a.dataset/label
     if dest.exists():die(f"Run exists: {dest}; use another label")
@@ -505,7 +510,8 @@ def replay(a):
                     ("B53_","B54_","B56_","B121_","B123_","B128_"))},
                 "clock":"recorded acquisition stamps; one frame at a time; NOT live latency",
                 "scope":"optical local, no IMU/TF; GPU/geometry wall budgets retained",
-                "expected_frames":manifest["frames"],"complete":False}
+                "expected_frames":manifest["frames"],"complete":False,
+                "video_mode":video_enabled,"performance_comparable":not video_enabled}
     # Configure the same large-message transport in both processes BEFORE
     # rclpy.init. The override is confined to this replay process tree.
     # No global Fast DDS configuration or live camera changes.
@@ -533,6 +539,11 @@ def replay(a):
     results=[]
     trace_by_stamp={}
     waiting_stamp=None
+    video_by_stamp={}
+    video=None
+    def on_video(msg):
+        if waiting_stamp is not None and stamp(msg)==waiting_stamp:
+            video_by_stamp[waiting_stamp]=msg
     last_stats={}
     last_stats_stamp=None
     trace_seen=collections.Counter()
@@ -595,6 +606,11 @@ def replay(a):
         ack_sub=node.create_subscription(DiagnosticArray,REPLAY_ACK,on_ack,reliable)
         stats_sub=node.create_subscription(DiagnosticArray,"/br/diagnostics/box_pipeline_stats",on_stats,qos)
         task_sub=node.create_subscription(DiagnosticArray,"/br/diagnostics/b53_task_preview",on_task,qos)
+        if video_enabled:
+            from b128_replay_video import ReplayVideo
+            video=ReplayVideo(dest,manifest["requested_fps"])
+            video_sub=node.create_subscription(types[0],VIDEO_TOPIC,on_video,reliable)
+            print("VIDEO MODE: visual inspection only; performance measurements are not comparable",flush=True)
         args=[str(exe),"--ros-args","-p","use_sim_time:=true",
               "-p","depth_preview:=true","-p","render_preview:=false","-p","publish_debug_image:=false",
               "-p","replay_reliable_transport:=true","-p","replay_fast_ack:=true",
@@ -603,12 +619,14 @@ def replay(a):
               "-p","preprocess_threads:="+env["B53_PREPROCESS_THREADS"],
               "-p","max_frame_age_s:="+env["B53_MAX_FRAME_AGE"],"-p","rgbd_sync_tolerance_ms:="+env["B53_SYNC_MS"],
               "-p","preview_track_use_odom:=false","-p","preview_use_imu_gravity:=false"]
+        if video_enabled:args+=["-p","replay_geometry_video:=true"]
         proc=launch(args,dest/"pipeline.log",env)
         deadline=time.monotonic()+60
         while not (all(p.get_subscription_count()>=1 for p in pubs) and
                    clock.get_subscription_count()>=1 and node.count_publishers(TRACE)>=1 and
                    node.count_publishers("/br/diagnostics/box_pipeline_stats")>=1 and
-                   node.count_publishers(REPLAY_ACK)>=1):
+                   node.count_publishers(REPLAY_ACK)>=1 and
+                   (not video_enabled or node.count_publishers(VIDEO_TOPIC)>=1)):
             child_ok(proc,dest/"pipeline.log")
             if time.monotonic()>deadline:die("Pipeline discovery timeout; inspect pipeline.log")
             rclpy.spin_once(node,timeout_sec=.1)
@@ -687,6 +705,19 @@ def replay(a):
                     value=number(summary.get(key))
                     if value is None or abs(value-delta/1e6)>.011:
                         die(f"Frame {i}: wrong acquisition offset {key}={value} expected {delta/1e6}")
+                if video_enabled:
+                    # Hold this exact simulated tick until its completed native
+                    # geometry panel arrives. Never substitute an older frame.
+                    deadline=time.monotonic()+a.timeout
+                    while t not in video_by_stamp:
+                        child_ok(proc,dest/"pipeline.log")
+                        if time.monotonic()>=deadline:
+                            checkpoint("VIDEO_ACK_TIMEOUT",i,t,tick)
+                            die(f"Frame {i}: missing exact geometry video image")
+                        rclpy.spin_once(node,timeout_sec=.02)
+                    rendered=video_by_stamp.pop(t)
+                    if rendered.header.frame_id!=frame:die(f"Frame {i}: geometry video frame_id mismatch")
+                    video.add(i,t,msgs[0],rendered,status)
                 result={"frame_id":i,"stamp_ns":t,"frame":frame,"wall_ms":wall_ms,"status":status,
                         "clock_ack_ms":clock_ms,"info_ack_ms":info_ms,"depth_ack_ms":depth_ms,
                         "input_prepare_ms":prep_ms}
@@ -712,8 +743,16 @@ def replay(a):
         replay_elapsed=time.monotonic()-replay_start
         if len(results)!=manifest["frames"]:
             die("Frame count mismatch")
+        if video_enabled:
+            provenance["video"]=video.finish(manifest["frames"])
+            provenance["video"]["sha256"]=sha(dest/"replay.mp4")
+            provenance["video"]["index_sha256"]=sha(dest/"video_frames.csv")
         with gzip.open(dest/"geometry.jsonl.gz","rt",encoding="utf-8") as fh:
             report=summarize(json.loads(line) for line in fh)
+        report["performance_comparable"]=not video_enabled
+        if video_enabled:
+            report["video"]=provenance["video"]
+            report["note"]+="; VIDEO MODE: timing is not a performance baseline"
         report["replay_timing"]={"startup_s":replay_start-launch_start,
                                  "replay_loop_s":replay_elapsed,
                                  "actual_replay_fps":len(results)/max(.001,replay_elapsed),
@@ -735,6 +774,7 @@ def replay(a):
         except Exception as exc:
             print(f"Replay complete, analysis failed: {exc}; rerun scripts/b128_replay.sh analyze {a.dataset} {label}",file=sys.stderr)
     finally:
+        if video is not None:video.close()
         stop(proc)
         db.close()
         node.destroy_node()
@@ -764,10 +804,13 @@ def compare(a):
         v,w=[s["distance_bins"][b] for s in summaries]
         print(b+" | "+" | ".join(f"{v.get(k,0)}/{w.get(k,0)}" for k in
               ("ordinary_rows","noninferred_cad","inferred_rows","metric_preview")))
-    for k in ("geometry_ms","step_wall_ms","metric_preview_frames","display_full_metric_frames","metric_reasons"):
+    perf_ok=all(m.get("performance_comparable",not m.get("video_mode",False)) for m in ms)
+    if not perf_ok:print("WARNING: video replay present; timing comparison disabled")
+    keys=("geometry_ms","step_wall_ms") if perf_ok else ()
+    for k in keys+("metric_preview_frames","display_full_metric_frames","metric_reasons"):
         print(k, json.dumps(summaries[0][k]),"->",json.dumps(summaries[1][k]))
     print("handshake",ms[0].get("handshake","legacy_stats_timer"),"->",ms[1].get("handshake","legacy_stats_timer"))
-    print("replay_timing",json.dumps(summaries[0].get("replay_timing")),"->",json.dumps(summaries[1].get("replay_timing")))
+    if perf_ok:print("replay_timing",json.dumps(summaries[0].get("replay_timing")),"->",json.dumps(summaries[1].get("replay_timing")))
     print("Same frames, but instance counts can differ. No ground-truth accuracy or live latency claim.")
 
 def analyze_existing(a):
