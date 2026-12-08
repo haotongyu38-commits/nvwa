@@ -19,6 +19,25 @@ int main(){
     b.x1+=20;b.x2+=20;assert(!conflicts(m.box,b));
     for(unsigned i=0;i<6;++i){auto q=tileFor(1280,720,i);assert(q.x>=0&&q.y>=0&&q.x+q.w<=1280&&q.y+q.h<=720);}
   }
+  {
+    using namespace nvwa::zoom128;
+    const int w=100,h=100;
+    auto rectangle=[&](int x0,int y0,int x1,int y1){
+      SegInstance s;s.box={float(x0),float(y0),float(x1),float(y1),.9f,0,{}};
+      s.mask.assign(w*h,0);
+      for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x)s.mask[y*w+x]=1;
+      return s;
+    };
+    const auto p=rectangle(10,10,50,90),a=rectangle(10,10,50,49),b=rectangle(10,51,50,90);
+    auto e=splitMaskEvidence(p,a,b,w,h);
+    assert(e.valid&&e.parent_coverage>.95&&e.sibling_overlap==0);
+    assert(!splitMaskEvidence(p,a,a,w,h).valid);
+    auto wrong=b;wrong.box.class_id=2;assert(!splitMaskEvidence(p,a,wrong,w,h).valid);
+    auto sparse=b;std::fill(sparse.mask.begin(),sparse.mask.end(),0);
+    assert(!splitMaskEvidence(p,a,sparse,w,h).valid);
+    auto shifted=rectangle(30,51,70,90);
+    assert(!splitMaskEvidence(p,a,shifted,w,h).valid);
+  }
   // Image 20x16, padded to 20x20, prototype 5x5; two classes and two masks.
   std::vector<float> raw={10,10,12,12,.9f,.1f,1,0};
   std::vector<float> proto(50,-1.f);

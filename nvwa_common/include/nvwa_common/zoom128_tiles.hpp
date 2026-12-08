@@ -42,4 +42,50 @@ inline bool conflicts(const PoseBox& a,const PoseBox& b){
     std::max(0.f,std::min(a.y2,b.y2)-std::max(a.y1,b.y1));
   return bboxIoU(a,b)>=.35f||(small>0&&inter/small>=.70);
 }
+struct SplitEvidence {
+  bool valid=false;
+  double parent_coverage=0.,a_inside=0.,b_inside=0.,sibling_overlap=0.;
+};
+inline double intersectionArea(const PoseBox& a,const PoseBox& b){
+  return std::max(0.f,std::min(a.x2,b.x2)-std::max(a.x1,b.x1))*
+    std::max(0.f,std::min(a.y2,b.y2)-std::max(a.y1,b.y1));
+}
+// Fast box prefilter only. A parent must plausibly contain two *distinct*
+// children of the same BASE class. TOP stays on its original path.
+inline bool splitBoxes(const PoseBox& parent,const PoseBox& a,const PoseBox& b){
+  const double pa=area(parent),aa=area(a),ba=area(b);
+  if(parent.class_id<0||parent.class_id>1||a.class_id!=parent.class_id||
+     b.class_id!=parent.class_id||pa<=0||aa<=0||ba<=0)return false;
+  if(aa<.20*pa||ba<.20*pa||aa>.72*pa||ba>.72*pa)return false;
+  if(intersectionArea(parent,a)<.80*aa||intersectionArea(parent,b)<.80*ba)return false;
+  return intersectionArea(a,b)<=.18*std::min(aa,ba);
+}
+// Native pixel evidence: do not split using just bounding boxes or nominal
+// dimensions. Decoder masks are bounded by their own boxes. All masks come
+// from the same acquisition. The pixel loop has a fixed area limit.
+inline SplitEvidence splitMaskEvidence(const SegInstance& parent,
+    const SegInstance& a,const SegInstance& b,int w,int h){
+  SplitEvidence out;
+  if(w<=0||h<=0||w>4096||h>4096||!splitBoxes(parent.box,a.box,b.box))return out;
+  const size_t n=size_t(w)*h;
+  if(parent.mask.size()!=n||a.mask.size()!=n||b.mask.size()!=n)return out;
+  const auto& p=parent.box;const auto& x=a.box;const auto& y=b.box;
+  const int l=int(std::floor(std::clamp(std::min({p.x1,x.x1,y.x1}),0.f,float(w))));
+  const int t=int(std::floor(std::clamp(std::min({p.y1,x.y1,y.y1}),0.f,float(h))));
+  const int r=int(std::ceil(std::clamp(std::max({p.x2,x.x2,y.x2}),0.f,float(w))));
+  const int d=int(std::ceil(std::clamp(std::max({p.y2,x.y2,y.y2}),0.f,float(h))));
+  if(r<=l||d<=t||size_t(r-l)*(d-t)>250000)return out;
+  size_t np=0,na=0,nb=0,pa=0,pb=0,pu=0,ab=0;
+  for(int j=t;j<d;++j)for(int i=l;i<r;++i){
+    const size_t k=size_t(j)*w+i;
+    const bool p=parent.mask[k]!=0,a0=a.mask[k]!=0,b0=b.mask[k]!=0;
+    np+=p;na+=a0;nb+=b0;pa+=p&&a0;pb+=p&&b0;pu+=p&&(a0||b0);ab+=a0&&b0;
+  }
+  if(np<96||na<48||nb<48)return out;
+  out.parent_coverage=double(pu)/np;out.a_inside=double(pa)/na;
+  out.b_inside=double(pb)/nb;out.sibling_overlap=double(ab)/std::min(na,nb);
+  out.valid=out.parent_coverage>=.72&&out.a_inside>=.75&&out.b_inside>=.75&&
+    out.sibling_overlap<=.10&&na>=.20*np&&nb>=.20*np;
+  return out;
+}
 }

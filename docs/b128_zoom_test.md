@@ -32,3 +32,25 @@ guarantee. Test shadow first using same fixed scene, then active if shadow
 adds real blocks. Compare close/middle/far and negative background.
 Tests added for crop mapping, pixel copy, clipping and containment. Not
 compiled or tested with camera on the remote host.
+
+## V2: split-only experiment (2026-12-08)
+User captures of build 090218e: 1181 ACTIVE geometry frames, 39 appended
+candidates (5 CAD), 728 local masks blocked by overlap. SHADOW seq 45
+contains two same-class small red boxes within one large red global box.
+This is box-level evidence, not ground truth. No raw masks were recorded.
+New B128_ZOOM=split-shadow or split runs ONLY the same-frame split path,
+not V1 append. Require two unique same-class Detect/Seg pairs, same base
+class as parent, distinct boxes, native mask union covering >=72% parent,
+each child >=75% inside parent, <=10% mutual overlap, material support.
+Reject competing global masks and shared detector boxes; no TOP split.
+One split per frame; <=12 mask tests; original 4ms merge gate retained
+with bounded mask area, not a hard realtime guarantee. Replace original
+merged Seg in internal preview, replace conflicting internal detector
+boxes, preserve unaffected global boxes first. Raw Seg topic stays global;
+conflicting raw Pose boxes are omitted on split frames rather than publishing
+local proposals as raw keypoint observations. Bench only; no actuation.
+No geometry, threshold, model or existing OFF/SHADOW/ACTIVE change.
+V2 trace: split_reason, split_applied, parent/children/input indices,
+coverage/inside/overlap. Native geometry indices can be joined by stamp
+and sequence. Compare split-shadow before split; record same scene.
+Synthetic mask tests added, no full ROS2 build or camera test remotely.
