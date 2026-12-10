@@ -3886,6 +3886,7 @@ private:
         add(geometry_summary,"track_confirmed",std::to_string(b129_track_confirmed_));
         add(geometry_summary,"track_coasted",std::to_string(b129_track_coasted_));
         add(geometry_summary,"track_live",std::to_string(b129_tracker_.live()));
+        add(geometry_summary,"zoom_prepared",std::to_string(zoom_prepared_));
         add(geometry_summary,"coast_marked",std::to_string(b129_coast_marked_));
         add(geometry_summary,"coast_outrange",std::to_string(b129_coast_outrange_));
         add(geometry_summary,"coast_lost",std::to_string(b129_coast_lost_));
@@ -6611,6 +6612,7 @@ private:
       job.zoom_pose_reason=job.zoom_seg_reason="PREPARED";
     }catch(const std::exception&){job.zoom_pose_reason=job.zoom_seg_reason="PREPROCESS_ERROR";}
     job.zoom_pre_ms=(steadyNs()-start)*1e-6;
+    if(job.zoom_input)++zoom_prepared_;
   }
   void runZoomPose(Job& job){
     if(!job.zoom_input)return;
@@ -7130,6 +7132,7 @@ private:
   bool b129_track_on_=true;
   size_t b129_track_new_=0,b129_track_confirmed_=0,b129_track_coasted_=0;
   size_t b129_coast_marked_=0,b129_coast_outrange_=0,b129_coast_lost_=0;
+  size_t zoom_prepared_=0;
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_,replay_geometry_pub_;
