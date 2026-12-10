@@ -511,7 +511,7 @@ def replay(a):
                 "clock":"recorded acquisition stamps; one frame at a time; NOT live latency",
                 "scope":"optical local, no IMU/TF; GPU/geometry wall budgets retained",
                 "expected_frames":manifest["frames"],"complete":False,
-                "video_mode":video_enabled,"performance_comparable":not video_enabled}
+                "video_mode":video_enabled,"performance_comparable":not video_enabled and env.get("B129_ORACLE_EXPORT")!="1"}
     # Configure the same large-message transport in both processes BEFORE
     # rclpy.init. The override is confined to this replay process tree.
     # No global Fast DDS configuration or live camera changes.
@@ -749,7 +749,7 @@ def replay(a):
             provenance["video"]["index_sha256"]=sha(dest/"video_frames.csv")
         with gzip.open(dest/"geometry.jsonl.gz","rt",encoding="utf-8") as fh:
             report=summarize(json.loads(line) for line in fh)
-        report["performance_comparable"]=not video_enabled
+        report["performance_comparable"]=provenance["performance_comparable"]
         if video_enabled:
             report["video"]=provenance["video"]
             report["note"]+="; VIDEO MODE: timing is not a performance baseline"
@@ -805,7 +805,7 @@ def compare(a):
         print(b+" | "+" | ".join(f"{v.get(k,0)}/{w.get(k,0)}" for k in
               ("ordinary_rows","noninferred_cad","inferred_rows","metric_preview")))
     perf_ok=all(m.get("performance_comparable",not m.get("video_mode",False)) for m in ms)
-    if not perf_ok:print("WARNING: video replay present; timing comparison disabled")
+    if not perf_ok:print("WARNING: diagnostic/export or video replay present; timing comparison disabled")
     keys=("geometry_ms","step_wall_ms") if perf_ok else ()
     for k in keys+("metric_preview_frames","display_full_metric_frames","metric_reasons"):
         print(k, json.dumps(summaries[0][k]),"->",json.dumps(summaries[1][k]))
