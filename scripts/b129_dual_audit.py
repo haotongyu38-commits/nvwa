@@ -58,6 +58,21 @@ def main():
                     check(n["available_seams"] == n["producer_measured_seams"] + n["producer_added"], "available closure")
                     check(n["seams"] <= n["available_seams"], "visited exceeds available")
                     check(not complete or n["seams"] == n["available_seams"], "complete scan mismatch")
+                    if p+"joint_size_pass" in v:
+                        joint_keys = ("joint_size_pass", "joint_center_attempts",
+                                      "joint_center_candidates", "joint_center_infeasible",
+                                      "joint_face_rejected", "joint_accepted")
+                        try:
+                            n.update({k: int(v[p+k]) for k in joint_keys})
+                        except (KeyError, ValueError) as exc:
+                            report["errors"].append([frame["frame_id"], name, size, str(exc)])
+                            continue
+                        check(n["joint_size_pass"] <= n["pair_pass"], "joint size count")
+                        check(n["joint_center_attempts"] <= n["joint_size_pass"], "joint center count")
+                        check(n["joint_center_candidates"] <= 5*n["joint_center_attempts"], "joint search bound")
+                        check(n["joint_center_infeasible"] <= n["joint_center_attempts"], "joint infeasible count")
+                        check(n["joint_accepted"] <= n["accepted_seams"], "joint accepted count")
+                        check(n["joint_accepted"] <= n["joint_center_attempts"], "joint acceptance bound")
                     n["unvisited_seams"] = n["available_seams"] - n["seams"]
                     n["instances_with_seams"] = int(n["seams"] > 0)
                     n["incomplete_nonempty_scans"] = int(n["available_seams"] > 0 and not complete)
