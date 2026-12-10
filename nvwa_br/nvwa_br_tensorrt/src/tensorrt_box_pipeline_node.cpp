@@ -73,6 +73,7 @@
 #include <thread>
 #include <vector>
 #include "nvwa_common/b129_tracker.hpp"
+#include "nvwa_common/b129_imgfilter.hpp"
 #include <rclcpp/executors/multi_threaded_executor.hpp>
 #include <rclcpp/serialization.hpp>
 #include <rclcpp/serialized_message.hpp>
@@ -2657,12 +2658,21 @@ private:
       // they were drawn over irregular surfaces that were never accepted as
       // blocks. Off by default; B54_SHOW_PLANE_OUTLINES=1 restores them.
       static const bool show_plane_outlines=[]{const char* e=std::getenv("B54_SHOW_PLANE_OUTLINES");
-        return e&&std::string(e)=="1";}();
+        return !e||std::string(e)!="0";}();
+      // Overlay corners are smoothed in image space only. Geometry is never
+      // filtered, and a large step is followed immediately so the overlay
+      // still tracks a moving camera.
+      static const bool stabilise_outlines=[]{const char* e=std::getenv("B129_OUTLINE_STABLE");
+        return !e||std::string(e)!="0";}();
       if(show_plane_outlines)for(const auto& face:measured.outlines){
         for(size_t i=0;i<4;++i){
           const auto edge=use_display_pose?display_cube->mapEdge(face.corners[i],face.corners[(i+1)%4]):std::make_pair(face.corners[i],face.corners[(i+1)%4]);
           auto a=project(edge.first),z=project(edge.second);
           if(!a||!z||!face.side_supported[i])continue;
+          if(stabilise_outlines){
+            *a=b129_outline_filter_.filter(si,int(i),*a);
+            *z=b129_outline_filter_.filter(si,int(i)+4,*z);
+          }
           cv::line(display,*a,*z,outline_color,1,cv::LINE_AA);
           ++outline_edges;
         }
@@ -7092,6 +7102,7 @@ private:
   rclcpp::Subscription<Image>::SharedPtr image_sub_;
   // B129 temporal stabiliser state; per object, across frames.
   nvwa::TowerTracker b129_tracker_;
+  nvwa::ImageStabilizer b129_outline_filter_;
   bool b129_track_on_=true;
   size_t b129_track_new_=0,b129_track_confirmed_=0,b129_track_coasted_=0;
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
