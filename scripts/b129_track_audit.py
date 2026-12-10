@@ -25,10 +25,10 @@ def load(root):
                 if name.startswith("b53/instance/"):
                     if str(v.get("geom_cad_available")) == "true":
                         cad += 1
-                    tid = v.get("track_id")
+                    tid = v.get("b129_track_id")
                     if tid is not None and str(tid) not in ("0", "None"):
                         ids.append(int(tid))
-                        states[str(v.get("track_state"))] = states.get(str(v.get("track_state")), 0) + 1
+                        states[str(v.get("b129_track_state"))] = states.get(str(v.get("b129_track_state")), 0) + 1
                 if name == "b53/frame":
                     for k in ("b129_track_new", "b129_track_confirmed", "b129_track_coasted", "b129_track_live"):
                         if k in v:
