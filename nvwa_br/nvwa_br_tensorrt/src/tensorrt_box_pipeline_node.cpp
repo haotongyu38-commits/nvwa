@@ -3895,6 +3895,8 @@ private:
           add(geometry_summary,"coast_calls",std::to_string(cs.calls));
           add(geometry_summary,"coast_no_start",std::to_string(cs.no_start));
           add(geometry_summary,"coast_no_track",std::to_string(cs.no_track));
+          add(geometry_summary,"coast_no_track_empty",std::to_string(cs.no_track_empty));
+          add(geometry_summary,"coast_no_track_busy",std::to_string(cs.no_track_busy));
           add(geometry_summary,"coast_unconfirmed",std::to_string(cs.unconfirmed));
           add(geometry_summary,"coast_no_cube",std::to_string(cs.no_cube));
           add(geometry_summary,"coast_degenerate",std::to_string(cs.degenerate));

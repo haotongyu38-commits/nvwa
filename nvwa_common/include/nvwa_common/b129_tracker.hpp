@@ -124,7 +124,14 @@ class TowerTracker {
     if(!started_){++coast_stats_.no_start;return false;}
     if(stamp_ns>stamp_)roll(stamp_ns);
     const int best=match(o);
-    if(best<0){++coast_stats_.no_track;return false;}
+    if(best<0){
+      ++coast_stats_.no_track;
+      // An empty track set is irreducible: the object is new and has no
+      // history to hold onto. A populated set that still failed is a real
+      // association loss and is worth chasing.
+      if(tracks_.empty())++coast_stats_.no_track_empty;else ++coast_stats_.no_track_busy;
+      return false;
+    }
     auto& t=tracks_[size_t(best)];
     if(!t.confirmed){++coast_stats_.unconfirmed;return false;}
     if(!t.has_cube){++coast_stats_.no_cube;return false;}
@@ -155,8 +162,8 @@ class TowerTracker {
   }
   size_t size()const{return tracks_.size();}
   struct CoastStats {
-    size_t calls=0,no_start=0,no_track=0,unconfirmed=0,no_cube=0,
-           degenerate=0,expired=0,capped=0,ok=0;
+    size_t calls=0,no_start=0,no_track=0,no_track_empty=0,no_track_busy=0,
+           unconfirmed=0,no_cube=0,degenerate=0,expired=0,capped=0,ok=0;
   };
   const CoastStats& coast_stats()const{return coast_stats_;}
 
