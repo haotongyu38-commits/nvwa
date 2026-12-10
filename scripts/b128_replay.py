@@ -507,7 +507,7 @@ def replay(a):
                 "engine_sha256":engine_hashes,"flags":{k:env[k] for k in FLAGS},
                 "roi_order":env["B123_KPT_ORDER"],"roi_expected_sha256":env.get("B123_EXPECTED_ROI_SHA256",""),
                 "effective_experiment_env":{k:v for k,v in env.items() if k.startswith(
-                    ("B53_","B54_","B56_","B121_","B123_","B128_"))},
+                    ("B53_","B54_","B56_","B121_","B123_","B128_","B129_"))},
                 "clock":"recorded acquisition stamps; one frame at a time; NOT live latency",
                 "scope":"optical local, no IMU/TF; GPU/geometry wall budgets retained",
                 "expected_frames":manifest["frames"],"complete":False,
