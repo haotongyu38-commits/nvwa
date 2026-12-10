@@ -163,6 +163,29 @@ static void dualScaleFixtures(){
   assert(dualPreviewTransverse(.33,.06,.35));
   assert(!dualPreviewTransverse(.32,.06,.35));
   assert(!dualPreviewTransverse(.33,.05,.35));
+  // Both transverse supports are full, but an asymmetric visible seam
+  // is only 125 mm long. The true 350 mm center is not the seam midpoint.
+  auto partial=m;
+  partial.edges[0].a=anchor+.050*line;
+  partial.edges[0].b=anchor+half*line;
+  assert(dualJointSize(.125,.35,.35,.35,rangeDepthBand(2.)));
+  assert(!dualJointSize(.125,.35,.20,.35,rangeDepthBand(2.)));
+  assert(!dualJointSize(.125,.38,.35,.35,rangeDepthBand(2.)));
+  assert(!dualJointSize(.35,.35,.04,.35,rangeDepthBand(2.)));
+  assert(!previewDualFaceCube(partial,clean,edge,mask,1.,1.,K,D,&reason,true,true));
+  DualFaceScaleAudit joint{};
+  const auto fitted=previewDualFaceCube(partial,clean,edge,mask,1.,1.,K,D,&reason,true,true,&joint,true);
+  assert(fitted&&fitted->inferred&&fitted->size_status==CadSizeStatus::NOT_MEASURED);
+  assert((fitted->center-truth.center).norm()<.02);
+  assert(joint.joint_size_pass==1&&joint.joint_accepted==1&&joint.joint_shift_mm>80.);
+  assert(joint.joint_center_candidates<=5&&joint.joint_face_support>=.85);
+  assert(joint.seams==joint.accepted_seams+joint.rejectedSeams());
+  auto blocked=clean;
+  for(int i=0;i<40;++i)blocked.emplace_back(truth.center+Eigen::Vector3d(.0001*i,0.,0.));
+  DualFaceScaleAudit joint_conflict{};
+  assert(!previewDualFaceCube(partial,blocked,edge,mask,1.,1.,K,D,&reason,true,true,&joint_conflict,true));
+  assert(joint_conflict.joint_accepted==0&&joint_conflict.foreign_rejected==1);
+  assert(joint_conflict.seams==joint_conflict.accepted_seams+joint_conflict.rejectedSeams());
   // Independently supported 9-degree deviation: measured producer's .15
   // gate misses it, but R2 can construct a preview seam without changing m.
   auto skew=m;skew.edges.clear();
