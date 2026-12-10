@@ -3881,6 +3881,18 @@ private:
         add(geometry_summary,"track_confirmed",std::to_string(b129_track_confirmed_));
         add(geometry_summary,"track_coasted",std::to_string(b129_track_coasted_));
         add(geometry_summary,"track_live",std::to_string(b129_tracker_.live()));
+        {
+          const auto& cs=b129_tracker_.coast_stats();
+          add(geometry_summary,"coast_calls",std::to_string(cs.calls));
+          add(geometry_summary,"coast_no_start",std::to_string(cs.no_start));
+          add(geometry_summary,"coast_no_track",std::to_string(cs.no_track));
+          add(geometry_summary,"coast_unconfirmed",std::to_string(cs.unconfirmed));
+          add(geometry_summary,"coast_no_cube",std::to_string(cs.no_cube));
+          add(geometry_summary,"coast_degenerate",std::to_string(cs.degenerate));
+          add(geometry_summary,"coast_expired",std::to_string(cs.expired));
+          add(geometry_summary,"coast_capped",std::to_string(cs.capped));
+          add(geometry_summary,"coast_ok",std::to_string(cs.ok));
+        }
         for(const auto& x:before_plane)add(geometry_summary,"geom_preplane_fail_"+x.first,std::to_string(x.second));
         for(const auto& x:after_plane)add(geometry_summary,"geom_postplane_fail_"+x.first,std::to_string(x.second));
         for(const auto& x:not_attempted)add(geometry_summary,"geom_skipped_"+x.first,std::to_string(x.second));

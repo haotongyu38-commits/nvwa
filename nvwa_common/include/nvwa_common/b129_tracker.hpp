@@ -120,18 +120,21 @@ class TowerTracker {
   // Look up the track covering a detection that produced no cube. Returns a
   // confirmed, unexpired track so the caller may hold the last cube.
   bool coast(uint64_t stamp_ns,const TrackObservation& o,TrackState& out){
-    if(!started_)return false;
+    ++coast_stats_.calls;
+    if(!started_){++coast_stats_.no_start;return false;}
     if(stamp_ns>stamp_)roll(stamp_ns);
     const int best=match(o);
-    if(best<0)return false;
+    if(best<0){++coast_stats_.no_track;return false;}
     auto& t=tracks_[size_t(best)];
-    if(!t.confirmed||!t.has_cube)return false;
+    if(!t.confirmed){++coast_stats_.unconfirmed;return false;}
+    if(!t.has_cube){++coast_stats_.no_cube;return false;}
     // Never coast on a degenerate cube: an unset edge would poison every
     // downstream size and projection computation.
-    if(!(t.cube.edge>0.05)||!t.cube.center.allFinite())return false;
-    if(t.misses>hold_)return false;
+    if(!(t.cube.edge>0.05)||!t.cube.center.allFinite()){++coast_stats_.degenerate;return false;}
+    if(t.misses>hold_){++coast_stats_.expired;return false;}
     // Bounded hold: at most `hold_` consecutive coasted frames per track.
-    if(t.coasts>=hold_)return false;
+    if(t.coasts>=hold_){++coast_stats_.capped;return false;}
+    ++coast_stats_.ok;
     out.id=t.id;out.class_id=t.class_id;out.hits=t.hits;out.misses=t.misses;
     out.confirmed=true;out.coasted=true;out.is_new=false;
     // Deliberately do NOT mark the track as matched. A coasted frame must
@@ -151,6 +154,11 @@ class TowerTracker {
       [](const Track& t){return t.confirmed&&t.misses<=0;}));
   }
   size_t size()const{return tracks_.size();}
+  struct CoastStats {
+    size_t calls=0,no_start=0,no_track=0,unconfirmed=0,no_cube=0,
+           degenerate=0,expired=0,capped=0,ok=0;
+  };
+  const CoastStats& coast_stats()const{return coast_stats_;}
 
  private:
   struct Track {
@@ -237,6 +245,7 @@ class TowerTracker {
   double alpha_=0.35;
   uint64_t stamp_=0,last_frame_=0;
   bool started_=false;
+  CoastStats coast_stats_;
 };
 
 }  // namespace nvwa
