@@ -3677,7 +3677,12 @@ private:
       ++cert_reset_count;
       multi_tower_rotation=0;b121_tracker_.reset();
       if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();tower_semantic.reset();cropped_base_verdict={};}
-      tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
+      tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();flip_stabilizer_.reset();
+      // weighted_tracker_ is deliberately NOT reset here. This consensus reset
+      // fires on display wobble (111 times in 176 frames on the recorded set),
+      // and wiping the identity history with it renamed every stationery block
+      // on almost every frame. The tracker ages its own tracks out by time and
+      // absence, so a stale identity can only fail to match, never linger.local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
       std::shared_ptr<Job> request;
