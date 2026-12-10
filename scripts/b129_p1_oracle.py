@@ -50,7 +50,15 @@ def search(patch, up, edges, keep=18):
     for e in edges:
         h=e*.5
         heap=[]
-        for yaw in range(0,90,5):
+        # Include normal-derived orientation for a real planar patch,
+        # independently of any rectangular outline.
+        A0=basis(up,0.)
+        _,_,vh=np.linalg.svd(patch-patch.mean(axis=0),full_matrices=False)
+        normal=vh[-1]@A0
+        yaws=list(range(0,90,5))
+        if np.linalg.norm(normal[:2])>.5:
+            yaws.append(float(np.degrees(np.arctan2(normal[1],normal[0]))%90))
+        for yaw in sorted(set(yaws)):
             A=basis(up,yaw)
             p=patch@A
             centers=np.array(list(itertools.product(*(axis_centers(p[:,j],h,b) for j in range(3)))))
@@ -176,7 +184,11 @@ def overlaps(a,b):
 def solve(cloud, sets, up, K,D,scale,mask,material,allow_top):
     edges=(.20,.35) if allow_top else (.35,)
     results=[]; candidates=[]
-    for kind,ids in sets:
+    # Whole parent ROI is an additional proposal source: complementary
+    # visible faces can support a cube even if no individual patch does.
+    # Do not include it in the 149-patch denominator.
+    parent_stats=None
+    for kind,ids in [*sets,("whole_roi",np.arange(len(cloud)))]:
         patch=cloud[ids]
         peak,shortlist,tested=search(patch,up,edges)
         stats=dict(kind=kind,points=len(ids),tested=tested,geometric_best=peak,
@@ -205,7 +217,10 @@ def solve(cloud, sets, up, K,D,scale,mask,material,allow_top):
             stats["validated85"]|=visible>=.85
             candidates.append(dict(center=c,axes=A,edge=e,yaw=yaw,support=support,
                                    silhouette=sil,patch_fraction=visible,**metrics,**im))
-        results.append(stats)
+        if kind=="whole_roi":
+            parent_stats=stats
+        else:
+            results.append(stats)
     # Offline multi-instance union. Keep only non-overlapping cubes which
     # add current measured points; rank by new explained points, not count.
     remaining=candidates[:]; chosen=[]; covered=np.zeros(len(cloud),bool)
@@ -235,7 +250,7 @@ def solve(cloud, sets, up, K,D,scale,mask,material,allow_top):
             for y in candidates)
         packed.append({k:(v.tolist() if isinstance(v,np.ndarray) else v)
                        for k,v in x.items() if k not in ("support","silhouette")}|{"alternatives":competitors})
-    return dict(patches=results,candidates=packed,valid_proposals=len(candidates),
+    return dict(patches=results,parent_search=parent_stats,candidates=packed,valid_proposals=len(candidates),
                 union_iou=union_iou,union_supported=float(covered.mean()),
                 union_mask_precision=inter/max(1,int(union.sum())))
 
@@ -271,7 +286,7 @@ def self_test():
     # Its physical center lies outside the observed patch depth range.
     K=np.array([[800.,0,320],[0,800,240],[0,0,1.]])
     D=np.zeros(5); scale=np.ones(2); up=np.array([0.,-1.,0.])
-    cloud=np.array([[x,y,2.] for x in np.linspace(-.175,.175,18) for y in np.linspace(-.175,.175,18)])
+    cloud=np.array([[x,y,2.] for x in np.linspace(-.17,.17,18) for y in np.linspace(-.17,.17,18)])
     mask=np.zeros((480,640),np.uint8)
     cv2.rectangle(mask,(250,170),(390,310),1,-1)
     out=solve(cloud,[("plane",np.arange(len(cloud)))],up,K,D,scale,mask,mask,False)
@@ -288,6 +303,7 @@ def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("run",nargs="?",type=pathlib.Path)
     ap.add_argument("--self-test",action="store_true")
+    ap.add_argument("--baseline",type=pathlib.Path,help="B0 run dir; compare exact frame/instance capture keys and local-fit counts")
     args=ap.parse_args()
     if args.self_test:
         self_test()
@@ -296,7 +312,7 @@ def main():
             return
         ap.error("run directory required")
     root=args.run
-    rows=[];counts=Counter();errors=[]
+    rows=[];counts=Counter();errors=[];capture_keys={}
     with gzip.open(root/"geometry.jsonl.gz","rt") as stream:
         for line in stream:
             frame=json.loads(line);counts["frames"]+=1
@@ -307,6 +323,7 @@ def main():
                 if "b129_roi_local_fits" not in v:
                     continue
                 counts["expected_sets"]+=int(v["b129_roi_local_fits"])
+                capture_keys[(str(frame["frame_id"]),s["name"])]=int(v["b129_roi_local_fits"])
                 try:
                     out=solve(*parse_row(v))
                 except (KeyError,ValueError,cv2.error) as exc:
@@ -318,6 +335,7 @@ def main():
                     for k in ("geometric85","validated85","partial_valid","tested"):
                         counts[k]+=int(p[k])
                 counts["retained"]+=len(out["candidates"])
+                counts["unambiguous_retained"]+=sum(x["alternatives"]==0 for x in out["candidates"])
                 counts["rois_with_candidates"]+=bool(out["candidates"])
                 counts["single_parent_iou80"]+=sum(x["parent_iou"]>=.80 for x in out["candidates"])
                 counts["union_iou80"]+=out["union_iou"]>=.80
@@ -325,9 +343,24 @@ def main():
                 print(f'ROI {counts["rois"]}: sets={len(out["patches"])} candidates={len(out["candidates"])}',flush=True)
     if counts["frames"]!=176 or not counts["sets"] or counts["sets"]!=counts["expected_sets"]:
         errors.append(["incomplete capture",dict(counts)])
+    baseline_compare=None
+    if args.baseline:
+        baseline={}
+        with gzip.open(args.baseline/"geometry.jsonl.gz","rt") as stream:
+            for line in stream:
+                f=json.loads(line)
+                for s in f["status"]:
+                    if s["name"].startswith("b53/instance/") and "b129_roi_local_fits" in s["values"]:
+                        baseline[(str(f["frame_id"]),s["name"])]=int(s["values"]["b129_roi_local_fits"])
+        baseline_compare=dict(original_rois=len(baseline),original_sets=sum(baseline.values()),
+            identical_roi_fit_counts=sum(capture_keys.get(k)==v for k,v in baseline.items()),
+            missing=[list(k) for k in sorted(baseline.keys()-capture_keys.keys())],
+            added=[list(k) for k in sorted(capture_keys.keys()-baseline.keys())],
+            changed=[list(k) for k in sorted(baseline.keys()&capture_keys.keys()) if baseline[k]!=capture_keys[k]])
     rates={k:counts[k]/max(1,counts["sets"]) for k in ("geometric85","validated85","partial_valid")}
-    report=dict(pass_=not errors,errors=errors,counts=dict(counts),rates=rates,rows=rows,
+    report=dict(errors=errors,counts=dict(counts),rates=rates,rows=rows,baseline_compare=baseline_compare,
                 caveat="Finite gravity-aligned search; no ground truth, no certified CAD. Parent IoU is not individual object IoU.")
+    report["pass"]=not errors
     (root/"p1_oracle.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
     print(json.dumps({k:v for k,v in report.items() if k!="rows"},indent=2))
     if errors:
