@@ -214,7 +214,19 @@ class TowerTracker {
       // 3-D missed or unavailable: the 2-D box is still the same object.
       if(cost==std::numeric_limits<double>::max()){
         const double iou=boxIoU(t,o);
-        if(iou>=0.20)cost=(1.0-iou)*0.5+penalty;
+        if(iou>=0.20){cost=(1.0-iou)*0.5+penalty;}
+        else{
+          // A cube-less instance is usually the same block after its geometry
+          // failed, and its box drifts because the mask and the fit changed.
+          // Accept it by size-normalised centre distance so the hold can act
+          // on it; the cost offset keeps a real overlap match ahead of this.
+          const double w=std::max(1.0,std::max(t.x2-t.x1,o.x2-o.x1));
+          const double h=std::max(1.0,std::max(t.y2-t.y1,o.y2-o.y1));
+          const double dx=(.5*(t.x1+t.x2))-(.5*(o.x1+o.x2));
+          const double dy=(.5*(t.y1+t.y2))-(.5*(o.y1+o.y2));
+          const double rel=std::hypot(dx,dy)/std::hypot(w,h);
+          if(rel<=0.60)cost=0.5+rel+penalty;
+        }
       }
       if(cost<best_cost){best_cost=cost;best=int(i);}
     }
