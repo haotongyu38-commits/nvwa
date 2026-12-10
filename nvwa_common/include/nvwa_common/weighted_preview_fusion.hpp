@@ -220,7 +220,7 @@ public:
     return out;
   }
   std::vector<StableMaterial> update(const std::vector<FusionObservation>& obs,int64_t now,bool world=false){
-    if(world!=world_||last_<=0||now<=last_||now-last_>120000000LL)reset();
+    if(world!=world_||last_<=0||now<=last_||now-last_>1000000000LL)reset();
     world_=world;
     last_=now;
     std::vector<StableMaterial> out(obs.size());
