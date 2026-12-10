@@ -122,6 +122,42 @@ static void dualScaleFixtures(){
   assert(recovered&&recovered->inferred&&recovered->size_status==CadSizeStatus::NOT_MEASURED);
   assert((recovered->center-truth.center).norm()<1e-8);
   assert(audit.pair_pass==1&&audit.coverage_evaluated==1);
+  // R2: the supported visible seam may be shorter than the nominal edge.
+  // The old measured path must remain unavailable under the new gates.
+  auto shortened=m;
+  shortened.edges[0].a=anchor-.160*line;
+  shortened.edges[0].b=anchor+.160*line;
+  shortened.planes[0].rmse=shortened.planes[1].rmse=.004;
+  std::vector<Eigen::Vector3d> clean(cloud.begin(),cloud.begin()+450);
+  assert(!previewDualFaceCube(shortened,clean,edge,mask,1.,1.,K,D,&reason));
+  auto short_preview=previewDualFaceCube(shortened,clean,edge,mask,1.,1.,K,D,&reason,true,true);
+  assert(short_preview&&short_preview->inferred&&short_preview->size_status==CadSizeStatus::NOT_MEASURED);
+  assert(!dualPreviewSeamLength(.310,.35,rangeDepthBand(2.)));
+  assert(dualPreviewSeamLength(.320,.35,rangeDepthBand(2.)));
+  assert(!dualPreviewSeamLength(.376,.35,rangeDepthBand(2.)));
+  assert(dualPreviewTransverse(.33,.06,.35));
+  assert(!dualPreviewTransverse(.32,.06,.35));
+  assert(!dualPreviewTransverse(.33,.05,.35));
+  // Independently supported 9-degree deviation: measured producer's .15
+  // gate misses it, but R2 can construct a preview seam without changing m.
+  auto skew=m;skew.edges.clear();
+  const double angle=9.*3.141592653589793/180.;
+  auto& sp=skew.planes[1];
+  sp.normal=t*std::cos(angle)+n*std::sin(angle);
+  sp.offset=-sp.normal.dot(anchor);
+  const Eigen::Vector3d across=-(n-sp.normal*sp.normal.dot(n)).normalized();
+  auto skew_cloud=clean;
+  for(int i=0;i<15;++i)for(int j=0;j<15;++j)
+    skew_cloud[sp.inliers[i*15+j]]=anchor+line*(-half+edge*i/14.)+across*(edge*j/14.);
+  assert(std::abs(skew.planes[0].normal.dot(sp.normal))>.15);
+  const auto extra=dualPreviewSeams(skew,skew_cloud);
+  assert(skew.edges.empty()&&extra.size()==1&&extra[0].length()>.30);
+  auto nonorthogonal=skew;
+  nonorthogonal.planes[1].normal=t*std::cos(.20)+n*std::sin(.20);
+  assert(dualPreviewSeams(nonorthogonal,skew_cloud).empty());
+  auto unsupported=skew;
+  unsupported.planes[1].inliers.resize(39);
+  assert(dualPreviewSeams(unsupported,skew_cloud).empty());
   for(int i=0;i<40;++i)cloud.push_back(truth.center+Eigen::Vector3d(.0001*i,0.,0.));
   assert(!previewDualFaceCube(m,cloud,edge,mask,1.,1.,K,D,&reason,true,true));
   assert(reason=="CLOUD_FOREIGN");
