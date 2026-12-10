@@ -198,15 +198,17 @@ def solve(cloud, sets, up, K,D,scale,mask,material,allow_top):
         patch=cloud[ids]
         peak,shortlist,tested=search(patch,up,edges)
         stats=dict(kind=kind,points=len(ids),tested=tested,geometric_best=peak,
-                   geometric85=peak>=.85,validated85=False,partial_valid=False,
+                   geometric85=peak>=.85,visible85=False,cloud85=False,validated85=False,partial_valid=False,
                    best_visible=0.,best_parent_iou=0.,cloud_passes=0,image_passes=0)
         for score,fraction,c,A,e,yaw in shortlist:
             support,metrics=ray_metrics(cloud,c,A,e)
             visible=float(support[ids].mean())
             stats["best_visible"]=max(stats["best_visible"],visible)
+            stats["visible85"]|=visible>=.85
             if not metrics["cloud_pass"]:
                 continue
             stats["cloud_passes"]+=1
+            stats["cloud85"]|=visible>=.85
             image=image_metrics(c,A,e,K,D,scale,mask,material)
             if image is None:
                 continue
@@ -318,6 +320,9 @@ def main():
             return
         ap.error("run directory required")
     root=args.run
+    run=json.loads((root/"run.json").read_text())
+    if not run.get("complete") or run.get("effective_experiment_env",{}).get("B129_ORACLE_EXPORT")!="1":
+        ap.error("run must be complete and captured with B129_ORACLE_EXPORT=1")
     rows=[];counts=Counter();errors=[];capture_keys={}
     with gzip.open(root/"geometry.jsonl.gz","rt") as stream:
         for line in stream:
@@ -338,7 +343,7 @@ def main():
                 counts["rois"]+=1
                 for p in out["patches"]:
                     counts["sets"]+=1
-                    for k in ("geometric85","validated85","partial_valid","tested"):
+                    for k in ("geometric85","visible85","cloud85","validated85","partial_valid","tested"):
                         counts[k]+=int(p[k])
                 counts["retained"]+=len(out["candidates"])
                 counts["unambiguous_retained"]+=sum(x["alternatives"]==0 for x in out["candidates"])
@@ -351,6 +356,10 @@ def main():
         errors.append(["incomplete capture",dict(counts)])
     baseline_compare=None
     if args.baseline:
+        old=json.loads((args.baseline/"run.json").read_text())
+        for key in ("dataset_sha256","config_sha256","engine_sha256"):
+            if old.get(key)!=run.get(key):
+                errors.append(["baseline provenance mismatch",key])
         baseline={}
         with gzip.open(args.baseline/"geometry.jsonl.gz","rt") as stream:
             for line in stream:
@@ -363,10 +372,14 @@ def main():
             missing=[list(k) for k in sorted(baseline.keys()-capture_keys.keys())],
             added=[list(k) for k in sorted(capture_keys.keys()-baseline.keys())],
             changed=[list(k) for k in sorted(baseline.keys()&capture_keys.keys()) if baseline[k]!=capture_keys[k]])
-    rates={k:counts[k]/max(1,counts["sets"]) for k in ("geometric85","validated85","partial_valid")}
+    rates={k:counts[k]/max(1,counts["sets"]) for k in ("geometric85","visible85","cloud85","validated85","partial_valid")}
     report=dict(errors=errors,counts=dict(counts),rates=rates,rows=rows,baseline_compare=baseline_compare,
                 caveat="Finite gravity-aligned search; no ground truth, no certified CAD. Parent IoU is not individual object IoU.")
     report["pass"]=not errors
+    report["capture_commit"]=run.get("commit")
+    report["dataset_sha256"]=run.get("dataset_sha256")
+    report["interpretation"]=("prioritize P1 if validated85 or credible multi-cell union demonstrates support; "
+        "low rates under finite sampling are not proof of geometric impossibility; inspect ambiguous and clipped cases")
     (root/"p1_oracle.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
     print(json.dumps({k:v for k,v in report.items() if k!="rows"},indent=2))
     if errors:
