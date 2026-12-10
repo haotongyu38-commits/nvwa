@@ -46,6 +46,11 @@ struct DualFaceScaleAudit {
   size_t vertices_rejected=0,projected_clipped_rejected=0,silhouette_rejected=0;
   size_t accepted_seams=0,ambiguity_events=0;
   bool consumer_complete=false;
+  // T2 sub-stage counters (not additional terminal outcomes).
+  size_t joint_size_pass=0,joint_center_attempts=0,joint_center_candidates=0;
+  size_t joint_center_infeasible=0,joint_face_rejected=0,joint_accepted=0;
+  double joint_shift_mm=0.,joint_interval_mm=0.,joint_owned_share=0.;
+  double joint_face_support=0.,joint_before_assigned=0.,joint_after_assigned=0.;
   size_t rejectedSeams() const {
     return index_rejected+anchor_rejected+support_rejected+angle_rejected+rms_rejected+
       seam_length_rejected+grazing_rejected+axes_rejected+transverse_rejected+
@@ -65,6 +70,101 @@ inline bool dualPreviewSeamLength(double length,double edge,double band){
 }
 inline bool dualPreviewTransverse(double a,double b,double edge){
   return std::max(a,b)>=edge-.025&&std::min(a,b)>=.15*edge;
+}
+// Joint size evidence: measured supports are noisy partial extents, not
+// certified lower bounds. A large span cannot compensate an oversized or
+// unsupported second face. No changes to the strict measured predicates.
+inline bool dualJointSize(double seam,double a,double b,double edge,double band){
+  const std::array<double,3> x{{seam,a,b}};
+  if(!std::isfinite(seam)||!std::isfinite(a)||!std::isfinite(b)||
+     seam<.04||std::min(a,b)<.15*edge)return false;
+  if(*std::max_element(x.begin(),x.end())>edge+.025)return false;
+  if(*std::max_element(x.begin(),x.end())<edge-std::max(.030,2.*band))return false;
+  return std::count_if(x.begin(),x.end(),[&](double v){
+    return v>=edge-std::max(.060,3.*band);
+  })>=2;
+}
+struct DualJointCenter {
+  LocalCube cube;
+  DualFaceScaleCoverage cov;
+  double face_support=0.,owned_share=0.,interval=0.,shift=0.;
+  size_t evaluated=0;
+};
+// Keep both observed plane offsets, then search only along their common
+// edge. Quantile bounds of BOTH inlier sets constrain a feasible center.
+// Test at most five centers, all against the original unfiltered ROI.
+// No extrapolated points, no ownership-based change of denominator.
+inline std::optional<DualJointCenter> dualJointFit(const LocalCube& seed,
+    const Eigen::Vector3d& anchor,const MeasuredEdge& seam,
+    const PlaneFit& a,const PlaneFit& b,
+    const std::vector<Eigen::Vector3d>& cloud,double band){
+  const double half=seed.edge*.5;
+  const Eigen::Vector3d n=seed.axes.col(0),t=seed.axes.col(1),line=seed.axes.col(2);
+  std::vector<double> along[2],offset[2];
+  std::vector<unsigned char> owners(cloud.size(),0);
+  const PlaneFit* planes[2]={&a,&b};
+  for(int face=0;face<2;++face){
+    const Eigen::Vector3d axis=face==0?n:t;
+    for(size_t k:planes[face]->inliers){
+      if(k>=cloud.size()||!cloud[k].allFinite())continue;
+      const Eigen::Vector3d d=cloud[k]-anchor;
+      along[face].push_back(d.dot(line));offset[face].push_back(d.dot(axis));
+      owners[k]|=static_cast<unsigned char>(1u<<face);
+    }
+    if(along[face].size()<40)return {};
+    std::sort(along[face].begin(),along[face].end());
+    std::sort(offset[face].begin(),offset[face].end());
+  }
+  // The small offset correction compensates for orthogonalization of the
+  // two noisy normals. It is bounded by the existing depth noise band.
+  const double dn=offset[0][offset[0].size()/2],dt=offset[1][offset[1].size()/2];
+  if(std::abs(dn)>band||std::abs(dt)>band)return {};
+  double lo=std::min((seam.a-anchor).dot(line),(seam.b-anchor).dot(line));
+  double hi=std::max((seam.a-anchor).dot(line),(seam.b-anchor).dot(line));
+  for(int face=0;face<2;++face){
+    const auto& v=along[face];
+    lo=std::min(lo,v[v.size()/50]);hi=std::max(hi,v[v.size()-1-v.size()/50]);
+  }
+  const double lower=std::max(-half,hi-half-band);
+  const double upper=std::min(half,lo+half+band);
+  if(!std::isfinite(lower)||!std::isfinite(upper)||lower>upper)return {};
+  const double preferred=std::clamp((lo+hi)*.5,lower,upper);
+  const std::array<double,5> shifts{{preferred,std::clamp(0.,lower,upper),
+    lower,upper,(lower+upper)*.5}};
+  DualJointCenter best;double best_score=-1e9;bool have=false;
+  size_t evaluated=0;
+  const double owned=double(std::count_if(owners.begin(),owners.end(),
+    [](unsigned char x){return x!=0;}))/cloud.size();
+  for(size_t j=0;j<shifts.size();++j){
+    bool duplicate=false;
+    for(size_t k=0;k<j;++k)if(std::abs(shifts[j]-shifts[k])<1e-6)duplicate=true;
+    if(duplicate)continue;
+    LocalCube q=seed;q.center+=dn*n+dt*t+shifts[j]*line;
+    const auto cov=dualFaceScaleCoverage(q,cloud,band);
+    size_t good[2]={0,0},total[2]={0,0};
+    for(size_t k=0;k<cloud.size();++k){
+      if(!owners[k])continue;
+      const Eigen::Vector3d p=q.axes.transpose()*(cloud[k]-q.center);
+      for(int f=0;f<2;++f)if(owners[k]&(1u<<f)){
+        ++total[f];
+        if(std::abs(p[f]-half)<=band&&p.cwiseAbs().maxCoeff()<=half+band)++good[f];
+      }
+    }
+    const double face_support=std::min(total[0]?double(good[0])/total[0]:0.,
+      total[1]?double(good[1])/total[1]:0.);
+    ++evaluated;
+    const bool pass=cov.assigned>=.70&&cov.surface>=.85&&cov.foreign<=.05&&face_support>=.85;
+    // Prefer a candidate that passes all independent gates; the score
+    // otherwise ranks diagnostics only, never overrides a hard veto.
+    const double score=(pass?10.:0.)+cov.assigned+cov.surface+face_support-2.*cov.foreign;
+    if(!have||score>best_score+1e-9){
+      have=true;best_score=score;best.cube=q;best.cov=cov;
+      best.face_support=face_support;best.owned_share=owned;
+      best.interval=upper-lower;best.shift=(q.center-seed.center).norm();
+    }
+  }
+  if(!have)return {};
+  best.evaluated=evaluated;return best;
 }
 // The measured producer rejects |dot|>.15. Reuse its planes, but generate
 // the missing .15..sin(10deg) seams independently for inferred preview.
@@ -124,7 +224,9 @@ inline std::vector<MeasuredEdge> dualPreviewSeams(const MeasuredCuboid& m,
 inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
     const std::vector<Eigen::Vector3d>& cloud,double edge,const cv::Mat& mask,
     double sx,double sy,const cv::Mat& K,const cv::Mat& D,std::string* reason=nullptr,
-    bool scale_preview=false,bool allow_legacy=true,DualFaceScaleAudit* audit=nullptr){
+    bool scale_preview=false,bool allow_legacy=true,DualFaceScaleAudit* audit=nullptr,
+    bool joint_preview=false){
+  joint_preview=joint_preview&&scale_preview;
   const auto fail=[&](const char* why)->std::optional<LocalCube>{if(reason)*reason=why;return {};};
   if(cloud.size()<80||cloud.size()>1600||m.planes.size()<2)return fail("NO_TWO_PLANES");
   if(mask.empty()||mask.type()!=CV_8UC1||sx<=0||sy<=0||
@@ -162,7 +264,7 @@ inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
     if(audit){++audit->pair_pass;audit->band=band;}
     const bool legacy_seam=legacy_pair&&std::abs(seam.length()-edge)<=.025;
     const bool scaled_seam=scaled_pair&&dualPreviewSeamLength(seam.length(),edge,band);
-    if(!legacy_seam&&!scaled_seam){if(audit)++audit->seam_length_rejected;last="SEAM_LENGTH";continue;}
+    if(!legacy_seam&&!scaled_seam&&!(joint_preview&&scaled_pair)){if(audit)++audit->seam_length_rejected;last="SEAM_LENGTH";continue;}
     Eigen::Vector3d n=a.normal,t=b.normal;
     if(n.dot(anchor)>0)n=-n;if(t.dot(anchor)>0)t=-t;
     if(-n.dot(anchor.normalized())<.20||-t.dot(anchor.normalized())<.20){if(audit)++audit->grazing_rejected;continue;}
@@ -185,17 +287,41 @@ inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
     const double sa=span(a,-t),sb=span(b,-n);
     const bool legacy_span=legacy_seam&&sa>=.30*edge&&sb>=.30*edge&&std::max(sa,sb)>=edge-.025;
     const bool scaled_span=scaled_seam&&dualPreviewTransverse(sa,sb,edge);
-    if(!legacy_span&&!scaled_span){if(audit)++audit->transverse_rejected;last="TRANSVERSE_SUPPORT";continue;}
+    const bool joint_size=joint_preview&&scaled_pair&&dualJointSize(seam.length(),sa,sb,edge,band);
+    if(joint_size&&audit)++audit->joint_size_pass;
+    if(!legacy_span&&!scaled_span&&!joint_size){
+      if(!legacy_seam&&!scaled_seam){if(audit)++audit->seam_length_rejected;last="SEAM_LENGTH";}
+      else{if(audit)++audit->transverse_rejected;last="TRANSVERSE_SUPPORT";}
+      continue;
+    }
     LocalCube q;q.edge=edge;q.center=anchor-(n+t)*edge*.5;
     q.axes.col(0)=n;q.axes.col(1)=t;q.axes.col(2)=line;
-    const auto cov=dualFaceScaleCoverage(q,cloud,band);
+    auto cov=dualFaceScaleCoverage(q,cloud,band);
+    const bool legacy_ok=legacy_span&&cov.legacy>=.85;
+    const bool old_scaled_ok=scaled_span&&cov.assigned>=.70&&cov.surface>=.85&&cov.foreign<=.05;
+    bool joint_used=false,joint_face_ok=false;
+    // Never replace an existing strict or R2 geometrically supported seed.
+    // Joint search is a fallback for otherwise failing hypotheses.
+    if(joint_size&&!legacy_ok&&!old_scaled_ok){
+      if(audit){++audit->joint_center_attempts;audit->joint_before_assigned=cov.assigned;}
+      if(auto fit=dualJointFit(q,anchor,seam,a,b,cloud,band)){
+        q=fit->cube;cov=fit->cov;joint_used=true;joint_face_ok=fit->face_support>=.85;
+        if(audit){
+          audit->joint_center_candidates+=fit->evaluated;
+          audit->joint_shift_mm=1000.*fit->shift;audit->joint_interval_mm=1000.*fit->interval;
+          audit->joint_owned_share=fit->owned_share;audit->joint_face_support=fit->face_support;
+          audit->joint_after_assigned=cov.assigned;
+          if(!joint_face_ok)++audit->joint_face_rejected;
+        }
+      }else if(audit)++audit->joint_center_infeasible;
+    }
     if(audit){
       ++audit->coverage_evaluated;
       audit->assigned=cov.assigned;audit->surface=cov.surface;
       audit->foreign=cov.foreign;audit->legacy_coverage=cov.legacy;
     }
-    const bool legacy_ok=legacy_span&&cov.legacy>=.85;
-    const bool scaled_ok=scaled_span&&cov.assigned>=.70&&cov.surface>=.85&&cov.foreign<=.05;
+    const bool scaled_ok=old_scaled_ok||(joint_used&&joint_face_ok&&
+      cov.assigned>=.70&&cov.surface>=.85&&cov.foreign<=.05);
     if(!legacy_ok&&!scaled_ok){
       last=scaled_pair&&cov.assigned<.70?"CLOUD_UNEXPLAINED":
         scaled_pair&&cov.foreign>.05?"CLOUD_FOREIGN":"CLOUD_COVERAGE";
@@ -225,7 +351,7 @@ inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
     if(!area||double(overlap)/mask_area<.90||double(overlap)/(area+mask_area-overlap)<.80){
       if(audit)++audit->silhouette_rejected;last="SILHOUETTE_IOU";continue;
     }
-    if(audit)++audit->accepted_seams;
+    if(audit){++audit->accepted_seams;if(joint_used)++audit->joint_accepted;}
     if(legacy_ok){
       LocalCube old=q;old.coverage=cov.legacy;
       if(best&&(best->center-old.center).norm()>.025){
