@@ -10,6 +10,9 @@ namespace nvwa {
 // No new dependency, no point removal from the original conflict cloud.
 struct B129RoiSplit {
   std::vector<LocalCube> cells;
+  // Exact attempted sets, only copied during opt-in offline capture.
+  std::vector<std::vector<size_t>> oracle_sets;
+  std::vector<std::string> oracle_kinds;
   size_t components=0,large_components=0,plane_patches=0,local_fits=0;
   size_t proposed=0,conflict_rejected=0,projection_rejected=0,overlap_rejected=0;
   size_t budget_stopped=0;
@@ -159,7 +162,7 @@ template<class Budget>
 inline B129RoiSplit b129SplitRoi(const std::vector<PhysicalSample>& samples,
     const std::vector<Eigen::Vector3d>& cloud,const MeasuredCuboid& measured,
     int stride,const cv::Mat& mask,double sx,double sy,const cv::Mat& K,const cv::Mat& D,
-    const cv::Mat& hsv,const Eigen::Vector3d& up,bool allow_top,Budget budget){
+    const cv::Mat& hsv,const Eigen::Vector3d& up,bool allow_top,Budget budget,bool capture=false){
   B129RoiSplit out;
   if(samples.size()!=cloud.size()||cloud.size()<80||cloud.size()>1600||stride<1)return out;
   std::vector<size_t> all(cloud.size());std::iota(all.begin(),all.end(),0);
@@ -204,6 +207,7 @@ inline B129RoiSplit b129SplitRoi(const std::vector<PhysicalSample>& samples,
     std::vector<Eigen::Vector3d> local;local.reserve(ids.size());
     for(size_t i:ids)local.push_back(cloud[i]);
     ++region_fits;++out.local_fits;
+    if(capture){out.oracle_sets.push_back(ids);out.oracle_kinds.push_back("depth");}
     MeasuredCuboid m;
     const double band=rangeDepthBand(medianDepth(local));
     std::vector<int> remap(cloud.size(),-1);
@@ -247,6 +251,7 @@ inline B129RoiSplit b129SplitRoi(const std::vector<PhysicalSample>& samples,
     // Refit a local plane from its current owned points, never borrow a
     // remote disconnected patch's outline.
     ++patch_fits;++out.local_fits;
+    if(capture){out.oracle_sets.push_back(patch.ids);out.oracle_kinds.push_back("plane");}
     std::vector<size_t> owned(local.size());std::iota(owned.begin(),owned.end(),0);
     auto p=b129RefitOwnedPlane(local,std::move(owned),rangeDepthBand(medianDepth(local)));
     if(!p)continue;
