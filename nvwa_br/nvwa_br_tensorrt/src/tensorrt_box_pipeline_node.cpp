@@ -1477,6 +1477,10 @@ private:
     const bool roi_split_enabled=metric_rect_enabled&&metric_rect_mode=="preview"&&roi_split_env&&std::string(roi_split_env)=="1";
     const char* track_env=std::getenv("B129_TRACK");
     b129_track_on_=!track_env||std::string(track_env)!="0";
+    // Coasting is opt-in. Identity alone is measured safe; holding a cube is
+    // a display claim and stays off until it is verified on real footage.
+    const char* coast_env=std::getenv("B129_COAST");
+    const bool coast_enabled=coast_env&&std::string(coast_env)=="1";
     const char* oracle_env=std::getenv("B129_ORACLE_EXPORT");
     const bool oracle_export=roi_split_enabled&&oracle_env&&std::string(oracle_env)=="1";
     size_t roi_split_attempts=0,roi_split_drawn=0,roi_split_eligible=0;
@@ -2505,7 +2509,7 @@ private:
           track_state=b129_tracker_.observe(job.stamp_ns,obs);
           track_valid=true;
           if(track_state.is_new)++b129_track_new_;
-        }else if(b129_tracker_.coast(job.stamp_ns,obs,track_state)){
+        }else if(coast_enabled&&b129_tracker_.coast(job.stamp_ns,obs,track_state)){
           auto held=track_state.cube;
           held.inferred=true;
           held.size_status=nvwa::CadSizeStatus::NOT_MEASURED;

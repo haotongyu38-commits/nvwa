@@ -78,7 +78,7 @@ class TowerTracker {
       t.class_id=o.class_id;
       t.center=o.center;t.edge=o.edge;
       t.x1=o.x1;t.y1=o.y1;t.x2=o.x2;t.y2=o.y2;
-      t.hits=1;t.misses=0;t.matched_this_frame=true;
+      t.hits=1;t.misses=0;t.coasts=0;t.matched_this_frame=true;
       t.last_stamp=stamp_ns;
       if(o.has_cube&&o.cube.edge>0.05){t.cube=o.cube;t.has_cube=true;}
       if(o.class_id>=0)t.votes[size_t(std::clamp(o.class_id,0,3))]+=1;
@@ -94,6 +94,7 @@ class TowerTracker {
     t.matched_this_frame=true;
     t.last_stamp=stamp_ns;
     t.misses=0;
+    t.coasts=0;
     ++t.hits;
     t.x1=o.x1;t.y1=o.y1;t.x2=o.x2;t.y2=o.y2;
     if(o.class_id>=0){
@@ -129,10 +130,14 @@ class TowerTracker {
     // downstream size and projection computation.
     if(!(t.cube.edge>0.05)||!t.cube.center.allFinite())return false;
     if(t.misses>hold_)return false;
+    // Bounded hold: at most `hold_` consecutive coasted frames per track.
+    if(t.coasts>=hold_)return false;
     out.id=t.id;out.class_id=t.class_id;out.hits=t.hits;out.misses=t.misses;
     out.confirmed=true;out.coasted=true;out.is_new=false;
-    // The box was still observed, so the track must not age this frame.
-    t.matched_this_frame=true;t.x1=o.x1;t.y1=o.y1;t.x2=o.x2;t.y2=o.y2;
+    // Deliberately do NOT mark the track as matched. A coasted frame must
+    // still age the track, otherwise a single stale box keeps re-triggering
+    // the hold and the outline stays on screen after the object left.
+    ++t.coasts;t.x1=o.x1;t.y1=o.y1;t.x2=o.x2;t.y2=o.y2;
     out.center=t.center;out.edge=t.edge;out.has_cube=true;out.cube=t.cube;
     return true;
   }
@@ -153,7 +158,7 @@ class TowerTracker {
     Eigen::Vector3d center=Eigen::Vector3d::Zero();
     double edge=0.,score=0.;
     float x1=0.f,y1=0.f,x2=0.f,y2=0.f;
-    int hits=0,misses=0;
+    int hits=0,misses=0,coasts=0;
     bool confirmed=false,has_cube=false,matched_this_frame=false;
     uint64_t last_stamp=0;
     nvwa::LocalCube cube;
