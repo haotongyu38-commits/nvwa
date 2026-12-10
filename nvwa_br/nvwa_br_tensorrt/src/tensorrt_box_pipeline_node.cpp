@@ -2523,7 +2523,8 @@ private:
           if(held.edge<.25)top_cube=held;else base_cube=held;
           cube=held;
           track_valid=true;++b129_track_coasted_;
-          if(si<b123_sampling.size())b123_sampling[si].coast_applied=true;
+          if(si<b123_sampling.size()){b123_sampling[si].coast_applied=true;++b129_coast_marked_;}
+          else ++b129_coast_outrange_;
         }
         if(track_valid){
           if(track_state.confirmed)++b129_track_confirmed_;
@@ -2535,6 +2536,7 @@ private:
           tr.track_state=track_state.coasted?"COAST":track_state.is_new?"NEW":"ACTIVE";
         }
       }
+      if(track_valid&&!cube)++b129_coast_lost_;
       note("CAD",cube?"CAD_AVAILABLE":"NO_CAD");
       {
         auto& a=b123_sampling[si];a.cad_available=bool(cube);
@@ -3884,6 +3886,9 @@ private:
         add(geometry_summary,"track_confirmed",std::to_string(b129_track_confirmed_));
         add(geometry_summary,"track_coasted",std::to_string(b129_track_coasted_));
         add(geometry_summary,"track_live",std::to_string(b129_tracker_.live()));
+        add(geometry_summary,"coast_marked",std::to_string(b129_coast_marked_));
+        add(geometry_summary,"coast_outrange",std::to_string(b129_coast_outrange_));
+        add(geometry_summary,"coast_lost",std::to_string(b129_coast_lost_));
         {
           const auto& cs=b129_tracker_.coast_stats();
           add(geometry_summary,"coast_calls",std::to_string(cs.calls));
@@ -7124,6 +7129,7 @@ private:
   nvwa::ImageStabilizer b129_outline_filter_;
   bool b129_track_on_=true;
   size_t b129_track_new_=0,b129_track_confirmed_=0,b129_track_coasted_=0;
+  size_t b129_coast_marked_=0,b129_coast_outrange_=0,b129_coast_lost_=0;
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_,replay_geometry_pub_;
