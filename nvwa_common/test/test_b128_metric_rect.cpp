@@ -1,6 +1,7 @@
 #include <nvwa_common/b128_metric_rect.hpp>
 #include <nvwa_common/b129_surface_audit.hpp>
 #include <nvwa_common/preview_dual_face.hpp>
+#include <nvwa_common/b129_roi_split.hpp>
 #include <cassert>
 #include <iostream>
 using namespace nvwa;
@@ -215,7 +216,54 @@ static void dualScaleFixtures(){
   assert(reason=="CLOUD_FOREIGN");
   assert(conflict.foreign_rejected==1&&conflict.rejectedSeams()==conflict.seams);
 }
+static void roiSplitFixtures(){
+  const cv::Mat K=(cv::Mat_<double>(3,3)<<800.,0.,640.,0.,800.,360.,0.,0.,1.);
+  const cv::Mat D;
+  cv::Mat mask=cv::Mat::zeros(720,1280,CV_8UC1);
+  // Two separated 350mm fronts at distinct ranges, on the same sampling
+  // pixel grid. Both are physical full squares; no nominal rear samples.
+  std::vector<PhysicalSample> samples;
+  for(int j=0;j<2;++j){
+    const double z=j==0?2.:2.8;
+    const int u0=j==0?400:720,v0=300;
+    const int extent=j==0?140:100;
+    for(int y=0;y<=extent;y+=5)for(int x=0;x<=extent;x+=5){
+      const int u=u0+x,v=v0+y;
+      samples.push_back({cv::Point(u,v),Eigen::Vector3d((u-640)*z/800.,(v-360)*z/800.,z)});
+    }
+    // Extend the raw silhouette to include the actual projected side.
+    LocalCube q;q.edge=.35;q.axes=Eigen::Matrix3d::Identity();
+    q.center=Eigen::Vector3d((u0+extent*.5-640)*z/800.,
+      (v0+extent*.5-360)*z/800.,z+.175);
+    std::vector<cv::Point3d> xyz;for(const auto& p:q.vertices())xyz.emplace_back(p.x(),p.y(),p.z());
+    std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+    std::vector<cv::Point> poly,hull;for(const auto& p:uv)poly.emplace_back(cvRound(p.x),cvRound(p.y));
+    cv::convexHull(poly,hull);cv::fillConvexPoly(mask,hull,cv::Scalar(1));
+  }
+  const auto cloud=physicalCloud(samples);
+  std::vector<size_t> ids(samples.size());std::iota(ids.begin(),ids.end(),0);
+  const auto groups=b129ConnectedSamples(samples,5,ids);
+  assert(groups.size()==2&&groups[0].size()+groups[1].size()==samples.size());
+  auto measured=measureVisibleEdges(cloud);
+  const auto out=b129SplitRoi(samples,cloud,measured,5,mask,1.,1.,K,D,
+    Eigen::Vector3d(0.,-1.,0.),false,[](){return true;});
+  assert(out.components==2&&out.large_components==2);
+  assert(out.cells.size()==2);
+  for(const auto& q:out.cells){
+    assert(q.inferred&&q.size_status==CadSizeStatus::NOT_MEASURED);
+    assert(b129RoiCubeCloud(q,cloud));
+  }
+  assert(!b129CubeOverlap(out.cells[0],out.cells[1]));
+  auto conflict=cloud;
+  const auto& q=out.cells[0];
+  for(int i=0;i<100;++i)conflict.push_back(q.center);
+  assert(!b129RoiCubeCloud(q,conflict));
+  const auto stopped=b129SplitRoi(samples,cloud,measured,5,mask,1.,1.,K,D,
+    Eigen::Vector3d(0.,-1.,0.),false,[](){return false;});
+  assert(stopped.cells.empty()&&stopped.budget_stopped>0);
+}
 int main(){
+  roiSplitFixtures();
   dualScaleFixtures();
   surfaceAuditFixtures();
   contactSupportFixtures();
