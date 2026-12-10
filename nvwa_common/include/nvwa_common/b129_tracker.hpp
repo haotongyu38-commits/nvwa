@@ -38,6 +38,7 @@ struct TrackObservation {
   double edge=0.;
   double score=0.;
   float x1=0.f,y1=0.f,x2=0.f,y2=0.f;
+  nvwa::LocalCube cube;           // used only when has_cube is true
 };
 
 struct TrackState {
