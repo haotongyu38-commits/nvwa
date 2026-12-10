@@ -2500,7 +2500,7 @@ private:
         obs.class_id=b.class_id;
         obs.score=b.score;
         obs.x1=b.x1;obs.y1=b.y1;obs.x2=b.x2;obs.y2=b.y2;
-        if(cube){obs.has_cube=true;obs.center=cube->center;obs.edge=cube->edge;}
+        if(cube){obs.has_cube=true;obs.cube=*cube;obs.center=cube->center;obs.edge=cube->edge;}
         if(cube){
           track_state=b129_tracker_.observe(job.stamp_ns,obs);
           track_valid=true;

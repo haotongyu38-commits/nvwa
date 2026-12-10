@@ -80,7 +80,7 @@ class TowerTracker {
       t.x1=o.x1;t.y1=o.y1;t.x2=o.x2;t.y2=o.y2;
       t.hits=1;t.misses=0;t.matched_this_frame=true;
       t.last_stamp=stamp_ns;
-      if(o.has_cube){t.cube=o.cube;t.has_cube=true;}
+      if(o.has_cube&&o.cube.edge>0.05){t.cube=o.cube;t.has_cube=true;}
       if(o.class_id>=0)t.votes[size_t(std::clamp(o.class_id,0,3))]+=1;
       out.id=t.id;out.is_new=true;out.hits=1;
       out.center=t.center;out.edge=t.edge;out.class_id=t.class_id;
@@ -100,11 +100,12 @@ class TowerTracker {
       t.votes[size_t(std::clamp(o.class_id,0,3))]+=1;
       t.class_id=majority(t.votes,t.class_id);
     }
-    if(o.has_cube){
+    if(o.has_cube&&o.cube.edge>0.05){
       // Smooth position only; never grow the edge on a smoothed basis.
       t.center=alpha_*o.center+(1.-alpha_)*t.center;
       t.edge=o.edge;
       t.cube=o.cube;t.has_cube=true;
+      t.cube.center=t.center;
       t.score=o.score;
     }
     t.confirmed=t.hits>=confirm_hits_;
@@ -124,6 +125,9 @@ class TowerTracker {
     if(best<0)return false;
     auto& t=tracks_[size_t(best)];
     if(!t.confirmed||!t.has_cube)return false;
+    // Never coast on a degenerate cube: an unset edge would poison every
+    // downstream size and projection computation.
+    if(!(t.cube.edge>0.05)||!t.cube.center.allFinite())return false;
     if(t.misses>hold_)return false;
     out.id=t.id;out.class_id=t.class_id;out.hits=t.hits;out.misses=t.misses;
     out.confirmed=true;out.coasted=true;out.is_new=false;
