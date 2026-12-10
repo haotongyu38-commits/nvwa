@@ -186,17 +186,22 @@ class TowerTracker {
       const auto& t=tracks_[i];
       if(t.matched_this_frame)continue;
       if(t.misses>hold_)continue;
-      if(o.class_id>=0&&t.class_id>=0&&o.class_id!=t.class_id)continue;
-      double cost;
+      // A class flip on a single frame must not mint a new identity: the
+      // detector's class is less stable than the object's position. Class is
+      // therefore a cost penalty, never a hard gate, and an unknown class on
+      // either side is free.
+      double penalty=0.;
+      if(o.class_id>=0&&t.class_id>=0&&o.class_id!=t.class_id)penalty=0.25;
+      double cost=std::numeric_limits<double>::max();
       if(o.has_cube&&t.has_cube){
-        const double gate=std::max(0.12,0.5*std::min(o.edge>0?o.edge:t.edge,t.edge>0?t.edge:o.edge));
+        const double gate=std::max(0.25,0.75*std::max(o.edge,t.edge));
         const double d=(o.center-t.center).norm();
-        if(d>gate)continue;
-        cost=d;
-      }else{
+        if(d<=gate)cost=d+penalty;
+      }
+      // 3-D missed or unavailable: the 2-D box is still the same object.
+      if(cost==std::numeric_limits<double>::max()){
         const double iou=boxIoU(t,o);
-        if(iou<0.30)continue;
-        cost=1.0-iou;
+        if(iou>=0.20)cost=(1.0-iou)*0.5+penalty;
       }
       if(cost<best_cost){best_cost=cost;best=int(i);}
     }
