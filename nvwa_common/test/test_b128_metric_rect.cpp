@@ -122,6 +122,31 @@ static void dualScaleFixtures(){
   assert(recovered&&recovered->inferred&&recovered->size_status==CadSizeStatus::NOT_MEASURED);
   assert((recovered->center-truth.center).norm()<1e-8);
   assert(audit.pair_pass==1&&audit.coverage_evaluated==1);
+  assert(audit.consumer_complete&&audit.seams==1&&audit.available_seams==1);
+  assert(audit.accepted_seams==1&&audit.rejectedSeams()==0);
+  assert(audit.producer_pairs==audit.producerOutcomes());
+  assert(audit.producer_measured_seams==1&&audit.producer_added==0);
+  // Multiple seams in one call: reason is not a histogram. The first
+  // short seam is rejected and the original valid seam succeeds.
+  auto two=m;
+  two.edges.insert(two.edges.begin(),{anchor-.10*line,anchor+.10*line,0,1});
+  DualFaceScaleAudit mixed{};
+  auto mixed_result=previewDualFaceCube(two,cloud,edge,mask,1.,1.,K,D,&reason,true,true,&mixed);
+  assert(mixed_result&&reason=="OK");
+  assert(mixed.seam_length_rejected==1&&mixed.accepted_seams==1);
+  assert(mixed.seams==2&&mixed.rejectedSeams()+mixed.accepted_seams==mixed.seams);
+  assert(mixed.consumer_complete);
+  auto shallow=m;
+  // Remove transverse support on both faces while keeping the seam.
+  auto shallow_cloud=cloud;
+  for(size_t i=0;i<450;++i){
+    const auto d=shallow_cloud[i]-anchor;
+    shallow_cloud[i]=anchor+line*d.dot(line)+.20*(d-line*d.dot(line));
+  }
+  DualFaceScaleAudit short_span{};
+  assert(!previewDualFaceCube(shallow,shallow_cloud,edge,mask,1.,1.,K,D,&reason,true,true,&short_span));
+  assert(short_span.transverse_rejected==1&&short_span.rejectedSeams()==1);
+  assert(short_span.seams==1&&short_span.accepted_seams==0);
   // R2: the supported visible seam may be shorter than the nominal edge.
   // The old measured path must remain unavailable under the new gates.
   auto shortened=m;
@@ -150,7 +175,10 @@ static void dualScaleFixtures(){
   for(int i=0;i<15;++i)for(int j=0;j<15;++j)
     skew_cloud[sp.inliers[i*15+j]]=anchor+line*(-half+edge*i/14.)+across*(edge*j/14.);
   assert(std::abs(skew.planes[0].normal.dot(sp.normal))>.15);
-  const auto extra=dualPreviewSeams(skew,skew_cloud);
+  DualFaceScaleAudit producer{};
+  const auto extra=dualPreviewSeams(skew,skew_cloud,&producer);
+  assert(producer.producer_pairs==1&&producer.producer_added==1);
+  assert(producer.producerOutcomes()==producer.producer_pairs);
   assert(skew.edges.empty()&&extra.size()==1&&extra[0].length()>.30);
   auto nonorthogonal=skew;
   nonorthogonal.planes[1].normal=t*std::cos(.20)+n*std::sin(.20);
@@ -159,8 +187,10 @@ static void dualScaleFixtures(){
   unsupported.planes[1].inliers.resize(39);
   assert(dualPreviewSeams(unsupported,skew_cloud).empty());
   for(int i=0;i<40;++i)cloud.push_back(truth.center+Eigen::Vector3d(.0001*i,0.,0.));
-  assert(!previewDualFaceCube(m,cloud,edge,mask,1.,1.,K,D,&reason,true,true));
+  DualFaceScaleAudit conflict{};
+  assert(!previewDualFaceCube(m,cloud,edge,mask,1.,1.,K,D,&reason,true,true,&conflict));
   assert(reason=="CLOUD_FOREIGN");
+  assert(conflict.foreign_rejected==1&&conflict.rejectedSeams()==conflict.seams);
 }
 int main(){
   dualScaleFixtures();
