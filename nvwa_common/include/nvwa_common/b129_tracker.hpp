@@ -264,7 +264,7 @@ class TowerTracker {
   // geometry dropout, short enough that a removed block cannot leave an
   // outline behind for long. The cap counts consecutive coasted frames, so
   // a track can never sustain itself on its own hold.
-  int next_id_=1,confirm_hits_=1,hold_=5;
+  int next_id_=1,confirm_hits_=1,hold_=3;
   double alpha_=0.35;
   uint64_t stamp_=0,last_frame_=0;
   bool started_=false;
