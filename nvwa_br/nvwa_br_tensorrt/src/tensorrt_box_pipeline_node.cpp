@@ -923,10 +923,12 @@ private:
     // survive a frame that loses geometry; coasted cubes stay inferred.
     int track_id=0,track_hits=0,track_misses=0,track_class=-2;
     std::string track_state="OFF";
+    bool coast_applied=false;
   };
   static void addGeometryAuditFields(Status& row,const B123SamplingEvidence& a){
     add(row,"b129_track_id",std::to_string(a.track_id));
     add(row,"b129_track_state",a.track_state);
+    add(row,"coast_applied",a.coast_applied?"true":"false");
     add(row,"b129_track_hits",std::to_string(a.track_hits));
     add(row,"b129_track_misses",std::to_string(a.track_misses));
     add(row,"b129_track_class",a.track_class>=0?std::to_string(a.track_class):"--");
@@ -2521,6 +2523,7 @@ private:
           if(held.edge<.25)top_cube=held;else base_cube=held;
           cube=held;
           track_valid=true;++b129_track_coasted_;
+          if(si<b123_sampling.size())b123_sampling[si].coast_applied=true;
         }
         if(track_valid){
           if(track_state.confirmed)++b129_track_confirmed_;
