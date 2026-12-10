@@ -2652,7 +2652,13 @@ private:
       const cv::Scalar outline_color(255,80,255);
       // Draw supported plane-boundary estimates separately from actual
       // two-/three-plane intersections. Suppress image-border corner claims.
-      for(const auto& face:measured.outlines){
+      // These are diagnostic: a plane boundary estimate is not a measured
+      // edge and does not require the instance to produce a CAD at all, so
+      // they were drawn over irregular surfaces that were never accepted as
+      // blocks. Off by default; B54_SHOW_PLANE_OUTLINES=1 restores them.
+      static const bool show_plane_outlines=[]{const char* e=std::getenv("B54_SHOW_PLANE_OUTLINES");
+        return e&&std::string(e)=="1";}();
+      if(show_plane_outlines)for(const auto& face:measured.outlines){
         for(size_t i=0;i<4;++i){
           const auto edge=use_display_pose?display_cube->mapEdge(face.corners[i],face.corners[(i+1)%4]):std::make_pair(face.corners[i],face.corners[(i+1)%4]);
           auto a=project(edge.first),z=project(edge.second);
