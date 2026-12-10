@@ -177,7 +177,10 @@ class WeightedMaterialTracker {
       return 1.-.45*std::sqrt(sq)/gate;
     }
     if(world_)return 0.; // never mix pixel/depth fallback with world coordinates
-    if(!(a.depth>0.&&b.depth>0.)||std::abs(a.depth-b.depth)>.12)return 0.;
+    // Optical-local association is what actually runs on this image stream.
+    // 120 mm of depth jitter is below the frame-to-frame spread of the depth
+    // estimate itself, so a stationery block failed its own track.
+    if(!(a.depth>0.&&b.depth>0.)||std::abs(a.depth-b.depth)>.25)return 0.;
     const auto& x=a.box;const auto& y=b.box;
     const double aa=(x[2]-x[0])*(x[3]-x[1]),bb=(y[2]-y[0])*(y[3]-y[1]);
     const double both=std::max(0.,std::min(x[2],y[2])-std::max(x[0],y[0]))*
@@ -194,7 +197,8 @@ class WeightedMaterialTracker {
   bool imageSupport(const FusionObservation& a,const FusionObservation& b)const{
     // Camera motion can eliminate all image overlap. World 3D evidence must
     // instead be mutually unique; this tight secondary gate is not a prediction.
-    return world_?(a.has_center&&b.has_center&&similarity(a,b)>=.80):boxOverlap(a,b)>=.40;
+    // A moving camera shifts every box; 0.40 overlap demanded near-standstill.
+    return world_?(a.has_center&&b.has_center&&similarity(a,b)>=.80):boxOverlap(a,b)>=.25;
   }
 public:
   void reset(){prev_.clear();last_=0;}
