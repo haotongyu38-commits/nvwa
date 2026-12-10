@@ -1,5 +1,6 @@
 #include <nvwa_common/b128_metric_rect.hpp>
 #include <nvwa_common/b129_surface_audit.hpp>
+#include <nvwa_common/preview_dual_face.hpp>
 #include <cassert>
 #include <iostream>
 using namespace nvwa;
@@ -89,7 +90,44 @@ static void surfaceAuditFixtures(){
   r.audit_volume=q;m.planes[1].inliers.push_back(0);
   assert(!b129SurfaceAudit(m,cloud,r).ownership_valid&&!b129SurfaceAudit(m,cloud,r).volume_available);
 }
+static void dualScaleFixtures(){
+  const double edge=.35,half=edge*.5;
+  const Eigen::Vector3d n(-std::sqrt(.5),0.,-std::sqrt(.5));
+  const Eigen::Vector3d t(std::sqrt(.5),0.,-std::sqrt(.5));
+  const Eigen::Vector3d line=n.cross(t).normalized(),anchor(0.,0.,2.);
+  LocalCube truth;truth.edge=edge;truth.center=anchor-(n+t)*half;
+  truth.axes.col(0)=n;truth.axes.col(1)=t;truth.axes.col(2)=line;
+  std::vector<Eigen::Vector3d> cloud;
+  MeasuredCuboid m;PlaneFit a,b;
+  a.normal=n;b.normal=t;a.offset=-n.dot(anchor);b.offset=-t.dot(anchor);
+  a.rmse=b.rmse=.008;
+  for(int i=0;i<15;++i)for(int j=0;j<15;++j){
+    const double along=-half+edge*i/14.,across=edge*j/14.;
+    a.inliers.push_back(cloud.size());cloud.push_back(anchor+line*along-t*across);
+    b.inliers.push_back(cloud.size());cloud.push_back(anchor+line*along-n*across);
+  }
+  m.planes={a,b};m.edges.push_back({anchor-half*line,anchor+half*line,0,1});
+  for(int i=0;i<90;++i)cloud.emplace_back(1.+.001*i,0.,2.);
+  const auto cov=dualFaceScaleCoverage(truth,cloud,rangeDepthBand(2.));
+  assert(cov.assigned>=.70&&cov.surface>=.85&&cov.foreign<=.05&&cov.legacy<.85);
+  cv::Mat K=(cv::Mat_<double>(3,3)<<900.,0.,640.,0.,900.,360.,0.,0.,1.);
+  cv::Mat D,mask=cv::Mat::zeros(720,1280,CV_8UC1);
+  std::vector<cv::Point3d> xyz;for(const auto& p:truth.vertices())xyz.emplace_back(p.x(),p.y(),p.z());
+  std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+  std::vector<cv::Point> poly,hull;for(const auto& p:uv)poly.emplace_back(cvRound(p.x),cvRound(p.y));
+  cv::convexHull(poly,hull);cv::fillConvexPoly(mask,hull,cv::Scalar(1));
+  std::string reason;DualFaceScaleAudit audit;
+  assert(!previewDualFaceCube(m,cloud,edge,mask,1.,1.,K,D,&reason));
+  auto recovered=previewDualFaceCube(m,cloud,edge,mask,1.,1.,K,D,&reason,true,true,&audit);
+  assert(recovered&&recovered->inferred&&recovered->size_status==CadSizeStatus::NOT_MEASURED);
+  assert((recovered->center-truth.center).norm()<1e-8);
+  assert(audit.pair_pass==1&&audit.coverage_evaluated==1);
+  for(int i=0;i<40;++i)cloud.push_back(truth.center+Eigen::Vector3d(.0001*i,0.,0.));
+  assert(!previewDualFaceCube(m,cloud,edge,mask,1.,1.,K,D,&reason,true,true));
+  assert(reason=="CLOUD_FOREIGN");
+}
 int main(){
+  dualScaleFixtures();
   surfaceAuditFixtures();
   contactSupportFixtures();
   // Admission boundaries, not a claim of a certified 244mm TOP.

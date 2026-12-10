@@ -3,11 +3,44 @@
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 namespace nvwa {
+// R1: two independent denominators plus a full-ROI conflict veto.
+// "assigned" here means inside the spatial envelope, NOT RANSAC ownership.
+struct DualFaceScaleCoverage {
+  double assigned=0.,surface=0.,foreign=0.,legacy=0.;
+};
+inline DualFaceScaleCoverage dualFaceScaleCoverage(const LocalCube& q,
+    const std::vector<Eigen::Vector3d>& cloud,double band){
+  DualFaceScaleCoverage out;
+  if(cloud.empty()||!std::isfinite(band)||band<=0.||q.edge<=0.)return out;
+  size_t assigned=0,good=0,foreign=0,legacy=0;
+  const double half=q.edge*.5;
+  for(const auto& p:cloud){
+    if(!p.allFinite())continue;
+    const double extent=(q.axes.transpose()*(p-q.center)).cwiseAbs().maxCoeff();
+    if(extent<=half+band){
+      ++assigned;
+      if(std::abs(extent-half)<=band)++good;
+    }
+    if(extent<half-.5*band)++foreign;
+    if(extent<=half+.018&&std::abs(extent-half)<=.012)++legacy;
+  }
+  out.assigned=double(assigned)/cloud.size();
+  out.surface=assigned?double(good)/assigned:0.;
+  out.foreign=double(foreign)/cloud.size();
+  out.legacy=double(legacy)/cloud.size();
+  return out;
+}
+struct DualFaceScaleAudit {
+  size_t seams=0,rms_rejected=0,angle_rejected=0,support_rejected=0;
+  size_t pair_pass=0,coverage_evaluated=0,projection_evaluated=0;
+  double band=0.,assigned=0.,surface=0.,foreign=0.,legacy_coverage=0.;
+};
 // No detector class or history. Two independently supported planes, a
 // near-full shared edge, transverse span and an independent silhouette.
 inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
     const std::vector<Eigen::Vector3d>& cloud,double edge,const cv::Mat& mask,
-    double sx,double sy,const cv::Mat& K,const cv::Mat& D,std::string* reason=nullptr){
+    double sx,double sy,const cv::Mat& K,const cv::Mat& D,std::string* reason=nullptr,
+    bool scale_preview=false,bool allow_legacy=true,DualFaceScaleAudit* audit=nullptr){
   const auto fail=[&](const char* why)->std::optional<LocalCube>{if(reason)*reason=why;return {};};
   if(cloud.size()<80||cloud.size()>1600||m.planes.size()<2)return fail("NO_TWO_PLANES");
   if(mask.empty()||mask.type()!=CV_8UC1||sx<=0||sy<=0||
@@ -17,15 +50,27 @@ inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
   if(mask_area<400)return fail("MASK_AREA");
   const auto bounds=cv::boundingRect(binary);
   if(bounds.x<3||bounds.y<3||bounds.br().x>mask.cols-3||bounds.br().y>mask.rows-3)return fail("MASK_CLIPPED");
-  std::optional<LocalCube> best;const char* last="NO_ORTHOGONAL_PAIR";
+  std::optional<LocalCube> best,scaled_best;
+  bool scaled_ambiguous=false;
+  const char* last="NO_ORTHOGONAL_PAIR";
   for(const auto& seam:m.edges){
     if(seam.first>=m.planes.size()||seam.second>=m.planes.size())continue;
     const auto& a=m.planes[seam.first];const auto& b=m.planes[seam.second];
-    if(a.inliers.size()<40||b.inliers.size()<40||a.rmse>.006||b.rmse>.006||
-       std::abs(a.normal.dot(b.normal))>.10)continue;
-    if(std::abs(seam.length()-edge)>.025){last="SEAM_LENGTH";continue;}
+    if(audit)++audit->seams;
     const Eigen::Vector3d anchor=(seam.a+seam.b)*.5;
     if(anchor.z()<.15||!anchor.allFinite())continue;
+    const double band=rangeDepthBand(anchor.z());
+    // Only consume measured, supported seams. The upstream measurement's
+    // own range-aware RMS and angle checks remain intact.
+    if(a.inliers.size()<40||b.inliers.size()<40){if(audit)++audit->support_rejected;continue;}
+    if(!a.normal.allFinite()||!b.normal.allFinite()||
+       std::abs(a.normal.dot(b.normal))>.10){if(audit)++audit->angle_rejected;continue;}
+    if(!std::isfinite(a.rmse)||!std::isfinite(b.rmse)){if(audit)++audit->rms_rejected;continue;}
+    const bool legacy_pair=allow_legacy&&a.rmse<=.006&&b.rmse<=.006;
+    const bool scaled_pair=scale_preview&&a.rmse<=2.*band&&b.rmse<=2.*band;
+    if(!legacy_pair&&!scaled_pair){if(audit)++audit->rms_rejected;continue;}
+    if(audit){++audit->pair_pass;audit->band=band;}
+    if(std::abs(seam.length()-edge)>.025){last="SEAM_LENGTH";continue;}
     Eigen::Vector3d n=a.normal,t=b.normal;
     if(n.dot(anchor)>0)n=-n;if(t.dot(anchor)>0)t=-t;
     if(-n.dot(anchor.normalized())<.20||-t.dot(anchor.normalized())<.20)continue;
@@ -49,13 +94,20 @@ inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
     if(sa<.30*edge||sb<.30*edge||std::max(sa,sb)<edge-.025){last="TRANSVERSE_SUPPORT";continue;}
     LocalCube q;q.edge=edge;q.center=anchor-(n+t)*edge*.5;
     q.axes.col(0)=n;q.axes.col(1)=t;q.axes.col(2)=line;
-    size_t good=0;
-    for(const auto& p:cloud){
-      const Eigen::Vector3d d=(q.axes.transpose()*(p-q.center)).cwiseAbs();
-      if(d.maxCoeff()<=edge*.5+.018&&std::abs(d.maxCoeff()-edge*.5)<=.012)++good;
+    const auto cov=dualFaceScaleCoverage(q,cloud,band);
+    if(audit){
+      ++audit->coverage_evaluated;
+      audit->assigned=cov.assigned;audit->surface=cov.surface;
+      audit->foreign=cov.foreign;audit->legacy_coverage=cov.legacy;
     }
-    q.coverage=double(good)/cloud.size();
-    if(q.coverage<.85){last="CLOUD_COVERAGE";continue;}
+    const bool legacy_ok=legacy_pair&&cov.legacy>=.85;
+    const bool scaled_ok=scaled_pair&&cov.assigned>=.70&&cov.surface>=.85&&cov.foreign<=.05;
+    if(!legacy_ok&&!scaled_ok){
+      last=scaled_pair&&cov.assigned<.70?"CLOUD_UNEXPLAINED":
+        scaled_pair&&cov.foreign>.05?"CLOUD_FOREIGN":"CLOUD_COVERAGE";
+      continue;
+    }
+    if(audit)++audit->projection_evaluated;
     std::vector<cv::Point3d> xyz;
     for(const auto& p:q.vertices())if(p.allFinite()&&p.z()>.15)xyz.emplace_back(p.x(),p.y(),p.z());
     if(xyz.size()!=8)continue;
@@ -74,11 +126,24 @@ inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
     if(!area||double(overlap)/mask_area<.90||double(overlap)/(area+mask_area-overlap)<.80){
       last="SILHOUETTE_IOU";continue;
     }
-    if(best&&(best->center-q.center).norm()>.025)return fail("AMBIGUOUS_PAIR");
-    if(!best||q.coverage>best->coverage)best=q;
+    if(legacy_ok){
+      LocalCube old=q;old.coverage=cov.legacy;
+      if(best&&(best->center-old.center).norm()>.025)return fail("AMBIGUOUS_PAIR");
+      if(!best||old.coverage>best->coverage)best=old;
+    }
+    if(scaled_ok){
+      q.coverage=cov.surface;
+      q.inferred=true;q.size_status=CadSizeStatus::NOT_MEASURED;
+      if(scaled_best&&(scaled_best->center-q.center).norm()>.025)scaled_ambiguous=true;
+      if(!scaled_best||q.coverage>scaled_best->coverage)scaled_best=q;
+    }
   }
-  if(!best)return fail(last);
-  if(reason)*reason="OK";return best;
+  // Strict legacy success retains its original grade; the experiment
+  // cannot promote or replace it. Expanded candidates are display only.
+  if(best){if(reason)*reason="OK";return best;}
+  if(scaled_ambiguous)return fail("AMBIGUOUS_PAIR");
+  if(!scaled_best)return fail(last);
+  if(reason)*reason="OK";return scaled_best;
 }
 // Strip a SMALL non-material appendage, e.g. a neutral floor leaking into
 // a red/blue Seg mask. Actual raw cloud is still used for certification.

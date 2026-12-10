@@ -1458,6 +1458,9 @@ private:
     const char* far_mask_env=std::getenv("B123_FAR_MASK");
     const bool far_mask_enabled=!far_mask_env||std::string(far_mask_env)!="0";
     size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
+    const char* dual_scale_env=std::getenv("B129_DUAL_SCALE");
+    const bool dual_scale_enabled=metric_rect_enabled&&dual_scale_env&&std::string(dual_scale_env)=="1";
+    size_t dual_scale_supported=0,dual_scale_drawn=0;
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
     size_t ordered_top_attempts=0,ordered_top_extra_attempts=0,ordered_top_refined=0;
     const bool joint_enabled=joint_top_enabled_;
@@ -2199,19 +2202,43 @@ private:
       if(!base_cube&&!top_cube&&!size.rejects_top&&recovered_cad!=pose_recovered_cad.end())top_cube=recovered_cad->second;
       bool front_recovery=false,front_mask_recovery=false,front_rgb_recovery=false,dual_recovery=false;
       std::string dual350="NOT_ATTEMPTED",dual200="NOT_ATTEMPTED";
-      if(!base_cube&&!top_cube&&measured.plane_count>=2&&hint.source=="RAW_MASK"&&
-         size.outline_m<=.78&&size.supported_span_m<=.78&&dual_attempts<2&&
-         fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL){
+      std::string dual_admission="CAD_AVAILABLE";
+      nvwa::DualFaceScaleAudit dual_audit350{},dual_audit200{};
+      std::optional<nvwa::LocalCube> dual_scale_candidate;
+      if(!base_cube&&!top_cube){
+        if(measured.plane_count<2)dual_admission="NO_TWO_PLANES";
+        else if(hint.source!="RAW_MASK"||(dual_scale_enabled&&hint.inferred))dual_admission="NOT_RAW_MASK";
+        else if(size.outline_m>.78||size.supported_span_m>.78)dual_admission="SPAN_GT_780";
+        else if(dual_attempts>=(dual_scale_enabled?4u:2u))dual_admission="ATTEMPT_LIMIT";
+        else if(!fresh(job.stamp_ns)||steadyNs()-work_start>=21000000LL)dual_admission="TIME";
+        else dual_admission="ELIGIBLE";
+      }
+      if(dual_admission=="ELIGIBLE"){
+        // First two instances retain the original measured path. Extra
+        // slots and newly relaxed hypotheses are inferred only.
+        const bool allow_legacy=dual_attempts<2;
         ++dual_attempts;
         try{
-          auto a=nvwa::previewDualFaceCube(measured,points,.35,small_mask,sx,sy,K,D,&dual350);
+          auto a=nvwa::previewDualFaceCube(measured,points,.35,small_mask,sx,sy,K,D,&dual350,
+            dual_scale_enabled,allow_legacy,dual_scale_enabled?&dual_audit350:nullptr);
           auto t=size.rejects_top?std::optional<nvwa::LocalCube>{}:
-            nvwa::previewDualFaceCube(measured,points,.20,small_mask,sx,sy,K,D,&dual200);
+            nvwa::previewDualFaceCube(measured,points,.20,small_mask,sx,sy,K,D,&dual200,
+              dual_scale_enabled,allow_legacy,dual_scale_enabled?&dual_audit200:nullptr);
           if(size.rejects_top)dual200="SIZE_VETO";
-          if(bool(a)!=bool(t)&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
-            base_cube=a;top_cube=t;dual_recovery=true;++dual_recovered;
+          const bool a_legacy=a&&!a->inferred,t_legacy=t&&!t->inferred;
+          if(fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+            if(a_legacy!=t_legacy){
+              if(a_legacy)base_cube=a;else top_cube=t;
+              dual_recovery=true;++dual_recovered;
+            }else if(!a_legacy&&!t_legacy&&bool(a)!=bool(t)&&
+                     dual350!="AMBIGUOUS_PAIR"&&dual200!="AMBIGUOUS_PAIR"){
+              dual_scale_candidate=a?a:t;++dual_scale_supported;
+            }
           }
-        }catch(const cv::Exception&){dual350="CV_EXCEPTION";}
+          if(a&&t&&!a_legacy&&!t_legacy)dual_admission="AMBIGUOUS_SIZE";
+          else if(!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL)dual_admission="RESULT_EXPIRED";
+          else dual_admission="ATTEMPTED";
+        }catch(const cv::Exception&){dual350="CV_EXCEPTION";dual_admission="CV_EXCEPTION";}
       }
       std::string face350="NOT_ATTEMPTED",face200="NOT_ATTEMPTED",mask_quad="NOT_ATTEMPTED";
       std::string mask350="NOT_ATTEMPTED",mask200="NOT_ATTEMPTED",rgb350="NOT_ATTEMPTED",rgb200="NOT_ATTEMPTED",rgb_quad="NOT_ATTEMPTED";
@@ -2340,7 +2367,8 @@ private:
       // the cloud and results until this phase is finalized in original order.
       auto finalize=[&,w,si,sampling,pi,pose_class,recovery,original_material,
           front_recovery,front_mask_recovery,front_rgb_recovery,dual_recovery,
-          dual350,dual200,face350,face200,mask_quad,mask350,mask200,rgb350,rgb200,rgb_quad,
+          dual350,dual200,dual_admission,dual_audit350,dual_audit200,dual_scale_candidate,
+          face350,face200,mask_quad,mask350,mask200,rgb350,rgb200,rgb_quad,
           face_gate,mask_gate](){
       const auto& inst=job.seg_frame.instances[si];
       const auto& b=inst.box;const auto& hint=hints[si];
@@ -2429,6 +2457,16 @@ private:
             }
           }catch(const cv::Exception&){ordered_fit.reset();ordered_gate="CV_EXCEPTION";}
         }
+      }
+      // Let the original measurement/recovery/refinement paths finish
+      // first. A new R1 hypothesis cannot displace a measured cube or
+      // enter ordered PnP/refinement. Use only as the last display fallback.
+      bool dual_scale_preview=false;
+      if(dual_scale_candidate&&!base_cube&&!top_cube&&
+         fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+        if(dual_scale_candidate->edge<.25)top_cube=dual_scale_candidate;
+        else base_cube=dual_scale_candidate;
+        dual_scale_preview=true;++dual_scale_drawn;
       }
       auto cube=base_cube?base_cube:top_cube;
       note("CAD",cube?"CAD_AVAILABLE":"NO_CAD");
@@ -2707,7 +2745,7 @@ private:
       }
       for(size_t j=0;j<measured.edges.size();++j)
         add(evidence,"size_audit_seam_mm_"+std::to_string(j),cv::format("%.3f",1000.*measured.edges[j].length()));
-      add(evidence,"physical_source",metric_rect_preview?"B128_METRIC_RECT_PREVIEW":far_mask_recovery?"FAR_MASK_DEPTH":dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
+      add(evidence,"physical_source",dual_scale_preview?"B129_DUAL_SCALE_PREVIEW":metric_rect_preview?"B128_METRIC_RECT_PREVIEW":far_mask_recovery?"FAR_MASK_DEPTH":dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
       add(evidence,"far_mask_recovery",far_mask_recovery?"true":"false");
       add(evidence,"b128_metric_rect_mode",metric_rect_mode);
       add(evidence,"b128_metric_rect_reason",metric_rect.reason);
@@ -2785,8 +2823,29 @@ private:
       add(evidence,"far_mask_band_mm",cv::format("%.2f",1000.*far_mask.band_m));
       add(evidence,"far_mask_rms_mm",cv::format("%.2f",1000.*far_mask.rms_m));
       add(evidence,"far_mask_inlier_fraction",cv::format("%.4f",far_mask.inlier_fraction));
-      add(evidence,"dual_face_recovery",dual_recovery?"true":"false");
+      add(evidence,"dual_face_recovery",dual_recovery||dual_scale_preview?"true":"false");
       add(evidence,"dual_face_350",dual350);add(evidence,"dual_face_200",dual200);
+      if(dual_scale_enabled){
+        add(evidence,"dual_face_admission",dual_admission);
+        add(evidence,"dual_face_scale_supported",dual_scale_candidate?"true":"false");
+        add(evidence,"dual_face_scale_preview",dual_scale_preview?"true":"false");
+        const auto emit_dual=[&](const char* size_key,const nvwa::DualFaceScaleAudit& a){
+          const std::string prefix=std::string("dual_face_scale_")+size_key+"_";
+          add(evidence,prefix+"seams",std::to_string(a.seams));
+          add(evidence,prefix+"rms_rejected",std::to_string(a.rms_rejected));
+          add(evidence,prefix+"angle_rejected",std::to_string(a.angle_rejected));
+          add(evidence,prefix+"support_rejected",std::to_string(a.support_rejected));
+          add(evidence,prefix+"pair_pass",std::to_string(a.pair_pass));
+          add(evidence,prefix+"coverage_evaluated",std::to_string(a.coverage_evaluated));
+          add(evidence,prefix+"projection_evaluated",std::to_string(a.projection_evaluated));
+          add(evidence,prefix+"band_mm",a.pair_pass?std::to_string(a.band*1000.):"--");
+          add(evidence,prefix+"assigned",a.coverage_evaluated?std::to_string(a.assigned):"--");
+          add(evidence,prefix+"coverage",a.coverage_evaluated?std::to_string(a.surface):"--");
+          add(evidence,prefix+"foreign",a.coverage_evaluated?std::to_string(a.foreign):"--");
+          add(evidence,prefix+"legacy_coverage",a.coverage_evaluated?std::to_string(a.legacy_coverage):"--");
+        };
+        emit_dual("350",dual_audit350);emit_dual("200",dual_audit200);
+      }
       add(evidence,"front_face_recovery",front_recovery||front_mask_recovery?"true":"false");
       add(evidence,"front_mask_recovery",front_mask_recovery?"true":"false");
       add(evidence,"front_face_gate",face_gate);add(evidence,"front_mask_gate",mask_gate);
@@ -3250,6 +3309,9 @@ private:
     add(task.status[0],"adaptive_depth_retries",std::to_string(adaptive_depth_retries));
     add(task.status[0],"dual_face_attempts",std::to_string(dual_attempts));
     add(task.status[0],"dual_face_recovered",std::to_string(dual_recovered));
+    add(task.status[0],"b129_dual_scale_enabled",dual_scale_enabled?"true":"false");
+    add(task.status[0],"dual_face_scale_supported",std::to_string(dual_scale_supported));
+    add(task.status[0],"dual_face_scale_drawn",std::to_string(dual_scale_drawn));
     add(task.status[0],"material_mask_attempts",std::to_string(material_mask_attempts));
      add(task.status[0],"front_rgb_attempts",std::to_string(front_rgb_attempts));
      add(task.status[0],"front_rgb_recovered",std::to_string(front_rgb_recovered));
