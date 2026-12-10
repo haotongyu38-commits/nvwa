@@ -230,7 +230,10 @@ class TowerTracker {
   }
 
   std::vector<Track> tracks_;
-  int next_id_=1,confirm_hits_=2,hold_=2;
+  // confirm_hits_=1 on purpose. A block whose geometry drops every other
+  // frame never reaches two consecutive hits, so a confirm-2 gate would make
+  // coasting unreachable for exactly the blink it is meant to remove.
+  int next_id_=1,confirm_hits_=1,hold_=2;
   double alpha_=0.35;
   uint64_t stamp_=0,last_frame_=0;
   bool started_=false;
