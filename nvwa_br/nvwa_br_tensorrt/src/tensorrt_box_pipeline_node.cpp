@@ -1464,7 +1464,7 @@ private:
     const char* dual_joint_env=std::getenv("B129_DUAL_JOINT");
     const bool dual_joint_enabled=dual_scale_enabled&&dual_joint_env&&std::string(dual_joint_env)=="1";
     const char* roi_split_env=std::getenv("B129_ROI_SPLIT");
-    const bool roi_split_enabled=metric_rect_mode=="preview"&&roi_split_env&&std::string(roi_split_env)=="1";
+    const bool roi_split_enabled=metric_rect_enabled&&metric_rect_mode=="preview"&&roi_split_env&&std::string(roi_split_env)=="1";
     size_t roi_split_attempts=0,roi_split_drawn=0,roi_split_eligible=0;
     size_t dual_scale_supported=0,dual_scale_drawn=0;
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
@@ -3393,7 +3393,7 @@ private:
     add(task.status[0],"b129_roi_split_enabled",roi_split_enabled?"true":"false");
     add(task.status[0],"b129_roi_eligible",std::to_string(roi_split_eligible));
     add(task.status[0],"b129_roi_attempts",std::to_string(roi_split_attempts));
-    add(task.status[0],"b129_roi_drawn",std::to_string(roi_split_drawn));
+    add(task.status[0],"b129_roi_queued",std::to_string(roi_split_drawn));
     add(task.status[0],"dual_face_scale_supported",std::to_string(dual_scale_supported));
     add(task.status[0],"dual_face_scale_drawn",std::to_string(dual_scale_drawn));
     add(task.status[0],"material_mask_attempts",std::to_string(material_mask_attempts));
@@ -3818,6 +3818,36 @@ private:
           weighted.erase(std::remove_if(weighted.begin(),weighted.end(),[&](const auto&){return duplicate[index++];}),weighted.end());
         }
         add(task.status[0],"duplicate_cad_top",std::to_string(duplicate_cad_top));
+        // Suppress new ROI cells that overlap any existing observation's
+        // cube, including a measured cube from a different Seg instance.
+        // Existing evidence is never removed in favor of a B0 preview.
+        size_t roi_retained=0,roi_duplicate=0;
+        if(observation_mode_=="r9_three_models"){
+          auto is_roi=[&](const WeightedRow& w){
+            for(const auto& v:task.status[w.row].values)
+              if(v.key=="b129_roi_display_source"&&v.value=="B129_ROI_SPLIT")return true;
+            return false;
+          };
+          std::vector<bool> drop(weighted.size(),false);
+          for(size_t i=0;i<weighted.size();++i){
+            if(!is_roi(weighted[i])||!weighted[i].cube)continue;
+            for(size_t j=0;j<weighted.size();++j){
+              if(i==j||drop[j]||!weighted[j].cube||(is_roi(weighted[j])&&j>i))continue;
+              if(!nvwa::b129CubeOverlap(*weighted[i].cube,*weighted[j].cube))continue;
+              drop[i]=true;break;
+            }
+            if(drop[i]){
+              auto& row=task.status[weighted[i].row];
+              row.name="b54/roi_duplicate/"+std::to_string(weighted[i].seg_index);
+              for(auto& kv:row.values)if(kv.key=="top_candidate"||kv.key=="physical_top")kv.value="false";
+              add(row,"geometry_use","REJECTED_DISPLAY_ONLY");++roi_duplicate;
+            }else ++roi_retained;
+          }
+          size_t index=0;
+          weighted.erase(std::remove_if(weighted.begin(),weighted.end(),[&](const auto&){return drop[index++];}),weighted.end());
+        }
+        add(task.status[0],"b129_roi_retained",std::to_string(roi_retained));
+        add(task.status[0],"b129_roi_duplicate",std::to_string(roi_duplicate));
         // R9 inferred CADs are physically separated before material tracking,
         // contact assembly and flip votes. The renderer consumes them only.
         std::vector<WeightedRow> inferred_only;
