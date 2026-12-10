@@ -1465,6 +1465,8 @@ private:
     const bool dual_joint_enabled=dual_scale_enabled&&dual_joint_env&&std::string(dual_joint_env)=="1";
     const char* roi_split_env=std::getenv("B129_ROI_SPLIT");
     const bool roi_split_enabled=metric_rect_enabled&&metric_rect_mode=="preview"&&roi_split_env&&std::string(roi_split_env)=="1";
+    const char* oracle_env=std::getenv("B129_ORACLE_EXPORT");
+    const bool oracle_export=roi_split_enabled&&oracle_env&&std::string(oracle_env)=="1";
     size_t roi_split_attempts=0,roi_split_drawn=0,roi_split_eligible=0;
     size_t dual_scale_supported=0,dual_scale_drawn=0;
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
@@ -3085,7 +3087,7 @@ private:
           try{
             const auto split=nvwa::b129SplitRoi(samples,points,measured,sampling.stride,
               small_mask,sx,sy,K,D,hsv,gravity_up,!size.rejects_top,
-              [&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL;});
+              [&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL;},oracle_export);
             add(evidence,"b129_roi_components",std::to_string(split.components));
             add(evidence,"b129_roi_large_components",std::to_string(split.large_components));
             add(evidence,"b129_roi_plane_patches",std::to_string(split.plane_patches));
@@ -3102,6 +3104,48 @@ private:
               span_cells=split.cells;roi_split_output=true;roi_split_drawn+=span_cells.size();
             }
             add(evidence,"b129_roi_cells",std::to_string(roi_split_output?span_cells.size():0));
+            // Offline only. Emit the actual consumed samples, not synthetic
+            // points or reprojected approximations. No geometry decision uses
+            // these fields; export runs are not latency benchmarks.
+            if(oracle_export){
+              std::string xyz,ids,calib,dist,mask_runs,material_runs;
+              xyz.reserve(samples.size()*56);
+              for(const auto& p:samples)
+                xyz+=cv::format("%d,%d,%.8f,%.8f,%.8f;",p.pixel.x,p.pixel.y,p.point.x(),p.point.y(),p.point.z());
+              for(size_t j=0;j<split.oracle_sets.size();++j){
+                ids+=split.oracle_kinds[j]+":";
+                for(size_t k:split.oracle_sets[j])ids+=std::to_string(k)+",";
+                ids+=";";
+              }
+              for(int y=0;y<3;++y)for(int x=0;x<3;++x)calib+=cv::format("%.12g,",K.at<double>(y,x));
+              for(double x:info->d)dist+=cv::format("%.12g,",x);
+              const auto box=cv::boundingRect(small_mask);
+              if(box.area()>0){
+                cv::Mat r1,r2,blue,mat;
+                cv::inRange(hsv(box),cv::Scalar(0,55,45),cv::Scalar(18,255,255),r1);
+                cv::inRange(hsv(box),cv::Scalar(165,55,45),cv::Scalar(179,255,255),r2);
+                cv::inRange(hsv(box),cv::Scalar(90,55,45),cv::Scalar(140,255,255),blue);
+                cv::bitwise_or(r1,r2,mat);cv::bitwise_or(mat,blue,mat);
+                auto runs=[&](const cv::Mat& image,std::string& dst){
+                  for(int y=0;y<image.rows;++y){
+                    const auto* row=image.ptr<uint8_t>(y);
+                    for(int x=0;x<image.cols;){
+                      if(!row[x]){++x;continue;}
+                      const int start=x;while(x<image.cols&&row[x])++x;
+                      dst+=cv::format("%d,%d,%d;",box.y+y,box.x+start,box.x+x);
+                    }
+                  }
+                };
+                runs(small_mask(box),mask_runs);runs(mat,material_runs);
+              }
+              add(evidence,"b129_oracle_samples",xyz);
+              add(evidence,"b129_oracle_sets",ids);
+              add(evidence,"b129_oracle_K",calib);add(evidence,"b129_oracle_D",dist);
+              add(evidence,"b129_oracle_image",cv::format("%d,%d,%.12g,%.12g",small_mask.cols,small_mask.rows,sx,sy));
+              add(evidence,"b129_oracle_up",cv::format("%.12g,%.12g,%.12g",gravity_up.x(),gravity_up.y(),gravity_up.z()));
+              add(evidence,"b129_oracle_mask",mask_runs);add(evidence,"b129_oracle_material",material_runs);
+              add(evidence,"b129_oracle_allow_top",size.rejects_top?"false":"true");
+            }
           }catch(const cv::Exception&){add(evidence,"b129_roi_error","CV_EXCEPTION");}
         }else add(evidence,"b129_roi_skip","BUDGET");
       }
@@ -3392,6 +3436,7 @@ private:
     add(task.status[0],"b129_dual_scale_enabled",dual_scale_enabled?"true":"false");
     add(task.status[0],"b129_dual_joint_enabled",dual_joint_enabled?"true":"false");
     add(task.status[0],"b129_roi_split_enabled",roi_split_enabled?"true":"false");
+    add(task.status[0],"b129_oracle_export",oracle_export?"true":"false");
     add(task.status[0],"b129_roi_eligible",std::to_string(roi_split_eligible));
     add(task.status[0],"b129_roi_attempts",std::to_string(roi_split_attempts));
     add(task.status[0],"b129_roi_queued",std::to_string(roi_split_drawn));
