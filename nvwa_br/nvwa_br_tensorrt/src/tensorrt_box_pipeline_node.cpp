@@ -3084,13 +3084,14 @@ private:
           ++roi_split_attempts;
           try{
             const auto split=nvwa::b129SplitRoi(samples,points,measured,sampling.stride,
-              small_mask,sx,sy,K,D,gravity_up,!size.rejects_top,
+              small_mask,sx,sy,K,D,hsv,gravity_up,!size.rejects_top,
               [&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL;});
             add(evidence,"b129_roi_components",std::to_string(split.components));
             add(evidence,"b129_roi_large_components",std::to_string(split.large_components));
             add(evidence,"b129_roi_plane_patches",std::to_string(split.plane_patches));
             add(evidence,"b129_roi_largest_share",std::to_string(split.largest_share));
             add(evidence,"b129_roi_best_plane_share",std::to_string(split.best_plane_share));
+            add(evidence,"b129_roi_best_component_plane_share",std::to_string(split.best_component_plane_share));
             add(evidence,"b129_roi_local_fits",std::to_string(split.local_fits));
             add(evidence,"b129_roi_proposed",std::to_string(split.proposed));
             add(evidence,"b129_roi_conflict_rejected",std::to_string(split.conflict_rejected));
