@@ -35,6 +35,57 @@ struct DualFaceScaleAudit {
   size_t pair_pass=0,coverage_evaluated=0,projection_evaluated=0;
   double band=0.,assigned=0.,surface=0.,foreign=0.,legacy_coverage=0.;
 };
+// R2 preview-only gates; never relax the legacy measured path.
+inline bool dualPreviewSeamLength(double length,double edge,double band){
+  return std::isfinite(length)&&length>=edge-(.025+band)&&length<=edge+.025;
+}
+inline bool dualPreviewTransverse(double a,double b,double edge){
+  return std::max(a,b)>=edge-.025&&std::min(a,b)>=.15*edge;
+}
+// The measured producer rejects |dot|>.15. Reuse its planes, but generate
+// the missing .15..sin(10deg) seams independently for inferred preview.
+// The same RMS, strip support, shared interval and five-bin rules apply.
+// No mutation of MeasuredCuboid, longest_m, corners or size evidence.
+inline std::vector<MeasuredEdge> dualPreviewSeams(const MeasuredCuboid& m,
+    const std::vector<Eigen::Vector3d>& cloud){
+  auto seams=m.edges;
+  const double band=rangeDepthBand(medianDepth(cloud));
+  const double rms=rangePlaneRmsFromBand(band);
+  const double strip=rangeSupportWidth(band,.035);
+  for(size_t i=0;i<m.planes.size();++i)for(size_t j=i+1;j<m.planes.size();++j){
+    const auto& a=m.planes[i];const auto& b=m.planes[j];
+    if(!a.normal.allFinite()||!b.normal.allFinite()||
+       !std::isfinite(a.rmse)||!std::isfinite(b.rmse)||
+       a.rmse>rms||b.rmse>rms||a.inliers.size()<40||b.inliers.size()<40)continue;
+    const double dot=std::abs(a.normal.dot(b.normal));
+    if(dot<=.15||dot>std::sin(10.*3.141592653589793/180.))continue;
+    auto line=planeIntersection(a,b,.9);if(!line)continue;
+    auto support=[&](const PlaneFit& p){
+      std::vector<double> ts;ts.reserve(p.inliers.size());
+      for(size_t k:p.inliers){
+        if(k>=cloud.size()||!cloud[k].allFinite())continue;
+        const Eigen::Vector3d d=cloud[k]-line->point;
+        const double t=d.dot(line->direction);
+        if((d-t*line->direction).norm()<=strip)ts.push_back(t);
+      }
+      std::sort(ts.begin(),ts.end());return ts;
+    };
+    const auto u=support(a),v=support(b);
+    if(u.size()<8||v.size()<8)continue;
+    const double lo=std::max(u[u.size()/50],v[v.size()/50]);
+    const double hi=std::min(u[u.size()-1-u.size()/50],v[v.size()-1-v.size()/50]);
+    if(!std::isfinite(lo)||!std::isfinite(hi)||hi-lo<.04)continue;
+    auto covered=[&](const std::vector<double>& ts){
+      std::array<bool,5> bins{};
+      for(double x:ts)if(x>=lo&&x<=hi)
+        bins[std::min(4,int((x-lo)/(hi-lo)*5))]=true;
+      return std::all_of(bins.begin(),bins.end(),[](bool b){return b;});
+    };
+    if(!covered(u)||!covered(v))continue;
+    seams.push_back({line->point+lo*line->direction,line->point+hi*line->direction,i,j});
+  }
+  return seams;
+}
 // No detector class or history. Two independently supported planes, a
 // near-full shared edge, transverse span and an independent silhouette.
 inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
@@ -53,7 +104,8 @@ inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
   std::optional<LocalCube> best,scaled_best;
   bool scaled_ambiguous=false;
   const char* last="NO_ORTHOGONAL_PAIR";
-  for(const auto& seam:m.edges){
+  const auto seams=scale_preview?dualPreviewSeams(m,cloud):m.edges;
+  for(const auto& seam:seams){
     if(seam.first>=m.planes.size()||seam.second>=m.planes.size())continue;
     const auto& a=m.planes[seam.first];const auto& b=m.planes[seam.second];
     if(audit)++audit->seams;
@@ -63,14 +115,18 @@ inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
     // Only consume measured, supported seams. The upstream measurement's
     // own range-aware RMS and angle checks remain intact.
     if(a.inliers.size()<40||b.inliers.size()<40){if(audit)++audit->support_rejected;continue;}
+    const double dot=std::abs(a.normal.dot(b.normal));
+    const double angle_limit=scale_preview?std::sin(10.*3.141592653589793/180.):.10;
     if(!a.normal.allFinite()||!b.normal.allFinite()||
-       std::abs(a.normal.dot(b.normal))>.10){if(audit)++audit->angle_rejected;continue;}
+       !std::isfinite(dot)||dot>angle_limit){if(audit)++audit->angle_rejected;continue;}
     if(!std::isfinite(a.rmse)||!std::isfinite(b.rmse)){if(audit)++audit->rms_rejected;continue;}
-    const bool legacy_pair=allow_legacy&&a.rmse<=.006&&b.rmse<=.006;
+    const bool legacy_pair=allow_legacy&&dot<=.10&&a.rmse<=.006&&b.rmse<=.006;
     const bool scaled_pair=scale_preview&&a.rmse<=2.*band&&b.rmse<=2.*band;
     if(!legacy_pair&&!scaled_pair){if(audit)++audit->rms_rejected;continue;}
     if(audit){++audit->pair_pass;audit->band=band;}
-    if(std::abs(seam.length()-edge)>.025){last="SEAM_LENGTH";continue;}
+    const bool legacy_seam=legacy_pair&&std::abs(seam.length()-edge)<=.025;
+    const bool scaled_seam=scaled_pair&&dualPreviewSeamLength(seam.length(),edge,band);
+    if(!legacy_seam&&!scaled_seam){last="SEAM_LENGTH";continue;}
     Eigen::Vector3d n=a.normal,t=b.normal;
     if(n.dot(anchor)>0)n=-n;if(t.dot(anchor)>0)t=-t;
     if(-n.dot(anchor.normalized())<.20||-t.dot(anchor.normalized())<.20)continue;
@@ -91,7 +147,9 @@ inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
       return v[v.size()-1-v.size()/50];
     };
     const double sa=span(a,-t),sb=span(b,-n);
-    if(sa<.30*edge||sb<.30*edge||std::max(sa,sb)<edge-.025){last="TRANSVERSE_SUPPORT";continue;}
+    const bool legacy_span=legacy_seam&&sa>=.30*edge&&sb>=.30*edge&&std::max(sa,sb)>=edge-.025;
+    const bool scaled_span=scaled_seam&&dualPreviewTransverse(sa,sb,edge);
+    if(!legacy_span&&!scaled_span){last="TRANSVERSE_SUPPORT";continue;}
     LocalCube q;q.edge=edge;q.center=anchor-(n+t)*edge*.5;
     q.axes.col(0)=n;q.axes.col(1)=t;q.axes.col(2)=line;
     const auto cov=dualFaceScaleCoverage(q,cloud,band);
@@ -100,8 +158,8 @@ inline std::optional<LocalCube> previewDualFaceCube(const MeasuredCuboid& m,
       audit->assigned=cov.assigned;audit->surface=cov.surface;
       audit->foreign=cov.foreign;audit->legacy_coverage=cov.legacy;
     }
-    const bool legacy_ok=legacy_pair&&cov.legacy>=.85;
-    const bool scaled_ok=scaled_pair&&cov.assigned>=.70&&cov.surface>=.85&&cov.foreign<=.05;
+    const bool legacy_ok=legacy_span&&cov.legacy>=.85;
+    const bool scaled_ok=scaled_span&&cov.assigned>=.70&&cov.surface>=.85&&cov.foreign<=.05;
     if(!legacy_ok&&!scaled_ok){
       last=scaled_pair&&cov.assigned<.70?"CLOUD_UNEXPLAINED":
         scaled_pair&&cov.foreign>.05?"CLOUD_FOREIGN":"CLOUD_COVERAGE";
