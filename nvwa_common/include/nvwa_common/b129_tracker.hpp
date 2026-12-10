@@ -220,8 +220,8 @@ class TowerTracker {
           // failed, and its box drifts because the mask and the fit changed.
           // Accept it by size-normalised centre distance so the hold can act
           // on it; the cost offset keeps a real overlap match ahead of this.
-          const double w=std::max(1.0,std::max(t.x2-t.x1,o.x2-o.x1));
-          const double h=std::max(1.0,std::max(t.y2-t.y1,o.y2-o.y1));
+          const double w=std::max(1.0f,std::max(t.x2-t.x1,o.x2-o.x1));
+          const double h=std::max(1.0f,std::max(t.y2-t.y1,o.y2-o.y1));
           const double dx=(.5*(t.x1+t.x2))-(.5*(o.x1+o.x2));
           const double dy=(.5*(t.y1+t.y2))-(.5*(o.y1+o.y2));
           const double rel=std::hypot(dx,dy)/std::hypot(w,h);
