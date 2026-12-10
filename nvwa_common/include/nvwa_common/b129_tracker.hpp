@@ -175,6 +175,10 @@ class TowerTracker {
     Eigen::Vector3d center=Eigen::Vector3d::Zero();
     double edge=0.,score=0.;
     float x1=0.f,y1=0.f,x2=0.f,y2=0.f;
+    // Image-space velocity of the box centre, in pixels per frame. A camera
+    // sweep moves every box by roughly this much, so predicting with it is
+    // how association survives motion without widening any gate.
+    float vx=0.f,vy=0.f;
     int hits=0,misses=0,coasts=0;
     bool confirmed=false,has_cube=false,matched_this_frame=false;
     uint64_t last_stamp=0;
