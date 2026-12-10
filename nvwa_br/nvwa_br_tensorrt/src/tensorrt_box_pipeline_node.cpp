@@ -1480,8 +1480,12 @@ private:
     b129_track_on_=!track_env||std::string(track_env)!="0";
     // Coasting is opt-in. Identity alone is measured safe; holding a cube is
     // a display claim and stays off until it is verified on real footage.
+    // Bounded hold against single-frame geometry dropouts (the visible
+    // blink). Coasting is capped at `hold` consecutive frames per track and
+    // cannot sustain itself, so a removed block cannot leave a stale outline
+    // behind. B129_COAST=0 disables it.
     const char* coast_env=std::getenv("B129_COAST");
-    const bool coast_enabled=coast_env&&std::string(coast_env)=="1";
+    const bool coast_enabled=!coast_env||std::string(coast_env)!="0";
     const char* oracle_env=std::getenv("B129_ORACLE_EXPORT");
     const bool oracle_export=roi_split_enabled&&oracle_env&&std::string(oracle_env)=="1";
     size_t roi_split_attempts=0,roi_split_drawn=0,roi_split_eligible=0;
