@@ -1460,6 +1460,8 @@ private:
     size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
     const char* dual_scale_env=std::getenv("B129_DUAL_SCALE");
     const bool dual_scale_enabled=metric_rect_enabled&&dual_scale_env&&std::string(dual_scale_env)=="1";
+    const char* dual_joint_env=std::getenv("B129_DUAL_JOINT");
+    const bool dual_joint_enabled=dual_scale_enabled&&dual_joint_env&&std::string(dual_joint_env)=="1";
     size_t dual_scale_supported=0,dual_scale_drawn=0;
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
     size_t ordered_top_attempts=0,ordered_top_extra_attempts=0,ordered_top_refined=0;
@@ -2220,10 +2222,10 @@ private:
         ++dual_attempts;
         try{
           auto a=nvwa::previewDualFaceCube(measured,points,.35,small_mask,sx,sy,K,D,&dual350,
-            dual_scale_enabled,allow_legacy,dual_scale_enabled?&dual_audit350:nullptr);
+            dual_scale_enabled,allow_legacy,dual_scale_enabled?&dual_audit350:nullptr,dual_joint_enabled);
           auto t=size.rejects_top?std::optional<nvwa::LocalCube>{}:
             nvwa::previewDualFaceCube(measured,points,.20,small_mask,sx,sy,K,D,&dual200,
-              dual_scale_enabled,allow_legacy,dual_scale_enabled?&dual_audit200:nullptr);
+              dual_scale_enabled,allow_legacy,dual_scale_enabled?&dual_audit200:nullptr,dual_joint_enabled);
           if(size.rejects_top)dual200="SIZE_VETO";
           const bool a_legacy=a&&!a->inferred,t_legacy=t&&!t->inferred;
           if(fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
@@ -2867,6 +2869,18 @@ private:
           count("ambiguity_events",a.ambiguity_events);
           count("rejected_seams",a.rejectedSeams());
           count("producer_outcomes",a.producerOutcomes());
+          count("joint_size_pass",a.joint_size_pass);
+          count("joint_center_attempts",a.joint_center_attempts);
+          count("joint_center_candidates",a.joint_center_candidates);
+          count("joint_center_infeasible",a.joint_center_infeasible);
+          count("joint_face_rejected",a.joint_face_rejected);
+          count("joint_accepted",a.joint_accepted);
+          add(evidence,prefix+"joint_shift_mm",std::to_string(a.joint_shift_mm));
+          add(evidence,prefix+"joint_interval_mm",std::to_string(a.joint_interval_mm));
+          add(evidence,prefix+"joint_owned_share",std::to_string(a.joint_owned_share));
+          add(evidence,prefix+"joint_face_support",std::to_string(a.joint_face_support));
+          add(evidence,prefix+"joint_before_assigned",std::to_string(a.joint_before_assigned));
+          add(evidence,prefix+"joint_after_assigned",std::to_string(a.joint_after_assigned));
           add(evidence,prefix+"consumer_complete",a.consumer_complete?"true":"false");
           add(evidence,prefix+"band_mm",a.pair_pass?std::to_string(a.band*1000.):"--");
           add(evidence,prefix+"assigned",a.coverage_evaluated?std::to_string(a.assigned):"--");
@@ -3340,6 +3354,7 @@ private:
     add(task.status[0],"dual_face_attempts",std::to_string(dual_attempts));
     add(task.status[0],"dual_face_recovered",std::to_string(dual_recovered));
     add(task.status[0],"b129_dual_scale_enabled",dual_scale_enabled?"true":"false");
+    add(task.status[0],"b129_dual_joint_enabled",dual_joint_enabled?"true":"false");
     add(task.status[0],"dual_face_scale_supported",std::to_string(dual_scale_supported));
     add(task.status[0],"dual_face_scale_drawn",std::to_string(dual_scale_drawn));
     add(task.status[0],"material_mask_attempts",std::to_string(material_mask_attempts));
