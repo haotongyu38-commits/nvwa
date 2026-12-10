@@ -68,14 +68,20 @@ def search(patch, up, edges, keep=18):
             local_best=[]
             for i in range(0,len(centers),64):
                 c=centers[i:i+64]
-                extent=np.max(np.abs(p[None,:,:]-c[:,None,:]),axis=2)
+                delta=p[None,:,:]-c[:,None,:]
+                extent=np.max(np.abs(delta),axis=2)
                 hits=np.sum(np.abs(extent-h)<=b,axis=1)
                 inside=np.sum(extent<h-.5*b,axis=1)
                 peak=max(peak,float(hits.max()/len(patch)))
-                score=hits-2.*inside
-                order=np.argsort(-score,kind="stable")[:8]
+                # A camera-facing surface gets priority over the equally
+                # good mathematical fit on the hidden side of a cube.
+                facing=np.any((np.abs(np.abs(delta)-h)<=b)&
+                              (delta*p[None,:,:]<0),axis=2)
+                visible=np.sum(facing&(np.abs(extent-h)<=b),axis=1)
+                score=visible-2.*inside
+                order=np.argsort(-score,kind="stable")[:12]
                 for j in order:
-                    if hits[j]<20:
+                    if visible[j]<20:
                         continue
                     local_best.append((float(score[j]),float(hits[j]/len(patch)),
                                        c[j]@A.T,A,e,float(yaw)))
