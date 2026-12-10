@@ -167,7 +167,12 @@ class WeightedMaterialTracker {
       // use a tighter gate, weak ones never exceed the old 85 mm bound.
       if(world_&&contradicts(a,b))return 0.;
       const double quality=std::min(evidenceQuality(a.cls.support),evidenceQuality(b.cls.support));
-      const double gate=world_?.085-.025*quality:.085;
+      // 85 mm was tighter than the centre estimate is stable: at 2 m the
+      // depth noise alone is 12.8 mm per point and the fit scatter is larger,
+      // so a stationery block failed this gate and was renamed every frame.
+      // 120 mm stays well inside half a 200 mm block, so two adjacent blocks
+      // still cannot trade identities.
+      const double gate=world_?.120-.030*quality:.120;
       if(!std::isfinite(sq)||sq>gate*gate)return 0.;
       return 1.-.45*std::sqrt(sq)/gate;
     }
