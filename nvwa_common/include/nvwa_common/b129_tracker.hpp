@@ -78,7 +78,7 @@ class TowerTracker {
       t.class_id=o.class_id;
       t.center=o.center;t.edge=o.edge;
       t.x1=o.x1;t.y1=o.y1;t.x2=o.x2;t.y2=o.y2;
-      t.hits=1;t.misses=0;t.coasts=0;t.vx=0;t.vy=0;t.matched_this_frame=true;
+      t.hits=1;t.misses=0;t.coasts=0;t.matched_this_frame=true;
       t.last_stamp=stamp_ns;
       if(o.has_cube&&o.cube.edge>0.05){t.cube=o.cube;t.has_cube=true;}
       if(o.class_id>=0)t.votes[size_t(std::clamp(o.class_id,0,3))]+=1;
@@ -96,8 +96,6 @@ class TowerTracker {
     t.misses=0;
     t.coasts=0;
     ++t.hits;
-    t.vx=0.5f*t.vx+0.5f*((0.5f*(o.x1+o.x2))-(0.5f*(t.x1+t.x2)));
-    t.vy=0.5f*t.vy+0.5f*((0.5f*(o.y1+o.y2))-(0.5f*(t.y1+t.y2)));
     t.x1=o.x1;t.y1=o.y1;t.x2=o.x2;t.y2=o.y2;
     if(o.class_id>=0){
       t.votes[size_t(std::clamp(o.class_id,0,3))]+=1;
@@ -231,8 +229,8 @@ class TowerTracker {
           // on it; the cost offset keeps a real overlap match ahead of this.
           const double w=std::max(1.0f,std::max(t.x2-t.x1,o.x2-o.x1));
           const double h=std::max(1.0f,std::max(t.y2-t.y1,o.y2-o.y1));
-          const double dx=(.5*(t.x1+t.x2)+t.vx)-(.5*(o.x1+o.x2));
-          const double dy=(.5*(t.y1+t.y2)+t.vy)-(.5*(o.y1+o.y2));
+          const double dx=(.5*(t.x1+t.x2))-(.5*(o.x1+o.x2));
+          const double dy=(.5*(t.y1+t.y2))-(.5*(o.y1+o.y2));
           const double rel=std::hypot(dx,dy)/std::hypot(w,h);
           if(rel<=0.60)cost=0.5+rel+penalty;
         }
