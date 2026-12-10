@@ -233,6 +233,12 @@ class TowerTracker {
           const double dy=(.5*(t.y1+t.y2))-(.5*(o.y1+o.y2));
           const double rel=std::hypot(dx,dy)/std::hypot(w,h);
           if(rel<=0.60)cost=0.5+rel+penalty;
+          // Third tier: a fast camera sweep can move a box by more than its
+          // own diagonal between frames. Accept it only when the class is
+          // compatible, so a large displacement cannot silently attach one
+          // block's history to a different block.
+          else if(rel<=1.20&&(o.class_id<0||t.class_id<0||o.class_id==t.class_id))
+            cost=1.0+rel+penalty;
         }
       }
       if(cost<best_cost){best_cost=cost;best=int(i);}
