@@ -29,7 +29,7 @@ def main():
             for status in frame["status"]:
                 name = status["name"]
                 v = status["values"]
-                if name.startswith("b53/inferred_display/"):
+                if name.startswith("b54/inferred_display/"):
                     report["copied_display_rows"] += 1
                 if not name.startswith("b53/instance/"):
                     continue
