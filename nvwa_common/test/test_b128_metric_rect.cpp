@@ -240,25 +240,29 @@ static void roiSplitFixtures(){
     std::vector<cv::Point> poly,hull;for(const auto& p:uv)poly.emplace_back(cvRound(p.x),cvRound(p.y));
     cv::convexHull(poly,hull);cv::fillConvexPoly(mask,hull,cv::Scalar(1));
   }
+  cv::Mat hsv(mask.size(),CV_8UC3,cv::Scalar(0,200,200));
   const auto cloud=physicalCloud(samples);
   std::vector<size_t> ids(samples.size());std::iota(ids.begin(),ids.end(),0);
   const auto groups=b129ConnectedSamples(samples,5,ids);
   assert(groups.size()==2&&groups[0].size()+groups[1].size()==samples.size());
   auto measured=measureVisibleEdges(cloud);
-  const auto out=b129SplitRoi(samples,cloud,measured,5,mask,1.,1.,K,D,
+  const auto out=b129SplitRoi(samples,cloud,measured,5,mask,1.,1.,K,D,hsv,
     Eigen::Vector3d(0.,-1.,0.),false,[](){return true;});
   assert(out.components==2&&out.large_components==2);
   assert(out.cells.size()==2);
   for(const auto& q:out.cells){
     assert(q.inferred&&q.size_status==CadSizeStatus::NOT_MEASURED);
     assert(b129RoiCubeCloud(q,cloud));
+    assert(b129RoiCubeMask(q,mask,1.,1.,K,D,hsv));
+    const cv::Mat neutral(mask.size(),CV_8UC3,cv::Scalar(0,0,200));
+    assert(!b129RoiCubeMask(q,mask,1.,1.,K,D,neutral));
   }
   assert(!b129CubeOverlap(out.cells[0],out.cells[1]));
   auto conflict=cloud;
   const auto& q=out.cells[0];
   for(int i=0;i<100;++i)conflict.push_back(q.center);
   assert(!b129RoiCubeCloud(q,conflict));
-  const auto stopped=b129SplitRoi(samples,cloud,measured,5,mask,1.,1.,K,D,
+  const auto stopped=b129SplitRoi(samples,cloud,measured,5,mask,1.,1.,K,D,hsv,
     Eigen::Vector3d(0.,-1.,0.),false,[](){return false;});
   assert(stopped.cells.empty()&&stopped.budget_stopped>0);
 }
