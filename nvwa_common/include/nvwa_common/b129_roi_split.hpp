@@ -13,7 +13,7 @@ struct B129RoiSplit {
   size_t components=0,large_components=0,plane_patches=0,local_fits=0;
   size_t proposed=0,conflict_rejected=0,projection_rejected=0,overlap_rejected=0;
   size_t budget_stopped=0;
-  double largest_share=0.,best_plane_share=0.;
+  double largest_share=0.,best_plane_share=0.,best_component_plane_share=0.;
 };
 inline std::vector<std::vector<size_t>> b129ConnectedSamples(
     const std::vector<PhysicalSample>& samples,int stride,
@@ -101,7 +101,8 @@ inline bool b129RoiCubeCloud(const LocalCube& q,const std::vector<Eigen::Vector3
     double(free_space)<=.10*(supported+free_space);
 }
 inline bool b129RoiCubeMask(const LocalCube& q,const cv::Mat& mask,
-    double sx,double sy,const cv::Mat& K,const cv::Mat& D){
+    double sx,double sy,const cv::Mat& K,const cv::Mat& D,const cv::Mat& hsv){
+  if(hsv.type()!=CV_8UC3||hsv.size()!=mask.size())return false;
   if(mask.empty()||mask.type()!=CV_8UC1||sx<=0.||sy<=0.)return false;
   std::vector<cv::Point3d> xyz;
   for(const auto& p:q.vertices()){
@@ -124,13 +125,22 @@ inline bool b129RoiCubeMask(const LocalCube& q,const cv::Mat& mask,
   cv::compare(mask(box),0,binary,cv::CMP_GT);
   cv::bitwise_and(silhouette,binary,inter);
   const int area=cv::countNonZero(silhouette);
-  return area>=100&&double(cv::countNonZero(inter))>=.85*area;
+  if(area<100||double(cv::countNonZero(inter))<.85*area)return false;
+  // Validate raw material on the candidate, not only on the parent ROI.
+  // Red+blue union admits the split-colour top without using a class label.
+  cv::Mat r1,r2,blue,material;
+  cv::inRange(hsv(box),cv::Scalar(0,55,45),cv::Scalar(18,255,255),r1);
+  cv::inRange(hsv(box),cv::Scalar(165,55,45),cv::Scalar(179,255,255),r2);
+  cv::inRange(hsv(box),cv::Scalar(90,55,45),cv::Scalar(140,255,255),blue);
+  cv::bitwise_or(r1,r2,material);cv::bitwise_or(material,blue,material);
+  cv::bitwise_and(material,inter,material);
+  return double(cv::countNonZero(material))>=.65*area;
 }
 template<class Budget>
 inline B129RoiSplit b129SplitRoi(const std::vector<PhysicalSample>& samples,
     const std::vector<Eigen::Vector3d>& cloud,const MeasuredCuboid& measured,
     int stride,const cv::Mat& mask,double sx,double sy,const cv::Mat& K,const cv::Mat& D,
-    const Eigen::Vector3d& up,bool allow_top,Budget budget){
+    const cv::Mat& hsv,const Eigen::Vector3d& up,bool allow_top,Budget budget){
   B129RoiSplit out;
   if(samples.size()!=cloud.size()||cloud.size()<80||cloud.size()>1600||stride<1)return out;
   std::vector<size_t> all(cloud.size());std::iota(all.begin(),all.end(),0);
@@ -147,7 +157,7 @@ inline B129RoiSplit b129SplitRoi(const std::vector<PhysicalSample>& samples,
       auto& q=cells[i];
       if(!time())return;
       if((q.edge<.25&&!allow_top)||!b129RoiCubeCloud(q,cloud)){++out.conflict_rejected;return;}
-      if(!b129RoiCubeMask(q,mask,sx,sy,K,D)){++out.projection_rejected;return;}
+      if(!b129RoiCubeMask(q,mask,sx,sy,K,D,hsv)){++out.projection_rejected;return;}
       for(const auto& old:out.cells)if(b129CubeOverlap(old,q)){++out.overlap_rejected;return;}
       for(size_t j=0;j<i;++j)if(b129CubeOverlap(cells[j],q)){++out.overlap_rejected;return;}
       q.inferred=true;q.size_status=CadSizeStatus::NOT_MEASURED;
@@ -176,6 +186,7 @@ inline B129RoiSplit b129SplitRoi(const std::vector<PhysicalSample>& samples,
     for(size_t i:ids)local.push_back(cloud[i]);
     ++region_fits;++out.local_fits;
     const auto m=measureVisibleEdges(local);
+    for(const auto& p:m.planes)out.best_component_plane_share=std::max(out.best_component_plane_share,double(p.inliers.size())/local.size());
     fit(m,local);
   }
   // A touching or coplanar stack need not have a depth discontinuity.
