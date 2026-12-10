@@ -380,7 +380,12 @@ def main():
     report["dataset_sha256"]=run.get("dataset_sha256")
     report["interpretation"]=("prioritize P1 if validated85 or credible multi-cell union demonstrates support; "
         "low rates under finite sampling are not proof of geometric impossibility; inspect ambiguous and clipped cases")
-    (root/"p1_oracle.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
+    def _jsonable(o):
+        if hasattr(o,"item"): return o.item()
+        if hasattr(o,"tolist"): return o.tolist()
+        return str(o)
+    (root/"p1_oracle.json").write_text(
+        json.dumps(report,indent=2,allow_nan=False,default=_jsonable)+"\n")
     print(json.dumps({k:v for k,v in report.items() if k!="rows"},indent=2))
     if errors:
         raise SystemExit(1)

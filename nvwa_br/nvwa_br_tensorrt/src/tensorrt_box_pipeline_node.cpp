@@ -72,6 +72,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "nvwa_common/b129_tracker.hpp"
 #include <rclcpp/executors/multi_threaded_executor.hpp>
 #include <rclcpp/serialization.hpp>
 #include <rclcpp/serialized_message.hpp>
@@ -917,8 +918,17 @@ private:
     std::string geom_fail_reason="NOT_REACHED",far_reason="NOT_REACHED";
     size_t far_mask_points=0,far_plane_hits=0;
     bool far_plane_hits_available=false;
+    // B129 temporal stabiliser (T4). Identity is per physical object and must
+    // survive a frame that loses geometry; coasted cubes stay inferred.
+    int track_id=0,track_hits=0,track_misses=0,track_class=-2;
+    std::string track_state="OFF";
   };
   static void addGeometryAuditFields(Status& row,const B123SamplingEvidence& a){
+    add(row,"track_id",std::to_string(a.track_id));
+    add(row,"track_state",a.track_state);
+    add(row,"track_hits",std::to_string(a.track_hits));
+    add(row,"track_misses",std::to_string(a.track_misses));
+    add(row,"track_class",a.track_class>=0?std::to_string(a.track_class):"--");
     add(row,"geom_fail_reason",a.geom_fail_reason);
     add(row,"geom_attempted",a.attempted?"true":"false");
     add(row,"geom_plane_measured",a.plane_measured?"true":"false");
@@ -1465,6 +1475,9 @@ private:
     const bool dual_joint_enabled=dual_scale_enabled&&dual_joint_env&&std::string(dual_joint_env)=="1";
     const char* roi_split_env=std::getenv("B129_ROI_SPLIT");
     const bool roi_split_enabled=metric_rect_enabled&&metric_rect_mode=="preview"&&roi_split_env&&std::string(roi_split_env)=="1";
+    const char* track_env=std::getenv("B129_TRACK");
+    const bool track_enabled=!track_env||std::string(track_env)!="0";
+    size_t track_coasted=0,track_confirmed=0,track_new=0;
     const char* oracle_env=std::getenv("B129_ORACLE_EXPORT");
     const bool oracle_export=roi_split_enabled&&oracle_env&&std::string(oracle_env)=="1";
     size_t roi_split_attempts=0,roi_split_drawn=0,roi_split_eligible=0;
@@ -2477,6 +2490,40 @@ private:
         dual_scale_preview=true;++dual_scale_drawn;
       }
       auto cube=base_cube?base_cube:top_cube;
+      // B129 temporal stabiliser. Identity is decided before the display
+      // decision. A frame without geometry coasts on the object's own last
+      // accepted cube instead of dropping the block and renaming it next
+      // frame. A coasted cube is always inferred and never measured.
+      nvwa::TrackState track_state;
+      bool track_valid=false;
+      if(track_enabled){
+        nvwa::TrackObservation obs;
+        obs.class_id=b.class_id;
+        obs.score=b.score;
+        obs.x1=b.x1;obs.y1=b.y1;obs.x2=b.x2;obs.y2=b.y2;
+        if(cube){obs.has_cube=true;obs.center=cube->center;obs.edge=cube->edge;}
+        if(cube){
+          track_state=b129_tracker_.observe(job.stamp_ns,obs);
+          track_valid=true;
+          if(track_state.is_new)++track_new;
+        }else if(b129_tracker_.coast(job.stamp_ns,obs,track_state)){
+          auto held=track_state.cube;
+          held.inferred=true;
+          held.size_status=CadSizeStatus::NOT_MEASURED;
+          if(held.edge<.25)top_cube=held;else base_cube=held;
+          cube=held;
+          track_valid=true;++track_coasted;
+        }
+        if(track_valid){
+          if(track_state.confirmed)++track_confirmed;
+          auto& tr=b123_sampling[si];
+          tr.track_id=track_state.id;
+          tr.track_hits=track_state.hits;
+          tr.track_misses=track_state.misses;
+          tr.track_class=track_state.class_id;
+          tr.track_state=track_state.coasted?"COAST":track_state.is_new?"NEW":"ACTIVE";
+        }
+      }
       note("CAD",cube?"CAD_AVAILABLE":"NO_CAD");
       {
         auto& a=b123_sampling[si];a.cad_available=bool(cube);
@@ -3806,6 +3853,11 @@ private:
         add(geometry_summary,"geom_audit_preplane_failed",std::to_string(audit_preplane));
         add(geometry_summary,"geom_audit_postplane_failed",std::to_string(audit_no_cad));
         add(geometry_summary,"geom_audit_skipped",std::to_string(audit_skipped));
+        add(geometry_summary,"track_enabled",track_enabled?"true":"false");
+        add(geometry_summary,"track_new",std::to_string(track_new));
+        add(geometry_summary,"track_confirmed",std::to_string(track_confirmed));
+        add(geometry_summary,"track_coasted",std::to_string(track_coasted));
+        add(geometry_summary,"track_live",std::to_string(b129_tracker_.live()));
         for(const auto& x:before_plane)add(geometry_summary,"geom_preplane_fail_"+x.first,std::to_string(x.second));
         for(const auto& x:after_plane)add(geometry_summary,"geom_postplane_fail_"+x.first,std::to_string(x.second));
         for(const auto& x:not_attempted)add(geometry_summary,"geom_skipped_"+x.first,std::to_string(x.second));
@@ -7029,6 +7081,8 @@ private:
   uint64_t last_received_=0,last_paired_=0,last_pose_completed_=0,last_seg_completed_=0,last_intra_=0;
   rclcpp::CallbackGroup::SharedPtr image_group_;
   rclcpp::Subscription<Image>::SharedPtr image_sub_;
+  // B129 temporal stabiliser state; per object, across frames.
+  nvwa::TowerTracker b129_tracker_;
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_,replay_geometry_pub_;
