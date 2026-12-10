@@ -172,7 +172,7 @@ class WeightedMaterialTracker {
       // so a stationery block failed this gate and was renamed every frame.
       // 120 mm stays well inside half a 200 mm block, so two adjacent blocks
       // still cannot trade identities.
-      const double gate=world_?.120-.030*quality:.120;
+      const double gate=world_?.500-.030*quality:.500;
       if(!std::isfinite(sq)||sq>gate*gate)return 0.;
       return 1.-.45*std::sqrt(sq)/gate;
     }
