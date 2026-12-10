@@ -4,6 +4,7 @@
 #include <nvwa_common/zoom128_tiles.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
 #include <nvwa_common/b129_surface_audit.hpp>
+#include <nvwa_common/b129_roi_split.hpp>
 #include <nvwa_common/b129_recovery_order.hpp>
 #include <functional>
 #include "preview_shm.hpp"
@@ -1462,6 +1463,9 @@ private:
     const bool dual_scale_enabled=metric_rect_enabled&&dual_scale_env&&std::string(dual_scale_env)=="1";
     const char* dual_joint_env=std::getenv("B129_DUAL_JOINT");
     const bool dual_joint_enabled=dual_scale_enabled&&dual_joint_env&&std::string(dual_joint_env)=="1";
+    const char* roi_split_env=std::getenv("B129_ROI_SPLIT");
+    const bool roi_split_enabled=metric_rect_mode=="preview"&&roi_split_env&&std::string(roi_split_env)=="1";
+    size_t roi_split_attempts=0,roi_split_drawn=0,roi_split_eligible=0;
     size_t dual_scale_supported=0,dual_scale_drawn=0;
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
     size_t ordered_top_attempts=0,ordered_top_extra_attempts=0,ordered_top_refined=0;
@@ -3070,6 +3074,36 @@ private:
       if(!cube&&!inferred)span_cells=nvwa::spanLatticeCubes(measured,points);
       // Never emit a second inferred lattice from a recovered single cube.
       if((!recovery_queue_enabled||!cube)&&span_cells.empty()&&!far_mask.cells.empty())span_cells=far_mask.cells;
+      // B0 runs only after all original recovery paths, at most once per
+      // frame. No new ordinary CAD, no refinement, no task authorization.
+      bool roi_split_output=false;
+      if(roi_split_enabled&&!cube&&!inferred&&span_cells.empty()&&
+         hint.source=="RAW_MASK"&&!hint.inferred&&zs[zs.size()/2]>=1.5){
+        ++roi_split_eligible;
+        if(roi_split_attempts<1&&fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL){
+          ++roi_split_attempts;
+          try{
+            const auto split=nvwa::b129SplitRoi(samples,points,measured,sampling.stride,
+              small_mask,sx,sy,K,D,gravity_up,!size.rejects_top,
+              [&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL;});
+            add(evidence,"b129_roi_components",std::to_string(split.components));
+            add(evidence,"b129_roi_large_components",std::to_string(split.large_components));
+            add(evidence,"b129_roi_plane_patches",std::to_string(split.plane_patches));
+            add(evidence,"b129_roi_largest_share",std::to_string(split.largest_share));
+            add(evidence,"b129_roi_best_plane_share",std::to_string(split.best_plane_share));
+            add(evidence,"b129_roi_local_fits",std::to_string(split.local_fits));
+            add(evidence,"b129_roi_proposed",std::to_string(split.proposed));
+            add(evidence,"b129_roi_conflict_rejected",std::to_string(split.conflict_rejected));
+            add(evidence,"b129_roi_projection_rejected",std::to_string(split.projection_rejected));
+            add(evidence,"b129_roi_overlap_rejected",std::to_string(split.overlap_rejected));
+            add(evidence,"b129_roi_budget_stopped",std::to_string(split.budget_stopped));
+            if(!split.cells.empty()&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+              span_cells=split.cells;roi_split_output=true;roi_split_drawn+=span_cells.size();
+            }
+            add(evidence,"b129_roi_cells",std::to_string(roi_split_output?span_cells.size():0));
+          }catch(const cv::Exception&){add(evidence,"b129_roi_error","CV_EXCEPTION");}
+        }else add(evidence,"b129_roi_skip","BUDGET");
+      }
       // B54_GEOMETRY_CLOUD_AUDIT=1 makes one frame replayable offline: the exact
       // sampled cloud the ladder judged, the face it measured, the planes it fit
       // and what it finally produced. Without the cloud a capture can only be
@@ -3232,6 +3266,7 @@ private:
       for(size_t k=0;k<span_cells.size();++k){
         auto row=task.status[primary_row];
         add(row,"span_lattice","INFERRED");
+        if(roi_split_output)add(row,"b129_roi_display_source","B129_ROI_SPLIT");
         add(row,"span_lattice_cell",std::to_string(k)+"/"+std::to_string(span_cells.size()));
         auto cell_observation=observation;
         cell_observation.center={span_cells[k].center.x(),span_cells[k].center.y(),span_cells[k].center.z()};
@@ -3355,6 +3390,10 @@ private:
     add(task.status[0],"dual_face_recovered",std::to_string(dual_recovered));
     add(task.status[0],"b129_dual_scale_enabled",dual_scale_enabled?"true":"false");
     add(task.status[0],"b129_dual_joint_enabled",dual_joint_enabled?"true":"false");
+    add(task.status[0],"b129_roi_split_enabled",roi_split_enabled?"true":"false");
+    add(task.status[0],"b129_roi_eligible",std::to_string(roi_split_eligible));
+    add(task.status[0],"b129_roi_attempts",std::to_string(roi_split_attempts));
+    add(task.status[0],"b129_roi_drawn",std::to_string(roi_split_drawn));
     add(task.status[0],"dual_face_scale_supported",std::to_string(dual_scale_supported));
     add(task.status[0],"dual_face_scale_drawn",std::to_string(dual_scale_drawn));
     add(task.status[0],"material_mask_attempts",std::to_string(material_mask_attempts));
