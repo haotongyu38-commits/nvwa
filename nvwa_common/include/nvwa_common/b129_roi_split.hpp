@@ -136,6 +136,25 @@ inline bool b129RoiCubeMask(const LocalCube& q,const cv::Mat& mask,
   cv::bitwise_and(material,inter,material);
   return double(cv::countNonZero(material))>=.65*area;
 }
+// Refit a plane with a known local ownership set. This avoids another
+// 3-plane RANSAC search for every connected component/patch.
+inline std::optional<PlaneFit> b129RefitOwnedPlane(
+    const std::vector<Eigen::Vector3d>& local,std::vector<size_t> ids,double band){
+  if(ids.size()<40)return {};
+  Eigen::Vector3d center=Eigen::Vector3d::Zero();
+  for(size_t k:ids){if(k>=local.size()||!local[k].allFinite())return {};center+=local[k];}
+  center/=double(ids.size());
+  Eigen::Matrix3d scatter=Eigen::Matrix3d::Zero();
+  for(size_t k:ids){const Eigen::Vector3d d=local[k]-center;scatter.noalias()+=d*d.transpose();}
+  Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(scatter);
+  if(eig.info()!=Eigen::Success||eig.eigenvalues()[1]<1e-10)return {};
+  PlaneFit p;p.normal=eig.eigenvectors().col(0);p.offset=-p.normal.dot(center);
+  double sq=0.;
+  for(size_t k:ids){const double residual=signedDistance(p,local[k]);sq+=residual*residual;}
+  p.rmse=std::sqrt(sq/ids.size());
+  if(!std::isfinite(p.rmse)||p.rmse>rangePlaneRmsFromBand(band))return {};
+  p.inliers=std::move(ids);return p;
+}
 template<class Budget>
 inline B129RoiSplit b129SplitRoi(const std::vector<PhysicalSample>& samples,
     const std::vector<Eigen::Vector3d>& cloud,const MeasuredCuboid& measured,
@@ -185,8 +204,25 @@ inline B129RoiSplit b129SplitRoi(const std::vector<PhysicalSample>& samples,
     std::vector<Eigen::Vector3d> local;local.reserve(ids.size());
     for(size_t i:ids)local.push_back(cloud[i]);
     ++region_fits;++out.local_fits;
-    const auto m=measureVisibleEdges(local);
-    for(const auto& p:m.planes)out.best_component_plane_share=std::max(out.best_component_plane_share,double(p.inliers.size())/local.size());
+    MeasuredCuboid m;
+    const double band=rangeDepthBand(medianDepth(local));
+    std::vector<int> remap(cloud.size(),-1);
+    for(size_t j=0;j<ids.size();++j)remap[ids[j]]=int(j);
+    for(const auto& p:measured.planes){
+      std::vector<size_t> owned;
+      for(size_t k:p.inliers)if(k<remap.size()&&remap[k]>=0)owned.push_back(size_t(remap[k]));
+      if(auto q=b129RefitOwnedPlane(local,std::move(owned),band))m.planes.push_back(std::move(*q));
+    }
+    if(m.planes.empty()&&time()){
+      if(auto p=ransacPlane(local,band,80,48))m.planes.push_back(std::move(*p));
+    }
+    m.plane_count=m.planes.size();
+    for(size_t k=0;k<m.planes.size();++k){
+      if(!time())return out;
+      const auto& p=m.planes[k];
+      out.best_component_plane_share=std::max(out.best_component_plane_share,double(p.inliers.size())/local.size());
+      if(auto f=fitVisibleOutline(local,m.planes,k,band))m.outlines.push_back(*f);
+    }
     fit(m,local);
   }
   // A touching or coplanar stack need not have a depth discontinuity.
@@ -208,10 +244,11 @@ inline B129RoiSplit b129SplitRoi(const std::vector<PhysicalSample>& samples,
     if(!time())return out;
     std::vector<Eigen::Vector3d> local;local.reserve(patch.ids.size());
     for(size_t i:patch.ids)local.push_back(cloud[i]);
-    // Refine a local plane from its current points, never borrow a remote
-    // disconnected patch's outline. Use bounded RANSAC for residual cleanup.
+    // Refit a local plane from its current owned points, never borrow a
+    // remote disconnected patch's outline.
     ++patch_fits;++out.local_fits;
-    auto p=ransacPlane(local,rangeDepthBand(medianDepth(local)),80,48);
+    std::vector<size_t> owned(local.size());std::iota(owned.begin(),owned.end(),0);
+    auto p=b129RefitOwnedPlane(local,std::move(owned),rangeDepthBand(medianDepth(local)));
     if(!p)continue;
     MeasuredCuboid m;m.planes.push_back(*p);m.plane_count=1;
     if(auto f=fitVisibleOutline(local,m.planes,0))m.outlines.push_back(*f);
