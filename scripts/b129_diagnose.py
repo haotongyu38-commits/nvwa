@@ -108,6 +108,23 @@ def main(path):
     else:
         print("   (rerun with the current build to fill mask_cx)")
     print()
+    print()
+    print("3c. IS THERE DEPTH BEHIND THE BLOCK")
+    dz = [r for r in zero if "dpts" in r]
+    if dz:
+        nod = [r for r in dz if not (r.get("dpts") or 0)]
+        has = [r for r in dz if (r.get("dpts") or 0)]
+        print(f"   {len(nod):6d}  {pct(len(nod), len(dz))}  NO valid depth inside the box")
+        print(f"   {len(has):6d}  {pct(len(has), len(dz))}  depth present, the sampler ignored it")
+        if has:
+            v = sorted(r["dpts"] for r in has)
+            z = sorted(r["dz"] for r in has if (r.get("dz") or 0) > 0)
+            print(f"           median depth samples {v[len(v)//2]}")
+            if z:
+                print(f"           median range {z[len(z)//2]:.2f} m")
+    else:
+        print("   (rerun with the current build to fill dpts)")
+    print()
 
     print("4. DETECTOR VS SEG")
     seen = [r for r in rows if "segn" in r]
