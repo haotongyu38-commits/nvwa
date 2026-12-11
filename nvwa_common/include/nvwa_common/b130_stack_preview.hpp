@@ -13,6 +13,8 @@ struct B130StackPreview {
   std::array<std::array<double,4>,2> boxes{};
   b130_stack::Evidence evidence;
   int trials=0;
+  size_t sampled=0,valid=0,planes=0,rays=0;
+  double median_z=0.,height=0.;
   const char* reason="NOT_RUN";
 };
 // The same native RGB-D acquisition and original YOLO mask as the old ladder.
@@ -34,11 +36,14 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
   std::vector<V> p,normals;std::vector<double> heights,zs;
   for(const auto& s:samples){if(s.pixel.x<0||s.pixel.y<0||s.pixel.x>=mask.cols||s.pixel.y>=mask.rows||!s.point.allFinite()||!pure(s.pixel.x,s.pixel.y))continue;
     p.push_back({s.point.x(),s.point.y(),s.point.z()});heights.push_back(s.point.dot(up));zs.push_back(s.point.z());}
+  out.sampled=samples.size();out.valid=p.size();
   if(p.size()<150||p.size()<.70*samples.size()){out.reason="MATERIAL";return out;}
   const double z=q(zs,.5),height=q(heights,.985)-q(heights,.015);
+  out.median_z=z;out.height=height;
   if(z<.9||z>4.||height<.54||height>.85){out.reason="RANGE_OR_HEIGHT";return out;}
   for(const auto& pl:measured.planes){if(pl.inliers.size()<40||!pl.normal.allFinite())continue;
     normals.push_back({pl.normal.x(),pl.normal.y(),pl.normal.z()});if(normals.size()==3)break;}
+  out.planes=normals.size();
   if(normals.empty()){out.reason="NO_PLANES";return out;}
   // Validate rays both inside and outside the original instance, allowing only
   // actual closer surfaces to occlude a predicted layer. No cropped validation.
@@ -47,6 +52,7 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
   const int step=std::max(1,int(std::ceil(std::sqrt(double(roi.area())/4000.))));
   std::vector<cv::Point2d> uv,norm;uv.reserve(4500);
   for(int y=roi.y;y<roi.y+roi.height;y+=step)for(int x=roi.x;x<roi.x+roi.width;x+=step)uv.emplace_back(x,y);
+  out.rays=uv.size();
   if(uv.size()<100||uv.size()>5000||!budget()){out.reason="BUDGET_OR_RAYS";return out;}
   cv::undistortPoints(uv,norm,K,D);
   std::vector<Ray> rays;rays.reserve(uv.size());
@@ -94,8 +100,11 @@ inline B130StackPreview b130MaterialStackPreview(const B130MaterialRegion& regio
       uv.emplace_back(x,y);z.push_back(d);
     }
   }
-  if(z.size()<150||z.size()>1600||!budget()){out.reason="MATERIAL_POINTS";return out;}
+  out.sampled=z.size();
+  if(!budget()){out.reason="BUDGET_SAMPLE";return out;}
+  if(z.size()<150||z.size()>1600){out.reason="MATERIAL_POINTS";return out;}
   const double med=b130_stack::q(z,.5);
+  out.median_z=med;
   if(med<.9||med>4.){out.reason="MATERIAL_RANGE";return out;}
   cv::undistortPoints(uv,norm,K,D);
   std::vector<PhysicalSample> samples;std::vector<Eigen::Vector3d> points;
@@ -106,15 +115,20 @@ inline B130StackPreview b130MaterialStackPreview(const B130MaterialRegion& regio
     samples.push_back({cv::Point(int(uv[i].x),int(uv[i].y)),p});
     points.push_back(p);heights.push_back(p.dot(up));
   }
-  if(points.size()<150||!budget()){out.reason="MATERIAL_POINTS";return out;}
+  out.valid=points.size();
+  if(!budget()){out.reason="BUDGET_BACKPROJECT";return out;}
+  if(points.size()<150){out.reason="MATERIAL_POINTS";return out;}
   const double span=b130_stack::q(heights,.985)-b130_stack::q(heights,.015);
+  out.height=span;
   if(span<.54||span>.85){out.reason="MATERIAL_HEIGHT";return out;}
   // Use the repository's Eigen-backed RANSAC/PCA plane implementation.
   // No rectangular outline, edge intersection, or nominal missing points.
   MeasuredCuboid measured;
   measured.planes=extractPlanes(points,3,.013,std::max<size_t>(40,points.size()*7/100),96);
   measured.plane_count=measured.planes.size();
-  if(measured.planes.empty()||!budget()){out.reason="MATERIAL_PLANES_OR_BUDGET";return out;}
+  out.planes=measured.planes.size();
+  if(!budget()){out.reason="BUDGET_PLANES";return out;}
+  if(measured.planes.empty()){out.reason="MATERIAL_PLANES";return out;}
   return b130StackPreview(samples,measured,up,mask,hsv,sx,sy,K,D,roi,region.color,depth,budget,2);
 }
 } // namespace nvwa

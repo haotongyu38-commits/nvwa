@@ -19,6 +19,8 @@
 #include <nvwa_common/preview_imu_gravity.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <fstream>
+#include <filesystem>
+#include <iomanip>
 #include <nvwa_common/preview_ordered_corners.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
@@ -1498,6 +1500,7 @@ private:
     const char* material_stack_env=std::getenv("B130_MATERIAL");
     const bool material_stack_enabled=stack_enabled&&(!material_stack_env||std::string(material_stack_env)!="0");
     size_t material_stack_regions=0,material_stack_attempts=0,material_stack_pairs=0;
+    const bool capture_detail=std::getenv("B130_CAPTURE_DIR")!=nullptr;
     size_t stack_attempts=0,stack_queued=0,stack_budget_skips=0;
     int64_t stack_elapsed_ns=0;
     std::vector<std::function<void()>> stack_work;
@@ -3542,8 +3545,19 @@ private:
         cv::resize(color_raw,small_rgb,cv::Size(sw,sh),0.,0.,cv::INTER_AREA);
         cv::cvtColor(small_rgb,small_hsv,im.encoding=="rgb8"?cv::COLOR_RGB2HSV:cv::COLOR_BGR2HSV);
         std::array<std::vector<nvwa::B130MaterialRegion>,2> regions;
-        if(within())regions[0]=nvwa::b130MaterialRegions(small_hsv,0);
-        if(within())regions[1]=nvwa::b130MaterialRegions(small_hsv,1);
+        for(int color=0;color<2;++color){
+          const bool scan=within();
+          const auto t=steadyNs();
+          if(scan)regions[color]=nvwa::b130MaterialRegions(small_hsv,color);
+          if(capture_detail){
+            Status scan_row;scan_row.name="b54/b130_scan/"+std::to_string(color);
+            scan_row.message=scan?"SCANNED":"BUDGET_BEFORE_SCAN";
+            add(scan_row,"color",std::to_string(color));
+            add(scan_row,"regions",std::to_string(regions[color].size()));
+            add(scan_row,"ms",cv::format("%.4f",(steadyNs()-t)*1e-6));
+            task.status.push_back(std::move(scan_row));
+          }
+        }
         material_stack_regions=regions[0].size()+regions[1].size();
         // Round-robin colours, largest region first within each colour.
         // At most four attempts; no historical pose is used as a measurement.
@@ -3551,16 +3565,37 @@ private:
         for(size_t rank=0;rank<3;++rank)for(int offset=0;offset<2;++offset){
           const int color=(first_color+offset)%2;
           if(rank>=regions[color].size())continue;
-          if(!within()||material_stack_attempts>=4){++stack_budget_skips;continue;}
+          if(!within()||material_stack_attempts>=4){
+            ++stack_budget_skips;
+            if(capture_detail){
+              const auto& reg=regions[color][rank];
+              Status skip;skip.name="b54/b130_material_skip/"+std::to_string(color)+"/"+std::to_string(rank);
+              skip.message=material_stack_attempts>=4?"COUNT":"BUDGET";
+              add(skip,"color",std::to_string(color));add(skip,"rank",std::to_string(rank));
+              add(skip,"bbox_small",cv::format("%d,%d,%d,%d",reg.box.x,reg.box.y,reg.box.width,reg.box.height));
+              add(skip,"area_small_px",std::to_string(reg.area));task.status.push_back(std::move(skip));
+            }
+            continue;
+          }
           const size_t si=job.seg_frame.instances.size()+material_stack_attempts;
           ++material_stack_attempts;++stack_attempts;
           const auto& region=regions[color][rank];
+          const auto region_start=steadyNs();
           const auto fit=nvwa::b130MaterialStackPreview(region,small_hsv,int(im.width),int(im.height),K,D,gravity_up,depth_at,within);
           Status audit;audit.name="b54/b130_material/"+std::to_string(si);
           audit.hardware_id=im.header.frame_id;audit.level=Status::OK;
           audit.message=fit.reason;
           add(audit,"color",std::to_string(color));
           add(audit,"area_small_px",std::to_string(region.area));
+          if(capture_detail){
+            add(audit,"rank",std::to_string(rank));
+            add(audit,"bbox_small",cv::format("%d,%d,%d,%d",region.box.x,region.box.y,region.box.width,region.box.height));
+            add(audit,"sampled",std::to_string(fit.sampled));add(audit,"valid",std::to_string(fit.valid));
+            add(audit,"planes",std::to_string(fit.planes));add(audit,"rays",std::to_string(fit.rays));
+            add(audit,"median_z_m",cv::format("%.6f",fit.median_z));
+            add(audit,"height_m",cv::format("%.6f",fit.height));
+            add(audit,"attempt_ms",cv::format("%.4f",(steadyNs()-region_start)*1e-6));
+          }
           add(audit,"b130_stack_trials",std::to_string(fit.trials));
           add(audit,"b130_stack_iou",cv::format("%.4f",fit.evidence.iou));
           add(audit,"b130_stack_support",cv::format("%.4f",fit.evidence.support));
@@ -3588,7 +3623,10 @@ private:
         }
       }catch(const cv::Exception&){add(task.status[0],"b130_material_exception","CV_EXCEPTION");}
       stack_elapsed_ns+=steadyNs()-started;
-    }else if(material_stack_enabled)++stack_budget_skips;
+    }else if(material_stack_enabled){
+      ++stack_budget_skips;
+      if(capture_detail)add(task.status[0],"b130_material_skip_reason","FRAME_BUDGET_OR_EXPIRED");
+    }
     for(auto& solve:stack_work)solve();
     add(task.status[0],"b130_material_enabled",material_stack_enabled?"true":"false");
     add(task.status[0],"b130_material_regions",std::to_string(material_stack_regions));
@@ -3796,6 +3834,10 @@ private:
   // inference or the live renderer. Snapshot retains its own matching RGB.
   void geometryLoop(){
     uint64_t geometry_epoch=0;
+    const char* capture_env=std::getenv("B130_CAPTURE_DIR");
+    const std::string capture_dir=capture_env?capture_env:"";
+    int64_t capture_next_ns=0;
+    size_t capture_count=0;
     nvwa::TrackReference track_reference;
     nvwa::TrackMotionFilter motion_filter;
     nvwa::FlipPreviewTarget flip_preview_target;
@@ -3994,6 +4036,15 @@ private:
         const bool display_kf=display_kalman_enabled_;
         add(task.status[0],"display_kalman_enabled",display_kf?"true":"false");
         geometry_display_kalman_.begin(r.job->stamp_ns);
+        const bool capture_frame=!capture_dir.empty()&&capture_count<36&&steadyNs()>=capture_next_ns&&
+          r.job->rgbd.depth&&r.job->rgbd.info;
+        std::vector<nvwa::SegInstance> capture_masks;
+        const size_t capture_original_count=r.job->seg_frame.instances.size();
+        if(capture_frame){
+          capture_next_ns=steadyNs()+1000000000LL;
+          const auto& seg=r.job->seg_frame.instances;
+          capture_masks.assign(seg.begin(),seg.begin()+std::min<size_t>(seg.size(),12));
+        }
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
           association,rejected,measured_ok,weighted,track_pose,reference.world,gravity_valid,gravity_up,border_requests,b123_legacy,b123_sampling);
         b123_sampling.resize(r.job->seg_frame.instances.size());
@@ -6207,6 +6258,52 @@ private:
         if(render_enabled_&&preview_shm_){
           {std::lock_guard<std::mutex> lock(mutex_);if(!stopping_)geometry_refresh_pending_=true;}
           render_cv_.notify_one();
+        }
+        // Opt-in bounded raw evidence capture, AFTER the published snapshot.
+        // Store exact native message bytes + strides + calibration and raw masks.
+        // No image codec, new ROS subscription or perception runtime.
+        if(capture_frame){
+          ++capture_count;
+          try{
+            const auto path=std::filesystem::path(capture_dir)/("frame_"+std::to_string(r.job->sequence));
+            std::filesystem::create_directories(path);
+            const auto bytes_out=[&](const std::string& name,const auto& bytes){
+              std::ofstream f(path/name,std::ios::binary|std::ios::trunc);
+              f.exceptions(std::ios::badbit|std::ios::failbit);
+              if(!bytes.empty())f.write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));
+            };
+            const auto& d=*r.job->rgbd.depth;const auto& ci=*r.job->rgbd.info;
+            bytes_out("rgb.bin",im.data);bytes_out("depth.bin",d.data);
+            std::ofstream meta(path/"meta.txt");
+            meta.exceptions(std::ios::badbit|std::ios::failbit);
+            meta<<std::setprecision(17);
+            meta<<"sequence "<<r.job->sequence<<"\nstamp_ns "<<r.job->stamp_ns<<"\n";
+            const auto image_meta=[&](const char* name,const auto& msg){
+              meta<<name<<" "<<msg.width<<" "<<msg.height<<" "<<msg.step<<" "<<std::quoted(msg.encoding)<<" "
+                <<int(msg.is_bigendian)<<" "<<msg.header.stamp.sec<<" "<<msg.header.stamp.nanosec<<" "<<std::quoted(msg.header.frame_id)<<"\n";
+            };
+            image_meta("rgb",im);image_meta("depth",d);
+            meta<<"calibration "<<ci.width<<" "<<ci.height<<" "<<ci.header.stamp.sec<<" "<<ci.header.stamp.nanosec<<" "<<std::quoted(ci.header.frame_id)<<" "<<std::quoted(ci.distortion_model)<<"\n";
+            meta<<"K";for(double x:ci.k)meta<<" "<<x;meta<<"\nD";for(double x:ci.d)meta<<" "<<x;meta<<"\n";
+            meta<<"R";for(double x:ci.r)meta<<" "<<x;meta<<"\nP";for(double x:ci.p)meta<<" "<<x;meta<<"\n";
+            meta<<"gravity "<<gravity_valid<<" "<<gravity_up.x()<<" "<<gravity_up.y()<<" "<<gravity_up.z()<<"\n";
+            meta<<"geometry_ms "<<ms<<"\nraw_seg_count "<<capture_original_count<<"\nsaved_seg_count "<<capture_masks.size()<<"\n";
+            for(size_t i=0;i<capture_masks.size();++i){
+              const auto& inst=capture_masks[i];const auto& b=inst.box;
+              meta<<"mask "<<i<<" "<<b.class_id<<" "<<b.score<<" "<<b.x1<<" "<<b.y1<<" "<<b.x2<<" "<<b.y2<<" "<<inst.mask.size()<<"\n";
+              bytes_out("mask_"+std::to_string(i)+".bin",inst.mask);
+            }
+            std::ofstream decisions(path/"decisions.txt");
+            decisions.exceptions(std::ios::badbit|std::ios::failbit);
+            for(const auto& row:task.status){
+              decisions<<"ROW "<<std::quoted(row.name)<<" "<<std::quoted(row.message)<<"\n";
+              for(const auto& v:row.values)decisions<<std::quoted(v.key)<<" "<<std::quoted(v.value)<<"\n";
+            }
+            meta.close();decisions.close();
+            std::ofstream done(path/"COMPLETE");done<<"1\n";done.close();
+          }catch(const std::exception& ex){
+            RCLCPP_WARN(get_logger(),"B130 raw evidence capture failed: %s",ex.what());
+          }
         }
         // Border sampling is after the published snapshot and all task decisions.
         if(jitter_audit_enabled_){

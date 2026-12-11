@@ -127,7 +127,8 @@ echo "[B53] Debug window: $B53_SHOW_DEBUG | Console telemetry: $B53_CONSOLE_STAT
 # Start diagnostics before hardware discovery. Empty/failed sessions are
 # kept as latest_attempt/latest; only the recorder promotes last_valid.
 if [[ "${B54_LIVE:-0}" == 1 && "${B54_JITTER_AUDIT:-0}" == 1 ]]; then
-  debug_dir="$PWD/debug/b54"
+  debug_dir="${B130_CAPTURE_DIR:+$B130_CAPTURE_DIR/trace}"
+  debug_dir="${debug_dir:-$PWD/debug/b54}"
   mkdir -p "$debug_dir"
   debug_file="$debug_dir/session_$(date +%Y%m%d_%H%M%S)_${BASHPID}.jsonl.gz"
   export B54_DEBUG_SUPERVISOR="$debug_file.supervisor"
