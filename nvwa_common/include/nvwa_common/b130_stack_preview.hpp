@@ -79,9 +79,10 @@ inline B130StackPreview b130MaterialStackPreview(const B130MaterialRegion& regio
     const Eigen::Vector3d& up,Depth depth,Budget budget){
   B130StackPreview out;
   if(width<=0||height<=0||hsv.empty()||region.mask.size()!=hsv.size()||
-      region.color<0||region.color>1||!up.allFinite()||!budget()){
+      region.color<0||region.color>1||!up.allFinite()){
     out.reason="MATERIAL_INPUT";return out;
   }
+  if(!budget()){out.reason="BUDGET_INPUT";return out;}
   const double sx=double(hsv.cols)/width,sy=double(hsv.rows)/height;
   cv::Mat mask,material,inner;
   cv::resize(region.mask,mask,{width,height},0.,0.,cv::INTER_NEAREST);
@@ -89,7 +90,8 @@ inline B130StackPreview b130MaterialStackPreview(const B130MaterialRegion& regio
   cv::bitwise_and(mask,material,inner);
   cv::erode(inner,inner,cv::getStructuringElement(cv::MORPH_RECT,{3,3}));
   const cv::Rect roi=cv::boundingRect(mask);
-  if(roi.area()<=0||!budget()){out.reason="MATERIAL_MASK";return out;}
+  if(roi.area()<=0){out.reason="MATERIAL_MASK";return out;}
+  if(!budget()){out.reason="BUDGET_MASK";return out;}
   const int step=std::max(1,int(std::ceil(std::sqrt(roi.area()/1000.))));
   std::vector<cv::Point2d> uv,norm;std::vector<double> z;
   for(int y=roi.y;y<roi.y+roi.height;y+=step){
@@ -137,20 +139,22 @@ namespace nvwa {
 // Draw only in the existing lower RGB-D geometry panel, after cross-ROI
 // deduplication. Dotted CAD edges remain nominal, not measured edges.
 template<class Depth>
-inline void b130DrawStackWire(const LocalCube& c,cv::Mat& img,const cv::Mat& K,const cv::Mat& D,
+inline size_t b130DrawStackWire(const LocalCube& c,cv::Mat& img,const cv::Mat& K,const cv::Mat& D,
     double sx,double sy,Depth depth){
-  if(img.empty()||!c.inferred||!(sx>0.&&sy>0.))return;
-  const auto vs=c.vertices();std::vector<cv::Point3d> xyz;for(const auto& v:vs){if(!v.allFinite()||v.z()<=.15)return;xyz.emplace_back(v.x(),v.y(),v.z());}
-  std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);if(uv.size()!=8)return;
-  for(const auto& p:uv)if(!std::isfinite(p.x)||!std::isfinite(p.y))return;
+  if(img.empty()||!c.inferred||!(sx>0.&&sy>0.))return 0;
+  const auto vs=c.vertices();std::vector<cv::Point3d> xyz;for(const auto& v:vs){if(!v.allFinite()||v.z()<=.15)return 0;xyz.emplace_back(v.x(),v.y(),v.z());}
+  std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);if(uv.size()!=8)return 0;
+  for(const auto& p:uv)if(!std::isfinite(p.x)||!std::isfinite(p.y))return 0;
   const int faces[6][4]={{0,1,2,3},{4,5,6,7},{0,1,5,4},{1,2,6,5},{2,3,7,6},{3,0,4,7}};
+  size_t segments=0;
   bool drawn[8][8]{};const cv::Scalar col(110,215,255);
   for(const auto& f:faces){const Eigen::Vector3d fc=(vs[f[0]]+vs[f[1]]+vs[f[2]]+vs[f[3]])*.25;if((fc-c.center).dot(fc)>=0.)continue;
     for(int k=0;k<4;++k){const int i=f[k],j=f[(k+1)%4];if(drawn[i][j])continue;drawn[i][j]=drawn[j][i]=true;
       const cv::Point2d a(uv[i].x*sx,uv[i].y*sy),b(uv[j].x*sx,uv[j].y*sy);const double len=cv::norm(b-a);if(len<1.||len>2.*(img.cols+img.rows))continue;
       for(double u=0.;u<len;u+=9.){const double l=u/len,h=std::min(u+4.,len)/len,t=(l+h)*.5;const auto p=uv[i]+(uv[j]-uv[i])*t;const double z=1./((1.-t)/vs[i].z()+t/vs[j].z());const double obs=depth(cvRound(p.x),cvRound(p.y));if(std::isfinite(obs)&&obs>.25&&obs<z-std::max(.035,2.5*std::clamp(.0032*z*z,.006,.024)))continue;
-        const auto aa=a+(b-a)*l,bb=a+(b-a)*h;cv::Point p0(cvRound(aa.x),cvRound(aa.y)),p1(cvRound(bb.x),cvRound(bb.y));if(cv::clipLine(img.size(),p0,p1))cv::line(img,p0,p1,col,1,cv::LINE_AA);}
+        const auto aa=a+(b-a)*l,bb=a+(b-a)*h;cv::Point p0(cvRound(aa.x),cvRound(aa.y)),p1(cvRound(bb.x),cvRound(bb.y));if(cv::clipLine(img.size(),p0,p1)){cv::line(img,p0,p1,col,1,cv::LINE_AA);++segments;}}
     }
   }
+  return segments;
 }
 } // namespace nvwa

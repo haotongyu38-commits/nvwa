@@ -22,4 +22,16 @@ inline bool topContact(double rise,double lateral_x,double lateral_y,double top_
     rise>=.235&&rise<=.36&&std::abs(lateral_x)<=.175&&std::abs(lateral_y)<=.175&&
     .175+top_up_radius-rise<=.04;
 }
+// Independent nominal BASE fits can share a contact surface. This is
+// display-only: an inferred layer is not measured or task-authorized.
+// Use the current stack's vertical axis and the other cube's actual
+// projected half extent, not the camera image Y coordinate.
+inline bool baseContact(double rise,double lateral_x,double lateral_y,double other_up_radius){
+  if(!std::isfinite(rise)||!std::isfinite(lateral_x)||!std::isfinite(lateral_y)||
+     !std::isfinite(other_up_radius))return false;
+  const double d=std::abs(rise);
+  return other_up_radius>=.15&&other_up_radius<=.23&&
+    d>=.315&&d<=.39&&std::abs(lateral_x)<=.175&&std::abs(lateral_y)<=.175&&
+    .175+other_up_radius-d<=.035;
+}
 }} // namespace

@@ -44,5 +44,5 @@ trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 echo "[B130] Keep the normal debug window open; capture near, far and offset stacks, then Ctrl+C."
-echo "[B130] Native raw capture: at most 36 complete frames, spaced at least 1s apart."
+echo "[B130] Native raw capture: at most 48 complete frames, spaced at least 1.5s apart."
 bash scripts/b123.sh run three 2>&1 | tee "$out/console.log"
