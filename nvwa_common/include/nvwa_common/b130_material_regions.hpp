@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <vector>
+#include <cmath>
+#include <utility>
 
 namespace nvwa {
 // A same-colour *tower* component, not an individual YOLO instance.
@@ -22,10 +24,43 @@ inline cv::Mat b130PureMaterial(const cv::Mat& hsv,int color){
   }else cv::inRange(hsv,cv::Scalar(90,85,45),cv::Scalar(140,255,255),mask);
   return mask;
 }
-inline std::vector<B130MaterialRegion> b130MaterialRegions(const cv::Mat& hsv,int color){
+// Isolate only plausible current TOP200 detector masks. This is a proposal
+// partition, not a size/orientation certification. The caller keeps the
+// original raw masks and all ordinary geometry unchanged.
+template<class Depth>
+inline bool b130AddTopExclusion(const cv::Mat& native_mask,cv::Mat& exclusion,
+    double fx,double fy,Depth depth){
+  if(native_mask.empty()||native_mask.type()!=CV_8UC1||exclusion.empty()||
+      exclusion.type()!=CV_8UC1||!(fx>0.&&fy>0.))return false;
+  const auto b=cv::boundingRect(native_mask);if(b.width<4||b.height<4)return false;
+  const int step=std::max(1,int(std::ceil(std::sqrt(b.area()/256.))));
+  std::vector<double> zs;int material=0;
+  for(int y=b.y;y<b.y+b.height;y+=step)for(int x=b.x;x<b.x+b.width;x+=step){
+    if(!native_mask.at<uint8_t>(y,x))continue;
+    ++material;double z=depth(x,y);
+    if(std::isfinite(z)&&z>.25&&z<=4.)zs.push_back(z);
+  }
+  if(zs.size()<24||zs.size()<.65*material)return false;
+  auto mid=zs.begin()+zs.size()/2;std::nth_element(zs.begin(),mid,zs.end());const double z=*mid;
+  if(z<.9||z>4.||b.width*z/fx<.10||b.width*z/fx>.32||b.height*z/fy<.10||b.height*z/fy>.32)return false;
+  cv::Mat binary,reduced;cv::compare(native_mask,cv::Scalar(0),binary,cv::CMP_GT);
+  cv::resize(binary,reduced,exclusion.size(),0.,0.,cv::INTER_AREA);
+  cv::compare(reduced,cv::Scalar(0),reduced,cv::CMP_GT);
+  cv::bitwise_or(exclusion,reduced,exclusion);
+  return true;
+}
+inline std::vector<B130MaterialRegion> b130MaterialRegions(const cv::Mat& hsv,int color,
+    const cv::Mat& excluded=cv::Mat(),bool strict_blue=false){
   std::vector<B130MaterialRegion> out;
   auto mask=b130PureMaterial(hsv,color);if(mask.empty())return out;
+  // Dark blue base material is distinct from the cyan desk in the recorded
+  // scene. Narrow only proposal generation; downstream validation still
+  // uses the original colour, native depth, physical dimensions and rays.
+  if(color==1&&strict_blue)cv::inRange(hsv,cv::Scalar(100,110,45),cv::Scalar(140,255,255),mask);
+  const bool exclude=!excluded.empty()&&excluded.type()==CV_8UC1&&excluded.size()==hsv.size();
+  if(exclude)mask.setTo(0,excluded);
   cv::morphologyEx(mask,mask,cv::MORPH_CLOSE,cv::getStructuringElement(cv::MORPH_RECT,{3,3}));
+  if(exclude)mask.setTo(0,excluded);
   cv::Mat labels,stats,centroids;
   const int n=cv::connectedComponentsWithStats(mask,labels,stats,centroids,8,CV_32S);
   const int min_area=std::max(60,int(250.*hsv.total()/(640.*360.)));

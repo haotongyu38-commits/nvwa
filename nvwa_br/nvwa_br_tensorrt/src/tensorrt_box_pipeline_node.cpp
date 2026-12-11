@@ -1501,6 +1501,10 @@ private:
     const bool material_stack_enabled=stack_enabled&&(!material_stack_env||std::string(material_stack_env)!="0");
     size_t material_stack_regions=0,material_stack_attempts=0,material_stack_pairs=0;
     const bool capture_detail=std::getenv("B130_CAPTURE_DIR")!=nullptr;
+    const char* material_v2_env=std::getenv("B130_MATERIAL_V2");
+    const bool material_v2=material_stack_enabled&&(!material_v2_env||std::string(material_v2_env)!="0");
+    cv::Mat stack_top_exclusion;
+    size_t stack_top_excluded=0;
     size_t stack_attempts=0,stack_queued=0,stack_budget_skips=0;
     int64_t stack_elapsed_ns=0;
     std::vector<std::function<void()>> stack_work;
@@ -1596,6 +1600,27 @@ private:
     };
     std::vector<nvwa::PhysicalHint> hints;
     const auto budget=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<18000000LL;};
+    // Capture the raw TOP masks before rebuildPhysicalMasks can merge/replace
+    // them. Exclude only their actual pixels from B130 proposal generation.
+    if(material_v2&&fresh(job.stamp_ns)){
+      try{
+        const int sw=std::min(640,int(im.width));
+        const int sh=std::max(1,int(std::lround(double(sw)*im.height/im.width)));
+        const auto top_depth=[&](int x,int y)->double{
+          const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+          if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
+          float v;std::memcpy(&v,ptr,4);return double(v);
+        };
+        size_t tried=0;
+        for(const auto& inst:job.seg_frame.instances){
+          if(inst.box.class_id!=2||inst.box.score<.5||inst.mask.size()!=size_t(im.width)*im.height)continue;
+          if(tried++>=3||steadyNs()-work_start>=18000000LL)break;
+          if(stack_top_exclusion.empty())stack_top_exclusion=cv::Mat::zeros(sh,sw,CV_8UC1);
+          const cv::Mat native_mask(int(im.height),int(im.width),CV_8UC1,const_cast<uint8_t*>(inst.mask.data()));
+          if(nvwa::b130AddTopExclusion(native_mask,stack_top_exclusion,k[0],k[4],top_depth))++stack_top_excluded;
+        }
+      }catch(const cv::Exception&){stack_top_exclusion.release();stack_top_excluded=0;}
+    }
     nvwa::rebuildPhysicalMasks(job.seg_frame.instances,merged_seg,hints,int(im.width),int(im.height),
       color_clean,hsv,gravity_valid,split_assumed_,sample,project,budget,gravity_up);
     auto& segs=job.seg_frame.instances;
@@ -2628,9 +2653,30 @@ private:
       };
       const auto display_box=si<display_tracks.size()&&display_tracks[si].id?
         display_tracks[si].sample.box:std::array<double,4>{{b.x1,b.y1,b.x2,b.y2}};
+      // A coast cube is in the OLD optical frame, not the current camera
+      // frame. Without an odometry transform it cannot follow camera motion.
+      // Keep existing association/hold bookkeeping, but never draw that stale
+      // 3-D wire. Draw only the current independently observed mask outline.
+      const char* fresh_wire_env=std::getenv("B130_FRESH_WIRE");
+      const bool fresh_wire=!fresh_wire_env||std::string(fresh_wire_env)!="0";
+      const bool suppress_coast_wire=fresh_wire&&track_state.coasted;
+      if(suppress_coast_wire&&hint.source=="RAW_MASK"&&!hint.inferred&&!small_mask.empty()){
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(small_mask.clone(),contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
+        const cv::Scalar col=b.class_id==0?cv::Scalar(65,65,255):
+          b.class_id==1?cv::Scalar(255,255,0):cv::Scalar(180,180,180);
+        for(const auto& contour:contours){
+          if(cv::contourArea(contour)<20.)continue;
+          for(size_t i=0;i<contour.size();++i){
+            const auto a=contour[i],b=contour[(i+1)%contour.size()];
+            const double len=cv::norm(b-a);if(len<1.)continue;
+            for(double u=0;u<len;u+=9.)cv::line(display,a+(b-a)*(u/len),a+(b-a)*(std::min(u+4.,len)/len),col,1,cv::LINE_AA);
+          }
+        }
+      }
       // Draw CAD-model edges only on camera-facing faces. Dotted = nominal
       // hypothesis, never an observed edge; clip segments at the image border.
-      if(cube){
+      if(cube&&!suppress_coast_wire){
         const auto vs=cube->vertices();
         const int faces[6][4]={{0,1,2,3},{4,5,6,7},{0,1,5,4},{1,2,6,5},{2,3,7,6},{3,0,4,7}};
         const cv::Scalar cad(110,215,255);
@@ -2638,7 +2684,8 @@ private:
           const Eigen::Vector3d fc=(vs[f[0]]+vs[f[1]]+vs[f[2]]+vs[f[3]])*.25;
           if((fc-cube->center).dot(fc)>=0.)continue;
           for(int k=0;k<4;++k){
-            auto a=drawProject(vs[f[k]],false),b=drawProject(vs[f[(k+1)%4]],false);
+            auto a=fresh_wire?project(vs[f[k]],false):drawProject(vs[f[k]],false);
+            auto b=fresh_wire?project(vs[f[(k+1)%4]],false):drawProject(vs[f[(k+1)%4]],false);
             if(!a||!b||!cv::clipLine(display.size(),*a,*b))continue;
             const double len=cv::norm(*b-*a);
             if(len<1.)continue;
@@ -2768,6 +2815,7 @@ private:
       evidence.hardware_id=im.header.frame_id;evidence.level=Status::OK;
       evidence.message="GEOMETRY_CANDIDATE";
       addGeometryAuditFields(evidence,b123_sampling[si]);
+      add(evidence,"b130_coast_wire_suppressed",suppress_coast_wire?"true":"false");
       add(evidence,"seg_class",std::to_string(b.class_id));
       add(evidence,"pose_class",std::to_string(pose_class));
       add(evidence,"source",recovery?(pi>=0?"POSE+RGBD":"RGBD_ONLY"):(pi>=0?"POSE+SEG+DEPTH":"SEG+DEPTH"));
@@ -3548,7 +3596,11 @@ private:
         for(int color=0;color<2;++color){
           const bool scan=within();
           const auto t=steadyNs();
-          if(scan)regions[color]=nvwa::b130MaterialRegions(small_hsv,color);
+          if(scan){
+            regions[color]=nvwa::b130MaterialRegions(small_hsv,color,stack_top_exclusion,material_v2&&color==1);
+            if(material_v2&&color==1&&regions[color].empty()&&within())
+              regions[color]=nvwa::b130MaterialRegions(small_hsv,color,stack_top_exclusion,false);
+          }
           if(capture_detail){
             Status scan_row;scan_row.name="b54/b130_scan/"+std::to_string(color);
             scan_row.message=scan?"SCANNED":"BUDGET_BEFORE_SCAN";
@@ -3628,6 +3680,8 @@ private:
       if(capture_detail)add(task.status[0],"b130_material_skip_reason","FRAME_BUDGET_OR_EXPIRED");
     }
     for(auto& solve:stack_work)solve();
+    add(task.status[0],"b130_material_v2",material_v2?"true":"false");
+    add(task.status[0],"b130_top_excluded",std::to_string(stack_top_excluded));
     add(task.status[0],"b130_material_enabled",material_stack_enabled?"true":"false");
     add(task.status[0],"b130_material_regions",std::to_string(material_stack_regions));
     add(task.status[0],"b130_material_attempts",std::to_string(material_stack_attempts));
@@ -3784,7 +3838,14 @@ private:
         if(tier==1&&!inference_only)tier=0;
         if(tier==2&&inference_only)tier=0;
         if(tier==2){col={0,170,255};zh="局部350 · 未测全";en="PARTIAL 350 / NOT FULL";}
-        else if(tier==1){col={180,180,180};zh="局部推断 · 仅显示";en="INFERRED / DISPLAY ONLY";}
+        else if(tier==1){
+          // upperPartialEvidence already requires current raw-mask pure colour,
+          // agreeing class, 350mm inferred cube and a TOP size veto.
+          // Do not change the inferred tier, geometry or certification.
+          col=o.observed_color==0?cv::Scalar(65,65,255):cv::Scalar(255,255,0);
+          zh=o.observed_color==0?"红350 · 推断":"蓝350 · 推断";
+          en=o.observed_color==0?"RED350 / INFERRED":"BLUE350 / INFERRED";
+        }
         else {audit("L0",inferred?"INFERENCE_NOT_SUPPORTED":!w.cube?"NO_SUPPORTED_SPAN":!w.cad_display_valid?"INVALID_CAD_PROJECTION":"MATERIAL_OR_SIZE_GATE");return;}
       }
       const auto& b=o.box;
