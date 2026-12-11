@@ -2546,6 +2546,19 @@ private:
         auto& a=b123_sampling[si];a.cad_available=bool(cube);
         if(trace_out_&&*trace_out_){
           auto& t=*trace_out_;
+          // Where is the model's mask, and where is this block's box? If the
+          // two disagree the block is carrying another object's mask and no
+          // geometry can ever be recovered from it.
+          double mcx=-1.,mcy=-1.;size_t mph=0;
+          {
+            const auto& inst=job.seg_frame.instances;
+            if(si<inst.size()){
+              const auto& m=inst[si].mask;const size_t mw=job.image?size_t(job.image->width):0;
+              if(mw){double sx=0.,sy=0.;
+                for(size_t k=0;k<m.size();k+=4)if(m[k]){sx+=double(k%mw);sy+=double(k/mw);++mph;}
+                if(mph){mcx=sx/double(mph);mcy=sy/double(mph);}}
+            }
+          }
           t<<"{\"seq\":"<<job.sequence<<",\"stamp\":"<<job.stamp_ns
            <<",\"si\":"<<si<<",\"cls\":"<<int(b.class_id)
            <<",\"score\":"<<b.score
@@ -2564,6 +2577,10 @@ private:
            <<",\"tcls\":"<<a.track_class
            <<",\"mask_area\":"<<([&]{const auto& si_=job.seg_frame.instances;
                  return si<si_.size()?size_t(std::count(si_[si].mask.begin(),si_[si].mask.end(),uint8_t(1))):size_t(0);}())
+           <<",\"mask_cx\":"<<mcx<<",\"mask_cy\":"<<mcy
+           <<",\"mpts\":"<<mph
+           <<",\"box_cx\":"<<(0.5*(b.x1+b.x2))<<",\"box_cy\":"<<(0.5*(b.y1+b.y2))
+           <<",\"imw\":"<<(job.image?int(job.image->width):0)
            <<",\"segn\":"<<job.seg_frame.instances.size()
            <<",\"posen\":"<<job.pose_boxes.size()
            <<",\"coast\":"<<(a.coast_applied?"true":"false")
