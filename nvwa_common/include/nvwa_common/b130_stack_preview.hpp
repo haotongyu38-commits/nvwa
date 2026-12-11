@@ -1,5 +1,6 @@
 #pragma once
 #include <nvwa_common/b130_stack_core.hpp>
+#include <nvwa_common/b130_material_regions.hpp>
 #include <nvwa_common/physical_cad.hpp>
 #include <nvwa_common/physical_preview.hpp>
 #include <opencv2/calib3d.hpp>
@@ -22,7 +23,7 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
     const MeasuredCuboid& measured,const Eigen::Vector3d& up,
     const cv::Mat& mask,const cv::Mat& hsv,double sx,double sy,
     const cv::Mat& K,const cv::Mat& D,const cv::Rect& box,int color,
-    Depth depth,Budget budget){
+    Depth depth,Budget budget,int padding_divisor=3){
   using namespace b130_stack;
   B130StackPreview out;
   if(samples.size()<150||samples.size()>1600||color<0||color>1||!up.allFinite()||
@@ -41,7 +42,7 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
   if(normals.empty()){out.reason="NO_PLANES";return out;}
   // Validate rays both inside and outside the original instance, allowing only
   // actual closer surfaces to occlude a predicted layer. No cropped validation.
-  const int pad=std::max(20,box.width/3);
+  const int pad=std::max(20,box.width/std::max(1,padding_divisor));
   const cv::Rect roi=(cv::Rect(box.x-pad,box.y-pad,box.width+2*pad,box.height+2*pad)&cv::Rect(0,0,mask.cols,mask.rows));
   const int step=std::max(1,int(std::ceil(std::sqrt(double(roi.area())/4000.))));
   std::vector<cv::Point2d> uv,norm;uv.reserve(4500);
@@ -62,6 +63,59 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
     out.boxes[j]={double(b[0]),double(b[1]),double(b[2]+1),double(b[3]+1)};out.cells.push_back(c);
   }
   if(!budget()){out.cells.clear();out.reason="BUDGET";}return out;
+}
+// A second input path: complete colour component, independent of YOLO mask
+// admission, old partial fit, or successful upper layer. The new mask is
+// never inserted into the detector output, measured tracker or action path.
+template<class Depth,class Budget>
+inline B130StackPreview b130MaterialStackPreview(const B130MaterialRegion& region,
+    const cv::Mat& hsv,int width,int height,const cv::Mat& K,const cv::Mat& D,
+    const Eigen::Vector3d& up,Depth depth,Budget budget){
+  B130StackPreview out;
+  if(width<=0||height<=0||hsv.empty()||region.mask.size()!=hsv.size()||
+      region.color<0||region.color>1||!up.allFinite()||!budget()){
+    out.reason="MATERIAL_INPUT";return out;
+  }
+  const double sx=double(hsv.cols)/width,sy=double(hsv.rows)/height;
+  cv::Mat mask,material,inner;
+  cv::resize(region.mask,mask,{width,height},0.,0.,cv::INTER_NEAREST);
+  cv::resize(b130PureMaterial(hsv,region.color),material,{width,height},0.,0.,cv::INTER_NEAREST);
+  cv::bitwise_and(mask,material,inner);
+  cv::erode(inner,inner,cv::getStructuringElement(cv::MORPH_RECT,{3,3}));
+  const cv::Rect roi=cv::boundingRect(mask);
+  if(roi.area()<=0||!budget()){out.reason="MATERIAL_MASK";return out;}
+  const int step=std::max(1,int(std::ceil(std::sqrt(roi.area()/1000.))));
+  std::vector<cv::Point2d> uv,norm;std::vector<double> z;
+  for(int y=roi.y;y<roi.y+roi.height;y+=step){
+    for(int x=roi.x;x<roi.x+roi.width;x+=step){
+      if(!inner.at<uint8_t>(y,x))continue;
+      const double d=depth(x,y);
+      if(!std::isfinite(d)||d<=.25||d>4.)continue;
+      uv.emplace_back(x,y);z.push_back(d);
+    }
+  }
+  if(z.size()<150||z.size()>1600||!budget()){out.reason="MATERIAL_POINTS";return out;}
+  const double med=b130_stack::q(z,.5);
+  if(med<.9||med>4.){out.reason="MATERIAL_RANGE";return out;}
+  cv::undistortPoints(uv,norm,K,D);
+  std::vector<PhysicalSample> samples;std::vector<Eigen::Vector3d> points;
+  std::vector<double> heights;
+  for(size_t i=0;i<z.size();++i){
+    if(std::abs(z[i]-med)>.55||!std::isfinite(norm[i].x)||!std::isfinite(norm[i].y))continue;
+    const Eigen::Vector3d p(norm[i].x*z[i],norm[i].y*z[i],z[i]);
+    samples.push_back({cv::Point(int(uv[i].x),int(uv[i].y)),p});
+    points.push_back(p);heights.push_back(p.dot(up));
+  }
+  if(points.size()<150||!budget()){out.reason="MATERIAL_POINTS";return out;}
+  const double span=b130_stack::q(heights,.985)-b130_stack::q(heights,.015);
+  if(span<.54||span>.85){out.reason="MATERIAL_HEIGHT";return out;}
+  // Use the repository's Eigen-backed RANSAC/PCA plane implementation.
+  // No rectangular outline, edge intersection, or nominal missing points.
+  MeasuredCuboid measured;
+  measured.planes=extractPlanes(points,3,.013,std::max<size_t>(40,points.size()*7/100),96);
+  measured.plane_count=measured.planes.size();
+  if(measured.planes.empty()||!budget()){out.reason="MATERIAL_PLANES_OR_BUDGET";return out;}
+  return b130StackPreview(samples,measured,up,mask,hsv,sx,sy,K,D,roi,region.color,depth,budget,2);
 }
 } // namespace nvwa
 
