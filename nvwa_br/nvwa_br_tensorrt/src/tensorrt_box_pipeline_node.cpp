@@ -1487,7 +1487,7 @@ private:
     // cannot sustain itself, so a removed block cannot leave a stale outline
     // behind. B129_COAST=0 disables it.
     if(const char* trace_path=std::getenv("B129_TRACE")){
-      if(*trace_path){trace_out_=std::make_unique<std::ofstream>(trace_path,std::ios::out|std::ios::trunc);}
+      if(*trace_path){trace_out_=std::make_unique<std::ofstream>(trace_path,std::ios::out|std::ios::app);}
     }
     const char* coast_env=std::getenv("B129_COAST");
     const bool coast_enabled=!coast_env||std::string(coast_env)!="0";
