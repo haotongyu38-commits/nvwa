@@ -924,6 +924,7 @@ private:
     int track_id=0,track_hits=0,track_misses=0,track_class=-2;
     std::string track_state="OFF";
     bool coast_applied=false;
+    size_t far_mask_pixels=0;
   };
   static void addGeometryAuditFields(Status& row,const B123SamplingEvidence& a){
     add(row,"b129_track_id",std::to_string(a.track_id));
@@ -2556,6 +2557,7 @@ private:
            <<",\"reason\":\""<<a.reason<<"\""
            <<",\"far\":\""<<a.far_reason<<"\""
            <<",\"mask_pts\":"<<a.far_mask_points
+           <<",\"maskpx\":"<<a.far_mask_pixels
            <<",\"track\":"<<a.track_id
            <<",\"tstate\":\""<<a.track_state<<"\""
            <<",\"thits\":"<<a.track_hits<<",\"tmiss\":"<<a.track_misses
@@ -2564,7 +2566,7 @@ private:
            <<",\"edge\":"<<(cube?cube->edge:0.)
            <<"}\n";
         }
-        a.far_reason=far_mask.reason;a.far_mask_points=far_mask.mask_cloud_points;
+        a.far_reason=far_mask.reason;a.far_mask_points=far_mask.mask_cloud_points;a.far_mask_pixels=far_mask.mask_pixels;
         a.far_plane_hits=far_mask.plane_hits;a.far_plane_hits_available=far_mask.plane_hits_available;
         if(cube)a.geom_fail_reason="OK";
         else if(far_mask.reason=="NOT_DOMINANT")a.geom_fail_reason="NOT_DOMINANT";

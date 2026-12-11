@@ -276,6 +276,11 @@ struct FarMaskCubeResult {
   double distance_m=0.,band_m=0.,rms_m=0.,inlier_fraction=0.;
   // T1 telemetry only. Input is the already mask-filtered sampled cloud.
   size_t mask_cloud_points=0,plane_hits=0;
+  // Raw mask pixel count inside the ROI, before any depth filtering. If this
+  // is zero the detector produced no mask at all; if it is large while
+  // mask_cloud_points is zero, the mask was fine and the depth was empty.
+  // Those two failures need completely different fixes.
+  size_t mask_pixels=0;
   bool plane_hits_available=false;
 };
 inline FarMaskCubeResult previewFarMaskCube(
@@ -283,6 +288,10 @@ inline FarMaskCubeResult previewFarMaskCube(
     const cv::Mat& K,const cv::Mat& D,const cv::Rect& roi,bool reject_top){
   FarMaskCubeResult out;
   out.mask_cloud_points=cloud.size();
+  if(!native_mask.empty()&&native_mask.type()==CV_8UC1&&
+     roi.x>=0&&roi.y>=0&&roi.width>=1&&roi.height>=1&&
+     roi.br().x<=native_mask.cols&&roi.br().y<=native_mask.rows)
+    out.mask_pixels=size_t(cv::countNonZero(native_mask(roi)));
   if(cloud.size()<80||cloud.size()>1600){out.reason="POINT_COUNT";return out;}
   std::vector<double> zs;zs.reserve(cloud.size());
   for(const auto& p:cloud){if(!p.allFinite()){out.reason="NONFINITE";return out;}zs.push_back(p.z());}
