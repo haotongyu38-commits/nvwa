@@ -2546,6 +2546,28 @@ private:
         auto& a=b123_sampling[si];a.cad_available=bool(cube);
         a.far_reason=far_mask.reason;a.far_mask_points=far_mask.mask_cloud_points;a.far_mask_pixels=far_mask.mask_pixels;
         a.far_plane_hits=far_mask.plane_hits;a.far_plane_hits_available=far_mask.plane_hits_available;
+        if(cube)a.geom_fail_reason="OK";
+        else if(far_mask.reason=="NOT_DOMINANT")a.geom_fail_reason="NOT_DOMINANT";
+        else if(far_mask.reason=="PLANE_RMS")a.geom_fail_reason="PLANE_RMS";
+        else if(far_mask.reason=="BUDGET"||far_mask.reason=="RESULT_EXPIRED")a.geom_fail_reason="BUDGET";
+        else if(far_mask.reason=="AMBIGUOUS_SIZE")a.geom_fail_reason="AMBIGUOUS_SIZE";
+        else if(far_mask.reason=="MASK_CLIPPED")a.geom_fail_reason="CLIPPED";
+        else if(far_mask.reason=="MASK_QUAD_FAIL"||far_mask.reason=="MASK_AREA"||
+                far_mask.reason=="MASK_IOU"||far_mask.reason=="MASK_CONCAVITY"||
+                far_mask.reason=="MASK_EMPTY")a.geom_fail_reason="NO_QUAD";
+        // NO_CAD is honest for the legacy paths with no unique terminal
+        // predicate; detailed per-path rejection fields are retained below.
+        else if(size.outline_m>.40||size.supported_span_m>.40)a.geom_fail_reason="SIZE_VETO";
+        else if(far_mask.reason=="NOT_ELIGIBLE"&&
+                (b.x1<5||b.y1<5||b.x2>im.width-5||b.y2>im.height-5))a.geom_fail_reason="CLIPPED";
+        // A unique geometric predicate is more useful than NO_CAD. These are the
+        // shared support and size gates that also decide near-range acceptance.
+        else if(far_mask.reason=="PLANE_SUPPORT_LOW"||far_mask.reason=="MASK_DOMINANCE"||
+                far_mask.reason=="CLOUD_COVERAGE"||far_mask.reason=="SIDE_SUPPORT"||
+                far_mask.reason=="INTERIOR_SUPPORT"||far_mask.reason=="CORNER_SUPPORT"||
+                far_mask.reason=="EDGE_LENGTH"||far_mask.reason=="ORTHO"||
+                far_mask.reason=="RAY_GRAZING"||far_mask.reason=="NO_VERIFIED_SQUARE"||
+                far_mask.reason=="NO_PLANE")a.geom_fail_reason=far_mask.reason;
         if(trace_out_&&*trace_out_){
           auto& t=*trace_out_;
           // Where is the model's mask, and where is this block's box? If the
@@ -2614,28 +2636,6 @@ private:
            <<",\"edge\":"<<(cube?cube->edge:0.)
            <<"}\n";
         }
-        if(cube)a.geom_fail_reason="OK";
-        else if(far_mask.reason=="NOT_DOMINANT")a.geom_fail_reason="NOT_DOMINANT";
-        else if(far_mask.reason=="PLANE_RMS")a.geom_fail_reason="PLANE_RMS";
-        else if(far_mask.reason=="BUDGET"||far_mask.reason=="RESULT_EXPIRED")a.geom_fail_reason="BUDGET";
-        else if(far_mask.reason=="AMBIGUOUS_SIZE")a.geom_fail_reason="AMBIGUOUS_SIZE";
-        else if(far_mask.reason=="MASK_CLIPPED")a.geom_fail_reason="CLIPPED";
-        else if(far_mask.reason=="MASK_QUAD_FAIL"||far_mask.reason=="MASK_AREA"||
-                far_mask.reason=="MASK_IOU"||far_mask.reason=="MASK_CONCAVITY"||
-                far_mask.reason=="MASK_EMPTY")a.geom_fail_reason="NO_QUAD";
-        // NO_CAD is honest for the legacy paths with no unique terminal
-        // predicate; detailed per-path rejection fields are retained below.
-        else if(size.outline_m>.40||size.supported_span_m>.40)a.geom_fail_reason="SIZE_VETO";
-        else if(far_mask.reason=="NOT_ELIGIBLE"&&
-                (b.x1<5||b.y1<5||b.x2>im.width-5||b.y2>im.height-5))a.geom_fail_reason="CLIPPED";
-        // A unique geometric predicate is more useful than NO_CAD. These are the
-        // shared support and size gates that also decide near-range acceptance.
-        else if(far_mask.reason=="PLANE_SUPPORT_LOW"||far_mask.reason=="MASK_DOMINANCE"||
-                far_mask.reason=="CLOUD_COVERAGE"||far_mask.reason=="SIDE_SUPPORT"||
-                far_mask.reason=="INTERIOR_SUPPORT"||far_mask.reason=="CORNER_SUPPORT"||
-                far_mask.reason=="EDGE_LENGTH"||far_mask.reason=="ORTHO"||
-                far_mask.reason=="RAY_GRAZING"||far_mask.reason=="NO_VERIFIED_SQUARE"||
-                far_mask.reason=="NO_PLANE")a.geom_fail_reason=far_mask.reason;
       }
       // Snapshot the current original raw-mask evidence only, with no
       // changes to the legacy estimate or any subsequent decision.
