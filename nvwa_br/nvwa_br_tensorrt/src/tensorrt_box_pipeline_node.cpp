@@ -34,6 +34,7 @@
 #include <nvwa_common/preview_front_face.hpp>
 #include <nvwa_common/span_lattice_cubes.hpp>
 #include <nvwa_common/b130_stack_preview.hpp>
+#include <nvwa_common/b130_pnp_preview.hpp>
 #include <nvwa_common/b130_display_policy.hpp>
 #include <nvwa_common/preview_dual_face.hpp>
 #include <nvwa_common/preview_geometry_kalman.hpp>
@@ -906,6 +907,7 @@ private:
     int b130_layer=-1;
     bool b130_coasted=false;
     bool b130_layer_partial=false;
+    bool b130_pnp_preview=false,b130_pnp_partial=false,b130_pnp_volume=false,b130_pnp_face_supported=false;
   };
   struct B123LegacyEvidence {
     std::optional<cv::Vec3d> plane,center_mm,depth_seed_mm,pre_ordered_mm;
@@ -1511,6 +1513,11 @@ private:
     const bool material_v2=material_stack_enabled&&(!material_v2_env||std::string(material_v2_env)!="0");
     const char* evidence_v5_env=std::getenv("B130_EVIDENCE_V5");
     const bool evidence_v5=material_stack_enabled&&(!evidence_v5_env||std::string(evidence_v5_env)!="0");
+    const char* pnp_env=std::getenv("B130_PNP_V6");
+    const bool v6=observation_mode_=="r9_three_models"&&(!pnp_env||std::string(pnp_env)!="0");
+    const bool pnp_enabled=v6&&b123_order_defined_;
+    size_t pnp_attempts=0,pnp_queued=0,pnp_budget_skips=0;
+    int64_t pnp_elapsed_ns=0;
     size_t seam_attempts=0,seam_supported_layers=0,seam_budget_skips=0;
     int64_t seam_elapsed_ns=0;
     cv::Mat stack_top_exclusion;
@@ -2119,6 +2126,8 @@ private:
       bool far_pending=false,metric_pending=false,reserved=false,reserved_attempted=false;
       std::string far_budget="NOT_CHECKED",metric_rect_budget="NOT_CHECKED",attempt_order;
     };
+    struct PnpWork {std::shared_ptr<RecoveryWork> w;size_t row;int pi,cls;};
+    std::vector<PnpWork> pnp_work;
     std::vector<std::shared_ptr<RecoveryWork>> recovery_work;
     std::vector<std::function<void()>> finalize_work;
     std::vector<nvwa::B129RecoveryRank> recovery_ranks;
@@ -2503,6 +2512,7 @@ private:
         }
       }
       std::optional<nvwa::OrderedCadRefinement> ordered_fit;
+      nvwa::OrderedCadAudit ordered_audit;
       std::string ordered_gate="NO_CURRENT_CAD";
       // Preserve the first two existing slots. A three-model frame with
       // a measured TOP otherwise starved by the two base candidates may
@@ -2525,7 +2535,7 @@ private:
           if(ordered_extra)++ordered_top_extra_attempts;
           ordered_gate="REJECTED";
           try{
-            ordered_fit=nvwa::refineOrderedCad(seed,job.pose_boxes[size_t(pi)],points,K,D,int(im.width),int(im.height));
+            ordered_fit=nvwa::refineOrderedCad(seed,job.pose_boxes[size_t(pi)],points,K,D,int(im.width),int(im.height),&ordered_audit);
             if(ordered_fit&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
               if(base_cube)base_cube=ordered_fit->cube;else top_cube=ordered_fit->cube;
               ++ordered_refined;if(ordered_top)++ordered_top_refined;
@@ -2743,8 +2753,26 @@ private:
       // still tracks a moving camera.
       static const bool stabilise_outlines=[]{const char* e=std::getenv("B129_OUTLINE_STABLE");
         return !e||std::string(e)!="0";}();
+      const char* raw_outline_env=std::getenv("B130_RAW_PLANE_OUTLINES");
+      const bool raw_outline=raw_outline_env&&std::string(raw_outline_env)=="1";
       if(show_plane_outlines)for(const auto& face:measured.outlines){
+        // Never filter multiple faces through shared (seg, endpoint) slots.
+        // A merged 700mm plane is not a single-block boundary; retain it
+        // only in explicit raw-plane debug mode. Actual white measured
+        // intersection edges and current CAD wires are unaffected.
+        if(v6&&!raw_outline){
+          double longest=0.;
+          for(size_t i=0;i<4;++i)longest=std::max(longest,(face.corners[i]-face.corners[(i+1)%4]).norm());
+          if(longest>.40)continue;
+        }
+        std::array<std::optional<cv::Point>,4> raw_uv;
+        if(v6)for(size_t i=0;i<4;++i)raw_uv[i]=project(face.corners[i]);
         for(size_t i=0;i<4;++i){
+          if(v6){
+            if(!raw_uv[i]||!raw_uv[(i+1)%4]||!face.side_supported[i])continue;
+            cv::line(display,*raw_uv[i],*raw_uv[(i+1)%4],outline_color,1,cv::LINE_AA);
+            ++outline_edges;continue;
+          }
           const auto edge=use_display_pose?display_cube->mapEdge(face.corners[i],face.corners[(i+1)%4]):std::make_pair(face.corners[i],face.corners[(i+1)%4]);
           auto a=project(edge.first),z=project(edge.second);
           if(!a||!z||!face.side_supported[i])continue;
@@ -2756,7 +2784,7 @@ private:
           ++outline_edges;
         }
         for(size_t i=0;i<4;++i)if(face.corner_supported[i]&&physicalCorner(face.corners[i])&&!inferred){
-          auto q=drawMeasuredProject(face.corners[i]);
+          auto q=v6?raw_uv[i]:drawMeasuredProject(face.corners[i]);
           if(!q||q->x<3||q->y<3||q->x>=display.cols-3||q->y>=display.rows-3)continue;
           // Restore prominent corner markers without thickening any text.
           cv::drawMarker(display,*q,black,cv::MARKER_CROSS,12,4,cv::LINE_AA);
@@ -3074,6 +3102,19 @@ private:
       }
       add(evidence,"ordered_pnp_refined",ordered_fit?"true":"false");
       add(evidence,"ordered_pnp_gate",ordered_gate);
+      if(capture_detail&&std::string(ordered_audit.reason)!="NOT_RUN"){
+        add(evidence,"ordered_pnp_detail",ordered_audit.reason);
+        add(evidence,"ordered_pnp_eligible",std::to_string(ordered_audit.eligible));
+        add(evidence,"ordered_pnp_used",std::to_string(ordered_audit.used));
+        add(evidence,"ordered_pnp_align_rms",cv::format("%.3f",ordered_audit.alignment_rms));
+        add(evidence,"ordered_pnp_align_margin",cv::format("%.3f",ordered_audit.alignment_margin));
+        add(evidence,"ordered_pnp_trial_before",cv::format("%.3f",ordered_audit.before));
+        add(evidence,"ordered_pnp_trial_after",cv::format("%.3f",ordered_audit.after));
+        add(evidence,"ordered_pnp_trial_shift_m",cv::format("%.5f",ordered_audit.shift_m));
+        add(evidence,"ordered_pnp_trial_angle_rad",cv::format("%.5f",ordered_audit.angle_rad));
+        add(evidence,"ordered_pnp_trial_depth_m",cv::format("%.6f,%.6f",ordered_audit.depth_before,ordered_audit.depth_after));
+        add(evidence,"ordered_pnp_trial_coverage",cv::format("%.4f",ordered_audit.coverage));
+      }
       if(ordered_fit){
         add(evidence,"ordered_pnp_before_px",cv::format("%.3f",ordered_fit->before_px));
         add(evidence,"ordered_pnp_after_px",cv::format("%.3f",ordered_fit->after_px));
@@ -3454,7 +3495,22 @@ private:
       add(evidence,"corner_pose_weight",supported_pairs?cv::format("%.2f",pose_weight_sum/supported_pairs):"--");
       // Exactly one class label per measured instance, drawn after temporal consensus.
       const size_t primary_row=task.status.size();
+      if(capture_detail&&pi>=0&&size_t(pi)<job.pose_boxes.size()){
+        std::string kp;
+        for(const auto& p:job.pose_boxes[size_t(pi)].keypoints)kp+=cv::format("%.3f,%.3f,%.5f;",p.x,p.y,p.confidence);
+        add(evidence,"b130_pnp_raw_keypoints",kp);
+        add(evidence,"b130_pnp_pose_index",std::to_string(pi));
+      }
       task.status.push_back(std::move(evidence));
+      // Independent recovery is scheduled after the established paths.
+      // An inferred historical CAD is NOT a current measurement.
+      if(pnp_enabled&&(!cube||inferred)&&hint.source=="RAW_MASK"&&!hint.inferred&&
+          w->z>=1.5&&w->z<=4.&&points.size()>=80&&pi>=0&&size_t(pi)<job.pose_boxes.size()&&
+          pose_class>=0&&pose_class<=2&&pose_class==b.class_id&&
+          ((pose_class<2&&material==pose_class)||(pose_class==2&&!size.rejects_top&&!veto_top))){
+        pnp_work.push_back({w,primary_row,pi,pose_class});
+        add(task.status[primary_row],"b130_pnp_state","QUEUED");
+      }
       // Defer B130 until both legacy phases have finished. Preserve all original
       // measured CAD, scheduling, association and task authorization.
       const double stack_height=(b.y2-b.y1)*w->z/k[4];
@@ -3736,6 +3792,68 @@ private:
       if(capture_detail)add(task.status[0],"b130_material_skip_reason","FRAME_BUDGET_OR_EXPIRED");
     }
     for(auto& solve:stack_work)solve();
+    // At most two extra candidates, after all legacy and material work.
+    // The 24ms frame deadline is unchanged; the 3.2ms allowance is cooperative.
+    if(!pnp_work.empty()){
+      const auto started=steadyNs();
+      const auto within=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&steadyNs()-started<3200000LL;};
+      std::stable_sort(pnp_work.begin(),pnp_work.end(),[](const auto& a,const auto& b){return a.w->z>b.w->z;});
+      // One far candidate first, then a different class when available.
+      if(pnp_work.size()>2)for(size_t i=1;i<pnp_work.size();++i)
+        if(pnp_work[i].cls!=pnp_work[0].cls){std::swap(pnp_work[1],pnp_work[i]);break;}
+      for(const auto& p:pnp_work){
+        if(pnp_attempts>=2||!within()){
+          ++pnp_budget_skips;add(task.status[p.row],"b130_pnp_result","BUDGET");continue;
+        }
+        ++pnp_attempts;
+        try{
+          const auto& w=*p.w;
+          const auto fit=nvwa::b130_pnp::recover(job.pose_boxes[size_t(p.pi)],p.cls,w.points,w.measured,
+             w.small_mask,hsv,K,D,int(im.width),int(im.height),sx,sy,within);
+          auto& audit=task.status[p.row];
+          add(audit,"b130_pnp_result",fit.reason);add(audit,"b130_pnp_points",std::to_string(fit.used));
+          add(audit,"b130_pnp_roots",std::to_string(fit.roots));add(audit,"b130_pnp_trials",std::to_string(fit.trials));
+          add(audit,"b130_pnp_depth_pass",std::to_string(fit.depth_pass));add(audit,"b130_pnp_mask_pass",std::to_string(fit.mask_pass));
+          add(audit,"b130_pnp_best_support",cv::format("%.4f",fit.best_support));
+          if(!fit.cube||!within())continue;
+          const auto box=cv::boundingRect(w.small_mask);
+          if(box.area()<=0)continue;
+          const auto& c=*fit.cube;
+          Status row;row.name="b54/inferred_display/"+std::to_string(w.si);
+          row.level=Status::OK;row.hardware_id=im.header.frame_id;row.message="B130_PNP_RGBD_DISPLAY_ONLY";
+          add(row,"b130_pnp_source",fit.source);add(row,"b130_pnp_result",fit.reason);
+          add(row,"b130_pnp_parent_row",std::to_string(p.row));
+          add(row,"b130_pnp_support",cv::format("%.4f",fit.depth.support));
+          add(row,"b130_pnp_foreign",cv::format("%.4f",fit.depth.foreign));
+          add(row,"b130_pnp_free",cv::format("%.4f",fit.depth.free));
+          add(row,"b130_pnp_iou",cv::format("%.4f",fit.iou));
+          add(row,"b130_pnp_rms_px",cv::format("%.3f",fit.rms));
+          add(row,"b130_pnp_max_px",cv::format("%.3f",fit.max_error));
+          add(row,"b130_pnp_shift_m",cv::format("%.5f",fit.shift));
+          add(row,"b130_pnp_span_m",cv::format("%.5f,%.5f",fit.depth.width,fit.depth.height));
+          add(row,"b130_pnp_volume",fit.volume?"true":"false");
+          add(row,"b130_pnp_partial",fit.partial?"true":"false");
+          add(row,"top_candidate","false");add(row,"physical_top","false");add(row,"up","UNKNOWN");
+          add(row,"size_status","NOT_MEASURED");add(row,"inferred","true");
+          WeightedRow cell;cell.row=task.status.size();cell.seg_index=w.si;
+          cell.cube=c;cell.shown_cube=c;cell.inferred=true;cell.current_raw_mask=true;
+          cell.b130_pnp_preview=true;cell.b130_pnp_partial=fit.partial;cell.b130_pnp_volume=fit.volume;
+          cell.pose_index=p.pi;
+          auto& o=cell.observation;
+          o.box={box.x/sx,box.y/sy,(box.x+box.width)/sx,(box.y+box.height)/sy};
+          o.depth=w.z;o.cls.id=p.cls;o.center={c.center.x(),c.center.y(),c.center.z()};o.has_center=true;
+          o.edge=c.edge;o.observed_color=p.cls<2?p.cls:-1;o.veto_top=p.cls<2;o.mixed=false;
+          weighted.push_back(std::move(cell));task.status.push_back(std::move(row));++pnp_queued;
+        }catch(const cv::Exception&){add(task.status[p.row],"b130_pnp_exception","CV_EXCEPTION");}
+      }
+      pnp_elapsed_ns=steadyNs()-started;
+    }
+    add(task.status[0],"b130_pnp_enabled",pnp_enabled?"true":"false");
+    add(task.status[0],"b130_pnp_eligible",std::to_string(pnp_work.size()));
+    add(task.status[0],"b130_pnp_attempts",std::to_string(pnp_attempts));
+    add(task.status[0],"b130_pnp_queued",std::to_string(pnp_queued));
+    add(task.status[0],"b130_pnp_budget_skips",std::to_string(pnp_budget_skips));
+    add(task.status[0],"b130_pnp_ms",cv::format("%.4f",pnp_elapsed_ns*1e-6));
     add(task.status[0],"b130_material_v2",material_v2?"true":"false");
     add(task.status[0],"b130_evidence_v5",evidence_v5?"true":"false");
     add(task.status[0],"b130_seam_attempts",std::to_string(seam_attempts));
@@ -3868,7 +3986,13 @@ private:
       for(int x=a.x;x<b.x;x+=12){cv::line(img,{x,a.y},{std::min(x+6,b.x),a.y},color,2,cv::LINE_AA);cv::line(img,{x,b.y},{std::min(x+6,b.x),b.y},color,2,cv::LINE_AA);}
       for(int y=a.y;y<b.y;y+=12){cv::line(img,{a.x,y},{a.x,std::min(y+6,b.y)},color,2,cv::LINE_AA);cv::line(img,{b.x,y},{b.x,std::min(y+6,b.y)},color,2,cv::LINE_AA);}
     };
-    const auto draw_one=[&](const WeightedRow& w,bool inference_only){
+    const char* v6_env=std::getenv("B130_PNP_V6");
+    const bool v6_draw=observation_mode_=="r9_three_models"&&(!v6_env||std::string(v6_env)!="0");
+    struct UpperPlan {
+      const WeightedRow* w;int tier,cls;cv::Scalar col;std::string zh,en;cv::Point a,z;
+    };
+    std::vector<UpperPlan> plans;
+    const auto plan_one=[&](const WeightedRow& w,bool inference_only){
       const auto& o=w.observation;
       const bool inferred=w.inferred||(w.cube&&w.cube->inferred);
       const bool full=w.cube&&!inferred&&w.cad_display_valid&&!inference_only;
@@ -3878,9 +4002,14 @@ private:
       int cls=-1;
       std::string zh,en;
       cv::Scalar col(180,180,180);
-      if(inference_only&&inferred&&w.b130_layer>=0&&w.cube&&edge>=.30&&edge<=.40&&
+      if(v6_draw&&inference_only&&inferred&&w.b130_pnp_preview&&w.cube){
+        tier=w.b130_pnp_partial?2:1;
+        col=tier==2?cv::Scalar(0,170,255):cv::Scalar(180,180,180);
+        if(edge<.25){zh=tier==2?"局部200 · 方向未定":"塔顶200 · 推断";en=tier==2?"PARTIAL TOP / UNKNOWN":"TOP DISPLAY ONLY";}
+        else{zh=tier==2?"局部350 · 未测全":"局部350 · 推断";en=tier==2?"PARTIAL 350 / NOT FULL":"BASE DISPLAY ONLY";}
+      }else if(inference_only&&inferred&&w.b130_layer>=0&&w.cube&&edge>=.30&&edge<=.40&&
          (o.observed_color==0||o.observed_color==1)&&o.cls.id==o.observed_color){
-        if(w.b130_layer_partial){
+        if(w.b130_layer_partial||w.b130_pnp_face_supported){
           // A real same-frame seam and independently observed metric span
           // qualify for the existing partial tier, NOT for full measured CAD.
           tier=2;col={0,170,255};zh="局部350 · 未测全";en="PARTIAL 350 / NOT FULL";
@@ -3913,6 +4042,56 @@ private:
          b[2]<=b[0]||b[3]<=b[1]){audit("L0","INVALID_OBSERVED_BOX");return;}
       const cv::Point a(px(b[0]),py(b[1])),z(px(b[2]),py(b[3]));
       if(z.x<=a.x||z.y<=a.y){audit("L0","CLIPPED_OBSERVED_BOX");return;}
+      plans.push_back({&w,tier,cls,col,std::move(zh),std::move(en),a,z});
+    };
+    for(const auto& w:weighted)plan_one(w,false);
+    for(const auto& w:inferred_only)plan_one(w,true);
+    if(v6_draw)std::stable_sort(plans.begin(),plans.end(),[](const auto& a,const auto& b){
+      if(a.tier!=b.tier)return a.tier>b.tier;
+      // Current independent partial evidence before old inferred hypotheses.
+      return (a.w->b130_pnp_preview||a.w->b130_layer_partial||a.w->b130_pnp_face_supported)>(b.w->b130_pnp_preview||b.w->b130_layer_partial||b.w->b130_pnp_face_supported);
+    });
+    const auto group=[](const WeightedRow& w){
+      if(w.cube&&w.cube->edge<.25)return 2;
+      if(w.observation.cls.id==2)return 2;
+      return w.observation.observed_color;
+    };
+    const auto surface_z=[](const WeightedRow& w){
+      if(!w.cube||w.b130_layer<0)return w.observation.depth;
+      const auto& c=*w.cube;
+      if(c.center.z()<=.15)return 0.;
+      const Eigen::Vector3d o=-c.axes.transpose()*c.center,r=c.axes.transpose()*(c.center/c.center.z());
+      double z;int axis,sign;
+      return nvwa::b130_pnp::entry(o,r,c.edge*.5,z,axis,sign)?z:0.;
+    };
+    std::vector<const UpperPlan*> kept;
+    size_t upper_duplicates=0;
+    for(auto& p:plans){
+      const auto& w=*p.w;
+      const auto& o=w.observation;
+      const int tier=p.tier;
+      const int cls=p.cls;
+      const auto col=p.col;auto& zh=p.zh;auto& en=p.en;const auto a=p.a,z=p.z;
+      const auto audit=[&](const char* level,const char* reason){add(task.status[w.row],"upper_evidence_level",level);add(task.status[w.row],"upper_evidence_reason",reason);};
+      const UpperPlan* duplicate=nullptr;
+      if(v6_draw&&tier<3&&group(w)>=0)for(const auto* old:kept){
+        const auto& q=*old->w;
+        if(group(w)!=group(q))continue;
+        // Both centers known: compare center depth and 3D distance.
+        // A no-CAD partial instead compares observed surface depth.
+        double za=surface_z(w),zb=surface_z(q);
+        if(w.cube&&q.cube&&!w.b130_coasted&&!q.b130_coasted){
+          if(std::abs(w.cube->edge-q.cube->edge)>.015||(w.cube->center-q.cube->center).norm()>.12)continue;
+          za=w.cube->center.z();zb=q.cube->center.z();
+        }
+        if(nvwa::b130_pnp::sameDraw(o.box,q.observation.box,za,zb)){duplicate=old;break;}
+      }
+      if(duplicate){
+        ++upper_duplicates;audit("L0","UPPER_DUPLICATE");
+        add(task.status[w.row],"b130_upper_duplicate_of_row",std::to_string(duplicate->w->row));
+        continue;
+      }
+      kept.push_back(&p);
       if(std::getenv("B130_CAPTURE_DIR")){
         add(task.status[w.row],"b130_upper_drawn","true");
         add(task.status[w.row],"b130_upper_box_px",cv::format("%d,%d,%d,%d",a.x,a.y,z.x,z.y));
@@ -3923,9 +4102,9 @@ private:
         // envelope, receives a partial/inference outline.
         dashed(a,z,col);
         overlayText(img,zh,en,{a.x,std::max(32,a.y-4)},.40,col);
-        if(tier==2){++partial_count;audit("L2",w.b130_layer_partial?"CURRENT_RGB_SEAM_DEPTH_SPAN":"CURRENT_SIZE_COLOR_SPAN");}
-        else {++inferred_count;audit("L1","CURRENT_INFERRED_MASK_DISPLAY_ONLY");}
-        return;
+        if(tier==2){++partial_count;audit("L2",(w.b130_pnp_preview||w.b130_pnp_face_supported)?"CURRENT_PNP_RGBD_FACE_SPAN":w.b130_layer_partial?"CURRENT_RGB_SEAM_DEPTH_SPAN":"CURRENT_SIZE_COLOR_SPAN");}
+        else {++inferred_count;audit("L1",w.b130_pnp_preview?"CURRENT_PNP_RGBD_VOLUME_DISPLAY_ONLY":"CURRENT_INFERRED_MASK_DISPLAY_ONLY");}
+        continue;
       }
       audit("L3","CURRENT_METRIC_MATERIAL");
       b54::hatchBox(img,a,z,col,6);
@@ -3948,9 +4127,8 @@ private:
       }else {zh+=" · 分割";en+=" SEG";}
       overlayText(img,zh,en,{a.x,std::max(32,a.y-4)},.40,col);
       ++count;
-    };
-    for(const auto& w:weighted)draw_one(w,false);
-    for(const auto& w:inferred_only)draw_one(w,true);
+    }
+    add(task.status[0],"b130_upper_duplicates",std::to_string(upper_duplicates));
     pose_supported=std::count(supported.begin(),supported.end(),true);
     const std::string label="实测 "+std::to_string(count)+" 局部 "+std::to_string(partial_count)+" 推断 "+std::to_string(inferred_count)+" · 同帧";
     overlayText(img,label,"METRIC / PARTIAL / INFERRED "+std::to_string(count)+"/"+std::to_string(partial_count)+"/"+std::to_string(inferred_count),{5,std::max(12,img.rows-7)},.38,{255,255,255});
@@ -4336,7 +4514,7 @@ private:
             std::vector<size_t> supersede;bool conflict=false;
             for(size_t j=0;j<weighted.size();++j){
               const auto& old=weighted[j];
-              if(i==j||drop[j]||!old.cube||(is_stack(old)&&j>i))continue;
+              if(i==j||drop[j]||!old.cube||old.b130_pnp_preview||(is_stack(old)&&j>i))continue;
               if(!nvwa::b129CubeOverlap(*cur.cube,*old.cube))continue;
               // A distinct measured TOP must not erase the upper inferred BASE
               // solely because two independently fitted nominal faces touch.
@@ -4416,11 +4594,60 @@ private:
           for(size_t i=0;i<weighted.size();++i){
             if(drop[i]||!is_b0(weighted[i])||!weighted[i].cube)continue;
             for(size_t j=0;j<weighted.size();++j){
-              if(i==j||drop[j]||!weighted[j].cube||(is_b0(weighted[j])&&j>i))continue;
+              if(i==j||drop[j]||!weighted[j].cube||weighted[j].b130_pnp_preview||(is_b0(weighted[j])&&j>i))continue;
               if(!nvwa::b129CubeOverlap(*weighted[i].cube,*weighted[j].cube))continue;
               drop[i]=true;break;
             }
           }
+          // PnP candidates are last. They may replace only a same-instance
+          // coast; existing measured or current stack volumes keep priority.
+          size_t pnp_retained=0,pnp_duplicate=0,pnp_face_updates=0;
+          for(size_t i=0;i<weighted.size();++i){
+            const auto& cur=weighted[i];if(!cur.b130_pnp_preview||!cur.cube||drop[i])continue;
+            std::vector<size_t> stale;
+            size_t face_update=weighted.size();
+            bool conflict=false;
+            for(size_t j=0;j<weighted.size();++j){
+              const auto& old=weighted[j];if(i==j||drop[j]||!old.cube||(old.b130_pnp_preview&&j>i))continue;
+              if(old.b130_coasted&&old.inferred&&old.cube->inferred&&old.seg_index==cur.seg_index&&
+                 std::abs(old.cube->edge-cur.cube->edge)<.015){stale.push_back(j);continue;}
+              if(!nvwa::b129CubeOverlap(*cur.cube,*old.cube))continue;
+              // Preserve distinct adjacent touching layers. Reject actual
+              // duplicate or grossly overlapping volumes, not contact.
+              const Eigen::Vector3d delta=old.cube->center-cur.cube->center;
+              const bool same_size=std::abs(cur.cube->edge-old.cube->edge)<.015;
+              const double penetration_limit=.04;
+              bool substantial=true;
+              for(int k=0;k<3;++k){
+                const Eigen::Vector3d axis=cur.cube->axes.col(k);
+                const double extent=cur.cube->edge*.5+old.cube->edge*.5*(old.cube->axes.transpose()*axis).cwiseAbs().sum();
+                if(extent-std::abs(delta.dot(axis))<=penetration_limit)substantial=false;
+              }
+              if(!substantial&&!(same_size&&delta.norm()<.12))continue;
+              // A currently validated face can add PARTIAL evidence to the
+              // same independently ray-validated stack cell. Keep its original
+              // nominal volume and identity if the new volume itself is partial.
+              const bool same_cell=is_stack(old)&&old.inferred&&old.cube->inferred&&
+                same_size&&cur.observation.observed_color==old.observation.observed_color&&delta.norm()<.12&&
+                nvwa::b130_pnp::sameDraw(cur.observation.box,old.observation.box,cur.cube->center.z(),old.cube->center.z());
+              if(same_cell&&cur.b130_pnp_partial&&!old.b130_layer_partial&&!old.b130_pnp_face_supported&&face_update==weighted.size()){
+                face_update=j;continue;
+              }
+              conflict=true;add(task.status[cur.row],"b130_pnp_conflict_row",std::to_string(old.row));break;
+            }
+            if(conflict){drop[i]=true;++pnp_duplicate;}
+            else if(face_update<weighted.size()){
+              auto& old=weighted[face_update];
+              old.b130_pnp_face_supported=true;
+              add(task.status[old.row],"b130_pnp_face_evidence_row",std::to_string(cur.row));
+              add(task.status[cur.row],"b130_pnp_face_evidence_for",std::to_string(old.row));
+              drop[i]=true;++pnp_duplicate;++pnp_face_updates;
+              for(auto j:stale){drop[j]=true;add(task.status[weighted[j].row],"b130_pnp_superseded_by",std::to_string(old.row));}
+            }else{++pnp_retained;for(auto j:stale){drop[j]=true;add(task.status[weighted[j].row],"b130_pnp_superseded_by",std::to_string(cur.row));}}
+          }
+          add(task.status[0],"b130_pnp_face_updates",std::to_string(pnp_face_updates));
+          add(task.status[0],"b130_pnp_retained",std::to_string(pnp_retained));
+          add(task.status[0],"b130_pnp_duplicate",std::to_string(pnp_duplicate));
           for(size_t i=0;i<weighted.size();++i){
             if(is_stack(weighted[i])){if(drop[i])++stack_duplicate;else ++stack_retained;}
             else if(is_b0(weighted[i])){if(drop[i])++roi_duplicate;else ++roi_retained;}
@@ -4462,7 +4689,8 @@ private:
         add(task.status[0],"tower_inferred_draw_only",std::to_string(inferred_only.size()));
         // Render retained B130 candidates in the original lower debug panel.
         // The existing upper display path uses their observed support boxes.
-        if(stack_retained&&r.job->rgbd.info&&r.job->rgbd.depth&&!r.base.empty()){
+        const bool pnp_wire=std::any_of(inferred_only.begin(),inferred_only.end(),[](const auto& w){return w.b130_pnp_preview&&w.b130_pnp_volume;});
+        if((stack_retained||pnp_wire)&&r.job->rgbd.info&&r.job->rgbd.depth&&!r.base.empty()){
           const auto& ci=*r.job->rgbd.info;const auto& dd=*r.job->rgbd.depth;
           const size_t nb=dd.encoding=="16UC1"?2:dd.encoding=="32FC1"?4:0;
           if(nb&&!dd.is_bigendian&&dd.step>=size_t(dd.width)*nb&&dd.data.size()>=size_t(dd.step)*dd.height){
@@ -4474,7 +4702,7 @@ private:
               if(nb==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
               float v;std::memcpy(&v,ptr,4);return double(v);
             };
-            for(const auto& w:inferred_only)if(w.b130_layer>=0&&w.cube)try{
+            for(const auto& w:inferred_only)if((w.b130_layer>=0||(w.b130_pnp_preview&&w.b130_pnp_volume))&&w.cube)try{
               const auto strokes=nvwa::b130DrawStackWire(*w.cube,r.base,sk,sd,r.sx,r.sy,read);
               if(detail_v4){
                 add(task.status[w.row],"b130_stack_render",strokes?"WIRE_DRAWN":"WIRE_EMPTY_OR_OCCLUDED");
