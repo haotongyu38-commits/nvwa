@@ -2387,7 +2387,7 @@ private:
       const bool border_ok=b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5;
       if(!w->base_cube&&!w->top_cube&&far_mask_enabled&&
          (hint.source=="RAW_MASK"||hint.source=="SEG+DEPTH")&&!hint.inferred&&
-         size.outline_m<=.78&&size.supported_span_m<=.78){
+         size.outline_m<=.78&&size.supported_span_m<=.78&&border_ok){
         w->far_mask.distance_m=w->z;
         if(w->z<1.5)w->far_mask.reason="NEAR_LEGACY";
         else{w->far_pending=true;w->far_mask.reason="ELIGIBLE";}
