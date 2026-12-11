@@ -2559,6 +2559,23 @@ private:
                 if(mph){mcx=sx/double(mph);mcy=sy/double(mph);}}
             }
           }
+          // Is there any usable depth inside this block's box at all? A mask
+          // with no depth behind it is a sensor result, not a software fault.
+          size_t dpts=0;double dsum=0.;
+          {
+            const auto& dp=depth;
+            if(!dp.data.empty()&&bytes&&!b.empty()){
+              const int x0i=std::max(0,int(b.x1)),y0i=std::max(0,int(b.y1));
+              const int x1i=std::min(int(dp.width),int(b.x2)),y1i=std::min(int(dp.height),int(b.y2));
+              for(int yy=y0i;yy<y1i;yy+=3)for(int xx=x0i;xx<x1i;xx+=3){
+                const auto* ptr=dp.data.data()+size_t(yy)*dp.step+size_t(xx)*bytes;
+                double z=0.;
+                if(bytes==2){uint16_t raw;std::memcpy(&raw,ptr,2);z=double(raw)*.001;}
+                else{float v;std::memcpy(&v,ptr,4);z=double(v);}
+                if(z>0.1&&z<8.){++dpts;dsum+=z;}
+              }
+            }
+          }
           t<<"{\"seq\":"<<job.sequence<<",\"stamp\":"<<job.stamp_ns
            <<",\"si\":"<<si<<",\"cls\":"<<int(b.class_id)
            <<",\"score\":"<<b.score
@@ -2581,6 +2598,7 @@ private:
            <<",\"mpts\":"<<mph
            <<",\"box_cx\":"<<(0.5*(b.x1+b.x2))<<",\"box_cy\":"<<(0.5*(b.y1+b.y2))
            <<",\"imw\":"<<(job.image?int(job.image->width):0)
+           <<",\"dpts\":"<<dpts<<",\"dz\":"<<(dpts?dsum/double(dpts):0.)
            <<",\"segn\":"<<job.seg_frame.instances.size()
            <<",\"posen\":"<<job.pose_boxes.size()
            <<",\"coast\":"<<(a.coast_applied?"true":"false")
