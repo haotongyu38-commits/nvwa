@@ -1490,6 +1490,7 @@ private:
     if(const char* trace_path=std::getenv("B129_TRACE")){
       if(*trace_path){trace_out_=std::make_unique<std::ofstream>(trace_path,std::ios::out|std::ios::app);}
     }
+    if(const char* pp=std::getenv("B129_PER_PLANE")){if(*pp&&std::string(pp)!="0")b129_per_plane_=true;}
     if(const char* sp=std::getenv("B129_SIZE_PROBE")){
       if(*sp&&std::string(sp)!="0")nvwa::sizeGateM()=.80;
     }
@@ -2352,6 +2353,18 @@ private:
                  const auto refined=nvwa::previewRefineFrontRgbQuad(color_raw,quad);
                  rgb_quad=refined.empty()?"RGB_REFINE_FAILED":"OK";
                  if(!refined.empty()){
+                   // A wide region holds two blocks and the fit already sees
+                   // both planes; only the dominant one was used. Try each
+                   // plane on its own so the second block is not discarded.
+                   if(b129_per_plane_&&measured.planes.size()>=2&&!a&&!t){
+                     for(const auto& pf:measured.planes){
+                       nvwa::MeasuredCuboid mm=measured;
+                       mm.single_face=pf;
+                       auto p35=nvwa::previewFrontQuadCube(mm,points,.35,refined,K,D,true);
+                       auto p20=nvwa::previewFrontQuadCube(mm,points,.20,refined,K,D,true);
+                       if(bool(p35)!=bool(p20)){a=p35;t=p20;++b129_per_plane_hits_;break;}
+                     }
+                   }
                    auto ra=nvwa::previewFrontQuadCube(measured,points,.35,refined,K,D,true,&rgb350);
                    if(size.rejects_top)rgb200="SIZE_VETO";
                    auto rt=size.rejects_top?std::optional<nvwa::LocalCube>{}:
