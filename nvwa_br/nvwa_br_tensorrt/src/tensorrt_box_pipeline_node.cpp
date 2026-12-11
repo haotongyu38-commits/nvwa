@@ -2544,6 +2544,8 @@ private:
       note("CAD",cube?"CAD_AVAILABLE":"NO_CAD");
       {
         auto& a=b123_sampling[si];a.cad_available=bool(cube);
+        a.far_reason=far_mask.reason;a.far_mask_points=far_mask.mask_cloud_points;a.far_mask_pixels=far_mask.mask_pixels;
+        a.far_plane_hits=far_mask.plane_hits;a.far_plane_hits_available=far_mask.plane_hits_available;
         if(trace_out_&&*trace_out_){
           auto& t=*trace_out_;
           // Where is the model's mask, and where is this block's box? If the
@@ -2612,8 +2614,6 @@ private:
            <<",\"edge\":"<<(cube?cube->edge:0.)
            <<"}\n";
         }
-        a.far_reason=far_mask.reason;a.far_mask_points=far_mask.mask_cloud_points;a.far_mask_pixels=far_mask.mask_pixels;
-        a.far_plane_hits=far_mask.plane_hits;a.far_plane_hits_available=far_mask.plane_hits_available;
         if(cube)a.geom_fail_reason="OK";
         else if(far_mask.reason=="NOT_DOMINANT")a.geom_fail_reason="NOT_DOMINANT";
         else if(far_mask.reason=="PLANE_RMS")a.geom_fail_reason="PLANE_RMS";
