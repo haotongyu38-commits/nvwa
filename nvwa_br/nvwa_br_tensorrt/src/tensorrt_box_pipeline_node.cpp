@@ -69,6 +69,7 @@
 #include <diagnostic_msgs/msg/key_value.hpp>
 #include <condition_variable>
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -2063,6 +2064,26 @@ private:
     add(task.status[0],"rgbd_independent",std::to_string(recovery_count-pose_guided));
 
     };
+    // PnP candidates retain their frame-local inputs across both geometry phases.
+    struct RecoveryWork {
+      size_t si=0,plane_hits=0;
+      double z=0.;
+      nvwa::PreviewSizeEvidence size;
+      std::vector<nvwa::PhysicalSample> samples;
+      std::vector<Eigen::Vector3d> points;
+      std::vector<double> zs;
+      nvwa::MeasuredCuboid measured;
+      cv::Mat full_mask,small_mask;
+      cv::Rect roi;
+      std::optional<nvwa::LocalCube> base_cube,top_cube;
+      nvwa::FarMaskCubeResult far_mask;
+      nvwa::B128MetricRect metric_rect;
+      bool far_mask_recovery=false,metric_rect_preview=false;
+      bool far_pending=false,metric_pending=false,reserved=false,reserved_attempted=false;
+      std::string far_budget="NOT_CHECKED",metric_rect_budget="NOT_CHECKED",attempt_order;
+    };
+    struct PnpWork {std::shared_ptr<RecoveryWork> w;size_t row;int pi,cls;};
+    std::vector<PnpWork> pnp_work;
     for(int phase=0;phase<2;++phase){
     if(phase==1){
       add(task.status[0],"primary_geometry_ms",cv::format("%.1f",(steadyNs()-work_start)*1e-6));
@@ -2109,25 +2130,6 @@ private:
     // P2 separates legacy measurement/fit from shared recovery and final
     // evidence construction. All retained input belongs to this acquisition;
     // there is no refit, historical cloud or change to instance association.
-    struct RecoveryWork {
-      size_t si=0,plane_hits=0;
-      double z=0.;
-      nvwa::PreviewSizeEvidence size;
-      std::vector<nvwa::PhysicalSample> samples;
-      std::vector<Eigen::Vector3d> points;
-      std::vector<double> zs;
-      nvwa::MeasuredCuboid measured;
-      cv::Mat full_mask,small_mask;
-      cv::Rect roi;
-      std::optional<nvwa::LocalCube> base_cube,top_cube;
-      nvwa::FarMaskCubeResult far_mask;
-      nvwa::B128MetricRect metric_rect;
-      bool far_mask_recovery=false,metric_rect_preview=false;
-      bool far_pending=false,metric_pending=false,reserved=false,reserved_attempted=false;
-      std::string far_budget="NOT_CHECKED",metric_rect_budget="NOT_CHECKED",attempt_order;
-    };
-    struct PnpWork {std::shared_ptr<RecoveryWork> w;size_t row;int pi,cls;};
-    std::vector<PnpWork> pnp_work;
     std::vector<std::shared_ptr<RecoveryWork>> recovery_work;
     std::vector<std::function<void()>> finalize_work;
     std::vector<nvwa::B129RecoveryRank> recovery_ranks;
@@ -3347,7 +3349,7 @@ private:
           for(const auto& q:points)xyz+=cv::format("%.6f,%.6f,%.6f;",q.x(),q.y(),q.z());
           add(evidence,"geom_cloud_xyz_m",xyz);
           add(evidence,"geom_cloud_n",std::to_string(points.size()));
-          add(evidence,"geom_bbox",cv::format("%d,%d,%d,%d",b.x1,b.y1,b.x2,b.y2));
+          add(evidence,"geom_bbox",cv::format("%.3f,%.3f,%.3f,%.3f",b.x1,b.y1,b.x2,b.y2));
           add(evidence,"geom_source",hint.source);
           add(evidence,"geom_cube",cube?cv::format("%.4f,%.4f,%.4f,%.4f",cube->center.x(),cube->center.y(),cube->center.z(),cube->edge):"NONE");
           for(size_t k=0;k<measured.planes.size();++k){
@@ -3840,8 +3842,8 @@ private:
           cell.b130_pnp_preview=true;cell.b130_pnp_partial=fit.partial;cell.b130_pnp_volume=fit.volume;
           cell.pose_index=p.pi;
           auto& o=cell.observation;
-          o.box={box.x/sx,box.y/sy,(box.x+box.width)/sx,(box.y+box.height)/sy};
-          o.depth=w.z;o.cls.id=p.cls;o.center={c.center.x(),c.center.y(),c.center.z()};o.has_center=true;
+          o.box=std::array<double,4>{box.x/sx,box.y/sy,(box.x+box.width)/sx,(box.y+box.height)/sy};
+          o.depth=w.z;o.cls.id=p.cls;o.center=std::array<double,3>{c.center.x(),c.center.y(),c.center.z()};o.has_center=true;
           o.edge=c.edge;o.observed_color=p.cls<2?p.cls:-1;o.veto_top=p.cls<2;o.mixed=false;
           weighted.push_back(std::move(cell));task.status.push_back(std::move(row));++pnp_queued;
         }catch(const cv::Exception&){add(task.status[p.row],"b130_pnp_exception","CV_EXCEPTION");}
@@ -6998,6 +7000,13 @@ private:
     }
   }
   void renderLoop() {
+    // Existing lower-pane footer: stage throughput is a one-second measured rate,
+    // not 1000 / last processing time. No additional worker or image copy.
+    const auto drawRates=[this](cv::Mat& panel){
+      const auto rates=cv::format("RGB %.1f | PAIR %.1f | RENDER %.1f FPS | GEO %.1fms",
+        camera_fps_.load(),paired_fps_.load(),render_fps_.load(),depth_preview_ms_.load());
+      overlayText(panel,rates,rates,{5,std::max(12,panel.rows-7)},.38,{255,255,255});
+    };
     cv::Mat cached_upper;
     const bool verified_upper=verifiedUpperPreview();
     Image::ConstSharedPtr cached_image;
@@ -7032,6 +7041,7 @@ private:
           const auto zh=cv::format("深度 %.1f FPS 序号=%llu 帧龄=%.0fms",geometry_fps_.load(),
             static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6);
           overlayText(panel,zh,banner,{5,std::max(12,h-27)},.38,{255,255,255});
+          drawRates(panel);
           if(verified_upper&&(snap.verified_upper.empty()||snap.verified_upper.size()!=panel.size()))continue;
           cv::Mat combined;cv::vconcat(verified_upper?snap.verified_upper:cached_upper,panel,combined);
           if(!combined.isContinuous())combined=combined.clone();
@@ -7266,6 +7276,7 @@ private:
             std::string("DEPTH SNAPSHOT WAITING / EXPIRED");
           const auto zh_banner=usable?cv::format("深度 %.1f FPS 序号=%llu 帧龄=%.0fms",geometry_fps_.load(),static_cast<unsigned long long>(snap.sequence),double(age_ns)*1e-6):std::string("等待深度结果 / 已过期");
           overlayText(panel,zh_banner,banner,{5,std::max(12,h-27)},.38,{255,255,255});
+          drawRates(panel);
           if(verified_upper){
             if(usable&&!snap.verified_upper.empty()&&snap.verified_upper.size()==display.size())
               display=snap.verified_upper.clone();
@@ -7758,6 +7769,7 @@ private:
     Status s;s.name="br_tensorrt_box_pipeline";s.hardware_id="wrist_color_optical_frame";
     s.level=Status::OK;s.message="PAIRED_POSE_SEG_PIPELINE";
     auto put=[&](const std::string& k,const auto& v){add(s,k,std::to_string(v));};
+    camera_fps_.store(input_rate);paired_fps_.store(paired_rate);
     put("camera_input_fps",input_rate);put("paired_dispatch_fps",paired_rate);
     put("intra_process_fps",intra_rate);put("intra_process_frames_total",intra);
     put("pose_completed_fps",pose_rate);put("seg_completed_fps",seg_rate);
@@ -7772,7 +7784,8 @@ private:
     put("r9_valid_total",roi_valid_.load());put("r9_batches_total",roi_batches_.load());
     put("r9_wall_ms",roi_ms_.load());put("r9_infer_wall_ms",roi_infer_ms_.load());put("r9_gpu_wait_ms",roi_wait_ms_.load());
     const auto rendered=render_completed_.load();
-    put("render_fps",elapsed>0?double(rendered-last_rendered_)/elapsed:0.);
+    render_fps_.store(elapsed>0?double(rendered-last_rendered_)/elapsed:0.);
+    put("render_fps",render_fps_.load());
     last_rendered_=rendered;
     put("render_dropped_total",render_dropped_.load());put("render_errors_total",render_errors_.load());
     put("preview_busy_total",preview_busy_.load());
@@ -7930,7 +7943,7 @@ private:
   std::thread b123_worker_;
   int64_t last_geometry_stamp_ns_=0; // acquisition cadence, under mutex_
   uint64_t last_geometry_completed_=0;
-  std::atomic<double> geometry_fps_{0};
+  std::atomic<double> geometry_fps_{0},camera_fps_{0},paired_fps_{0},render_fps_{0};
   std::atomic<uint64_t> geometry_enqueued_{0},geometry_gate_skipped_{0};
   std::atomic<uint64_t> geometry_rate_gate_skipped_{0},geometry_stale_gate_skipped_{0};
   std::atomic<uint64_t> geometry_completed_{0},geometry_skipped_{0},geometry_expired_{0},geometry_errors_{0};
