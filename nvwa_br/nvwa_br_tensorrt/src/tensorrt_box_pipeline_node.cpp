@@ -2604,6 +2604,7 @@ private:
            <<",\"imw\":"<<(job.image?int(job.image->width):0)
            <<",\"dpts\":"<<dpts<<",\"dz\":"<<(dpts?dsum/double(dpts):0.)
            <<",\"outline_m\":"<<size.outline_m<<",\"span_m\":"<<size.supported_span_m
+           <<",\"inferred\":"<<(hint.inferred?"true":"false")
            <<",\"border_ok\":"<<((b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5)?"true":"false")
            <<",\"segn\":"<<job.seg_frame.instances.size()
            <<",\"posen\":"<<job.pose_boxes.size()
