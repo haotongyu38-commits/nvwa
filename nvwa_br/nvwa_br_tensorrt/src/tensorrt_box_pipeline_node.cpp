@@ -34,6 +34,7 @@
 #include <nvwa_common/preview_front_face.hpp>
 #include <nvwa_common/span_lattice_cubes.hpp>
 #include <nvwa_common/b130_stack_preview.hpp>
+#include <nvwa_common/b130_display_policy.hpp>
 #include <nvwa_common/preview_dual_face.hpp>
 #include <nvwa_common/preview_geometry_kalman.hpp>
 #include <tf2_ros/buffer.h>
@@ -903,6 +904,7 @@ private:
     std::vector<Eigen::Vector3d> completion_cloud;
     nvwa::MeasuredCuboid completion_planes;
     int b130_layer=-1;
+    bool b130_coasted=false;
   };
   struct B123LegacyEvidence {
     std::optional<cv::Vec3d> plane,center_mm,depth_seed_mm,pre_ordered_mm;
@@ -1492,6 +1494,9 @@ private:
     // behind. B129_COAST=0 disables it.
     const char* coast_env=std::getenv("B129_COAST");
     const bool coast_enabled=!coast_env||std::string(coast_env)!="0";
+    const char* assoc_v3_env=std::getenv("B130_ASSOC_V3");
+    const bool assoc_v3=observation_mode_=="r9_three_models"&&(!assoc_v3_env||std::string(assoc_v3_env)!="0");
+    add(summary,"b130_assoc_v3",assoc_v3?"true":"false");
     const char* oracle_env=std::getenv("B129_ORACLE_EXPORT");
     const bool oracle_export=roi_split_enabled&&oracle_env&&std::string(oracle_env)=="1";
     size_t roi_split_attempts=0,roi_split_drawn=0,roi_split_eligible=0;
@@ -2554,7 +2559,7 @@ private:
           track_state=b129_tracker_.observe(job.stamp_ns,obs);
           track_valid=true;
           if(track_state.is_new)++b129_track_new_;
-        }else if(coast_enabled&&b129_tracker_.coast(job.stamp_ns,obs,track_state)){
+        }else if(coast_enabled&&b129_tracker_.coast(job.stamp_ns,obs,track_state,assoc_v3)){
           auto held=track_state.cube;
           held.inferred=true;
           held.size_status=nvwa::CadSizeStatus::NOT_MEASURED;
@@ -3316,6 +3321,7 @@ private:
       if(!span_cells.empty())add(evidence,"span_lattice_cells",std::to_string(span_cells.size()));
       weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,use_display_pose?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0,display_cube&&display_cube->pose_rejected});
       weighted.back().span_quality=span_quality;
+      weighted.back().b130_coasted=track_state.coasted;
       weighted.back().current_raw_mask=hint.source=="RAW_MASK";
       if(b121_tracking_&&cube&&!inferred&&hint.source=="RAW_MASK")weighted.back().b121_cloud=points;
       add(evidence,"observed_color",std::to_string(observation.observed_color));
@@ -4219,7 +4225,9 @@ private:
         // Measured CAD always wins. A validated current stack may replace
         // a geometrically compatible older inferred display, never measured
         // evidence. Otherwise the coast can suppress the very recovery we need.
-        size_t roi_retained=0,roi_duplicate=0,stack_retained=0,stack_duplicate=0,stack_superseded=0;
+        size_t roi_retained=0,roi_duplicate=0,stack_retained=0,stack_duplicate=0,stack_superseded=0,stack_top_contacts=0,stack_stale_replaced=0;
+        const char* assoc_env=std::getenv("B130_ASSOC_V3");
+        const bool stack_assoc_v3=!assoc_env||std::string(assoc_env)!="0";
         if(observation_mode_=="r9_three_models"){
           const auto is_stack=[](const WeightedRow& w){return w.b130_layer>=0;};
           const auto is_b0=[&](const WeightedRow& w){
@@ -4235,15 +4243,39 @@ private:
               const auto& old=weighted[j];
               if(i==j||drop[j]||!old.cube||(is_stack(old)&&j>i))continue;
               if(!nvwa::b129CubeOverlap(*cur.cube,*old.cube))continue;
+              // A distinct measured TOP must not erase the upper inferred BASE
+              // solely because two independently fitted nominal faces touch.
+              if(stack_assoc_v3&&cur.b130_layer==1&&old.metric_top&&!old.inferred&&!old.cube->inferred&&
+                  old.cube->edge>=.165&&old.cube->edge<=.235){
+                const Eigen::Vector3d delta=old.cube->center-cur.cube->center;
+                const Eigen::Vector3d up=cur.cube->axes.col(2);
+                const double radius=old.cube->edge*.5*(old.cube->axes.transpose()*up).cwiseAbs().sum();
+                if(nvwa::b130_display::topContact(delta.dot(up),delta.dot(cur.cube->axes.col(0)),
+                    delta.dot(cur.cube->axes.col(1)),radius)){
+                  ++stack_top_contacts;
+                  add(task.status[cur.row],"b130_contact_top","DISTINCT_MEASURED_TOP");
+                  continue;
+                }
+              }
               const int color=old.observation.observed_color;
+              const bool stale_same=stack_assoc_v3&&old.b130_coasted&&old.inferred&&
+                old.cube->inferred&&color==cur.observation.observed_color&&
+                std::abs(old.cube->edge-cur.cube->edge)<.015;
               const bool same=(color<0||color==cur.observation.observed_color)&&
                 std::abs(old.cube->edge-cur.cube->edge)<.015&&
-                (old.cube->center-cur.cube->center).norm()<.15;
+                ((old.cube->center-cur.cube->center).norm()<.15||stale_same);
               if(!is_stack(old)&&(old.inferred||old.cube->inferred)&&same)supersede.push_back(j);
-              else {conflict=true;break;}
+              else {
+                conflict=true;
+                add(task.status[cur.row],"b130_conflict_edge_mm",cv::format("%.0f",old.cube->edge*1000.));
+                add(task.status[cur.row],"b130_conflict_inferred",(old.inferred||old.cube->inferred)?"true":"false");
+                add(task.status[cur.row],"b130_conflict_center",cv::format("%.5f,%.5f,%.5f",old.cube->center.x(),old.cube->center.y(),old.cube->center.z()));
+                add(task.status[cur.row],"b130_conflict_seg",std::to_string(old.seg_index));
+                break;
+              }
             }
             if(conflict)drop[i]=true;
-            else for(size_t j:supersede){drop[j]=true;++stack_superseded;}
+            else for(size_t j:supersede){drop[j]=true;++stack_superseded;if(weighted[j].b130_coasted)++stack_stale_replaced;}
           }
           for(size_t i=0;i<weighted.size();++i){
             if(drop[i]||!is_b0(weighted[i])||!weighted[i].cube)continue;
@@ -4269,6 +4301,8 @@ private:
         add(task.status[0],"b129_roi_duplicate",std::to_string(roi_duplicate));
         add(task.status[0],"b130_stack_retained",std::to_string(stack_retained));
         add(task.status[0],"b130_stack_duplicate",std::to_string(stack_duplicate));
+        add(task.status[0],"b130_stack_top_contacts",std::to_string(stack_top_contacts));
+        add(task.status[0],"b130_stack_stale_replaced",std::to_string(stack_stale_replaced));
         add(task.status[0],"b130_stack_superseded_old_inferred",std::to_string(stack_superseded));
         // R9 inferred CADs are physically separated before material tracking,
         // contact assembly and flip votes. The renderer consumes them only.

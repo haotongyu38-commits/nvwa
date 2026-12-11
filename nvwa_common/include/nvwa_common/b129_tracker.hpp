@@ -28,6 +28,7 @@
 #include <Eigen/Core>
 
 #include "nvwa_common/physical_cad.hpp"
+#include "nvwa_common/b130_display_policy.hpp"
 
 namespace nvwa {
 
@@ -119,11 +120,11 @@ class TowerTracker {
 
   // Look up the track covering a detection that produced no cube. Returns a
   // confirmed, unexpired track so the caller may hold the last cube.
-  bool coast(uint64_t stamp_ns,const TrackObservation& o,TrackState& out){
+  bool coast(uint64_t stamp_ns,const TrackObservation& o,TrackState& out,bool strict_size=false){
     ++coast_stats_.calls;
     if(!started_){++coast_stats_.no_start;return false;}
     if(stamp_ns>stamp_)roll(stamp_ns);
-    const int best=match(o);
+    const int best=match(o,strict_size);
     if(best<0){
       ++coast_stats_.no_track;
       // An empty track set is irreducible: the object is new and has no
@@ -147,7 +148,7 @@ class TowerTracker {
     // Deliberately do NOT mark the track as matched. A coasted frame must
     // still age the track, otherwise a single stale box keeps re-triggering
     // the hold and the outline stays on screen after the object left.
-    ++t.coasts;t.x1=o.x1;t.y1=o.y1;t.x2=o.x2;t.y2=o.y2;
+    ++t.coasts;t.coast_stamp=stamp_ns;t.x1=o.x1;t.y1=o.y1;t.x2=o.x2;t.y2=o.y2;
     out.center=t.center;out.edge=t.edge;out.has_cube=true;out.cube=t.cube;
     return true;
   }
@@ -175,7 +176,7 @@ class TowerTracker {
     float x1=0.f,y1=0.f,x2=0.f,y2=0.f;
     int hits=0,misses=0,coasts=0;
     bool confirmed=false,has_cube=false,matched_this_frame=false;
-    uint64_t last_stamp=0;
+    uint64_t last_stamp=0,coast_stamp=0;
     nvwa::LocalCube cube;
     std::array<int,4> votes{{0,0,0,0}};
   };
@@ -199,13 +200,15 @@ class TowerTracker {
 
   // Greedy nearest match; the per-frame match budget is small (a handful of
   // blocks), so an O(n^2) scan is cheaper than any assignment solver.
-  int match(const TrackObservation& o)const{
+  int match(const TrackObservation& o,bool strict_coast=false)const{
     int best=-1;
     double best_cost=std::numeric_limits<double>::max();
     for(size_t i=0;i<tracks_.size();++i){
       const auto& t=tracks_[i];
       if(t.matched_this_frame)continue;
       if(t.misses>hold_)continue;
+      if(strict_coast&&(!t.confirmed||!t.has_cube||t.coast_stamp==stamp_||t.coasts>=hold_||
+          !b130_display::coastCompatible(o.class_id,t.class_id,t.cube.edge)))continue;
       // A class flip on a single frame must not mint a new identity: the
       // detector's class is less stable than the object's position. Class is
       // therefore a cost penalty, never a hard gate, and an unknown class on
