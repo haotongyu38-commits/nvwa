@@ -2563,16 +2563,20 @@ private:
           // with no depth behind it is a sensor result, not a software fault.
           size_t dpts=0;double dsum=0.;
           {
-            const auto& dp=depth;
-            if(!dp.data.empty()&&bytes&&!b.empty()){
-              const int x0i=std::max(0,int(b.x1)),y0i=std::max(0,int(b.y1));
-              const int x1i=std::min(int(dp.width),int(b.x2)),y1i=std::min(int(dp.height),int(b.y2));
-              for(int yy=y0i;yy<y1i;yy+=3)for(int xx=x0i;xx<x1i;xx+=3){
-                const auto* ptr=dp.data.data()+size_t(yy)*dp.step+size_t(xx)*bytes;
-                double z=0.;
-                if(bytes==2){uint16_t raw;std::memcpy(&raw,ptr,2);z=double(raw)*.001;}
-                else{float v;std::memcpy(&v,ptr,4);z=double(v);}
-                if(z>0.1&&z<8.){++dpts;dsum+=z;}
+            const bool box_ok=b.x2>b.x1&&b.y2>b.y1;
+            if(depth&&box_ok){
+              const size_t db=depth->encoding=="16UC1"?2:depth->encoding=="32FC1"?4:0;
+              const int dw=int(depth->width),dh=int(depth->height);
+              if(db&&depth->data.size()>=size_t(depth->step)*size_t(dh)){
+                const int x0i=std::max(0,int(b.x1)),y0i=std::max(0,int(b.y1));
+                const int x1i=std::min(dw,int(b.x2)),y1i=std::min(dh,int(b.y2));
+                for(int yy=y0i;yy<y1i;yy+=3)for(int xx=x0i;xx<x1i;xx+=3){
+                  const auto* ptr=depth->data.data()+size_t(yy)*depth->step+size_t(xx)*db;
+                  double z=0.;
+                  if(db==2){uint16_t raw;std::memcpy(&raw,ptr,2);z=double(raw)*.001;}
+                  else{float v;std::memcpy(&v,ptr,4);z=double(v);}
+                  if(z>0.1&&z<8.){++dpts;dsum+=z;}
+                }
               }
             }
           }
