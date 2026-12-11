@@ -746,6 +746,55 @@ private:
           std::vector<bool> merged_seg,merged_pose;
           mergeFlags(*job,merged_seg,merged_pose);
           const auto& im=*job->image;
+          // Two neighbouring blocks at range arrive as one detection and one
+          // mask. The give-away is shape, not size: a single block face is
+          // roughly square, two side by side are roughly 2:1. Aspect ratio is
+          // distance-invariant, so this cannot mistake a near block for a pair.
+          if(b129_split_pairs_){
+            auto split_axis=[](const nvwa::PoseBox& pb,int& axis){
+              const double w=pb.x2-pb.x1,h=pb.y2-pb.y1;
+              if(w<=0.||h<=0.)return false;
+              const double r=std::max(w,h)/std::min(w,h);
+              if(r<1.6)return false;
+              axis=w>h?0:1;return true;};
+            const size_t nb=job->pose_boxes.size(),ns=job->seg_frame.instances.size();
+            std::vector<nvwa::PoseBox> pb2;pb2.reserve(nb+8);
+            size_t made=0;
+            for(size_t k=0;k<nb;++k){
+              const auto& pb=job->pose_boxes[k];int ax=0;
+              if(!split_axis(pb,ax)){pb2.push_back(pb);continue;}
+              nvwa::PoseBox a=pb,c=pb;
+              if(ax==0){const double m=.5*(pb.x1+pb.x2);a.x2=m;c.x1=m;}
+              else{const double m=.5*(pb.y1+pb.y2);a.y2=m;c.y1=m;}
+              pb2.push_back(a);pb2.push_back(c);++made;
+            }
+            if(made){
+              job->pose_boxes.swap(pb2);
+              const int ih=int(im.height),iw=int(im.width);
+              std::vector<nvwa::SegInstance> si2;si2.reserve(ns+8);
+              for(size_t k=0;k<ns;++k){
+                const auto& si=job->seg_frame.instances[k];int ax=0;
+                if(!split_axis(si.box,ax)||si.mask.size()<size_t(iw)*size_t(ih)){si2.push_back(si);continue;}
+                nvwa::SegInstance a=si,c=si;
+                if(ax==0){
+                  const int m=int(.5*(si.box.x1+si.box.x2));
+                  if(m<=int(si.box.x1)||m>=int(si.box.x2)){si2.push_back(si);continue;}
+                  for(int y=0;y<ih;++y)for(int x=m;x<iw;++x)a.mask[size_t(y)*size_t(iw)+size_t(x)]=0;
+                  for(int y=0;y<ih;++y)for(int x=0;x<m;++x)c.mask[size_t(y)*size_t(iw)+size_t(x)]=0;
+                  a.box.x2=double(m);c.box.x1=double(m);
+                }else{
+                  const int m=int(.5*(si.box.y1+si.box.y2));
+                  if(m<=int(si.box.y1)||m>=int(si.box.y2)){si2.push_back(si);continue;}
+                  for(int y=m;y<ih;++y)for(int x=0;x<iw;++x)a.mask[size_t(y)*size_t(iw)+size_t(x)]=0;
+                  for(int y=0;y<m;++y)for(int x=0;x<iw;++x)c.mask[size_t(y)*size_t(iw)+size_t(x)]=0;
+                  a.box.y2=double(m);c.box.y1=double(m);
+                }
+                si2.push_back(a);si2.push_back(c);
+              }
+              job->seg_frame.instances.swap(si2);
+              b129_split_frames_+=made;
+            }
+          }
           auto assoc=nvwa::fusePreviewInstances(job->pose_boxes,job->seg_frame.instances,
             merged_pose,merged_seg,int(im.width),int(im.height));
           if(b123_shadow_){
@@ -7253,6 +7302,7 @@ private:
   bool b129_track_on_=true;
   size_t b129_track_new_=0,b129_track_confirmed_=0,b129_track_coasted_=0;
   size_t b129_coast_marked_=0,b129_coast_outrange_=0,b129_coast_lost_=0;
+  bool b129_split_pairs_=true;size_t b129_split_frames_=0;
   size_t zoom_prepared_=0,detection_only_drawn_=0;
   // Self-diagnostic trace. B129_TRACE=<path> writes one JSON line per block
   // per frame with every decision that shaped it, so a failure can be located
