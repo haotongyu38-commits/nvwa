@@ -746,6 +746,57 @@ private:
           std::vector<bool> merged_seg,merged_pose;
           mergeFlags(*job,merged_seg,merged_pose);
           const auto& im=*job->image;
+          // At range two neighbouring blocks blur into one detection and one
+          // mask. 439 live block-frames measure 0.69-0.71 m where single
+          // blocks at the same range measure 0.35 m: that is two blocks, and
+          // the 350 mm size gate is right to refuse it. Split box and mask at
+          // the midpoint so each half is measured on its own.
+          if(b129_split_merged_&&!job->pose_boxes.empty()){
+            auto split_box=[&](std::vector<nvwa::PoseBox>& v,size_t lo,size_t hi){
+              std::vector<double> h;h.reserve(hi-lo);
+              for(size_t k=lo;k<hi;++k)h.push_back(v[k].y2-v[k].y1);
+              if(h.empty())return size_t(0);
+              std::nth_element(h.begin(),h.begin()+h.size()/2,h.end());
+              const double mh=h[h.size()/2];
+              if(mh<8.)return size_t(0);
+              std::vector<nvwa::PoseBox> out;out.reserve(v.size()+4);size_t made=0;
+              for(size_t k=0;k<v.size();++k){
+                const nvwa::PoseBox& pb=v[k];
+                if(k<lo||k>=hi||(pb.y2-pb.y1)<=1.7*mh){out.push_back(pb);continue;}
+                const double ym=.5*(pb.y1+pb.y2);
+                nvwa::PoseBox a=pb,c=pb;
+                a.y2=ym;c.y1=ym;
+                out.push_back(a);out.push_back(c);++made;
+              }
+              if(made)v.swap(out);
+              return made;
+            };
+            const size_t nb=job->pose_boxes.size(),ns=job->seg_frame.instances.size();
+            split_box(job->pose_boxes,0,nb);
+            std::vector<nvwa::PoseBox> sb;sb.reserve(ns);
+            for(const auto& si:job->seg_frame.instances)sb.push_back(si.box);
+            const size_t made=split_box(sb,0,ns);
+            if(made){
+              const int ih=int(im.height),iw=int(im.width);
+              std::vector<nvwa::SegInstance> out;out.reserve(ns+made);
+              for(size_t k=0;k<ns;++k){
+                const auto& si=job->seg_frame.instances[k];
+                if((si.box.y2-si.box.y1)<=0.||int(si.box.y2)>=ih||si.mask.size()<size_t(iw)*size_t(ih)){
+                  out.push_back(si);continue;}
+                const int ym=int(.5*(si.box.y1+si.box.y2));
+                if(ym<=int(si.box.y1)||ym>=int(si.box.y2)){out.push_back(si);continue;}
+                nvwa::SegInstance up=si,dn=si;
+                for(int y=0;y<ih;++y)for(int x=0;x<iw;++x){
+                  const size_t o=size_t(y)*size_t(iw)+size_t(x);
+                  if(y>=ym)up.mask[o]=0;else dn.mask[o]=0;
+                }
+                up.box.y2=double(ym);dn.box.y1=double(ym);
+                out.push_back(up);out.push_back(dn);
+              }
+              job->seg_frame.instances.swap(out);
+              ++b129_split_frames_;
+            }
+          }
           auto assoc=nvwa::fusePreviewInstances(job->pose_boxes,job->seg_frame.instances,
             merged_pose,merged_seg,int(im.width),int(im.height));
           if(b123_shadow_){
