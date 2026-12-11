@@ -3585,6 +3585,7 @@ private:
       const bool full=w.cube&&!inferred&&w.cad_display_valid&&!inference_only;
       const auto edge=w.cube?w.cube->edge:0.;
       int tier=0;
+      bool detected_only=false;
       const auto audit=[&](const char* level,const char* reason){add(task.status[w.row],"upper_evidence_level",level);add(task.status[w.row],"upper_evidence_reason",reason);};
       int cls=-1;
       std::string zh,en;
@@ -3605,7 +3606,13 @@ private:
         if(tier==2&&inference_only)tier=0;
         if(tier==2){col={0,170,255};zh="局部350 · 未测全";en="PARTIAL 350 / NOT FULL";}
         else if(tier==1){col={180,180,180};zh="局部推断 · 仅显示";en="INFERRED / DISPLAY ONLY";}
-        else {audit("L0",inferred?"INFERENCE_NOT_SUPPORTED":!w.cube?"NO_SUPPORTED_SPAN":!w.cad_display_valid?"INVALID_CAD_PROJECTION":"MATERIAL_OR_SIZE_GATE");return;}
+        else {
+          audit("L0",inferred?"INFERENCE_NOT_SUPPORTED":!w.cube?"NO_SUPPORTED_SPAN":!w.cad_display_valid?"INVALID_CAD_PROJECTION":"MATERIAL_OR_SIZE_GATE");
+          // The detector saw this block; only the metric claim failed. Draw a
+          // neutral outline so the operator is not blind at range, while the
+          // style and label make it impossible to read as a measurement.
+          detected_only=true;
+        }
       }
       const auto& b=o.box;
       if(!std::all_of(b.begin(),b.end(),[](double x){return std::isfinite(x);})||
@@ -3613,6 +3620,13 @@ private:
       const cv::Point a(px(b[0]),py(b[1])),z(px(b[2]),py(b[3]));
       if(z.x<=a.x||z.y<=a.y){audit("L0","CLIPPED_OBSERVED_BOX");return;}
       if(tier!=3){
+        if(detected_only){
+          static const cv::Scalar det_col(140,140,140);
+          dashed(a,z,det_col);
+          overlayText(img,"检测到·未测量","DETECTED / UNMEASURED",{a.x,std::max(32,a.y-4)},.40,det_col);
+          ++detection_only_drawn_;
+          return;
+        }
         // Only the current observed mask extent, never a predicted full CAD
         // envelope, receives a partial/inference outline.
         dashed(a,z,col);
@@ -3892,6 +3906,7 @@ private:
         add(geometry_summary,"track_coasted",std::to_string(b129_track_coasted_));
         add(geometry_summary,"track_live",std::to_string(b129_tracker_.live()));
         add(geometry_summary,"zoom_prepared",std::to_string(zoom_prepared_));
+        add(geometry_summary,"detection_only_drawn",std::to_string(detection_only_drawn_));
         add(geometry_summary,"coast_marked",std::to_string(b129_coast_marked_));
         add(geometry_summary,"coast_outrange",std::to_string(b129_coast_outrange_));
         add(geometry_summary,"coast_lost",std::to_string(b129_coast_lost_));
@@ -7139,7 +7154,7 @@ private:
   bool b129_track_on_=true;
   size_t b129_track_new_=0,b129_track_confirmed_=0,b129_track_coasted_=0;
   size_t b129_coast_marked_=0,b129_coast_outrange_=0,b129_coast_lost_=0;
-  size_t zoom_prepared_=0;
+  size_t zoom_prepared_=0,detection_only_drawn_=0;
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_,replay_geometry_pub_;
