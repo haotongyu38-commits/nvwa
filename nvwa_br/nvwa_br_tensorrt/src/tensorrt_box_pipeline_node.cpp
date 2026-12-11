@@ -31,6 +31,7 @@
 #include <nvwa_common/tower_pose_display_filter.hpp>
 #include <nvwa_common/preview_front_face.hpp>
 #include <nvwa_common/span_lattice_cubes.hpp>
+#include <nvwa_common/b130_stack_preview.hpp>
 #include <nvwa_common/preview_dual_face.hpp>
 #include <nvwa_common/preview_geometry_kalman.hpp>
 #include <tf2_ros/buffer.h>
@@ -899,6 +900,7 @@ private:
     std::vector<Eigen::Vector3d> b121_cloud;
     std::vector<Eigen::Vector3d> completion_cloud;
     nvwa::MeasuredCuboid completion_planes;
+    int b130_layer=-1;
   };
   struct B123LegacyEvidence {
     std::optional<cv::Vec3d> plane,center_mm,depth_seed_mm,pre_ordered_mm;
@@ -1491,6 +1493,11 @@ private:
     const char* oracle_env=std::getenv("B129_ORACLE_EXPORT");
     const bool oracle_export=roi_split_enabled&&oracle_env&&std::string(oracle_env)=="1";
     size_t roi_split_attempts=0,roi_split_drawn=0,roi_split_eligible=0;
+    const char* stack_env=std::getenv("B130_STACK");
+    const bool stack_enabled=observation_mode_=="r9_three_models"&&gravity_valid&&(!stack_env||std::string(stack_env)!="0");
+    size_t stack_attempts=0,stack_queued=0,stack_budget_skips=0;
+    int64_t stack_elapsed_ns=0;
+    std::vector<std::function<void()>> stack_work;
     size_t dual_scale_supported=0,dual_scale_drawn=0;
     size_t near_top_attempts=0,near_top_refined=0,joint_top_attempts=0,joint_top_refined=0,ordered_attempts=0,ordered_refined=0;
     size_t ordered_top_attempts=0,ordered_top_extra_attempts=0,ordered_top_refined=0;
@@ -3383,6 +3390,55 @@ private:
       // Exactly one class label per measured instance, drawn after temporal consensus.
       const size_t primary_row=task.status.size();
       task.status.push_back(std::move(evidence));
+      // Defer B130 until both legacy phases have finished. Preserve all original
+      // measured CAD, scheduling, association and task authorization.
+      const double stack_height=(b.y2-b.y1)*w->z/k[4];
+      if(stack_enabled&&!cube&&!inferred&&span_cells.empty()&&hint.source=="RAW_MASK"&&!hint.inferred&&
+          b.class_id>=0&&b.class_id<=1&&samples.size()>=150&&w->z>=.9&&w->z<=4.&&
+          stack_height>=.48&&stack_height<=.95){
+        const int stack_color=int(b.class_id);
+        stack_work.emplace_back([&,w,si,primary_row,stack_color](){
+          const int64_t started=steadyNs();
+          const auto within=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&
+            stack_elapsed_ns+steadyNs()-started<3500000LL;};
+          if(stack_attempts>=2||!within()){
+            ++stack_budget_skips;add(task.status[primary_row],"b130_stack_reason","BUDGET");return;
+          }
+          ++stack_attempts;
+          const auto depth_at=[&](int x,int y)->double{
+            if(x<0||y<0||x>=int(d.width)||y>=int(d.height))return 0.;
+            const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+            if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
+            float v;std::memcpy(&v,ptr,4);return double(v);
+          };
+          try{
+            const auto fit=nvwa::b130StackPreview(w->samples,w->measured,gravity_up,w->full_mask,hsv,sx,sy,K,D,w->roi,stack_color,depth_at,within);
+            add(task.status[primary_row],"b130_stack_reason",fit.reason);
+            add(task.status[primary_row],"b130_stack_trials",std::to_string(fit.trials));
+            add(task.status[primary_row],"b130_stack_iou",cv::format("%.4f",fit.evidence.iou));
+            add(task.status[primary_row],"b130_stack_support",cv::format("%.4f",fit.evidence.support));
+            add(task.status[primary_row],"b130_stack_free",cv::format("%.4f",fit.evidence.free));
+            if(fit.cells.size()==2&&within()){
+              for(int j=0;j<2;++j){
+                const auto& c=fit.cells[j];
+                Status row;row.name="b54/inferred_display/"+std::to_string(si);
+                row.level=Status::OK;row.hardware_id=im.header.frame_id;row.message="B130_CURRENT_STACK_DISPLAY_ONLY";
+                add(row,"b130_stack_layer",std::to_string(j+1));add(row,"b130_stack_source","B130_STACK");
+                add(row,"top_candidate","false");add(row,"physical_top","false");add(row,"up","UNKNOWN");
+                add(row,"size_status","NOT_MEASURED");add(row,"inferred","true");
+                add(row,"b130_stack_center_m",cv::format("%.5f,%.5f,%.5f",c.center.x(),c.center.y(),c.center.z()));
+                WeightedRow cell;cell.row=task.status.size();cell.seg_index=si;
+                cell.cube=c;cell.shown_cube=c;cell.inferred=true;cell.current_raw_mask=true;cell.b130_layer=j;
+                auto& o=cell.observation;o.box=fit.boxes[j];o.depth=c.center.z();o.cls.id=stack_color;
+                o.center={c.center.x(),c.center.y(),c.center.z()};o.has_center=true;o.edge=.35;
+                o.observed_color=stack_color;o.veto_top=true;o.mixed=false;
+                weighted.push_back(std::move(cell));task.status.push_back(std::move(row));++stack_queued;
+              }
+            }
+          }catch(const cv::Exception&){add(task.status[primary_row],"b130_stack_exception","CV_EXCEPTION");}
+          stack_elapsed_ns+=steadyNs()-started;
+        });
+      }
       for(size_t k=0;k<span_cells.size();++k){
         auto row=task.status[primary_row];
         add(row,"span_lattice","INFERRED");
@@ -3464,6 +3520,13 @@ private:
       }
       if(phase==0){std::vector<bool> debt;for(auto i:original_order)debt.push_back(deferred[i]);geometry_fair_.finish(debt);}
     } // primary and optional recovery phases
+    for(auto& solve:stack_work)solve();
+    add(task.status[0],"b130_stack_enabled",stack_enabled?"true":"false");
+    add(task.status[0],"b130_stack_eligible",std::to_string(stack_work.size()));
+    add(task.status[0],"b130_stack_attempts",std::to_string(stack_attempts));
+    add(task.status[0],"b130_stack_queued",std::to_string(stack_queued));
+    add(task.status[0],"b130_stack_budget_skips",std::to_string(stack_budget_skips));
+    add(task.status[0],"b130_stack_ms",cv::format("%.4f",stack_elapsed_ns*1e-6));
     add(task.status[0],"display_kalman_cubes",std::to_string(display_filtered_cubes));
     add(task.status[0],"rigid_depth_tracks",std::to_string(rigid_depth_tracks));
     add(task.status[0],"rigid_pose_rejected",std::to_string(rigid_pose_rejected));
@@ -3964,10 +4027,11 @@ private:
         add(task.status[0],"duplicate_cad_top",std::to_string(duplicate_cad_top));
         // Suppress new ROI cells that overlap any existing observation's
         // cube, including a measured cube from a different Seg instance.
-        // Existing evidence is never removed in favor of a B0 preview.
-        size_t roi_retained=0,roi_duplicate=0;
+        // Existing evidence is never removed in favor of a B0 or B130 preview.
+        size_t roi_retained=0,roi_duplicate=0,stack_retained=0,stack_duplicate=0;
         if(observation_mode_=="r9_three_models"){
           auto is_roi=[&](const WeightedRow& w){
+            if(w.b130_layer>=0)return true;
             for(const auto& v:task.status[w.row].values)
               if(v.key=="b129_roi_display_source"&&v.value=="B129_ROI_SPLIT")return true;
             return false;
@@ -3984,14 +4048,17 @@ private:
               auto& row=task.status[weighted[i].row];
               row.name="b54/roi_duplicate/"+std::to_string(weighted[i].seg_index);
               for(auto& kv:row.values)if(kv.key=="top_candidate"||kv.key=="physical_top")kv.value="false";
-              add(row,"geometry_use","REJECTED_DISPLAY_ONLY");++roi_duplicate;
-            }else ++roi_retained;
+              add(row,"geometry_use","REJECTED_DISPLAY_ONLY");
+              if(weighted[i].b130_layer>=0)++stack_duplicate;else ++roi_duplicate;
+            }else if(weighted[i].b130_layer>=0)++stack_retained;else ++roi_retained;
           }
           size_t index=0;
           weighted.erase(std::remove_if(weighted.begin(),weighted.end(),[&](const auto&){return drop[index++];}),weighted.end());
         }
         add(task.status[0],"b129_roi_retained",std::to_string(roi_retained));
         add(task.status[0],"b129_roi_duplicate",std::to_string(roi_duplicate));
+        add(task.status[0],"b130_stack_retained",std::to_string(stack_retained));
+        add(task.status[0],"b130_stack_duplicate",std::to_string(stack_duplicate));
         // R9 inferred CADs are physically separated before material tracking,
         // contact assembly and flip votes. The renderer consumes them only.
         std::vector<WeightedRow> inferred_only;
@@ -4009,6 +4076,25 @@ private:
           weighted.swap(measured_rows);
         }
         add(task.status[0],"tower_inferred_draw_only",std::to_string(inferred_only.size()));
+        // Render retained B130 candidates in the original lower debug panel.
+        // The existing upper display path uses their observed support boxes.
+        if(stack_retained&&r.job->rgbd.info&&r.job->rgbd.depth&&!r.base.empty()){
+          const auto& ci=*r.job->rgbd.info;const auto& dd=*r.job->rgbd.depth;
+          const size_t nb=dd.encoding=="16UC1"?2:dd.encoding=="32FC1"?4:0;
+          if(nb&&!dd.is_bigendian&&dd.step>=size_t(dd.width)*nb&&dd.data.size()>=size_t(dd.step)*dd.height){
+            const cv::Mat sk(3,3,CV_64F,const_cast<double*>(ci.k.data()));
+            const cv::Mat sd=ci.d.empty()?cv::Mat():cv::Mat(ci.d,true);
+            const auto read=[&](int x,int y)->double{
+              if(x<0||y<0||x>=int(dd.width)||y>=int(dd.height))return 0.;
+              const auto* ptr=dd.data.data()+size_t(y)*dd.step+size_t(x)*nb;
+              if(nb==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
+              float v;std::memcpy(&v,ptr,4);return double(v);
+            };
+            for(const auto& w:inferred_only)if(w.b130_layer>=0&&w.cube)try{
+              nvwa::b130DrawStackWire(*w.cube,r.base,sk,sd,r.sx,r.sy,read);
+            }catch(const cv::Exception&){add(task.status[w.row],"b130_stack_render","CV_EXCEPTION");}
+          }
+        }
         // Never select one oriented candidate while other surviving top
         // candidates lack geometry. Count unaccounted Pose/Seg tops.
         size_t unresolved=0;

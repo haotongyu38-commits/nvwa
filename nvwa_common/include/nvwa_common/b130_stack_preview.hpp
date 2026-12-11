@@ -1,0 +1,88 @@
+#pragma once
+#include <nvwa_common/b130_stack_core.hpp>
+#include <nvwa_common/physical_cad.hpp>
+#include <nvwa_common/physical_preview.hpp>
+#include <opencv2/calib3d.hpp>
+#include <opencv2/imgproc.hpp>
+#include <optional>
+
+namespace nvwa {
+struct B130StackPreview {
+  std::vector<LocalCube> cells;
+  std::array<std::array<double,4>,2> boxes{};
+  b130_stack::Evidence evidence;
+  int trials=0;
+  const char* reason="NOT_RUN";
+};
+// The same native RGB-D acquisition and original YOLO mask as the old ladder.
+// Uses measured plane normals, but never FaceOutline or inferred historical CAD.
+// Call only after ordinary geometry has failed. All results are DISPLAY_ONLY.
+template<class Depth,class Budget>
+inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samples,
+    const MeasuredCuboid& measured,const Eigen::Vector3d& up,
+    const cv::Mat& mask,const cv::Mat& hsv,double sx,double sy,
+    const cv::Mat& K,const cv::Mat& D,const cv::Rect& box,int color,
+    Depth depth,Budget budget){
+  using namespace b130_stack;
+  B130StackPreview out;
+  if(samples.size()<150||samples.size()>1600||color<0||color>1||!up.allFinite()||
+      std::abs(up.norm()-1.)>1e-5||mask.type()!=CV_8UC1||hsv.type()!=CV_8UC3||
+      !(sx>0.&&sy>0.)||box.area()<=0){out.reason="INVALID_INPUT";return out;}
+  auto pure=[&](int x,int y){const auto v=hsv.at<cv::Vec3b>(std::clamp(int(y*sy),0,hsv.rows-1),std::clamp(int(x*sx),0,hsv.cols-1));
+    return v[1]>=85&&v[2]>=45&&(color==0?(v[0]<19||v[0]>164):(v[0]>=90&&v[0]<=140));};
+  std::vector<V> p,normals;std::vector<double> heights,zs;
+  for(const auto& s:samples){if(s.pixel.x<0||s.pixel.y<0||s.pixel.x>=mask.cols||s.pixel.y>=mask.rows||!s.point.allFinite()||!pure(s.pixel.x,s.pixel.y))continue;
+    p.push_back({s.point.x(),s.point.y(),s.point.z()});heights.push_back(s.point.dot(up));zs.push_back(s.point.z());}
+  if(p.size()<150||p.size()<.70*samples.size()){out.reason="MATERIAL";return out;}
+  const double z=q(zs,.5),height=q(heights,.985)-q(heights,.015);
+  if(z<.9||z>4.||height<.54||height>.85){out.reason="RANGE_OR_HEIGHT";return out;}
+  for(const auto& pl:measured.planes){if(pl.inliers.size()<40||!pl.normal.allFinite())continue;
+    normals.push_back({pl.normal.x(),pl.normal.y(),pl.normal.z()});if(normals.size()==3)break;}
+  if(normals.empty()){out.reason="NO_PLANES";return out;}
+  // Validate rays both inside and outside the original instance, allowing only
+  // actual closer surfaces to occlude a predicted layer. No cropped validation.
+  const int pad=std::max(20,box.width/3);
+  const cv::Rect roi=(cv::Rect(box.x-pad,box.y-pad,box.width+2*pad,box.height+2*pad)&cv::Rect(0,0,mask.cols,mask.rows));
+  const int step=std::max(1,int(std::ceil(std::sqrt(double(roi.area())/4000.))));
+  std::vector<cv::Point2d> uv,norm;uv.reserve(4500);
+  for(int y=roi.y;y<roi.y+roi.height;y+=step)for(int x=roi.x;x<roi.x+roi.width;x+=step)uv.emplace_back(x,y);
+  if(uv.size()<100||uv.size()>5000||!budget()){out.reason="BUDGET_OR_RAYS";return out;}
+  cv::undistortPoints(uv,norm,K,D);
+  std::vector<Ray> rays;rays.reserve(uv.size());
+  for(size_t i=0;i<uv.size();++i){int x=int(uv[i].x),y=int(uv[i].y);rays.push_back({{norm[i].x,norm[i].y,1.},depth(x,y),mask.at<uint8_t>(y,x)!=0,pure(x,y),x,y});}
+  auto sol=solveStack(p,normals,{up.x(),up.y(),up.z()},rays,budget,6);out.evidence=sol.evidence;out.trials=sol.tried;out.reason=sol.reason;
+  if(!sol.evidence.valid||!budget())return out;
+  for(int j=0;j<2;++j){LocalCube c;c.edge=.35;c.inferred=true;c.size_status=CadSizeStatus::NOT_MEASURED;c.coverage=sol.evidence.support;
+    auto v=optical(sol.fit.c[j],sol.fit.axes);c.center=Eigen::Vector3d(v[0],v[1],v[2]);
+    for(int k=0;k<3;++k){auto a=sol.fit.axes[k];c.axes.col(k)=Eigen::Vector3d(a[0],a[1],a[2]);}
+    std::vector<cv::Point3d> xyz;for(const auto& a:c.vertices()){if(!a.allFinite()||a.z()<=.15){out.cells.clear();out.reason="PROJECTION";return out;}xyz.emplace_back(a.x(),a.y(),a.z());}
+    std::vector<cv::Point2d> projected;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,projected);
+    for(const auto& a:projected)if(!std::isfinite(a.x)||!std::isfinite(a.y)||a.x<roi.x+2||a.y<roi.y+2||a.x>=roi.x+roi.width-2||a.y>=roi.y+roi.height-2){out.cells.clear();out.reason="PROJECTION_CLIPPED";return out;}
+    const auto& b=sol.evidence.pixel_box[j];if(b[2]<=b[0]||b[3]<=b[1]){out.cells.clear();out.reason="SUPPORT_BOX";return out;}
+    out.boxes[j]={double(b[0]),double(b[1]),double(b[2]+1),double(b[3]+1)};out.cells.push_back(c);
+  }
+  if(!budget()){out.cells.clear();out.reason="BUDGET";}return out;
+}
+} // namespace nvwa
+
+namespace nvwa {
+// Draw only in the existing lower RGB-D geometry panel, after cross-ROI
+// deduplication. Dotted CAD edges remain nominal, not measured edges.
+template<class Depth>
+inline void b130DrawStackWire(const LocalCube& c,cv::Mat& img,const cv::Mat& K,const cv::Mat& D,
+    double sx,double sy,Depth depth){
+  if(img.empty()||!c.inferred||!(sx>0.&&sy>0.))return;
+  const auto vs=c.vertices();std::vector<cv::Point3d> xyz;for(const auto& v:vs){if(!v.allFinite()||v.z()<=.15)return;xyz.emplace_back(v.x(),v.y(),v.z());}
+  std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);if(uv.size()!=8)return;
+  for(const auto& p:uv)if(!std::isfinite(p.x)||!std::isfinite(p.y))return;
+  const int faces[6][4]={{0,1,2,3},{4,5,6,7},{0,1,5,4},{1,2,6,5},{2,3,7,6},{3,0,4,7}};
+  bool drawn[8][8]{};const cv::Scalar col(110,215,255);
+  for(const auto& f:faces){const Eigen::Vector3d fc=(vs[f[0]]+vs[f[1]]+vs[f[2]]+vs[f[3]])*.25;if((fc-c.center).dot(fc)>=0.)continue;
+    for(int k=0;k<4;++k){const int i=f[k],j=f[(k+1)%4];if(drawn[i][j])continue;drawn[i][j]=drawn[j][i]=true;
+      const cv::Point2d a(uv[i].x*sx,uv[i].y*sy),b(uv[j].x*sx,uv[j].y*sy);const double len=cv::norm(b-a);if(len<1.||len>2.*(img.cols+img.rows))continue;
+      for(double u=0.;u<len;u+=9.){const double l=u/len,h=std::min(u+4.,len)/len,t=(l+h)*.5;const auto p=uv[i]+(uv[j]-uv[i])*t;const double z=1./((1.-t)/vs[i].z()+t/vs[j].z());const double obs=depth(cvRound(p.x),cvRound(p.y));if(std::isfinite(obs)&&obs>.25&&obs<z-std::max(.035,2.5*std::clamp(.0032*z*z,.006,.024)))continue;
+        const auto aa=a+(b-a)*l,bb=a+(b-a)*h;cv::Point p0(cvRound(aa.x),cvRound(aa.y)),p1(cvRound(bb.x),cvRound(bb.y));if(cv::clipLine(img.size(),p0,p1))cv::line(img,p0,p1,col,1,cv::LINE_AA);}
+    }
+  }
+}
+} // namespace nvwa

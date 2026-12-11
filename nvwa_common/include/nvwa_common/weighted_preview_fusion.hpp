@@ -167,12 +167,7 @@ class WeightedMaterialTracker {
       // use a tighter gate, weak ones never exceed the old 85 mm bound.
       if(world_&&contradicts(a,b))return 0.;
       const double quality=std::min(evidenceQuality(a.cls.support),evidenceQuality(b.cls.support));
-      // 85 mm was tighter than the centre estimate is stable: at 2 m the
-      // depth noise alone is 12.8 mm per point and the fit scatter is larger,
-      // so a stationery block failed this gate and was renamed every frame.
-      // 120 mm stays well inside half a 200 mm block, so two adjacent blocks
-      // still cannot trade identities.
-      const double gate=world_?.500-.030*quality:.500;
+      const double gate=world_?.085-.025*quality:.085;
       if(!std::isfinite(sq)||sq>gate*gate)return 0.;
       return 1.-.45*std::sqrt(sq)/gate;
     }
@@ -305,11 +300,7 @@ public:
       // observations with CURRENT compatible CAD. Never confirm an ambiguous
       // acquisition, accumulate its score, or coast a missing observation.
       if(current<0||(v.veto_top&&current==2)){
-        // Tolerate a longer run of UNKNOWN class observations. A block whose
-        // geometry blinks loses its class evidence for several frames, and
-        // wiping the identity on the third one is what renames a stationery
-        // block while it sits still in view.
-        if(current<0&&compatible&&t.miss<6){++t.miss;t.ema=v.cls.scores;}
+        if(current<0&&compatible&&t.miss<2){++t.miss;t.ema=v.cls.scores;}
         else {t.id=-1;t.count=0;t.ema=v.cls.scores;t.display_id=-1;t.miss=0;}
       }else if(current!=t.id){
         t.id=current;t.count=1;t.ema=v.cls.scores;t.display_id=-1;t.miss=0;
@@ -320,7 +311,7 @@ public:
         }
         t.count=std::min(t.count+1,1000);
       }
-      const int confirmed=current>=0&&!(v.veto_top&&current==2)&&t.count>=2&&
+      const int confirmed=current>=0&&!(v.veto_top&&current==2)&&t.count>=3&&
         evidenceWinner(t.ema)==current?current:-1;
       if(confirmed>=0){t.display_id=confirmed;t.miss=0;}
       else if(current>=0){t.display_id=-1;t.miss=0;}
@@ -333,7 +324,7 @@ public:
     for(size_t j=0;j<prev_.size()&&next.size()<32;++j){
       auto t=prev_[j];
       if(consumed[j]||contradiction[j]||competing[j]>=.5||!t.obs.has_center||t.obs.edge<=0.||
-         now-t.seen>300000000LL||++t.absent>5)continue;
+         now-t.seen>150000000LL||++t.absent>2)continue;
       t.id=-1;t.count=0;t.display_id=-1;t.miss=0;t.ema={};
       next.push_back(t);
     }
