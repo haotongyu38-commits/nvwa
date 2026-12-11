@@ -5,6 +5,10 @@
 #include <nvwa_common/span_lattice_cubes.hpp>
 #include <opencv2/imgproc.hpp>
 namespace nvwa {
+// Diagnostic probe only. B129_SIZE_PROBE raises the upper span gate so the
+// quads that measure ~0.69 m (two 350 mm blocks) can be inspected instead of
+// silently rejected. It is never a production value and writes nothing.
+inline double& sizeGateM(){static double v=.40;return v;}
 // Shared metric verification for a four-corner RGB face proposal. Corners
 // are ray/plane boundary estimates, not independently observed 3D vertices.
 inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
@@ -246,7 +250,8 @@ inline std::vector<cv::Point2d> previewRectifiedMaskQuad(const MeasuredCuboid& m
     const Eigen::Vector3d q=ray*z-origin;xy.emplace_back(float(u.dot(q)),float(v.dot(q)));
   }
   const auto rect=cv::minAreaRect(xy);
-  if(rect.size.width<.15||rect.size.height<.15||rect.size.width>.40||rect.size.height>.40)return {};
+  if(rect.size.width<.15||rect.size.height<.15||
+     rect.size.width>sizeGateM()||rect.size.height>sizeGateM())return {};
   cv::Point2f corners[4];rect.points(corners);
   std::vector<cv::Point3d> xyz;
   for(auto p:corners){const Eigen::Vector3d q=origin+p.x*u+p.y*v;xyz.emplace_back(q.x(),q.y(),q.z());}

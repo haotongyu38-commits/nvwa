@@ -1490,6 +1490,9 @@ private:
     if(const char* trace_path=std::getenv("B129_TRACE")){
       if(*trace_path){trace_out_=std::make_unique<std::ofstream>(trace_path,std::ios::out|std::ios::app);}
     }
+    if(const char* sp=std::getenv("B129_SIZE_PROBE")){
+      if(*sp&&std::string(sp)!="0")nvwa::sizeGateM()=.80;
+    }
     const char* coast_env=std::getenv("B129_COAST");
     const bool coast_enabled=!coast_env||std::string(coast_env)!="0";
     const char* oracle_env=std::getenv("B129_ORACLE_EXPORT");
