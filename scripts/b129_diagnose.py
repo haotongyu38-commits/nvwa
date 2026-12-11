@@ -80,6 +80,34 @@ def main(path):
     else:
         print("   (rerun with the current build: this trace predates mask_area)")
     print()
+    print()
+    print("3b. WHERE IS THE MASK RELATIVE TO THE BOX")
+    geo = [r for r in zero if (r.get("mpts") or 0) and r.get("mask_cx", -1) >= 0]
+    if geo:
+        import math
+        far = near = 0
+        disp = []
+        for r in geo:
+            bw = r["box"][2] - r["box"][0]
+            bh = r["box"][3] - r["box"][1]
+            diag = max(1.0, math.hypot(bw, bh))
+            d = math.hypot(r["mask_cx"] - r["box_cx"], r["mask_cy"] - r["box_cy"])
+            disp.append(d / diag)
+            if d > diag:
+                far += 1
+            else:
+                near += 1
+        disp.sort()
+        print(f"   {len(geo):6d}  blocks carrying a mask somewhere")
+        print(f"   displacement / box-diagonal: median {disp[len(disp)//2]:.2f}, p90 {disp[int(len(disp)*0.9)]:.2f}")
+        print(f"   {far:6d}  centroid OUTSIDE the box (mask belongs elsewhere)")
+        print(f"   {near:6d}  centroid inside the box (coordinates disagree)")
+        ratios = sorted(r["mask_cx"] / max(1.0, r["box_cx"]) for r in geo if r.get("box_cx", 0) > 1)
+        if ratios:
+            print(f"   mask_cx / box_cx median {ratios[len(ratios)//2]:.2f} (1.0 = axes agree; a constant far from 1.0 is a scale bug)")
+    else:
+        print("   (rerun with the current build to fill mask_cx)")
+    print()
 
     print("4. DETECTOR VS SEG")
     seen = [r for r in rows if "segn" in r]
