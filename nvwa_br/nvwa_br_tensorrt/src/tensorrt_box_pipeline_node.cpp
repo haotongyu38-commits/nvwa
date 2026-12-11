@@ -2172,21 +2172,6 @@ private:
       b123_sampling[si].attempted=true;
       cv::Mat full_mask(int(im.height),int(im.width),CV_8UC1,
         const_cast<uint8_t*>(inst.mask.data())),small_mask;
-      // 31% of live blocks measure 0.69-0.71 m, exactly two 350 mm blocks: one
-      // instance mask is covering two neighbours. The detector still emits a
-      // box per block, so keep only the mask inside this block's own box. The
-      // mask is corrected rather than any size or overlap gate relaxed.
-      if(b129_mask_clip_){
-        const int cx0=std::max(0,int(std::floor(b.x1))),cy0=std::max(0,int(std::floor(b.y1)));
-        const int cx1=std::min(full_mask.cols,int(std::ceil(b.x2))),cy1=std::min(full_mask.rows,int(std::ceil(b.y2)));
-        if(cx1>cx0&&cy1>cy0&&(cx1-cx0)*(cy1-cy0)<full_mask.rows*full_mask.cols){
-          const cv::Rect win(cx0,cy0,cx1-cx0,cy1-cy0);
-          cv::Mat clipped=cv::Mat::zeros(full_mask.size(),CV_8UC1);
-          full_mask(win).copyTo(clipped(win));
-          const size_t kept=size_t(cv::countNonZero(clipped));
-          if(kept>=64){full_mask=clipped;++b129_mask_clip_applied_;b129_mask_clip_kept_+=kept;}
-        }
-      }
       cv::resize(full_mask,small_mask,color_clean.size(),0,0,cv::INTER_NEAREST);
       if(nvwa::previewBackgroundMask(hsv,small_mask)){note("SKIPPED","BACKGROUND");++background;continue;}
       // Same sampling/erosion for prepass and normal fit. Reuse the
@@ -7269,7 +7254,6 @@ private:
   size_t b129_track_new_=0,b129_track_confirmed_=0,b129_track_coasted_=0;
   size_t b129_coast_marked_=0,b129_coast_outrange_=0,b129_coast_lost_=0;
   size_t zoom_prepared_=0,detection_only_drawn_=0;
-  bool b129_mask_clip_=true;size_t b129_mask_clip_applied_=0,b129_mask_clip_kept_=0;
   // Self-diagnostic trace. B129_TRACE=<path> writes one JSON line per block
   // per frame with every decision that shaped it, so a failure can be located
   // from the log instead of from a screenshot. Purely additive: no branch in
