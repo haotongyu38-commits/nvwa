@@ -905,6 +905,7 @@ private:
     nvwa::MeasuredCuboid completion_planes;
     int b130_layer=-1;
     bool b130_coasted=false;
+    bool b130_layer_partial=false;
   };
   struct B123LegacyEvidence {
     std::optional<cv::Vec3d> plane,center_mm,depth_seed_mm,pre_ordered_mm;
@@ -1508,6 +1509,10 @@ private:
     const bool capture_detail=std::getenv("B130_CAPTURE_DIR")!=nullptr;
     const char* material_v2_env=std::getenv("B130_MATERIAL_V2");
     const bool material_v2=material_stack_enabled&&(!material_v2_env||std::string(material_v2_env)!="0");
+    const char* evidence_v5_env=std::getenv("B130_EVIDENCE_V5");
+    const bool evidence_v5=material_stack_enabled&&(!evidence_v5_env||std::string(evidence_v5_env)!="0");
+    size_t seam_attempts=0,seam_supported_layers=0,seam_budget_skips=0;
+    int64_t seam_elapsed_ns=0;
     cv::Mat stack_top_exclusion;
     size_t stack_top_excluded=0;
     size_t stack_attempts=0,stack_queued=0,stack_budget_skips=0;
@@ -3599,6 +3604,12 @@ private:
         cv::resize(color_raw,small_rgb,cv::Size(sw,sh),0.,0.,cv::INTER_AREA);
         cv::cvtColor(small_rgb,small_hsv,im.encoding=="rgb8"?cv::COLOR_RGB2HSV:cv::COLOR_BGR2HSV);
         std::array<std::vector<nvwa::B130MaterialRegion>,2> regions;
+        struct PendingSeamEvidence {
+          int color;
+          size_t first_row;
+          nvwa::B130StackPreview fit;
+        };
+        std::vector<PendingSeamEvidence> pending_seams;
         for(int color=0;color<2;++color){
           const bool scan=within();
           const auto t=steadyNs();
@@ -3639,7 +3650,7 @@ private:
           ++material_stack_attempts;++stack_attempts;
           const auto& region=regions[color][rank];
           const auto region_start=steadyNs();
-          const auto fit=nvwa::b130MaterialStackPreview(region,small_hsv,int(im.width),int(im.height),K,D,gravity_up,depth_at,within);
+          auto fit=nvwa::b130MaterialStackPreview(region,small_hsv,int(im.width),int(im.height),K,D,gravity_up,depth_at,within,evidence_v5);
           Status audit;audit.name="b54/b130_material/"+std::to_string(si);
           audit.hardware_id=im.header.frame_id;audit.level=Status::OK;
           audit.message=fit.reason;
@@ -3663,6 +3674,7 @@ private:
           task.status.push_back(std::move(audit));
           if(!accepted)continue;
           ++material_stack_pairs;
+          const size_t first_row=weighted.size();
           for(int j=0;j<2;++j){
             const auto& c=fit.cells[j];
             Status row;row.name="b54/inferred_display/"+std::to_string(si);
@@ -3678,7 +3690,45 @@ private:
             o.observed_color=color;o.veto_top=true;o.mixed=false;
             weighted.push_back(std::move(cell));task.status.push_back(std::move(row));++stack_queued;
           }
+          if(evidence_v5)pending_seams.push_back({color,first_row,std::move(fit)});
         }
+        // First let both colours compete for the unchanged stack-solver budget.
+        // Extra independent measurements cannot starve the second colour.
+        const auto seam_start=steadyNs();
+        const auto seam_budget=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&
+          steadyNs()-seam_start<1800000LL;};
+        for(auto& pending:pending_seams){
+          if(!seam_budget()||seam_attempts>=2){
+            ++seam_budget_skips;
+            for(size_t j=0;j<2;++j)add(task.status[weighted[pending.first_row+j].row],"b130_seam_result","BUDGET");
+            continue;
+          }
+          ++seam_attempts;
+          try{
+            const auto independent=nvwa::b130MeasureLayerEvidence(pending.fit,color_raw,small_hsv,im.encoding=="rgb8",
+              pending.color,K,D,depth_at,seam_budget);
+            for(size_t j=0;j<2;++j){
+              auto& w=weighted[pending.first_row+j];auto& row=task.status[w.row];
+              const auto& e=independent[j];
+              w.b130_layer_partial=e.extent.valid;
+              if(w.b130_layer_partial)++seam_supported_layers;
+              add(row,"b130_seam_result",e.extent.valid?"CURRENT_PARTIAL":e.seam.valid?"SIZE_OR_POINTS":"NO_SUPPORTED_SEAM");
+              if(capture_detail){
+                add(row,"b130_seam_hits",std::to_string(e.seam.hits));
+                add(row,"b130_seam_offset_px",std::to_string(e.seam.offset));
+                add(row,"b130_seam_strength",cv::format("%.3f",e.seam.strength));
+                add(row,"b130_seam_control",cv::format("%.3f",e.seam.control));
+                add(row,"b130_seam_face",cv::format("%d,%d",e.face_axis,e.face_sign));
+                add(row,"b130_seam_points",std::to_string(e.extent.points));
+                add(row,"b130_seam_width_m",cv::format("%.5f",e.extent.width));
+                add(row,"b130_seam_height_m",cv::format("%.5f",e.extent.height));
+              }
+            }
+          }catch(const cv::Exception&){
+            for(size_t j=0;j<2;++j)add(task.status[weighted[pending.first_row+j].row],"b130_seam_result","CV_EXCEPTION");
+          }
+        }
+        if(!pending_seams.empty())seam_elapsed_ns=steadyNs()-seam_start;
       }catch(const cv::Exception&){add(task.status[0],"b130_material_exception","CV_EXCEPTION");}
       stack_elapsed_ns+=steadyNs()-started;
     }else if(material_stack_enabled){
@@ -3687,6 +3737,11 @@ private:
     }
     for(auto& solve:stack_work)solve();
     add(task.status[0],"b130_material_v2",material_v2?"true":"false");
+    add(task.status[0],"b130_evidence_v5",evidence_v5?"true":"false");
+    add(task.status[0],"b130_seam_attempts",std::to_string(seam_attempts));
+    add(task.status[0],"b130_seam_layers",std::to_string(seam_supported_layers));
+    add(task.status[0],"b130_seam_budget_skips",std::to_string(seam_budget_skips));
+    add(task.status[0],"b130_seam_ms",cv::format("%.4f",seam_elapsed_ns*1e-6));
     add(task.status[0],"b130_top_excluded",std::to_string(stack_top_excluded));
     add(task.status[0],"b130_material_enabled",material_stack_enabled?"true":"false");
     add(task.status[0],"b130_material_regions",std::to_string(material_stack_regions));
@@ -3825,11 +3880,16 @@ private:
       cv::Scalar col(180,180,180);
       if(inference_only&&inferred&&w.b130_layer>=0&&w.cube&&edge>=.30&&edge<=.40&&
          (o.observed_color==0||o.observed_color==1)&&o.cls.id==o.observed_color){
-        tier=1;
-        // B129 L1 palette and dashed style, never the measured class colour.
-        col={180,180,180};
-        en=std::string(o.observed_color==0?"R":"B")+std::to_string(w.b130_layer+1)+" / DISPLAY ONLY";
-        zh=std::string(o.observed_color==0?"红350-":"蓝350-")+std::to_string(w.b130_layer+1)+" · 推断";
+        if(w.b130_layer_partial){
+          // A real same-frame seam and independently observed metric span
+          // qualify for the existing partial tier, NOT for full measured CAD.
+          tier=2;col={0,170,255};zh="局部350 · 未测全";en="PARTIAL 350 / NOT FULL";
+        }else{
+          tier=1;
+          col={180,180,180};
+          en=std::string(o.observed_color==0?"R":"B")+std::to_string(w.b130_layer+1)+" / DISPLAY ONLY";
+          zh=std::string(o.observed_color==0?"红350-":"蓝350-")+std::to_string(w.b130_layer+1)+" · 推断";
+        }
       }else if(full&&edge>=.30&&edge<=.40&&!o.mixed&&(o.observed_color==0||o.observed_color==1)&&
          o.cls.id==o.observed_color){
         tier=3;
@@ -3863,7 +3923,7 @@ private:
         // envelope, receives a partial/inference outline.
         dashed(a,z,col);
         overlayText(img,zh,en,{a.x,std::max(32,a.y-4)},.40,col);
-        if(tier==2){++partial_count;audit("L2","CURRENT_SIZE_COLOR_SPAN");}
+        if(tier==2){++partial_count;audit("L2",w.b130_layer_partial?"CURRENT_RGB_SEAM_DEPTH_SPAN":"CURRENT_SIZE_COLOR_SPAN");}
         else {++inferred_count;audit("L1","CURRENT_INFERRED_MASK_DISPLAY_ONLY");}
         return;
       }
@@ -4224,11 +4284,20 @@ private:
         // Measured CAD always wins. A validated current stack may replace
         // a geometrically compatible older inferred display, never measured
         // evidence. Otherwise the coast can suppress the very recovery we need.
-        size_t roi_retained=0,roi_duplicate=0,stack_retained=0,stack_duplicate=0,stack_superseded=0,stack_top_contacts=0,stack_stale_replaced=0,stack_base_contacts=0,stack_stale_cross_size=0;
+        size_t roi_retained=0,roi_duplicate=0,stack_retained=0,stack_duplicate=0,stack_superseded=0,stack_top_contacts=0,stack_stale_replaced=0,stack_base_contacts=0,stack_stale_cross_size=0,stack_lattice200_replaced=0;
         const char* assoc_env=std::getenv("B130_ASSOC_V3");
         const bool stack_assoc_v3=!assoc_env||std::string(assoc_env)!="0";
         const char* contact_env=std::getenv("B130_CONTACT_V4");
         const bool contact_v4=stack_assoc_v3&&(!contact_env||std::string(contact_env)!="0");
+        const char* evidence_env=std::getenv("B130_EVIDENCE_V5");
+        const bool competition_v5=contact_v4&&(!evidence_env||std::string(evidence_env)!="0");
+        const auto unsupported_lattice_top=[&](const WeightedRow& w){
+          if(!w.cube||!w.inferred||!w.cube->inferred||w.metric_top||
+             w.cube->edge<.165||w.cube->edge>.235||w.observation.cls.id==2)return false;
+          for(const auto& v:task.status[w.row].values)
+            if(v.key=="span_lattice"&&v.value=="INFERRED")return true;
+          return false;
+        };
         const bool detail_v4=std::getenv("B130_CAPTURE_DIR")!=nullptr;
         add(task.status[0],"b130_contact_v4",contact_v4?"true":"false");
         if(detail_v4){
@@ -4303,7 +4372,11 @@ private:
               // validated volume. It can be removed from DISPLAY_ONLY even if
               // it is a different size. Never remove a current measurement.
               const bool stale_conflict=contact_v4&&!is_stack(old)&&old.b130_coasted&&old.inferred&&old.cube->inferred;
-              if(stale_conflict){supersede.push_back(j);continue;}
+              // The rejected 200mm lattice cells are a nominal decomposition
+              // of a BASE/unknown observation, not independent TOP evidence.
+              // They cannot veto a current material/ray-validated 350mm layer.
+              const bool wrong_lattice=competition_v5&&!is_stack(old)&&unsupported_lattice_top(old);
+              if(stale_conflict||wrong_lattice){supersede.push_back(j);continue;}
               const bool stale_same=stack_assoc_v3&&old.b130_coasted&&old.inferred&&
                 old.cube->inferred&&color==cur.observation.observed_color&&
                 std::abs(old.cube->edge-cur.cube->edge)<.015;
@@ -4332,6 +4405,7 @@ private:
             if(conflict)drop[i]=true;
             else for(size_t j:supersede){
               drop[j]=true;++stack_superseded;
+              if(competition_v5&&unsupported_lattice_top(weighted[j]))++stack_lattice200_replaced;
               if(weighted[j].b130_coasted){
                 ++stack_stale_replaced;
                 if(std::abs(weighted[j].cube->edge-cur.cube->edge)>.015)++stack_stale_cross_size;
@@ -4366,6 +4440,7 @@ private:
         add(task.status[0],"b130_stack_top_contacts",std::to_string(stack_top_contacts));
         add(task.status[0],"b130_stack_base_contacts",std::to_string(stack_base_contacts));
         add(task.status[0],"b130_stack_stale_cross_size",std::to_string(stack_stale_cross_size));
+        add(task.status[0],"b130_stack_lattice200_replaced",std::to_string(stack_lattice200_replaced));
         add(task.status[0],"b130_stack_stale_replaced",std::to_string(stack_stale_replaced));
         add(task.status[0],"b130_stack_superseded_old_inferred",std::to_string(stack_superseded));
         // R9 inferred CADs are physically separated before material tracking,

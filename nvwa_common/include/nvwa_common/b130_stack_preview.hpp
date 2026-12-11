@@ -1,5 +1,6 @@
 #pragma once
 #include <nvwa_common/b130_stack_core.hpp>
+#include <nvwa_common/b130_seam_core.hpp>
 #include <nvwa_common/b130_material_regions.hpp>
 #include <nvwa_common/physical_cad.hpp>
 #include <nvwa_common/physical_preview.hpp>
@@ -16,6 +17,8 @@ struct B130StackPreview {
   size_t sampled=0,valid=0,planes=0,rays=0;
   double median_z=0.,height=0.;
   const char* reason="NOT_RUN";
+  std::vector<PhysicalSample> evidence_samples;
+  cv::Mat evidence_mask;
 };
 // The same native RGB-D acquisition and original YOLO mask as the old ladder.
 // Uses measured plane normals, but never FaceOutline or inferred historical CAD.
@@ -76,7 +79,7 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
 template<class Depth,class Budget>
 inline B130StackPreview b130MaterialStackPreview(const B130MaterialRegion& region,
     const cv::Mat& hsv,int width,int height,const cv::Mat& K,const cv::Mat& D,
-    const Eigen::Vector3d& up,Depth depth,Budget budget){
+    const Eigen::Vector3d& up,Depth depth,Budget budget,bool collect_evidence=false){
   B130StackPreview out;
   if(width<=0||height<=0||hsv.empty()||region.mask.size()!=hsv.size()||
       region.color<0||region.color>1||!up.allFinite()){
@@ -131,7 +134,92 @@ inline B130StackPreview b130MaterialStackPreview(const B130MaterialRegion& regio
   out.planes=measured.planes.size();
   if(!budget()){out.reason="BUDGET_PLANES";return out;}
   if(measured.planes.empty()){out.reason="MATERIAL_PLANES";return out;}
-  return b130StackPreview(samples,measured,up,mask,hsv,sx,sy,K,D,roi,region.color,depth,budget,2);
+  auto preview=b130StackPreview(samples,measured,up,mask,hsv,sx,sy,K,D,roi,region.color,depth,budget,2);
+  if(collect_evidence&&preview.cells.size()==2){
+    preview.evidence_samples=std::move(samples);preview.evidence_mask=std::move(mask);
+  }
+  return preview;
+}
+// A separate current observation: the nominal interface is ONLY a search
+// window. A real RGB contrast line chooses the split; raw 3D points on its
+// two sides supply the measured extents. No nominal corners enter this test.
+struct B130LayerEvidence {
+  b130_seam::Extent extent;
+  b130_seam::Seam seam;
+  int face_axis=-1,face_sign=0;
+};
+template<class Depth,class Budget>
+inline std::array<B130LayerEvidence,2> b130MeasureLayerEvidence(
+    const B130StackPreview& fit,const cv::Mat& raw,const cv::Mat& hsv,bool rgb,int color,
+    const cv::Mat& K,const cv::Mat& D,Depth depth,Budget budget){
+  std::array<B130LayerEvidence,2> out{};
+  if(fit.cells.size()!=2||fit.evidence_samples.size()<150||raw.type()!=CV_8UC3||
+      hsv.empty()||hsv.type()!=CV_8UC3||raw.size()!=fit.evidence_mask.size()||
+      fit.evidence_mask.type()!=CV_8UC1||!budget())return out;
+  const auto& low=fit.cells[0];const auto& high=fit.cells[1];
+  if(!low.center.allFinite()||!high.center.allFinite()||!low.axes.allFinite()||!high.axes.allFinite())return out;
+  const double sx=double(hsv.cols)/raw.cols,sy=double(hsv.rows)/raw.rows;
+  const auto pure=[&](int x,int y){
+    const auto v=hsv.at<cv::Vec3b>(std::clamp(int(y*sy),0,hsv.rows-1),std::clamp(int(x*sx),0,hsv.cols-1));
+    return v[1]>=85&&v[2]>=45&&(color==0?(v[0]<=18||v[0]>=165):(v[0]>=90&&v[0]<=140));
+  };
+  const auto lum=[&](int x,int y){const auto a=raw.at<cv::Vec3b>(y,x);return .299*a[rgb?0:2]+.587*a[1]+.114*a[rgb?2:0];};
+  const auto point=[](const Eigen::Vector3d& a){return cv::Point3d(a.x(),a.y(),a.z());};
+  for(int axis=0;axis<2;++axis)for(int sign:{-1,1}){
+    if(!budget())return out;
+    const Eigen::Vector3d normal=sign*low.axes.col(axis);
+    const Eigen::Vector3d face=low.center+.175*normal;
+    if(normal.dot(face)>=0.)continue;
+    const Eigen::Vector3d mid=face+.175*low.axes.col(2);
+    const Eigen::Vector3d along=low.axes.col(1-axis);
+    std::vector<cv::Point3d> xyz{point(mid-.175*along),point(mid+.175*along),point(low.center),point(high.center)};
+    std::vector<cv::Point2d> uv;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+    if(uv.size()!=4||!std::all_of(uv.begin(),uv.end(),[](const auto& p){return std::isfinite(p.x)&&std::isfinite(p.y);}))continue;
+    const cv::Point2d line=uv[1]-uv[0];const double len=cv::norm(line);
+    if(len<40.||len>2.*(raw.cols+raw.rows))continue;
+    const cv::Point2d n(-line.y/len,line.x/len);
+    b130_seam::Profile profile{};
+    for(int k=0;k<b130_seam::offsets;++k)for(int i=0;i<b130_seam::stations;++i){
+      const cv::Point2d p=uv[0]+line*(.15+.70*i/(b130_seam::stations-1))+n*double(k-12);
+      if(p.x<0.||p.y<0.||p.x>=raw.cols-1||p.y>=raw.rows-1)continue;
+      const int x=int(p.x),y=int(p.y),xx=cvRound(p.x),yy=cvRound(p.y);
+      const double dx=p.x-x,dy=p.y-y;
+      const double l=(1.-dy)*((1.-dx)*lum(x,y)+dx*lum(x+1,y))+dy*((1.-dx)*lum(x,y+1)+dx*lum(x+1,y+1));
+      const double z=depth(xx,yy);
+      const bool valid=std::isfinite(z)&&z>.25&&z<=4.&&
+        std::min(std::abs(z-low.center.z()),std::abs(z-high.center.z()))<=.35&&
+        fit.evidence_mask.at<uint8_t>(yy,xx)!=0&&pure(xx,yy);
+      profile[k][i]={l,valid};
+    }
+    const auto seam=b130_seam::findSeam(profile);
+    if(!seam.valid)continue;
+    const double sides[2]={(uv[2]-uv[0]).dot(n)-seam.offset,(uv[3]-uv[0]).dot(n)-seam.offset};
+    if(sides[0]*sides[1]>=0.)continue;
+    for(int j=0;j<2;++j){
+      if(!budget())return out;
+      const auto& c=fit.cells[j];
+      std::vector<std::array<double,2>> points;points.reserve(fit.evidence_samples.size()/2);
+      for(const auto& sample:fit.evidence_samples){
+        const cv::Point2d pixel(sample.pixel.x,sample.pixel.y);
+        if(((pixel-uv[0]).dot(n)-seam.offset)*sides[j]<=0.)continue;
+        const Eigen::Vector3d v=c.axes.transpose()*(sample.point-c.center);
+        // Broad 500mm search window, not clipping to a 350mm nominal edge.
+        // The actual sample quantiles determine both extents.
+        if(!v.allFinite()||std::abs(v[axis]-sign*.175)>=.035||
+          std::abs(v[1-axis])>=.25||std::abs(v[2])>=.25)continue;
+        points.push_back({v[1-axis],v[2]});
+      }
+      const auto e=b130_seam::extent(points);
+      const auto& old=out[j];
+      if((e.valid&&!old.extent.valid)||
+          (e.valid==old.extent.valid&&(!old.seam.valid||seam.hits>old.seam.hits||
+           (seam.hits==old.seam.hits&&seam.strength>old.seam.strength)))){
+        out[j]={e,seam,axis,sign};
+      }
+    }
+    if(out[0].extent.valid&&out[1].extent.valid)return out;
+  }
+  return out;
 }
 } // namespace nvwa
 
