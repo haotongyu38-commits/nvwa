@@ -1486,6 +1486,9 @@ private:
     // blink). Coasting is capped at `hold` consecutive frames per track and
     // cannot sustain itself, so a removed block cannot leave a stale outline
     // behind. B129_COAST=0 disables it.
+    if(const char* trace_path=std::getenv("B129_TRACE")){
+      if(*trace_path){trace_out_=std::make_unique<std::ofstream>(trace_path,std::ios::out|std::ios::trunc);}
+    }
     const char* coast_env=std::getenv("B129_COAST");
     const bool coast_enabled=!coast_env||std::string(coast_env)!="0";
     const char* oracle_env=std::getenv("B129_ORACLE_EXPORT");
@@ -2540,6 +2543,27 @@ private:
       note("CAD",cube?"CAD_AVAILABLE":"NO_CAD");
       {
         auto& a=b123_sampling[si];a.cad_available=bool(cube);
+        if(trace_out_&&*trace_out_){
+          auto& t=*trace_out_;
+          t<<"{\"seq\":"<<job.sequence<<",\"stamp\":"<<job.stamp_ns
+           <<",\"si\":"<<si<<",\"cls\":"<<int(b.class_id)
+           <<",\"score\":"<<b.score
+           <<",\"box\":["<<b.x1<<","<<b.y1<<","<<b.x2<<","<<b.y2<<"]"
+           <<",\"source\":\""<<a.source<<"\""
+           <<",\"cad\":"<<(a.cad_available?"true":"false")
+           <<",\"cad_reason\":\""<<a.geom_fail_reason<<"\""
+           <<",\"stage\":\""<<a.stage<<"\""
+           <<",\"reason\":\""<<a.reason<<"\""
+           <<",\"far\":\""<<a.far_reason<<"\""
+           <<",\"mask_pts\":"<<a.far_mask_points
+           <<",\"track\":"<<a.track_id
+           <<",\"tstate\":\""<<a.track_state<<"\""
+           <<",\"thits\":"<<a.track_hits<<",\"tmiss\":"<<a.track_misses
+           <<",\"tcls\":"<<a.track_class
+           <<",\"coast\":"<<(a.coast_applied?"true":"false")
+           <<",\"edge\":"<<(cube?cube->edge:0.)
+           <<"}\n";
+        }
         a.far_reason=far_mask.reason;a.far_mask_points=far_mask.mask_cloud_points;
         a.far_plane_hits=far_mask.plane_hits;a.far_plane_hits_available=far_mask.plane_hits_available;
         if(cube)a.geom_fail_reason="OK";
@@ -7155,6 +7179,11 @@ private:
   size_t b129_track_new_=0,b129_track_confirmed_=0,b129_track_coasted_=0;
   size_t b129_coast_marked_=0,b129_coast_outrange_=0,b129_coast_lost_=0;
   size_t zoom_prepared_=0,detection_only_drawn_=0;
+  // Self-diagnostic trace. B129_TRACE=<path> writes one JSON line per block
+  // per frame with every decision that shaped it, so a failure can be located
+  // from the log instead of from a screenshot. Purely additive: no branch in
+  // the pipeline reads this stream.
+  std::unique_ptr<std::ofstream> trace_out_;
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_,replay_geometry_pub_;
