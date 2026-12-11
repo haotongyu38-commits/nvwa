@@ -2172,6 +2172,34 @@ private:
       b123_sampling[si].attempted=true;
       cv::Mat full_mask(int(im.height),int(im.width),CV_8UC1,
         const_cast<uint8_t*>(inst.mask.data())),small_mask;
+      // A single instance mask can span two neighbouring blocks. Their depth
+      // differs by a visible step, so keep only the mask layers that sit close
+      // to the dominant depth. This narrows the input to one block; every
+      // downstream verification gate stays exactly as it was.
+      if(b129_mask_band_>0.&&depth&&full_mask.cols>0){
+        const size_t db=depth->encoding=="16UC1"?2:depth->encoding=="32FC1"?4:0;
+        const int dw=int(depth->width),dh=int(depth->height);
+        if(db&&dw>=full_mask.cols&&dh>=full_mask.rows&&
+           depth->data.size()>=size_t(depth->step)*size_t(dh)){
+          auto depth_of=[&](int x,int y)->double{
+            const auto* q=depth->data.data()+size_t(y)*depth->step+size_t(x)*db;
+            if(db==2){uint16_t r;std::memcpy(&r,q,2);return double(r)*.001;}
+            float v;std::memcpy(&v,q,4);return double(v);};
+          std::vector<double> zs_m;zs_m.reserve(1024);
+          for(int y=0;y<full_mask.rows;y+=2)for(int x=0;x<full_mask.cols;x+=2)
+            if(full_mask.at<uint8_t>(y,x)){const double z=depth_of(x,y);
+              if(z>0.1&&z<8.)zs_m.push_back(z);}
+          if(zs_m.size()>=64){
+            std::nth_element(zs_m.begin(),zs_m.begin()+zs_m.size()/2,zs_m.end());
+            const double zc=zs_m[zs_m.size()/2];
+            cv::Mat band=full_mask.clone();
+            for(int y=0;y<band.rows;++y)for(int x=0;x<band.cols;++x)
+              if(band.at<uint8_t>(y,x)){const double z=depth_of(x,y);
+                if(!(z>0.1&&z<8.)||std::abs(z-zc)>b129_mask_band_)band.at<uint8_t>(y,x)=0;}
+            if(cv::countNonZero(band)>=32){full_mask=band;++b129_mask_band_applied_;}
+          }
+        }
+      }
       cv::resize(full_mask,small_mask,color_clean.size(),0,0,cv::INTER_NEAREST);
       if(nvwa::previewBackgroundMask(hsv,small_mask)){note("SKIPPED","BACKGROUND");++background;continue;}
       // Same sampling/erosion for prepass and normal fit. Reuse the
@@ -7227,6 +7255,7 @@ private:
   size_t b129_track_new_=0,b129_track_confirmed_=0,b129_track_coasted_=0;
   size_t b129_coast_marked_=0,b129_coast_outrange_=0,b129_coast_lost_=0;
   size_t zoom_prepared_=0,detection_only_drawn_=0;
+  double b129_mask_band_=0.15;size_t b129_mask_band_applied_=0;
   // Self-diagnostic trace. B129_TRACE=<path> writes one JSON line per block
   // per frame with every decision that shaped it, so a failure can be located
   // from the log instead of from a screenshot. Purely additive: no branch in
