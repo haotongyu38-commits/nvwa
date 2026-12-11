@@ -7304,7 +7304,6 @@ private:
   bool b129_track_on_=true;
   size_t b129_track_new_=0,b129_track_confirmed_=0,b129_track_coasted_=0;
   size_t b129_coast_marked_=0,b129_coast_outrange_=0,b129_coast_lost_=0;
-  bool b129_split_merged_=true;size_t b129_split_frames_=0;
   size_t zoom_prepared_=0,detection_only_drawn_=0;
   // Self-diagnostic trace. B129_TRACE=<path> writes one JSON line per block
   // per frame with every decision that shaped it, so a failure can be located
