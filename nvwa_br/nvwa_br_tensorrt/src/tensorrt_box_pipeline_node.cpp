@@ -2562,6 +2562,10 @@ private:
            <<",\"tstate\":\""<<a.track_state<<"\""
            <<",\"thits\":"<<a.track_hits<<",\"tmiss\":"<<a.track_misses
            <<",\"tcls\":"<<a.track_class
+           <<",\"mask_area\":"<<([&]{const auto& si_=job.seg_frame.instances;
+                 return si<si_.size()?size_t(std::count(si_[si].mask.begin(),si_[si].mask.end(),uint8_t(1))):size_t(0);}())
+           <<",\"segn\":"<<job.seg_frame.instances.size()
+           <<",\"posen\":"<<job.pose_boxes.size()
            <<",\"coast\":"<<(a.coast_applied?"true":"false")
            <<",\"edge\":"<<(cube?cube->edge:0.)
            <<"}\n";
