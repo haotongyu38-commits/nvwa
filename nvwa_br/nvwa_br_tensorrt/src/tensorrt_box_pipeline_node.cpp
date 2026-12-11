@@ -2604,6 +2604,31 @@ private:
               }
             }
           }
+          // Shape of the mask itself. A mask covering two blocks is concave,
+          // so its contour area is much smaller than its convex hull. This is
+          // the measurement that says whether splitting is even applicable.
+          double marea=0.,solidity=0.,fill=0.;
+          {
+            const auto& inst=job.seg_frame.instances;
+            const int mh=job.image?int(job.image->height):0;
+            const int mw=job.image?int(job.image->width):0;
+            if(si<inst.size()&&mh>0&&mw>0&&
+               inst[si].mask.size()>=size_t(mw)*size_t(mh)){
+              cv::Mat mm(mh,mw,CV_8UC1,const_cast<uint8_t*>(inst[si].mask.data()));
+              std::vector<std::vector<cv::Point>> cs;
+              cv::findContours(mm,cs,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
+              if(!cs.empty()){
+                const auto big=std::max_element(cs.begin(),cs.end(),[](const auto& l,const auto& r){
+                  return cv::contourArea(l)<cv::contourArea(r);});
+                marea=cv::contourArea(*big);
+                std::vector<cv::Point> hull;cv::convexHull(*big,hull);
+                const double ha=cv::contourArea(hull);
+                if(ha>0.)solidity=marea/ha;
+              }
+              const double ba=(b.x2-b.x1)*(b.y2-b.y1);
+              if(ba>0.)fill=marea/ba;
+            }
+          }
           t<<"{\"seq\":"<<job.sequence<<",\"stamp\":"<<job.stamp_ns
            <<",\"si\":"<<si<<",\"cls\":"<<int(b.class_id)
            <<",\"score\":"<<b.score
@@ -2633,6 +2658,8 @@ private:
            <<",\"segn\":"<<job.seg_frame.instances.size()
            <<",\"posen\":"<<job.pose_boxes.size()
            <<",\"coast\":"<<(a.coast_applied?"true":"false")
+           <<",\"marea\":"<<marea<<",\"solidity\":"<<solidity<<",\"fill\":"<<fill
+           <<",\"pmax\":"<<a.plane_max_hits<<",\"ptot\":"<<a.plane_total_hits
            <<",\"edge\":"<<(cube?cube->edge:0.)
            <<"}\n";
         }
