@@ -60,6 +60,21 @@ def main(path):
         print(f"  {n:6d}  {st:18s} {reason}")
 
     print()
+    print("== zero-point cause: empty mask vs no depth ==")
+    zero = [r for r in rows if not r["cad"] and not (r.get("mask_pts") or 0)]
+    if zero and "maskpx" in zero[0]:
+        empty = sum(1 for r in zero if not (r.get("maskpx") or 0))
+        nod = len(zero) - empty
+        print(f"  {empty:6d}  mask itself empty (segmentation produced nothing)")
+        print(f"  {nod:6d}  mask has pixels but no valid depth behind them")
+        if empty:
+            med = sorted(r.get("maskpx") or 0 for r in zero if (r.get("maskpx") or 0))
+            if med:
+                print(f"  median mask pixels when present: {med[len(med) // 2]}")
+    else:
+        print("  (rerun with the current build to split this)")
+
+    print()
     print("== mask support at the point of failure ==")
     buckets = collections.Counter()
     for r in rows:
