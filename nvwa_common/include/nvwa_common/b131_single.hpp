@@ -4,12 +4,13 @@
 
 namespace nvwa::b131 {
 // Preview evidence only. A detector rectangle supplies neither a mask nor a pose.
-struct PixelEvidence { double z; int color; }; // -1 unknown, 0 red, 1 blue
+struct PixelEvidence { double z; int color; int value=0; }; // -1 unknown, 0 red, 1 blue
 struct SingleHint {
   PoseBox box;
   int color=-1;
   double z=0;
   const char* reason="BOX";
+  int seam=0,slope=0;
 };
 
 template<class Sample>
@@ -59,10 +60,67 @@ SingleHint checkSingle(const PoseBox& b,int width,int height,double fx,double fy
   return out;
 }
 
+// A single connected component may contain both layers. Look for a coherent
+// transverse intensity transition, not just a tall box or a nominal midpoint.
+template<class Sample>
+std::vector<SingleHint> sameColorLayers(const RecoveryRegion& r,int stride,int step,int c,
+    int width,int height,double fx,double fy,Sample sample){
+  const int rows=r.y1-r.y0+1,cols=r.x1-r.x0+1;
+  if(rows<12||rows<1.1*cols||rows>2.6*cols||r.cells.size()<.55*rows*cols)return {};
+  // Ignore thin side branches (a nearby object at nearly the same depth).
+  std::vector<int> counts(cols);
+  for(int i:r.cells)++counts[i%stride-r.x0];
+  int l=0,u=cols;
+  while(l<u&&counts[l]<rows*.35)++l;
+  while(u>l&&counts[u-1]<rows*.35)--u;
+  int x0=(r.x0+l)*step,x1=(r.x0+u)*step,y0=r.y0*step,y1=(r.y1+1)*step;
+  const int w=x1-x0,h=y1-y0;
+  if(w<40||h<1.18*w||h>2.45*w)return {};
+  const int d=std::clamp(h/32,5,10);
+  int best=0,cut=0,tilt=0;
+  for(int y=y0+int(.40*h);y<=y0+int(.60*h);y+=2){
+    for(int slope=-4;slope<=4;++slope){
+      int score=0,hits[3]={},up=0,down=0;
+      for(int j=0;j<15;++j){
+        int x=x0+w*(j+3)/20,yy=y+slope*(j-7)/2;
+        auto a=sample(x,yy-d),b=sample(x,yy),e=sample(x,yy+d);
+        if(a.color!=c||b.color!=c||e.color!=c)continue;
+        const int delta=a.value-e.value;
+        const int valley=std::min(a.value,e.value)-b.value;
+        if(std::abs(delta)<7&&valley<4)continue;
+        if(valley<4){
+          // Reject a smooth lighting gradient with no localized change.
+          const int flank=sample(x,yy-2*d).value-sample(x,yy+2*d).value;
+          if(3*std::abs(delta)<=2*std::abs(flank))continue;
+          if(delta>0)++up;else ++down;
+        }
+        ++hits[j/5];
+        score+=std::min(20,std::abs(delta))+std::clamp(2*valley,0,32);
+      }
+      const int n=hits[0]+hits[1]+hits[2];
+      if(n<10||*std::min_element(hits,hits+3)<2||score<=best)continue;
+      if(std::min(up,down)>2)continue;
+      best=score;cut=y;tilt=slope;
+    }
+  }
+  if(!best)return {};
+  std::vector<SingleHint> pair;
+  for(int i=0;i<2;++i){
+    PoseBox box{float(x0),float(i?cut:y0),float(x1),float(i?y1:cut),0.f,c};
+    auto a=checkSingle(box,width,height,fx,fy,sample,true);
+    if(a.color!=c||a.z<1.5||a.z>3.6)return {};
+    a.seam=cut;a.slope=tilt;a.reason="RGBD_SEAM";
+    pair.push_back(a);
+  }
+  const double z=.5*(pair[0].z+pair[1].z);
+  if(std::abs(pair[0].z-pair[1].z)>.14||h*z/fy<.60||h*z/fy>.83||w*z/fx>.58)return {};
+  return pair;
+}
+
 // Independent of Detect and Seg. Color isolates search windows only, never a
 // verified physical seam. Keep the union of colors in the actual cube fitter.
 template<class Sample>
-std::vector<SingleHint> scanSingles(int width,int height,double fx,double fy,Sample sample){
+std::vector<SingleHint> scanSingles(int width,int height,double fx,double fy,Sample sample,bool layers=false){
   std::vector<SingleHint> out;
   if(width<32||height<32||width>16384||height>16384)return out;
   const int step=std::max(4,(std::max(width,height)+159)/160);
@@ -77,7 +135,16 @@ std::vector<SingleHint> scanSingles(int width,int height,double fx,double fy,Sam
     for(const auto& r:rgbdRecoveryRegions(grids[c],w,h,.055f)){
       if(r.x0==0||r.y0==0||r.x1==w-1||r.y1==h-1)continue;
       const int area=(r.x1-r.x0+1)*(r.y1-r.y0+1);
-      if(r.cells.size()<48||r.cells.size()<.65*area)continue;
+      if(r.cells.size()<48)continue;
+      if(layers&&out.size()<=6){
+        auto pair=sameColorLayers(r,w,step,c,width,height,fx,fy,sample);
+        if(!pair.empty()){
+          out.insert(out.end(),pair.begin(),pair.end());
+          if(out.size()==8)return out;
+          continue;
+        }
+      }
+      if(r.cells.size()<.65*area)continue;
       PoseBox b{float(r.x0*step),float(r.y0*step),float((r.x1+1)*step),float((r.y1+1)*step),0.f,c};
       auto hint=checkSingle(b,width,height,fx,fy,sample,true);
       if(hint.color<0)continue;

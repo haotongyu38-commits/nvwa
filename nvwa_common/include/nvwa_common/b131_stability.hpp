@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include <nvwa_common/b131_single.hpp>
 #include <nvwa_common/yolo_seg_decode.hpp>
 
@@ -52,6 +53,63 @@ public:
     return b;
   }
 };
+
+// Only issue one extra mask when exactly one independently segmented
+// sibling corroborates the seam. The new mask is not a fitted cube.
+template<class Sample>
+std::optional<SegInstance> missingLayer(const SingleHint* pair,const std::vector<SegInstance>& segs,
+    const std::vector<bool>& merged,int width,int height,Sample sample){
+  if(!pair||!pair[0].seam||pair[0].seam!=pair[1].seam||
+     pair[0].color!=pair[1].color||merged.size()!=segs.size())return {};
+  int anchor=-1;
+  for(size_t i=0;i<segs.size();++i){
+    if(merged[i])continue;
+    const auto& s=segs[i];
+    for(int j=0;j<2;++j){
+      const auto overlap=bboxIoU(s.box,pair[j].box);
+      if(overlap<.25f)continue;
+      if(anchor!=-1||overlap<.62f||s.box.class_id!=pair[j].color||
+         !(s.box.score>=.7f)||s.mask.size()!=size_t(width)*height)return {};
+      const float edge=j?s.box.y1:s.box.y2;
+      if(std::abs(edge-pair[j].seam)>.16f*(s.box.y2-s.box.y1))return {};
+      int support=0;
+      const auto& box=pair[j].box;
+      if(!(box.x1>=2&&box.y1>=2&&box.x2<=width-2&&box.y2<=height-2&&
+           box.x2>box.x1&&box.y2>box.y1))return {};
+      for(int y=0;y<9;++y)for(int x=0;x<9;++x){
+        const int px=int(box.x1+(x+.5)*(box.x2-box.x1)/9);
+        const int py=int(box.y1+(y+.5)*(box.y2-box.y1)/9);
+        support+=s.mask[size_t(py)*width+px]!=0;
+      }
+      if(support<45)return {};
+      anchor=j;
+    }
+  }
+  if(anchor<0)return {};
+  const auto& a=pair[1-anchor];
+  const auto& b=a.box;
+  if(!(b.x1>=2&&b.y1>=2&&b.x2<=width-2&&b.y2<=height-2&&b.x2>b.x1&&b.y2>b.y1))return {};
+  SegInstance out;
+  out.box={float(width),float(height),0,0,0,a.color};
+  out.mask.resize(size_t(width)*height);
+  int count=0;
+  const int pad=std::abs(a.slope)*5;
+  for(int x=int(b.x1);x<b.x2;++x){
+    const double seam=a.seam+a.slope*10.*((x-b.x1)/(b.x2-b.x1)-.5);
+    const int begin=anchor?int(b.y1):std::max(0,int(b.y1)-pad);
+    const int end=anchor?std::min(height,int(b.y2)+pad):int(b.y2);
+    for(int y=begin;y<end;++y){
+      if(anchor?y>=seam-1:y<=seam+1)continue;
+      const auto v=sample(x,y);
+      if(v.color!=a.color||!(std::abs(v.z-a.z)<.19))continue;
+      out.mask[size_t(y)*width+x]=1;++count;
+      out.box.x1=std::min(out.box.x1,float(x));out.box.x2=std::max(out.box.x2,float(x+1));
+      out.box.y1=std::min(out.box.y1,float(y));out.box.y2=std::max(out.box.y2,float(y+1));
+    }
+  }
+  if(count<.62*(b.x2-b.x1)*(b.y2-b.y1)||bboxIoU(out.box,b)<.74f)return {};
+  return out;
+}
 
 // A tall segmentation can enclose two separately detected 350 blocks.
 // Return only observed parent pixels. Never allocate a filled detection mask.

@@ -1766,7 +1766,7 @@ private:
         if(v[0]<=18||v[0]>=165)c=0;
         else if(v[0]>=95&&v[0]<=140)c=1;
       }
-      return nvwa::b131::PixelEvidence{z,c};
+      return nvwa::b131::PixelEvidence{z,c,v[2]};
     };
     const auto* split_flag=std::getenv("B131_PAIR");
     if(job.zoom_mode==7&&job.pose_ok&&job.seg_ok&&(!split_flag||std::string(split_flag)!="0")&&
@@ -1836,7 +1836,9 @@ private:
     const auto recoveryBudget=[&](){return fresh(job.stamp_ns)&&
       steadyNs()-work_start<24000000LL&&steadyNs()-recovery_start<7000000LL;};
     if(scan_enabled&&recoveryBudget()){
-      auto found=nvwa::b131::scanSingles(im.width,im.height,k[0],k[4],single_pixel);
+      const auto* layer_flag=std::getenv("B131_SAME_COLOR");
+      const bool layers=!layer_flag||std::string(layer_flag)!="0";
+      auto found=nvwa::b131::scanSingles(im.width,im.height,k[0],k[4],single_pixel,layers);
       if(recoveryBudget())components=std::move(found);
       add(task.status[0],"b131_scan_ms",cv::format("%.3f",(steadyNs()-tick)*1e-6));
       add(task.status[0],"b131_scan_count",std::to_string(components.size()));
@@ -2027,6 +2029,22 @@ private:
     add(task.status[0],"pose_top_recovery_mask_attempted",std::to_string(top_mask_attempted));
     add(task.status[0],"pose_top_recovery_mask_recovered",std::to_string(top_mask_recovered));
     add(task.status[0],"pose_top_recovery_mask_size_veto",std::to_string(top_mask_veto));
+    // Keep both seam hints for display. Only an independent segmented
+    // sibling can seed a missing mask for the normal phase-two geometry.
+    size_t seam_pairs=0,seam_masks=0;
+    for(size_t i=0;i+1<components.size();++i){
+      if(!components[i].seam)continue;
+      const auto* pair=&components[i++];
+      ++seam_pairs;
+      if(!recoveryBudget()||recovery_count||segs.size()>=16||!job.seg_ok)continue;
+      auto mask=nvwa::b131::missingLayer(pair,segs,merged_seg,im.width,im.height,single_pixel);
+      if(!mask||!recoveryBudget())continue;
+      segs.push_back(std::move(*mask));merged_seg.push_back(false);
+      hints.emplace_back();hints.back().source="RGBD_RECOVERY";
+      ++recovery_count;++seam_masks;
+    }
+    add(task.status[0],"b131_seam_pairs",std::to_string(seam_pairs));
+    add(task.status[0],"b131_seam_masks",std::to_string(seam_masks));
     std::vector<cv::Rect> rois;
     // A TOP veto alone does not invalidate a good 350. Retry only failed
     // primary masks backed by an independent same-frame RGB-D component.
@@ -2070,6 +2088,7 @@ private:
     // outlines and the competing 200/350 mm fits remain mandatory.
     const auto before_scan=rois.size();
     for(const auto& hint:components){
+      if(hint.seam)continue; // never use a half as a generic recovery ROI
       const auto& b=hint.box;
       offer({b.x1,b.y1,b.x2,b.y2});
     }
@@ -4655,6 +4674,13 @@ private:
         add(task.status[w.row],"b130_upper_duplicate_of_row",std::to_string(duplicate->w->row));
         continue;
       }
+      if(tier==1&&edge>=.30&&std::any_of(r.job->single_hints.begin(),r.job->single_hints.end(),
+          [&](const auto& h){
+            return h.seam&&h.color==o.observed_color&&nvwa::bboxIoU(h.box,
+              nvwa::PoseBox{float(o.box[0]),float(o.box[1]),float(o.box[2]),float(o.box[3]),0,h.color})>.55f;
+          })){
+        audit("L0","REPLACED_BY_CURRENT_SEAM_HINT");continue;
+      }
       kept.push_back(&p);
       if(tier==3&&cls>=0)stabilize(cls,a,z);
       if(std::getenv("B130_CAPTURE_DIR")){
@@ -4721,7 +4747,9 @@ private:
     // produce a measured/partial CAD plan. These boxes are explicitly
     // unverified and never enter geometry, tracking, ROS outputs or task gates.
     const char* unverified_env=std::getenv("B131_SHOW_UNVERIFIED");
-    if(r.job->zoom_mode==7&&unverified_env&&std::string(unverified_env)=="1"){
+    const bool show_raw=unverified_env&&std::string(unverified_env)=="1";
+    if(r.job->zoom_mode==7&&!show_raw)add(task.status[0],"b131_unverified_display","OFF");
+    if(r.job->zoom_mode==7&&show_raw){
       std::vector<nvwa::DisplayBoxSample> pose_samples,seg_samples;
       std::vector<size_t> pose_indices,seg_indices;
       if(r.job->pose_ok)for(size_t i=0;i<r.job->pose_boxes.size();++i){
@@ -4828,8 +4856,23 @@ private:
     if(r.job->zoom_mode==7){
       size_t single_drawn=0,scan_drawn=0;
       std::string observed;
+      size_t isolated=0;
       for(const auto& hint:r.job->single_hints){
         const auto& b=hint.box;
+        // A narrow or distant isolated color patch is a weak cue. Keep it
+        // in the geometry search and trace, but require model corroboration
+        // for the overlay unless two independently sampled spans agree.
+        if(!show_raw&&!hint.seam&&b.score==0.f&&
+           (hint.z>3.0||b.x2-b.x1<.85f*(b.y2-b.y1))){
+          const auto backs=[&](const auto& q){
+            return q.class_id==hint.color&&q.score>=.55f&&nvwa::bboxIoU(b,q)>.45f;
+          };
+          const auto& raw=r.job->seg_frame.instances;
+          if(!std::any_of(r.job->pose_boxes.begin(),r.job->pose_boxes.end(),backs)&&
+             !std::any_of(raw.begin(),raw.end(),[&](const auto& s){return backs(s.box);})){
+            ++isolated;continue;
+          }
+        }
         cv::Point a(px(b.x1),py(b.y1)),z(px(b.x2),py(b.y2));
         const cv::Rect box(a,z);
         if(box.empty()||std::any_of(kept.begin(),kept.end(),[&](const auto* old){
@@ -4839,13 +4882,15 @@ private:
         stabilize(hint.color,a,z);
         const cv::Scalar col=stable_view?(hint.color?cv::Scalar(255,255,0):cv::Scalar(65,65,255)):cv::Scalar(0,205,255);
         dashed(a,z,col);
-        overlayText(img,hint.color?"蓝 · RGB-D 候选":"红 · RGB-D 候选",
+        overlayText(img,hint.seam?(hint.color?"蓝 · 层缝候选":"红 · 层缝候选"):
+          (hint.color?"蓝 · RGB-D 候选":"红 · RGB-D 候选"),
           hint.color?"BLUE RGB-D CANDIDATE":"RED RGB-D CANDIDATE",{a.x,std::max(32,a.y-4)},.40,col);
         ++partial_count;
         if(b.score==0.f)++scan_drawn;else ++single_drawn;
         observed+=cv::format("%d,%.0f,%.0f,%.0f,%.0f,%.3f ",hint.color,b.x1,b.y1,b.x2,b.y2,hint.z);
       }
       add(task.status[0],"b131_scan_drawn",std::to_string(scan_drawn));
+      add(task.status[0],"b131_isolated_hidden",std::to_string(isolated));
       add(task.status[0],"b131_visible_hints",observed);
       add(task.status[0],"b131_filtered_px",filtered);
       add(task.status[0],"b131_single_drawn",std::to_string(single_drawn));

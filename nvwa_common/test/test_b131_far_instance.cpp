@@ -15,6 +15,47 @@ static SegInstance rect(int x,int y,int w,int h,int c=1){
 }
 int main(){
   {
+    // Two blue faces at 2.5 m. A plain wall, gradual gradient, small
+    // accent or unsupported lower face must not be split at mid-height.
+    auto sample=[](int x,int y){
+      if(x<600||x>=696||y<224||y>=416)return b131::PixelEvidence{0,-1};
+      return b131::PixelEvidence{2.5,1,std::abs(y-316)<3?105:130};
+    };
+    auto scan=[](auto fn){
+      return b131::scanSingles(W,H,634,634,fn,true);
+    };
+    auto pair=scan(sample);
+    assert(pair.size()==2&&std::abs(pair[0].seam-316)<=3&&pair[0].seam==pair[1].seam);
+    assert(b131::scanSingles(W,H,634,634,sample).empty());
+    for(int mode=0;mode<5;++mode){
+      auto bad=scan([&](int x,int y){
+        auto v=sample(x,y);
+        if(mode==0)v.value=120;
+        if(mode==1)v.value=y;
+        if(mode==2&&x>630)v.value=130;
+        if(mode==3&&y>320)v.z=0;
+        if(mode==4)v.z=1.2;
+        return v;
+      });
+      for(auto& v:bad)assert(!v.seam);
+    }
+    auto upper=rect(600,224,96,92),lower=rect(600,316,96,100);
+    auto recover=[&](std::vector<SegInstance> segs){
+      return b131::missingLayer(pair.data(),segs,std::vector<bool>(segs.size()),W,H,sample);
+    };
+    auto m=recover({lower});
+    assert(m&&m->mask[265*W+640]&&!m->mask[370*W+640]&&!m->mask[265*W+580]);
+    auto n=recover({upper});
+    assert(n&&!n->mask[265*W+640]&&n->mask[370*W+640]);
+    assert(!recover({})&&!recover({upper,lower})&&!recover({rect(600,224,96,192)}));
+    auto empty=lower;
+    std::fill(empty.mask.begin(),empty.mask.end(),0);
+    assert(!recover({empty}));
+    lower.box.class_id=0;
+    assert(!recover({lower}));
+  }
+
+  {
     const PoseBox near{214,334,485,553,.93f,1},far{848,312,1015,442,.86f,2};
     auto test=[](PoseBox box,double z,int c){
       return b131::checkSingle(box,W,H,633,633,[=](int,int){return b131::PixelEvidence{z,c};}).color;

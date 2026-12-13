@@ -35,7 +35,7 @@ case "$cmd" in
   debug|capture)
     export B131_MODE="${1:-preview}" B131_CAPTURE=events
     case "$B131_MODE" in
-      preview) export B131_SHOW_UNVERIFIED="${B131_SHOW_UNVERIFIED:-1}" ;;
+      preview) export B131_SHOW_UNVERIFIED="${B131_SHOW_UNVERIFIED:-0}" ;;
       shadow) ;;
       *) echo "Use debug [preview|shadow]" >&2; exit 2 ;;
     esac
