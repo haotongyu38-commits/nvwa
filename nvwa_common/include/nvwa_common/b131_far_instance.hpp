@@ -63,6 +63,16 @@ struct Children {
   const char* reason="NO_PAIR";
   bool valid()const{return lower>=0&&upper>=0;}
 };
+// Only a unique, current, mask-verified pair can supply a missing ROI.
+// Unmatched material proposals and TOP never enter this path.
+inline bool allowSegRoi(bool enabled,const Children& pair,
+                        const std::vector<SegInstance>& masks,int layer,int pose){
+  if(!enabled||pose!=-1||layer<0||layer>1||!pair.valid()||pair.lower==pair.upper||
+     size_t(std::max(pair.lower,pair.upper))>=masks.size()||!pair.evidence.valid)return false;
+  const int cls=masks[pair.lower].box.class_id;
+  return cls>=0&&cls<=1&&cls==masks[pair.upper].box.class_id;
+}
+
 // Seg-only suggestions are allowed for remeasurement. Never publish these
 // masks on the global wire or replace the parent with nominal half masks.
 template<class Budget>

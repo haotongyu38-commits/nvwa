@@ -48,6 +48,16 @@ class AuditTests(unittest.TestCase):
                         far_mask_350="SIDE_SUPPORT", far_mask_200="EDGE_LENGTH",
                         size_reject_reason="OVERSIZE_REGION"),
                     row("b53/instance/0", span_lattice_cell="0/2", size_audit_median_z_m="2.3"),
+                    row("b54/b131_local/0", b131_local_roi="SEG_ONLY", b131_local_decode="DECODED",
+                        b131_local_kpts="5", b131_local_z_m="2.72", b131_local_result="PREVIEW_QUEUED"),
+                    dict(name="b54/roi_duplicate/5", message="B131_LOCAL_RGBD_DISPLAY_ONLY",
+                         values=[("b131_local_roi", "SEG_ONLY"), ("b131_local_index", "0"),
+                                 ("b130_pnp_face_evidence_for", "0"),
+                                 ("geometry_use", "REJECTED_DISPLAY_ONLY")]),
+                    dict(name="b54/roi_duplicate/6", message="B131_LOCAL_RGBD_DISPLAY_ONLY",
+                         values=[("b130_pnp_conflict_row", "1")]),
+                    dict(name="b54/inferred_display/7", message="B131_LOCAL_RGBD_DISPLAY_ONLY",
+                         values=[("b131_local_roi", "DET_SEG"), ("upper_evidence_level", "L2")]),
                     row("b131/association", source="raw", index="0", pose="1", matched="-1"),
                     row("b54/inferred_display/0", b130_stack_source="B131_RAW_PARENT",
                         b130_stack_layer="1", upper_evidence_level="L2")])
@@ -58,6 +68,12 @@ class AuditTests(unittest.TestCase):
             log.close("test")
             (root/"latest.jsonl.gz").symlink_to(log.path)
             stats = audit(root, root/"report")
+            self.assertEqual(stats["local_outcomes"], {"SEG_ONLY/FACE_UPDATE": 4,
+                             "LEGACY/CONFLICT": 4, "DET_SEG/L2": 4})
+            self.assertEqual(stats["local_roi_results"], {"SEG_ONLY/DECODED/PREVIEW_QUEUED": 4})
+            with (root/"report/local.csv").open(encoding="utf-8-sig") as f:
+                self.assertEqual([(r["b131_local_kpts"], r["range_m"], r["outcome"])
+                                  for r in csv.DictReader(f)], [("5", "2.5-3", "FACE_UPDATE")]*4)
             self.assertEqual(len(stats["files"]), 4)
             self.assertEqual(stats["counts"]["geometry_frames"], 4)
             self.assertEqual(stats["counts"]["duplicate_frames"], 4)

@@ -151,7 +151,10 @@ class BoxPipeline final:public rclcpp::Node {
     nvwa::b131::Children far_children;
     std::shared_ptr<const std::array<nvwa::SegInstance,2>> local_layers;
     std::array<int,2> far_pose{{-1,-1}},far_corners{{0,0}};
-    // Same-frame local masks are separate from raw model output.
+    // Frame-local ROI output. Never append a synthetic detection to either wire.
+    std::array<std::optional<nvwa::PoseBox>,2> seg_roi;
+    std::array<const char*,2> local_roi_decode{{"NOT_RUN","NOT_RUN"}};
+    std::array<const char*,2> local_roi_state{{"NOT_RUN","NOT_RUN"}};
     std::array<int,2> far_single{{-1,-1}};
     std::shared_ptr<const std::array<nvwa::SegInstance,2>> local_novel;
     bool targeted()const{return zoom_mode==6||zoom_mode==7;}
@@ -828,14 +831,31 @@ private:
               ++job->roi_processed;if(k.count>=4)++job->roi_valid;
             }
           }
-          if(job->targeted()&&(job->far_children.valid()||job->far_single[0]>=0)&&budget()){
+          if(job->targeted()&&(job->far_children.valid()||job->far_single[0]>=0)){
+            const char* flag=std::getenv("B131_SEG_ROI");
+            const char* pnp=std::getenv("B130_PNP_V6");
+            const bool seg_roi=b123_order_defined_&&(!flag||std::string(flag)!="0")&&
+              (!pnp||std::string(pnp)!="0");
             try{
               std::array<nvwa_trt::R9Roi,2> transforms;
               int count=0;std::array<int,2> layers{};
-              for(int k=0;k<2;++k)if(job->far_pose[k]>=0){
+              // Global matches are already processed. Keep a single local batch
+              // of at most two and preserve the layer index across skipped ROIs.
+              const bool upper_first=job->far_pose[0]<0&&job->far_pose[1]>=0;
+              for(int slot=0;slot<2;++slot){
+                const int k=upper_first?1-slot:slot;
+                const int pi=job->far_pose[k];
                 const int index=job->far_children.valid()?(k?job->far_children.upper:job->far_children.lower):job->far_single[k];
+                if(index<0)continue;
+                auto& state=job->local_roi_state[k];
+                if(pi<0&&!nvwa::b131::allowSegRoi(seg_roi,job->far_children,job->zoom_seg,k,pi)){
+                  state="NO_MATCH";continue;
+                }
+                state="BUDGET";
+                if(!budget())continue;
                 const auto roi=nvwa_trt::prepareR9Roi(rgb,job->zoom_seg.at(index),roi_engine_->input(count));
-                if(roi){transforms[count]=*roi;layers[count++]=k;}
+                if(!roi){state="CROP_REJECTED";continue;}
+                transforms[count]=*roi;layers[count++]=k;
               }
               if(count&&budget()){
                 const float* output=roi_engine_->infer(count,2);
@@ -843,11 +863,24 @@ private:
                 for(int j=0;j<count&&budget();++j){
                   const auto local=nvwa_trt::decodeR9Roi(output+size_t(j)*nvwa_trt::r9_output_elements,
                     transforms[j],int(im.width),int(im.height));
-                  job->far_corners[layers[j]]=local.count;
-                  job->zoom_pose[job->far_pose[layers[j]]].keypoints=local.points;
+                  const int k=layers[j],pi=job->far_pose[k];
+                  job->far_corners[k]=local.count;
+                  job->local_roi_decode[k]=local.audit_reason;
+                  if(pi>=0){
+                    job->zoom_pose.at(size_t(pi)).keypoints=local.points;
+                    job->local_roi_state[k]="DET_SEG";
+                  }else{
+                    const int index=k?job->far_children.upper:job->far_children.lower;
+                    auto& observation=job->seg_roi[k].emplace(job->zoom_seg.at(index).box);
+                    observation.keypoints=local.points;
+                    job->local_roi_state[k]="SEG_ONLY";
+                  }
                 }
               }
-            }catch(const std::exception&){job->far_corners={{-1,-1}};}
+            }catch(const std::exception&){
+              job->far_corners={{-1,-1}};job->seg_roi={};
+              job->local_roi_state={{"ERROR","ERROR"}};
+            }
           }
           job->roi_reason=job->roi_matched==0?"NO_MATCH":
             job->roi_processed<job->roi_matched?"PARTIAL_BUDGET_OR_CROP":
@@ -3747,6 +3780,14 @@ private:
     // stays intact through the ordinary CAD, tracking and association paths.
     int64_t far_elapsed_ns=0;
     bool far_stack_supported=false;
+    // Reuse only this acquisition's exact child sample and its plane indices.
+    // The parent holdout still excludes the sampled pixels independently.
+    struct ChildGeometry {
+      std::vector<Eigen::Vector3d> cloud;
+      std::optional<nvwa::MeasuredCuboid> measured;
+      bool competing_top=false;
+    };
+    std::array<ChildGeometry,2> child_geometry;
     const auto remeasure=[&](){
       if(!far_work){
         add(task.status[0],"b131_result",job.far_low_conf?"LOW_CONF_LOCAL_ONLY":job.far_target.parent<0?"NO_PARENT":
@@ -3784,12 +3825,15 @@ private:
             if(layer.mask.size()!=size_t(im.width)*im.height)return "MASK_SIZE";
             const auto points=sample(layer,0);
             exclude(points);
-            const auto cloud=nvwa::physicalCloud(points);
+            auto& saved=child_geometry[j];
+            saved.cloud=nvwa::physicalCloud(points);
+            const auto& cloud=saved.cloud;
             add(task.status[0],j?"b131_upper_points":"b131_lower_points",std::to_string(cloud.size()));
             if(cloud.size()<80||cloud.size()>1600)continue;
-            const auto planes=nvwa::measureVisibleEdges(cloud);
+            const auto& planes=saved.measured.emplace(nvwa::measureVisibleEdges(cloud));
             if(!within())return "BUDGET";
-            if(nvwa::fitLocalCube(planes,cloud,.20,false,gravity_up))return "COMPETING_TOP";
+            saved.competing_top=bool(nvwa::fitLocalCube(planes,cloud,.20,false,gravity_up));
+            if(saved.competing_top)return "COMPETING_TOP";
             children[j]=nvwa::fitLocalCube(planes,cloud,.35,false,gravity_up);
           }
         }
@@ -3871,7 +3915,10 @@ private:
       const auto within=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&
         far_elapsed_ns+steadyNs()-started<4500000LL;};
       int attempted=0,queued=0;
-      for(int j=0;j<2;++j){
+      // A new Seg-only fallback cannot consume the matched child's time first.
+      const bool upper_first=job.seg_roi[0]&&job.far_pose[1]>=0;
+      for(int slot=0;slot<2;++slot){
+        const int j=upper_first?1-slot:slot;
         const auto& layer=layers->at(j);
         if(layer.mask.size()!=size_t(im.width)*im.height)continue;
         const int cls=layer.box.class_id;
@@ -3880,6 +3927,9 @@ private:
         audit.hardware_id=im.header.frame_id;audit.level=Status::OK;
         add(audit,"b131_local_source",job.local_layers?"CHILD_MASK":"NOVEL_MASK");
         add(audit,"b131_local_class",std::to_string(cls));
+        add(audit,"b131_local_roi",job.local_roi_state[j]);
+        add(audit,"b131_local_decode",job.local_roi_decode[j]);
+        add(audit,"b131_local_kpts",std::to_string(job.far_corners[j]));
         const auto& box=layer.box;
         add(audit,"b131_local_box",cv::format("%.2f,%.2f,%.2f,%.2f",box.x1,box.y1,box.x2,box.y2));
         std::optional<nvwa::LocalCube> accepted;
@@ -3888,7 +3938,10 @@ private:
         try{
           if(within()&&steadyNs()-work_start<21000000LL){
             ++attempted;
-            const auto cloud=nvwa::physicalCloud(sample(layer,0));
+            auto& saved=child_geometry[j];
+            add(audit,"b131_local_reused",saved.measured?"true":"false");
+            if(!saved.measured)saved.cloud=nvwa::physicalCloud(sample(layer,0));
+            const auto& cloud=saved.cloud;
             add(audit,"b131_local_points",std::to_string(cloud.size()));
             reason="POINT_COUNT";
             if(cloud.size()>=80&&cloud.size()<=1600&&within()){
@@ -3904,10 +3957,18 @@ private:
                   cv::Rect(0,0,int(im.width),int(im.height));
                 // Independent native-mask geometry evaluates both physical
                 // sizes. No assumed nominal layer split or parent height.
-                if(cls<2&&roi.area()>0&&zoomMaterial(im,layer)&&within()){
+                const bool material=cls<2&&roi.area()>0&&zoomMaterial(im,layer);
+                bool competing=saved.competing_top;
+                reason=material?"NO_MASK_FIT":"MATERIAL";
+                if(material&&within()){
                   const auto fit=nvwa::previewFarMaskCube(cloud,native,K,D,roi,false);
                   reason=fit.reason;
                   add(audit,"b131_local_mask_fit",fit.reason);
+                  add(audit,"b131_local_quad_iou",std::to_string(fit.quad_iou));
+                  add(audit,"b131_local_350",fit.base_reason);
+                  add(audit,"b131_local_200",fit.top_reason);
+                  competing=competing||fit.reason=="AMBIGUOUS_SIZE"||
+                    (fit.cube&&std::abs(fit.cube->edge-.20)<.01);
                   if(fit.cube&&std::abs(fit.cube->edge-.35)<.01&&within()){
                     nvwa::b130_pnp::Solid solid;solid.center=fit.cube->center;
                     solid.axes=fit.cube->axes;solid.edge=fit.cube->edge;
@@ -3920,14 +3981,25 @@ private:
                   }
                 }
                 const int pi=job.far_pose[j];
-                if(!accepted&&pnp_enabled&&pi>=0&&size_t(pi)<job.zoom_pose.size()&&within()){
-                  const auto measured=nvwa::measureVisibleEdges(cloud);
+                const auto* pose=pi>=0&&size_t(pi)<job.zoom_pose.size()?&job.zoom_pose[size_t(pi)]:
+                  job.seg_roi[j]?&*job.seg_roi[j]:nullptr;
+                if(job.seg_roi[j]&&(!material||competing)){
+                  accepted.reset();reason=competing?"COMPETING_TOP":"MATERIAL";
+                }else if(!accepted&&job.seg_roi[j]&&job.far_corners[j]<3){
+                  reason="TOO_FEW_POINTS";
+                }else if(!accepted&&pnp_enabled&&pose&&within()){
+                  if(!saved.measured)saved.measured=nvwa::measureVisibleEdges(cloud);
+                  const auto& measured=*saved.measured;
                   if(within()){
                     cv::Mat small;cv::resize(native,small,hsv.size(),0,0,cv::INTER_NEAREST);
-                    const auto fit=nvwa::b130_pnp::recover(job.zoom_pose[size_t(pi)],cls,cloud,measured,
+                    const auto fit=nvwa::b130_pnp::recover(*pose,cls,cloud,measured,
                       small,hsv,K,D,int(im.width),int(im.height),sx,sy,within);
                     reason=fit.reason;add(audit,"b131_local_pnp",fit.reason);
-                    if(fit.cube){accepted=fit.cube;partial=fit.partial;volume=fit.volume;source="LOCAL_PNP_RGBD";}
+                    add(audit,"b131_local_best_support",std::to_string(fit.best_support));
+                    add(audit,"b131_local_depth_pass",std::to_string(fit.depth_pass));
+                    add(audit,"b131_local_mask_pass",std::to_string(fit.mask_pass));
+                    if(fit.cube){accepted=fit.cube;partial=fit.partial;volume=fit.volume;
+                      source=job.seg_roi[j]?"LOCAL_SEG_ROI_RGBD":"LOCAL_PNP_RGBD";}
                   }
                 }
               }
@@ -3942,6 +4014,8 @@ private:
             const size_t si=job.seg_frame.instances.size()+64+size_t(j);
             Status row;row.name="b54/inferred_display/"+std::to_string(si);
             row.hardware_id=im.header.frame_id;row.level=Status::OK;row.message="B131_LOCAL_RGBD_DISPLAY_ONLY";
+            add(row,"b131_local_index",std::to_string(j));
+            add(row,"b131_local_roi",job.local_roi_state[j]);
             add(row,"b131_local_source",source);add(row,"b131_local_result",reason);
             add(row,"top_candidate","false");add(row,"physical_top","false");add(row,"up","UNKNOWN");
             add(row,"size_status","NOT_MEASURED");add(row,"inferred","true");
@@ -7115,7 +7189,10 @@ private:
                     poses<<"\n";
                   }
                 };
-                dump("global",request->pose_boxes);dump("crop",request->zoom_pose);poses.close();
+                dump("global",request->pose_boxes);dump("crop",request->zoom_pose);
+                for(int k=0;k<2;++k)if(request->seg_roi[k])
+                  dump(k?"seg_roi_upper":"seg_roi_lower",std::array<nvwa::PoseBox,1>{{*request->seg_roi[k]}});
+                poses.close();
               }
               std::ofstream decisions(path/"decisions.txt");
               decisions.exceptions(std::ios::badbit|std::ios::failbit);
@@ -7129,7 +7206,8 @@ private:
               RCLCPP_WARN(get_logger(),"RGB-D evidence capture failed: %s",ex.what());
             }
           };
-          if(events)recorder.offer(capture_now,target_index>=0,manual,std::move(save));
+          if(events)recorder.offer(capture_now,target_index>=0,manual,std::move(save),
+            bool(request->local_layers));
           else{++capture_count;save();}
         }
         // Border sampling is after the published snapshot and all task decisions.

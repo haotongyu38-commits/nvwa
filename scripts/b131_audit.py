@@ -36,8 +36,10 @@ PARENT = ("session stamp_ns sequence index seg_class box score geom_mask_source 
 MATCH = ("session stamp_ns sequence source index class score box pose matched iou coverage "
          "match_score seg_gap pose_gap reason").split()
 LOCAL = ("session stamp_ns sequence index b131_local_source b131_local_class b131_local_box "
+         "b131_local_roi b131_local_decode b131_local_kpts b131_local_reused b131_local_quad_iou "
+         "b131_local_350 b131_local_200 b131_local_best_support b131_local_depth_pass b131_local_mask_pass "
          "b131_local_points b131_local_z_m b131_local_mask_fit b131_local_pnp b131_local_support "
-         "b131_local_foreign b131_local_free b131_local_result").split()
+         "b131_local_foreign b131_local_free b131_local_result range_m outcome").split()
 
 
 def bucket(z):
@@ -97,6 +99,10 @@ def write_overview(path, stats, root):
     lines.extend(f"  {k}  {v}" for k, v in stats["local_results"].most_common())
     lines.append("独立局部结果最终显示等级")
     lines.extend(f"  {k}  {v}" for k, v in stats["local_levels"].most_common())
+    lines.append("局部 ROI 来源 / 关键点解码 / 复测结果")
+    lines.extend(f"  {k}  {v}" for k, v in stats["local_roi_results"].most_common())
+    lines.append("入队后的去向（按 ROI 来源分组，补充面证据不新增方块）")
+    lines.extend(f"  {k}  {v}" for k, v in stats["local_outcomes"].most_common())
     lines.append("每帧裁剪提议结果（非逐候选拒因）")
     lines.extend(f"  {k}  {v}" for k, v in stats["proposal_results"].most_common())
     lines.append("逐候选平面后无 CAD 拒因（按类别/距离；CAD 包含历史保持）")
@@ -135,6 +141,7 @@ def audit(root, output=None, start=0, end=None):
     errors, seen, sequences = [], set(), defaultdict(set)
     counts, results, levels, matches = Counter(), Counter(), Counter(), Counter()
     local_results, local_levels = Counter(), Counter()
+    local_roi_results, local_outcomes = Counter(), Counter()
     bins, timings = defaultdict(Counter), defaultdict(list)
     failure_bins = defaultdict(Counter)
     proposal_results = Counter()
@@ -181,6 +188,7 @@ def audit(root, output=None, start=0, end=None):
                     if k in header:
                         counts[k] += int(header[k])
                 parents, boxes, primary, layers = {}, {}, {}, []
+                local_rows, outcomes = [], {}
                 for name, v, message in rows:
                     if name == GEOM+"_audit":
                         parents.setdefault(v["index"], v)
@@ -191,18 +199,34 @@ def audit(root, output=None, start=0, end=None):
                         if output:
                             writers["matches"].writerow({**v, **ids, "reason": message})
                     elif name.startswith("b54/b131_local/"):
-                        local_results[v.get("b131_local_result", "UNKNOWN")] += 1
-                        if output:
-                            writers["local"].writerow({**v, **ids, "index": name.rsplit("/", 1)[-1]})
+                        result = v.get("b131_local_result", "UNKNOWN")
+                        local_results[result] += 1
+                        roi = v.get("b131_local_roi", "LEGACY")
+                        decode = v.get("b131_local_decode", "UNKNOWN")
+                        local_roi_results[f"{roi}/{decode}/{result}"] += 1
+                        local_rows.append((name.rsplit("/", 1)[-1], v))
                     elif message == "B131_LOCAL_RGBD_DISPLAY_ONLY":
                         tier = v.get("upper_evidence_level", v.get("geometry_use", "UNRATED"))
                         local_levels[tier] += 1
+                        outcome = tier
+                        if "b130_pnp_face_evidence_for" in v:
+                            outcome = "FACE_UPDATE"
+                        elif "b130_pnp_conflict_row" in v:
+                            outcome = "CONFLICT"
+                        local_outcomes[v.get("b131_local_roi", "LEGACY")+"/"+outcome] += 1
+                        if "b131_local_index" in v:
+                            outcomes[v["b131_local_index"]] = outcome
                     elif v.get("b130_stack_source") == "B131_RAW_PARENT":
                         tier = v.get("upper_evidence_level", v.get("geometry_use", "UNRATED"))
                         levels[tier] += 1
                         layers.append(v["b130_stack_layer"]+"="+tier)
                     elif "size_audit_median_z_m" in v and "span_lattice_cell" not in v:
                         primary.setdefault(name.rsplit("/", 1)[-1], v)
+                if output:
+                    for index, values in local_rows:
+                        writers["local"].writerow({**values, **ids, "index": index,
+                            "range_m": bucket(values.get("b131_local_z_m")),
+                            "outcome": outcomes.get(index, "")})
                 frame["layer_results"] = "|".join(layers)
                 if output:
                     writers["frames"].writerow(frame)
@@ -242,6 +266,7 @@ def audit(root, output=None, start=0, end=None):
                  class_range_failures=failure_bins, class_range_details=detail_bins,
                  proposal_results=proposal_results,
                  local_results=local_results, local_levels=local_levels,
+                 local_roi_results=local_roi_results, local_outcomes=local_outcomes,
                  timing={k: percentiles(v) for k, v in timings.items()})
     if output:
         write_overview(output/"诊断总结.txt", stats, root)

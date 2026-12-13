@@ -18,7 +18,7 @@ class Capture {
   std::deque<Save> history_,queue_;
   bool stop_=false;
   int post_=0;
-  int64_t next_=0;
+  int64_t next_=0,next_pair_=0;
   size_t total_=0,dropped_=0,automatic_=0;
   bool manual_burst_=false;
   std::thread writer_;
@@ -55,14 +55,17 @@ class Capture {
   bool wants()const{
     return writer_.joinable()&&total_<48;
   }
-  void offer(int64_t now,bool trigger,bool manual,Save save){
+  void offer(int64_t now,bool trigger,bool manual,Save save,bool pair=false){
     if(!wants())return;
     if(post_&&!manual){--post_;submit(std::move(save),manual_burst_);return;}
-    if(manual||(trigger&&automatic_<40&&now>=next_)){
+    // A tall box can otherwise consume the cooldown before a split appears.
+    // Both triggers share the same queue and automatic/manual frame limits.
+    if(manual||(automatic_<40&&((trigger&&now>=next_)||(pair&&now>=next_pair_)))){
       manual_burst_=manual;
       for(auto& prev:history_)submit(std::move(prev),manual);
       history_.clear();submit(std::move(save),manual);post_=2;
       next_=now+12000000000LL;
+      if(pair)next_pair_=next_;
     }else{
       if(history_.size()==2)history_.pop_front();
       history_.push_back(std::move(save));

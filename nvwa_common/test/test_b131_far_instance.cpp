@@ -38,6 +38,23 @@ int main(){
   const auto ok=[](){return true;};
   auto a=b131::children(p,{upper,lower},W,H,ok);
   assert(a.valid()&&a.lower==1&&a.upper==0&&a.evidence.parent_coverage==1.);
+  {
+    std::vector<SegInstance> masks{upper,lower};
+    for(int layer=0;layer<2;++layer){
+      assert(b131::allowSegRoi(true,a,masks,layer,-1));
+      assert(!b131::allowSegRoi(false,a,masks,layer,-1));
+      assert(!b131::allowSegRoi(true,a,masks,layer,0));
+    }
+    assert(!b131::allowSegRoi(true,{},masks,0,-1));
+    auto bad=a;bad.evidence.valid=false;
+    assert(!b131::allowSegRoi(true,bad,masks,0,-1));
+    masks[0].box.class_id=2;
+    assert(!b131::allowSegRoi(true,a,masks,0,-1));
+    masks[1].box.class_id=2;
+    assert(!b131::allowSegRoi(true,a,masks,1,-1));
+    masks.clear();
+    assert(!b131::allowSegRoi(true,a,masks,0,-1));
+  }
   std::array<std::array<double,4>,2> boxes{{{{530,372,664,474}},{{530,270,664,372}}}};
   assert(b131::agrees(a,{upper,lower},boxes));
   std::swap(boxes[0],boxes[1]);assert(!b131::agrees(a,{upper,lower},boxes));
@@ -70,6 +87,14 @@ int main(){
     recorder.offer(1000000000LL,false,true,[&]{written.push_back(8);});
   }
   assert((written==std::vector<int>{1,2,3,4,5,6,7,8}));
+  {
+    std::atomic<int> done{0};
+    b131::Capture recorder(true);
+    for(int i=0;i<9;++i)
+      recorder.offer(i*33000000LL,true,false,[&]{++done;},i>=3);
+    // A split inside the high-box cooldown gets a burst of its own, once.
+    assert(recorder.count()==6&&recorder.dropped()==0);
+  }
   b131::Capture disabled(false);assert(!disabled.wants());
   std::cout<<"PASS B131 target, layer order, ambiguity, frame isolation, capture and drain\n";
 }
