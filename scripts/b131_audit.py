@@ -25,7 +25,13 @@ FRAME = ("session stamp_ns sequence detail geometry_ms geometry_age_ms depth_del
 PARENT = ("session stamp_ns sequence index seg_class box score geom_mask_source size_audit_median_z_m "
           "range_m pose_class geom_attempted geom_fit_input geom_plane_measured geom_fail_reason "
           "geom_cad_available coast_applied upper_evidence_level upper_evidence_reason "
-          "span_lattice_cells b130_pnp_result b131_result layer_results").split()
+          "span_lattice_cells size_reject_reason outline_mm supported_span_mm size_audit_top_veto "
+          "size_audit_top_requested size_audit_clipped size_audit_span_rejects_top "
+          "far_mask_reason far_mask_350 far_mask_200 far_mask_quad far_mask_quad_iou "
+          "far_mask_rectified_iou far_mask_distance_m far_mask_band_mm far_mask_rms_mm "
+          "far_mask_inlier_fraction b128_metric_rect_reason b128_metric_rect_mask_iou "
+          "b128_metric_rect_mask_coverage b128_metric_rect_plane_cover b128_metric_rect_foreign "
+          "b128_metric_rect_budget b130_pnp_result b131_result layer_results").split()
 MATCH = ("session stamp_ns sequence source index class score box pose matched iou coverage "
          "match_score seg_gap pose_gap reason").split()
 LOCAL = ("session stamp_ns sequence index b131_local_source b131_local_class b131_local_box "
@@ -90,6 +96,20 @@ def write_overview(path, stats, root):
     lines.extend(f"  {k}  {v}" for k, v in stats["local_results"].most_common())
     lines.append("独立局部结果最终显示等级")
     lines.extend(f"  {k}  {v}" for k, v in stats["local_levels"].most_common())
+    lines.append("逐候选 CAD 终态拒因（按类别/距离；CAD 包含历史保持）")
+    for key, values in sorted(stats["class_range_m"].items()):
+        fail = stats["class_range_failures"].get(key, {})
+        fail_text = ", ".join(f"{k}={v}" for k, v in sorted(fail.items()) if k != "OK") or "无拒绝"
+        lines.append(
+            f"  {key}: candidate={values['candidates']} plane={values['plane']} "
+            f"CAD={values['cad']} coast={values['cad_coast']} direct={values['cad_without_coast']} "
+            f"fail[{fail_text}]")
+        detail = stats["class_range_details"].get(key, {})
+        for field in ("far_mask_quad", "far_mask_350", "far_mask_200", "size_reject_reason",
+                      "b128_metric_rect_reason"):
+            if field in detail:
+                counts_text = ", ".join(f"{k}={v}" for k, v in sorted(detail[field].items()))
+                lines.append(f"    {field}: {counts_text}")
     lines.append("关联结果")
     lines.extend(f"  {k}  {v}" for k, v in stats["association"].most_common())
     lines.append("耗时分位数（毫秒）")
@@ -112,6 +132,8 @@ def audit(root, output=None, start=0, end=None):
     counts, results, levels, matches = Counter(), Counter(), Counter(), Counter()
     local_results, local_levels = Counter(), Counter()
     bins, timings = defaultdict(Counter), defaultdict(list)
+    failure_bins = defaultdict(Counter)
+    detail_bins = defaultdict(lambda: defaultdict(Counter))
     with ExitStack() as stack:
         writers = {}
         if output:
@@ -184,7 +206,14 @@ def audit(root, output=None, start=0, end=None):
                     if i == header.get("b131_parent"):
                         row.update(b131_result=header.get("b131_result", ""), layer_results=frame["layer_results"])
                     cad, coast = a.get("geom_cad_available") == "true", a.get("coast_applied") == "true"
-                    group = bins[a["seg_class"]+"/"+row["range_m"]]
+                    group_key = a["seg_class"]+"/"+row["range_m"]
+                    group = bins[group_key]
+                    failure_bins[group_key][a.get("geom_fail_reason") or "UNKNOWN"] += 1
+                    for field in ("far_mask_quad", "far_mask_350", "far_mask_200",
+                                  "size_reject_reason", "b128_metric_rect_reason"):
+                        value = row.get(field, "")
+                        if value not in ("", "--"):
+                            detail_bins[group_key][field][value] += 1
                     for c in (counts, group):
                         c["candidates"] += 1
                         c["plane"] += a.get("geom_plane_measured") == "true"
@@ -199,6 +228,7 @@ def audit(root, output=None, start=0, end=None):
                  sessions={s: dict(first=min(q), last=max(q), sequence_gaps=max(q)-min(q)+1-len(q))
                            for s, q in sequences.items()}, results=results, layer_levels=levels,
                  association=matches, class_range_m=bins,
+                 class_range_failures=failure_bins, class_range_details=detail_bins,
                  local_results=local_results, local_levels=local_levels,
                  timing={k: percentiles(v) for k, v in timings.items()})
     if output:

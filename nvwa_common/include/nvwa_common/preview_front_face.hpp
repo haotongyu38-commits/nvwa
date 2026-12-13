@@ -181,7 +181,9 @@ inline std::optional<LocalCube> previewFrontFaceCube(const MeasuredCuboid& m,
 }
 // Independent of YOLO Pose indices: a convex, nearly complete Seg silhouette
 // supplies four ordered boundary pixels. No synthetic keypoint is passed to PnP.
-inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double sx,double sy,std::string* reason=nullptr){
+inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double sx,double sy,
+    std::string* reason=nullptr,double* iou_out=nullptr){
+  if(iou_out)*iou_out=-1.;
   const auto fail=[&](const char* why)->std::vector<cv::Point2d>{if(reason)*reason=why;return {};};
   if(mask.empty()||mask.type()!=CV_8UC1||!(sx>0.)||!(sy>0.))return fail("MASK_INVALID");
   std::vector<std::vector<cv::Point>> contours;
@@ -212,7 +214,9 @@ inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double 
   cv::compare(mask(roi),0,binary,cv::CMP_GT);
   cv::bitwise_and(binary,polygon,overlap);
   const int inter=cv::countNonZero(overlap),uni=cv::countNonZero(mask)+cv::countNonZero(polygon)-inter;
-  if(uni<=0||double(inter)/uni<.91)return fail("MASK_IOU");
+  const double iou=uni>0?double(inter)/uni:0.;
+  if(iou_out)*iou_out=iou;
+  if(uni<=0||iou<.91)return fail("MASK_IOU");
   std::vector<cv::Point2d> out;
   for(const auto& p:quad)out.emplace_back(p.x/sx,p.y/sy);
   if(reason)*reason="OK";
@@ -222,7 +226,9 @@ inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double 
 // Recover a square in metric plane coordinates, never an image-space
 // bounding rectangle. Retain the independent mask IoU and depth gates.
 inline std::vector<cv::Point2d> previewRectifiedMaskQuad(const MeasuredCuboid& m,
-    const cv::Mat& mask,double sx,double sy,const cv::Mat& K,const cv::Mat& D,double plane_rms_limit=.006){
+    const cv::Mat& mask,double sx,double sy,const cv::Mat& K,const cv::Mat& D,
+    double plane_rms_limit=.006,double* iou_out=nullptr){
+  if(iou_out)*iou_out=-1.;
   if(!m.single_face||mask.empty()||mask.type()!=CV_8UC1||sx<=0||sy<=0)return {};
   const auto& plane=*m.single_face;
   if(std::abs(plane.normal.z())<.45||!std::isfinite(plane.rmse)||plane.rmse>plane_rms_limit)return {};
@@ -261,7 +267,9 @@ inline std::vector<cv::Point2d> previewRectifiedMaskQuad(const MeasuredCuboid& m
   cv::fillConvexPoly(predicted,poly,cv::Scalar(255));
   cv::compare(mask,0,binary,cv::CMP_GT);cv::bitwise_and(predicted,binary,inter);
   const int both=cv::countNonZero(inter),total=cv::countNonZero(predicted)+cv::countNonZero(binary)-both;
-  return total>0&&double(both)/total>=.91?out:std::vector<cv::Point2d>{};
+  const double iou=total>0?double(both)/total:0.;
+  if(iou_out)*iou_out=iou;
+  return total>0&&iou>=.91?out:std::vector<cv::Point2d>{};
 }
 
 // Independent far-range fallback. The original native RGB mask supplies
@@ -274,6 +282,8 @@ struct FarMaskCubeResult {
   std::vector<LocalCube> cells;
   std::string reason="NOT_ATTEMPTED",base_reason="--",top_reason="--",quad_reason="--";
   double distance_m=0.,band_m=0.,rms_m=0.,inlier_fraction=0.;
+  // Diagnostic only: preserve the measured IoU for both unchanged quad gates.
+  double quad_iou=-1.,rectified_iou=-1.;
   // T1 telemetry only. Input is the already mask-filtered sampled cloud.
   size_t mask_cloud_points=0,plane_hits=0;
   bool plane_hits_available=false;
@@ -322,9 +332,9 @@ inline FarMaskCubeResult previewFarMaskCube(
   cv::Mat localK=K.clone();
   localK.at<double>(0,2)-=roi.x;localK.at<double>(1,2)-=roi.y;
   const cv::Mat mask=native_mask(roi);
-  auto quad=previewFrontMaskQuad(mask,1.,1.,&out.quad_reason);
+  auto quad=previewFrontMaskQuad(mask,1.,1.,&out.quad_reason,&out.quad_iou);
   if(quad.empty()&&out.quad_reason!="MASK_CLIPPED"){
-    quad=previewRectifiedMaskQuad(m,mask,1.,1.,localK,D,rms_limit);
+    quad=previewRectifiedMaskQuad(m,mask,1.,1.,localK,D,rms_limit,&out.rectified_iou);
     if(!quad.empty())out.quad_reason="RECTIFIED_OK";
   }
   if(quad.empty()){out.reason=out.quad_reason;return out;}

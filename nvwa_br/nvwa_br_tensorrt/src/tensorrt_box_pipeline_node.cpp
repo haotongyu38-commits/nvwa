@@ -3085,6 +3085,8 @@ private:
       add(evidence,"far_mask_reason",far_mask.reason);
       add(evidence,"far_mask_350",far_mask.base_reason);add(evidence,"far_mask_200",far_mask.top_reason);
       add(evidence,"far_mask_quad",far_mask.quad_reason);
+      add(evidence,"far_mask_quad_iou",cv::format("%.4f",far_mask.quad_iou));
+      add(evidence,"far_mask_rectified_iou",cv::format("%.4f",far_mask.rectified_iou));
       add(evidence,"far_mask_distance_m",cv::format("%.3f",far_mask.distance_m));
       add(evidence,"far_mask_band_mm",cv::format("%.2f",1000.*far_mask.band_m));
       add(evidence,"far_mask_rms_mm",cv::format("%.2f",1000.*far_mask.rms_m));
