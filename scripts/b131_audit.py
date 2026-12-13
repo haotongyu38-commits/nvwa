@@ -20,13 +20,17 @@ FRAME = ("session stamp_ns sequence detail geometry_ms geometry_age_ms depth_del
          "b131_crop_detect b131_crop_seg b131_children b131_coverage b131_child_pose b131_kpts "
          "b131_lower_points b131_upper_points b131_child_cad b131_child_contact b131_volume "
          "b131_iou b131_holdout_points b131_seam_both b131_seam_hits b131_extent_m b131_offset_m "
-         "b131_result b131_ms b131_capture_enqueued b131_capture_dropped layer_results").split()
+         "b131_result b131_ms b131_local_attempts b131_local_queued b131_local_total_ms "
+         "b131_capture_enqueued b131_capture_dropped layer_results").split()
 PARENT = ("session stamp_ns sequence index seg_class box score geom_mask_source size_audit_median_z_m "
           "range_m pose_class geom_attempted geom_fit_input geom_plane_measured geom_fail_reason "
           "geom_cad_available coast_applied upper_evidence_level upper_evidence_reason "
           "span_lattice_cells b130_pnp_result b131_result layer_results").split()
 MATCH = ("session stamp_ns sequence source index class score box pose matched iou coverage "
          "match_score seg_gap pose_gap reason").split()
+LOCAL = ("session stamp_ns sequence index b131_local_source b131_local_class b131_local_box "
+         "b131_local_points b131_local_z_m b131_local_mask_fit b131_local_pnp b131_local_support "
+         "b131_local_foreign b131_local_free b131_local_result").split()
 
 
 def bucket(z):
@@ -82,6 +86,10 @@ def write_overview(path, stats, root):
     lines.extend(f"  {k}  {v}" for k, v in stats["results"].most_common())
     lines.append("新增层最终显示等级和去重结果")
     lines.extend(f"  {k}  {v}" for k, v in stats["layer_levels"].most_common())
+    lines.append("独立局部复测（候选次数，非物理物体数）")
+    lines.extend(f"  {k}  {v}" for k, v in stats["local_results"].most_common())
+    lines.append("独立局部结果最终显示等级")
+    lines.extend(f"  {k}  {v}" for k, v in stats["local_levels"].most_common())
     lines.append("关联结果")
     lines.extend(f"  {k}  {v}" for k, v in stats["association"].most_common())
     lines.append("耗时分位数（毫秒）")
@@ -92,7 +100,7 @@ def write_overview(path, stats, root):
     for session, meta in stats["sessions"].items():
         lines.append(f"会话 {session}，保留序号 {meta['first']}–{meta['last']}，区间内缺号 {meta['sequence_gaps']}。")
     lines.extend(["", "缺号可能来自限频、过期、队列跳过或日志丢失。原始帧按事件采样。",
-                  "详见 frames.csv、parents.csv、matches.csv 和 summary.json。"])
+                  "详见 frames.csv、parents.csv、matches.csv、local.csv 和 summary.json。"])
     lines.extend("读取警告  "+e for e in stats["errors"])
     path.write_text("\n".join(lines)+"\n", encoding="utf-8")
 
@@ -102,12 +110,13 @@ def audit(root, output=None, start=0, end=None):
     files = [trace] if trace.is_file() else sorted(p for p in trace.glob("*.jsonl.gz") if not p.is_symlink())
     errors, seen, sequences = [], set(), defaultdict(set)
     counts, results, levels, matches = Counter(), Counter(), Counter(), Counter()
+    local_results, local_levels = Counter(), Counter()
     bins, timings = defaultdict(Counter), defaultdict(list)
     with ExitStack() as stack:
         writers = {}
         if output:
             output.mkdir(parents=True, exist_ok=True)
-            for name, fields in (("frames", FRAME), ("parents", PARENT), ("matches", MATCH)):
+            for name, fields in (("frames", FRAME), ("parents", PARENT), ("matches", MATCH), ("local", LOCAL)):
                 f = stack.enter_context((output/(name+".csv")).open("w", encoding="utf-8-sig", newline=""))
                 writers[name] = csv.DictWriter(f, fields, extrasaction="ignore")
                 writers[name].writeheader()
@@ -136,10 +145,13 @@ def audit(root, output=None, start=0, end=None):
                 for k in ("geometry_skipped", "geometry_expired", "geometry_errors", "b131_capture_dropped"):
                     if k in frame:
                         counts[k+"_max"] = max(counts[k+"_max"], int(frame[k]))
-                for k in ("geometry_ms", "geometry_age_ms", "b131_ms", "roi_stage_ms"):
+                for k in ("geometry_ms", "geometry_age_ms", "b131_ms", "b131_local_total_ms", "roi_stage_ms"):
                     if frame.get(k) not in (None, "--"):
                         timings[k].append(float(frame[k]))
                 results[header.get("b131_result", "NO_TRACE_FIELD")] += 1
+                for k in ("b131_local_attempts", "b131_local_queued"):
+                    if k in header:
+                        counts[k] += int(header[k])
                 parents, boxes, primary, layers = {}, {}, {}, []
                 for name, v, message in rows:
                     if name == GEOM+"_audit":
@@ -150,6 +162,13 @@ def audit(root, output=None, start=0, end=None):
                         matches[v["source"]+"/"+message] += 1
                         if output:
                             writers["matches"].writerow({**v, **ids, "reason": message})
+                    elif name.startswith("b54/b131_local/"):
+                        local_results[v.get("b131_local_result", "UNKNOWN")] += 1
+                        if output:
+                            writers["local"].writerow({**v, **ids, "index": name.rsplit("/", 1)[-1]})
+                    elif message == "B131_LOCAL_RGBD_DISPLAY_ONLY":
+                        tier = v.get("upper_evidence_level", v.get("geometry_use", "UNRATED"))
+                        local_levels[tier] += 1
                     elif v.get("b130_stack_source") == "B131_RAW_PARENT":
                         tier = v.get("upper_evidence_level", v.get("geometry_use", "UNRATED"))
                         levels[tier] += 1
@@ -180,6 +199,7 @@ def audit(root, output=None, start=0, end=None):
                  sessions={s: dict(first=min(q), last=max(q), sequence_gaps=max(q)-min(q)+1-len(q))
                            for s, q in sequences.items()}, results=results, layer_levels=levels,
                  association=matches, class_range_m=bins,
+                 local_results=local_results, local_levels=local_levels,
                  timing={k: percentiles(v) for k, v in timings.items()})
     if output:
         write_overview(output/"诊断总结.txt", stats, root)
