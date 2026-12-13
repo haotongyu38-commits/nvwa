@@ -146,6 +146,9 @@ class BoxPipeline final:public rclcpp::Node {
     nvwa::b131::Children far_children;
     std::shared_ptr<const std::array<nvwa::SegInstance,2>> local_layers;
     std::array<int,2> far_pose{{-1,-1}},far_corners{{0,0}};
+    // Same-frame local masks are separate from raw model output.
+    std::array<int,2> far_single{{-1,-1}};
+    std::shared_ptr<const std::array<nvwa::SegInstance,2>> local_novel;
     bool targeted()const{return zoom_mode==6||zoom_mode==7;}
     std::vector<nvwa::PoseBox> zoom_pose;
     std::vector<nvwa::SegInstance> zoom_seg;
@@ -820,12 +823,12 @@ private:
               ++job->roi_processed;if(k.count>=4)++job->roi_valid;
             }
           }
-          if(job->targeted()&&job->far_children.valid()&&budget()){
+          if(job->targeted()&&(job->far_children.valid()||job->far_single[0]>=0)&&budget()){
             try{
               std::array<nvwa_trt::R9Roi,2> transforms;
               int count=0;std::array<int,2> layers{};
               for(int k=0;k<2;++k)if(job->far_pose[k]>=0){
-                const int index=k?job->far_children.upper:job->far_children.lower;
+                const int index=job->far_children.valid()?(k?job->far_children.upper:job->far_children.lower):job->far_single[k];
                 const auto roi=nvwa_trt::prepareR9Roi(rgb,job->zoom_seg.at(index),roi_engine_->input(count));
                 if(roi){transforms[count]=*roi;layers[count++]=k;}
               }
@@ -863,6 +866,13 @@ private:
             (*masks)[i].box=child.box;(*masks)[i].mask.swap(child.mask);
           }
           job->local_layers=std::move(masks);
+        }else if(job->far_single[0]>=0){
+          auto masks=std::make_shared<std::array<nvwa::SegInstance,2>>();
+          for(int i=0;i<2;++i)if(job->far_single[i]>=0){
+            auto& child=job->zoom_seg.at(size_t(job->far_single[i]));
+            (*masks)[i].box=child.box;(*masks)[i].mask.swap(child.mask);
+          }
+          job->local_novel=std::move(masks);
         }
         job->zoom_input.reset();
         for(auto& s:job->zoom_seg)std::vector<uint8_t>().swap(s.mask);
@@ -3725,6 +3735,7 @@ private:
     // No references to phase-local data escape finalize(). The parent
     // stays intact through the ordinary CAD, tracking and association paths.
     int64_t far_elapsed_ns=0;
+    bool far_stack_supported=false;
     const auto remeasure=[&](){
       if(!far_work){
         add(task.status[0],"b131_result",job.far_target.parent<0?"NO_PARENT":
@@ -3832,12 +3843,114 @@ private:
       const char* reason="EXCEPTION";
       try{reason=evaluate();}catch(const cv::Exception&){reason="CV_EXCEPTION";}
       far_elapsed_ns=steadyNs()-start;
+      far_stack_supported=std::string(reason)=="PREVIEW_QUEUED"||std::string(reason)=="SHADOW_SUPPORTED";
       add(task.status[0],"b131_result",reason);
       add(task.status[0],"b131_ms",std::to_string(far_elapsed_ns*1e-6));
     };
     // Charge the new preview against the existing material compute pool.
     // Shadow runs last and cannot insert or remove display candidates.
     if(job.zoom_mode==7)remeasure();
+    // A truncated parent must not veto a separately observed child. Test
+    // local masks against native RGB-D, not against a nominal 700 mm extent.
+    // Results use the established inferred-only dedup/display channel.
+    const auto remeasureLocal=[&](){
+      const auto* layers=job.local_layers?job.local_layers.get():job.local_novel.get();
+      if(!layers||far_stack_supported)return;
+      const int64_t started=steadyNs();
+      const auto within=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&
+        far_elapsed_ns+steadyNs()-started<4500000LL;};
+      int attempted=0,queued=0;
+      for(int j=0;j<2;++j){
+        const auto& layer=layers->at(j);
+        if(layer.mask.size()!=size_t(im.width)*im.height)continue;
+        const int cls=layer.box.class_id;
+        if(cls<0||cls>2)continue;
+        Status audit;audit.name="b54/b131_local/"+std::to_string(j);
+        audit.hardware_id=im.header.frame_id;audit.level=Status::OK;
+        add(audit,"b131_local_source",job.local_layers?"CHILD_MASK":"NOVEL_MASK");
+        add(audit,"b131_local_class",std::to_string(cls));
+        const auto& box=layer.box;
+        add(audit,"b131_local_box",cv::format("%.2f,%.2f,%.2f,%.2f",box.x1,box.y1,box.x2,box.y2));
+        std::optional<nvwa::LocalCube> accepted;
+        bool partial=false,volume=false;
+        std::string source="NONE",reason="BUDGET";
+        try{
+          if(within()&&steadyNs()-work_start<21000000LL){
+            ++attempted;
+            const auto cloud=nvwa::physicalCloud(sample(layer,0));
+            add(audit,"b131_local_points",std::to_string(cloud.size()));
+            reason="POINT_COUNT";
+            if(cloud.size()>=80&&cloud.size()<=1600&&within()){
+              std::vector<double> depths;depths.reserve(cloud.size());
+              for(const auto& v:cloud)depths.push_back(v.z());
+              auto middle=depths.begin()+depths.size()/2;std::nth_element(depths.begin(),middle,depths.end());
+              const double z=*middle;
+              add(audit,"b131_local_z_m",std::to_string(z));
+              reason="RANGE";
+              if(z>=1.5&&z<=4.&&within()){
+                cv::Mat native(int(im.height),int(im.width),CV_8UC1,const_cast<uint8_t*>(layer.mask.data()));
+                const cv::Rect roi=(cv::boundingRect(native)+cv::Size(12,12)-cv::Point(6,6))&
+                  cv::Rect(0,0,int(im.width),int(im.height));
+                // Independent native-mask geometry evaluates both physical
+                // sizes. No assumed nominal layer split or parent height.
+                if(cls<2&&roi.area()>0&&zoomMaterial(im,layer)&&within()){
+                  const auto fit=nvwa::previewFarMaskCube(cloud,native,K,D,roi,false);
+                  reason=fit.reason;
+                  add(audit,"b131_local_mask_fit",fit.reason);
+                  if(fit.cube&&std::abs(fit.cube->edge-.35)<.01&&within()){
+                    nvwa::b130_pnp::Solid solid;solid.center=fit.cube->center;
+                    solid.axes=fit.cube->axes;solid.edge=fit.cube->edge;
+                    const auto ev=nvwa::b130_pnp::evaluate(solid,cloud);
+                    add(audit,"b131_local_support",std::to_string(ev.support));
+                    add(audit,"b131_local_foreign",std::to_string(ev.foreign));
+                    add(audit,"b131_local_free",std::to_string(ev.free));
+                    if(ev.valid||ev.partial){accepted=fit.cube;partial=ev.span;volume=ev.valid;source="LOCAL_NATIVE_MASK";}
+                    else reason="DEPTH_CONFLICT";
+                  }
+                }
+                const int pi=job.far_pose[j];
+                if(!accepted&&pnp_enabled&&pi>=0&&size_t(pi)<job.zoom_pose.size()&&within()){
+                  const auto measured=nvwa::measureVisibleEdges(cloud);
+                  if(within()){
+                    cv::Mat small;cv::resize(native,small,hsv.size(),0,0,cv::INTER_NEAREST);
+                    const auto fit=nvwa::b130_pnp::recover(job.zoom_pose[size_t(pi)],cls,cloud,measured,
+                      small,hsv,K,D,int(im.width),int(im.height),sx,sy,within);
+                    reason=fit.reason;add(audit,"b131_local_pnp",fit.reason);
+                    if(fit.cube){accepted=fit.cube;partial=fit.partial;volume=fit.volume;source="LOCAL_PNP_RGBD";}
+                  }
+                }
+              }
+            }
+          }
+        }catch(const cv::Exception&){reason="CV_EXCEPTION";accepted.reset();}
+        if(!within()){accepted.reset();reason="BUDGET";}
+        if(accepted){
+          reason=job.zoom_mode==7?"PREVIEW_QUEUED":"SHADOW_SUPPORTED";
+          if(job.zoom_mode==7){
+            auto c=*accepted;c.inferred=true;c.size_status=CadSizeStatus::NOT_MEASURED;
+            const size_t si=job.seg_frame.instances.size()+64+size_t(j);
+            Status row;row.name="b54/inferred_display/"+std::to_string(si);
+            row.hardware_id=im.header.frame_id;row.level=Status::OK;row.message="B131_LOCAL_RGBD_DISPLAY_ONLY";
+            add(row,"b131_local_source",source);add(row,"b131_local_result",reason);
+            add(row,"top_candidate","false");add(row,"physical_top","false");add(row,"up","UNKNOWN");
+            add(row,"size_status","NOT_MEASURED");add(row,"inferred","true");
+            WeightedRow cell;cell.row=task.status.size();cell.seg_index=si;
+            cell.cube=c;cell.shown_cube=c;cell.inferred=true;cell.current_raw_mask=false;
+            cell.b130_pnp_preview=true;cell.b130_pnp_partial=partial;cell.b130_pnp_volume=volume;
+            auto& o=cell.observation;o.box=std::array<double,4>{box.x1,box.y1,box.x2,box.y2};
+            o.depth=c.center.z();o.cls.id=cls;o.center=std::array<double,3>{c.center.x(),c.center.y(),c.center.z()};
+            o.has_center=true;o.edge=c.edge;o.observed_color=cls<2?cls:-1;o.veto_top=cls<2;o.mixed=false;
+            weighted.push_back(std::move(cell));task.status.push_back(std::move(row));++queued;
+          }
+        }
+        add(audit,"b131_local_result",reason);task.status.push_back(std::move(audit));
+      }
+      far_elapsed_ns+=steadyNs()-started;
+      add(task.status[0],"b131_local_attempts",std::to_string(attempted));
+      add(task.status[0],"b131_local_queued",std::to_string(queued));
+      add(task.status[0],"b131_local_total_ms",std::to_string(far_elapsed_ns*1e-6));
+    };
+    if(job.zoom_mode==7)remeasureLocal();
     // Independent current-frame material proposals. This is the same input
     // route as the offline colour experiment, not a retry of failed YOLO CAD.
     // Keep detector instances, their associations, and ordinary CAD untouched.
@@ -4045,7 +4158,7 @@ private:
       }
       pnp_elapsed_ns=steadyNs()-started;
     }
-    if(job.zoom_mode==6)remeasure();
+    if(job.zoom_mode==6){remeasure();remeasureLocal();}
     add(task.status[0],"b130_pnp_enabled",pnp_enabled?"true":"false");
     add(task.status[0],"b130_pnp_eligible",std::to_string(pnp_work.size()));
     add(task.status[0],"b130_pnp_attempts",std::to_string(pnp_attempts));
@@ -6975,6 +7088,13 @@ private:
                   meta<<"child "<<k<<" "<<local.box.class_id<<" "<<local.box.score<<" "
                       <<local.box.x1<<" "<<local.box.y1<<" "<<local.box.x2<<" "<<local.box.y2<<"\n";
                 }
+                if(request->local_novel)for(int k=0;k<2;++k){
+                  const auto& local=request->local_novel->at(k);
+                  if(local.mask.empty())continue;
+                  bytes_out("novel_"+std::to_string(k)+".bin",local.mask);
+                  meta<<"novel "<<k<<" "<<local.box.class_id<<" "<<local.box.score<<" "
+                      <<local.box.x1<<" "<<local.box.y1<<" "<<local.box.x2<<" "<<local.box.y2<<"\n";
+                }
                 std::ofstream poses(path/"poses.txt");
                 poses.exceptions(std::ios::badbit|std::ios::failbit);
                 const auto dump=[&](const char* source,const auto& boxes){
@@ -7718,7 +7838,7 @@ private:
         job.far_target=currentFarTarget(job);
         job.zoom_tile=job.far_target.tile;
         if(job.far_target.parent>=0)job.proposal_reason="RAW_TALL";
-        else if(job.seg_frame.instances.empty()&&job.sequence%8==0){
+        else if(job.sequence%8==0){
           job.zoom_tile=guidedZoomTile(job);
           if(job.zoom_tile.w)job.proposal_reason="MATERIAL_EXPLORATION";
         }
@@ -7927,6 +8047,27 @@ private:
               decisions[j]=job.far_pose[k]>=0?"LOCAL_MATCH":"LOCAL_SEG_ONLY";
             }
           }
+        }else if(job.targeted()&&job.far_target.parent<0){
+          // Material-guided exploration used to end at diagnostics. Preserve up
+          // to two unique local Det+Seg matches for independent geometry only.
+          // An existing raw Pose without a Seg does not veto a new local mask.
+          size_t count=0;
+          for(size_t j=0;j<job.zoom_seg.size()&&count<2;++j){
+            if(!fresh(job.stamp_ns)||steadyNs()-start>=4000000LL)break;
+            const int i=assoc.seg_to_pose.at(j);
+            if(i<0||job.zoom_pose.at(size_t(i)).class_id!=job.zoom_seg[j].box.class_id)continue;
+            const auto& candidate=job.zoom_seg[j];
+            bool conflict=false;
+            for(const auto& old:job.seg_frame.instances)
+              if(nvwa::zoom128::conflicts(candidate.box,old.box))conflict=true;
+            for(size_t k=0;k<count;++k)
+              if(nvwa::zoom128::conflicts(candidate.box,job.zoom_seg.at(size_t(job.far_single[k])).box))conflict=true;
+            if(conflict){decisions[j]="OVERLAP_GLOBAL_OR_LOCAL";continue;}
+            if(!zoomMaterial(*job.image,candidate)){decisions[j]="MATERIAL_GATE";continue;}
+            job.far_single[count]=int(j);job.far_pose[count]=i;++count;
+            decisions[j]="INDEPENDENT_LOCAL_MASK";
+          }
+          split.reason=count?"INDEPENDENT_LOCAL_MASK":"NO_INDEPENDENT_LOCAL_MASK";
         }else if(!job.targeted()&&job.zoom_mode>=3){
           splitZoom(job,assoc,decisions,split,start);
         }
