@@ -78,7 +78,11 @@ case "${1:-}" in
 build|build-all)
   git diff --quiet HEAD -- || { echo "[B123] Tracked source has local changes; commit or preserve them before building." >&2; exit 2; }
   rm -f "$receipt"
-  colcon build --symlink-install --packages-select nvwa_interfaces nvwa_common nvwa_br_tensorrt \
+  executor_args=()
+  if [[ "${2:-}" == --low-memory ]]; then
+    executor_args=(--executor sequential)
+  fi
+  colcon build "${executor_args[@]}" --symlink-install --packages-select nvwa_interfaces nvwa_common nvwa_br_tensorrt \
     --cmake-args -DNVWA_BUILD_TENSORRT=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
   source install/local_setup.bash
   verify_b123_binaries

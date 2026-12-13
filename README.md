@@ -24,6 +24,10 @@ bash scripts/b131.sh debug
 
 若已建好 B131 工作树，直接进入该目录。代码更新后重新 build。同一提交已构建并验证过，直接运行 `bash scripts/b131.sh debug`。权重不随 Git 分发，具体文件名和路径见 [R9 配置](configs/bringup/b56_r9.yaml)。发现 engine 不匹配时先查来源，不要把陌生文件的哈希写成可信摘要。
 
+**16 GB 内存或编译时出现大量交换读写**，建议用 `bash scripts/b131.sh build-lowmem` 替代上面的 build。这个选项逐包、单任务编译，保留测试目标、编译参数和构建回执校验。正常编译仍有进展时可以等它完成。若编译失败或已经中断，等旧进程退出后在同一目录重新执行低内存构建即可，保留 build、install 和 log。两种模式不要同时运行。
+
+编译进度按包记录。在 nvwa_common 阶段可查看 `tail -n 12 log/latest_build/nvwa_common/stdout_stderr.log`。此时 nvwa_br_tensorrt 的日志可能还没有创建。
+
 ### 2. 现场只需发一个文件
 
 1. 保持与平时相同的相机高度和角度。先拍单块，再拍同色双层，分别在约 1 m、2 m、2.5 m、3 m 停留几秒。再试错位、并排、遮挡、带 200 mm 顶块及无层缝长板。不要只拍成功画面。

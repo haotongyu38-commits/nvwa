@@ -8,6 +8,12 @@ export B128_METRIC_RECT="${B128_METRIC_RECT:-off}" B128_ZOOM=off
 export B130_STACK=1 B130_MATERIAL=1
 case "$cmd" in
   build|test) exec bash scripts/b123.sh "$cmd" ;;
+  build-lowmem)
+    # Limit both package scheduling and native compilation. In particular,
+    # the standalone and component targets compile the same large C++ source.
+    export MAKEFLAGS=-j1 CMAKE_BUILD_PARALLEL_LEVEL=1
+    echo "[B131] Low-memory build: sequential packages, one compile job, existing build cache."
+    exec bash scripts/b123.sh build --low-memory ;;
   check)
     tmp="$(mktemp -d)"
     trap 'rm -f "$tmp/check"; rmdir "$tmp"' EXIT
@@ -42,5 +48,5 @@ case "$cmd" in
     echo "Manual capture requested in ${dirs[0]}" ;;
   audit) exec python3 scripts/b131_audit.py "$@" ;;
   replay) exec bash scripts/b128_replay.sh replay "$@" ;;
-  *) echo "Usage: bash scripts/b131.sh build|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR [--out DIR]|replay ..."; exit 2 ;;
+  *) echo "Usage: bash scripts/b131.sh build|build-lowmem|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR [--out DIR]|replay ..."; exit 2 ;;
 esac
