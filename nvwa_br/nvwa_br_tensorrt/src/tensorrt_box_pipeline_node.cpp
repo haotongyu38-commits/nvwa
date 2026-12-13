@@ -7111,7 +7111,7 @@ private:
             add(meta,"geometry_ms",cv::format("%.3f",ms));
             add(meta,"detail",detail);
             if(request->debug_far){
-              add(meta,"geometry_age_ms",std::to_string((now().nanoseconds()-request->stamp_ns)*1e-6));
+              add(meta,"geometry_age_ms",std::to_string((this->now().nanoseconds()-request->stamp_ns)*1e-6));
               add(meta,"depth_delta_ns",std::to_string(r.job->rgbd.depth_delta));
               add(meta,"info_delta_ns",std::to_string(r.job->rgbd.info_delta));
               add(meta,"geometry_skipped",std::to_string(geometry_skipped_.load()));
