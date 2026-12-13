@@ -1,0 +1,75 @@
+#include <nvwa_common/b131_far_instance.hpp>
+#include <nvwa_common/b131_capture.hpp>
+#include <cassert>
+#include <atomic>
+#include <iostream>
+#include <limits>
+using namespace nvwa;
+constexpr int W=1280,H=720;
+static SegInstance rect(int x,int y,int w,int h,int c=1){
+  SegInstance s;s.box={float(x),float(y),float(x+w),float(y+h),.92f,c};
+  s.mask.resize(W*H);
+  for(int j=y;j<y+h;++j)std::fill_n(s.mask.begin()+W*j+x,w,1);
+  return s;
+}
+int main(){
+  auto p=rect(530,270,134,204);
+  const auto find=[&](const SegInstance& s,double z){
+    return b131::select({s},W,H,632,[&](int,int){return z;});
+  };
+  auto t=find(p,2.31);
+  SegInstance crop;
+  crop.box={20.f,30.f,60.f,90.f,.9f,1};
+  crop.mask.assign(size_t(t.tile.w)*t.tile.h,0);
+  for(int y=30;y<90;++y)std::fill_n(crop.mask.begin()+y*t.tile.w+20,40,1);
+  assert(zoom128::liftMask(crop,t.tile,W,H));
+  assert(crop.box.x1==20+t.tile.x&&crop.box.y2==90+t.tile.y);
+  assert(crop.mask[(t.tile.y+30)*W+t.tile.x+20]&&crop.mask.size()==W*H);
+  assert(t.parent==0&&t.tile.w==384&&t.tile.y<220&&t.tile.y+t.tile.h>474);
+  assert(find(p,1.2).parent<0&&find(p,0).parent<0&&find(p,5).parent<0);
+  assert(find(p,std::numeric_limits<double>::quiet_NaN()).parent<0);
+  assert(find(rect(2,270,130,204),2.31).parent<0);
+  assert(find(rect(530,270,134,204,2),2.31).parent<0);
+  assert(find(rect(530,270,134,105),2.31).parent<0);
+  auto sparse=p;sparse.mask.assign(W*H,0);assert(find(sparse,2.31).parent<0);
+  auto malformed=p;malformed.mask.pop_back();assert(find(malformed,2.31).parent<0);
+  assert(b131::select({p},W,H,632,[](int x,int){return x<596?1.7:3.1;}).parent<0);
+  auto upper=rect(530,270,134,102),lower=rect(530,372,134,102);
+  const auto ok=[](){return true;};
+  auto a=b131::children(p,{upper,lower},W,H,ok);
+  assert(a.valid()&&a.lower==1&&a.upper==0&&a.evidence.parent_coverage==1.);
+  std::array<std::array<double,4>,2> boxes{{{{530,372,664,474}},{{530,270,664,372}}}};
+  assert(b131::agrees(a,{upper,lower},boxes));
+  std::swap(boxes[0],boxes[1]);assert(!b131::agrees(a,{upper,lower},boxes));
+  assert(!b131::children(p,{upper,lower},W,H,[](){return false;}).valid());
+  assert(!b131::children(p,{upper,lower,upper},W,H,ok).valid());
+  assert(!b131::children(p,{upper},W,H,ok).valid());
+  assert(!b131::children(p,{upper,rect(530,372,134,102,2)},W,H,ok).valid());
+  assert(!b131::children(p,{upper,rect(530,372,134,102,0)},W,H,ok).valid());
+  assert(!b131::children(p,{rect(530,270,67,204),rect(597,270,67,204)},W,H,ok).valid());
+  // A selection never carries a mask or evidence into the next acquisition.
+  assert(b131::select({},W,H,632,[](int,int){return 2.31;}).parent<0);
+  auto e=find(rect(1088,512,125,190),2.3);
+  assert(e.parent==0&&e.tile.x+e.tile.w<=W&&e.tile.y+e.tile.h<=H);
+  assert(!b131::supportsLayers(false,true,true,0.));
+  assert(!b131::supportsLayers(false,true,false,.05));
+  assert(b131::supportsLayers(false,true,true,.05));
+  assert(b131::supportsLayers(true,false,false,0.));
+  std::atomic<int> completed{0};
+  std::vector<int> written;
+  {
+    b131::Capture recorder(true);
+    for(int i=0;i<7;++i)
+      recorder.offer(i*33000000LL,i==3,false,[&,i]{written.push_back(i);++completed;});
+    assert(recorder.count()==5&&recorder.dropped()==0);
+    // Let the bounded writer drain before the independent manual burst.
+    while(completed.load()<5)std::this_thread::yield();
+    assert(recorder.wants());
+    recorder.offer(900000000LL,true,false,[&]{written.push_back(7);});
+    assert(recorder.count()==5); // cooldown, retained only for a manual mark
+    recorder.offer(1000000000LL,false,true,[&]{written.push_back(8);});
+  }
+  assert((written==std::vector<int>{1,2,3,4,5,6,7,8}));
+  b131::Capture disabled(false);assert(!disabled.wants());
+  std::cout<<"PASS B131 target, layer order, ambiguity, frame isolation, capture and drain\n";
+}

@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Stream one B130/B131 session. Counts are observations, not ground truth."""
+import argparse
+import csv
+import gzip
+import json
+import math
+from collections import Counter, defaultdict
+from contextlib import ExitStack
+from pathlib import Path
+
+TRACE = "/br/diagnostics/b54_trace"
+GEOM = "b54/trace/geometry"
+FRAME = ("session stamp_ns sequence detail geometry_ms geometry_age_ms depth_delta_ns info_delta_ns "
+         "geometry_skipped geometry_expired geometry_errors pose_count seg_count seg_total roi_stage_ms "
+         "tower_gravity_valid rgbd_sync geom_audit_candidates geom_audit_cad_available "
+         "b56_upper_verified_count b56_upper_partial_count b56_upper_inferred_count "
+         "tower_display_count tower_display_complete tower_pose_valid_count execution_authorized "
+         "b131_mode b131_proposal b131_parent b131_parent_z_m b131_parent_h_m b131_crop_pass "
+         "b131_crop_detect b131_crop_seg b131_children b131_coverage b131_child_pose b131_kpts "
+         "b131_lower_points b131_upper_points b131_child_cad b131_child_contact b131_volume "
+         "b131_iou b131_holdout_points b131_seam_both b131_seam_hits b131_extent_m b131_offset_m "
+         "b131_result b131_ms b131_capture_enqueued b131_capture_dropped layer_results").split()
+PARENT = ("session stamp_ns sequence index seg_class box score geom_mask_source size_audit_median_z_m "
+          "range_m pose_class geom_attempted geom_fit_input geom_plane_measured geom_fail_reason "
+          "geom_cad_available coast_applied upper_evidence_level upper_evidence_reason "
+          "span_lattice_cells b130_pnp_result b131_result layer_results").split()
+MATCH = ("session stamp_ns sequence source index class score box pose matched iou coverage "
+         "match_score seg_gap pose_gap reason").split()
+
+
+def bucket(z):
+    if not z or not math.isfinite(float(z)) or float(z) <= 0:
+        return "unknown"
+    v = float(z)
+    for limit, label in [(1.5, "<1.5"), (2, "1.5-2"), (2.5, "2-2.5"), (3, "2.5-3")]:
+        if v < limit:
+            return label
+    return "3-4" if v <= 4 else ">4"
+
+
+def percentiles(data):
+    data = sorted(data)
+    return {f"p{q}": data[math.ceil(len(data)*q/100)-1] for q in (50, 95, 99)} if data else {}
+
+
+def stream(path, errors):
+    session = path.name
+    try:
+        with gzip.open(path, "rb") as f:
+            for line in f:
+                if b'"kind":"session"' in line or b'"kind": "session"' in line:
+                    session = str(json.loads(line).get("start_unix_ns", session))
+                if b"b53/frame" not in line or b"b54/trace/geometry" not in line:
+                    continue
+                msg = json.loads(line)
+                if msg.get("topic") != TRACE:
+                    continue
+                rows = [(r["name"], dict(r["values"]), r.get("message", "")) for r in msg["rows"]]
+                header = next((v for n, v, _ in rows if n == "b53/frame"), None)
+                geom = next((v for n, v, _ in rows if n == GEOM), None)
+                if header is not None and geom is not None:
+                    yield session, msg["stamp_ns"], header, geom, rows
+    except (OSError, EOFError, ValueError, KeyError) as e:
+        errors.append(f"{path.name}: {e}")
+
+
+def write_overview(path, stats, root):
+    c = stats["counts"]
+    raw = sum(1 for _ in (root/"frames").glob("frame_*/COMPLETE"))
+    marks = root/"frames/marks.tsv"
+    lines = [
+        "NVWA B131 远景诊断",
+        f"有效几何帧 {c['geometry_frames']}，完整 RGB-D 样本 {raw} 帧。",
+        f"高框目标 {c['target_frames']} 帧，局部重推调度 {c['crop_frames']} 帧，找到子掩膜对 {c['pair_frames']} 帧。",
+        f"几何候选 {c['candidates']} 个，平面 {c['plane']} 个，CAD 可用 {c['cad']} 个，其中历史保持 {c['cad_coast']} 个。",
+        f"画面中累计 L3 {c['b56_upper_verified_count']} 个，塔卡片 {c['tower_display_count']} 个，严格位姿 {c['tower_pose_valid_count']} 个。",
+        f"抓帧队列累计丢弃的最大读数 {c.get('b131_capture_dropped_max', '未知')}。",
+        "计数包含同一物体的多次观测。未提供人工真值，不能据此计算识别准确率。",
+        "", "每帧复测结果",
+    ]
+    lines.extend(f"  {k}  {v}" for k, v in stats["results"].most_common())
+    lines.append("新增层最终显示等级和去重结果")
+    lines.extend(f"  {k}  {v}" for k, v in stats["layer_levels"].most_common())
+    lines.append("关联结果")
+    lines.extend(f"  {k}  {v}" for k, v in stats["association"].most_common())
+    lines.append("耗时分位数（毫秒）")
+    lines.extend(f"  {k}  {v}" for k, v in stats["timing"].items())
+    if marks.exists():
+        lines.extend(["", "窗口手动标记（按键时间 ns、显示帧号、显示帧采集时间 ns）",
+                      marks.read_text(encoding="utf-8", errors="replace")])
+    for session, meta in stats["sessions"].items():
+        lines.append(f"会话 {session}，保留序号 {meta['first']}–{meta['last']}，区间内缺号 {meta['sequence_gaps']}。")
+    lines.extend(["", "缺号可能来自限频、过期、队列跳过或日志丢失。原始帧按事件采样。",
+                  "详见 frames.csv、parents.csv、matches.csv 和 summary.json。"])
+    lines.extend("读取警告  "+e for e in stats["errors"])
+    path.write_text("\n".join(lines)+"\n", encoding="utf-8")
+
+
+def audit(root, output=None, start=0, end=None):
+    trace = next((p for p in (root/"frames/trace", root/"trace") if p.is_dir()), root)
+    files = [trace] if trace.is_file() else sorted(p for p in trace.glob("*.jsonl.gz") if not p.is_symlink())
+    errors, seen, sequences = [], set(), defaultdict(set)
+    counts, results, levels, matches = Counter(), Counter(), Counter(), Counter()
+    bins, timings = defaultdict(Counter), defaultdict(list)
+    with ExitStack() as stack:
+        writers = {}
+        if output:
+            output.mkdir(parents=True, exist_ok=True)
+            for name, fields in (("frames", FRAME), ("parents", PARENT), ("matches", MATCH)):
+                f = stack.enter_context((output/(name+".csv")).open("w", encoding="utf-8-sig", newline=""))
+                writers[name] = csv.DictWriter(f, fields, extrasaction="ignore")
+                writers[name].writeheader()
+        for path in files:
+            for session, stamp, header, geom, rows in stream(path, errors):
+                seq = int(geom["sequence"])
+                if seq < start or (end is not None and seq > end):
+                    continue
+                key = session, stamp, seq
+                if key in seen:
+                    counts["duplicate_frames"] += 1
+                    continue
+                seen.add(key)
+                sequences[session].add(seq)
+                ids = dict(session=session, stamp_ns=stamp, sequence=seq)
+                frame = {**header, **geom, **ids}
+                counts["geometry_frames"] += 1
+                counts["no_pose_frames"] += geom.get("pose_count") == "0"
+                counts["no_input_seg_frames"] += header.get("seg_total") == "0"
+                counts["target_frames"] += int(header.get("b131_parent", -1)) >= 0
+                counts["crop_frames"] += header.get("b131_crop_pass") == "true"
+                counts["pair_frames"] += header.get("b131_children") == "CURRENT_LOCAL_MASK_PAIR"
+                counts["authorized_frames"] += header.get("execution_authorized") == "true"
+                for k in ("b56_upper_verified_count", "tower_display_count", "tower_pose_valid_count"):
+                    counts[k] += int(header.get(k, 0))
+                for k in ("geometry_skipped", "geometry_expired", "geometry_errors", "b131_capture_dropped"):
+                    if k in frame:
+                        counts[k+"_max"] = max(counts[k+"_max"], int(frame[k]))
+                for k in ("geometry_ms", "geometry_age_ms", "b131_ms", "roi_stage_ms"):
+                    if frame.get(k) not in (None, "--"):
+                        timings[k].append(float(frame[k]))
+                results[header.get("b131_result", "NO_TRACE_FIELD")] += 1
+                parents, boxes, primary, layers = {}, {}, {}, []
+                for name, v, message in rows:
+                    if name == GEOM+"_audit":
+                        parents.setdefault(v["index"], v)
+                    elif name == GEOM+"_seg_input":
+                        boxes[v["index"]] = v
+                    elif name == "b131/association":
+                        matches[v["source"]+"/"+message] += 1
+                        if output:
+                            writers["matches"].writerow({**v, **ids, "reason": message})
+                    elif v.get("b130_stack_source") == "B131_RAW_PARENT":
+                        tier = v.get("upper_evidence_level", v.get("geometry_use", "UNRATED"))
+                        levels[tier] += 1
+                        layers.append(v["b130_stack_layer"]+"="+tier)
+                    elif "size_audit_median_z_m" in v and "span_lattice_cell" not in v:
+                        primary.setdefault(name.rsplit("/", 1)[-1], v)
+                frame["layer_results"] = "|".join(layers)
+                if output:
+                    writers["frames"].writerow(frame)
+                for i, a in parents.items():
+                    row = {**boxes.get(i, {}), **primary.get(i, {}), **a, **ids}
+                    row["range_m"] = bucket(row.get("size_audit_median_z_m"))
+                    if i == header.get("b131_parent"):
+                        row.update(b131_result=header.get("b131_result", ""), layer_results=frame["layer_results"])
+                    cad, coast = a.get("geom_cad_available") == "true", a.get("coast_applied") == "true"
+                    group = bins[a["seg_class"]+"/"+row["range_m"]]
+                    for c in (counts, group):
+                        c["candidates"] += 1
+                        c["plane"] += a.get("geom_plane_measured") == "true"
+                        c["cad"] += cad
+                        c["cad_coast"] += cad and coast
+                        c["cad_without_coast"] += cad and not coast
+                    if output:
+                        writers["parents"].writerow(row)
+    if not seen:
+        errors.append("No geometry records found. Check console.log and frames/trace/capture_status.log.")
+    stats = dict(files=[p.name for p in files], errors=errors, counts=counts,
+                 sessions={s: dict(first=min(q), last=max(q), sequence_gaps=max(q)-min(q)+1-len(q))
+                           for s, q in sequences.items()}, results=results, layer_levels=levels,
+                 association=matches, class_range_m=bins,
+                 timing={k: percentiles(v) for k, v in timings.items()})
+    if output:
+        write_overview(output/"诊断总结.txt", stats, root)
+        (output/"summary.json").write_text(json.dumps(stats, indent=2, ensure_ascii=False)+"\n", encoding="utf-8")
+    return stats
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("root", type=Path)
+    p.add_argument("--out", type=Path)
+    p.add_argument("--start", type=int, default=0)
+    p.add_argument("--end", type=int)
+    args = p.parse_args()
+    result = audit(args.root, args.out, args.start, args.end)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    raise SystemExit(1 if result["errors"] else 0)

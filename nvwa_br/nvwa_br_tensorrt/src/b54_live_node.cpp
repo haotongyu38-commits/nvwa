@@ -1,5 +1,6 @@
 #include <map>
 #include <iomanip>
+#include <fstream>
 #include <cmath>
 #include <vector>
 #include "b54_hatch.hpp"
@@ -737,6 +738,10 @@ int main(int argc,char** argv){
     int64_t flow_source=0,flow_target=0,flow_display_stamp=0;
     PreviewFlowWorker flow_worker;
     std::shared_ptr<const FlowOutput> flow_output;
+    const char* event_mode=std::getenv("B131_CAPTURE");
+    const char* capture_dir=std::getenv("B130_CAPTURE_DIR");
+    const bool debug_far=event_mode&&std::string(event_mode)=="events"&&capture_dir&&*capture_dir;
+    Clock::time_point marked_until{};
     std::string motion_segment="UNLABELED";
     // Upper-pane optical flow is explicitly a display estimate, never task evidence.
     uint64_t oldstamp=0,oldn=0,oldg=0;double fps=0,gfps=0;auto tick=Clock::now(),next=Clock::now();
@@ -1140,10 +1145,30 @@ int main(int argc,char** argv){
                          shortNumber(field(stats,"depth_preview_ms")),chineseSync(field(evidence,"rgbd_sync")),
                          field(evidence,"tower_gravity_source"),field(evidence,"tower_pose_display_xyz_mm"),
                          field(evidence,"tower_pose_display_rpy_deg"));
+        if(debug_far){
+          const auto count=field(evidence,"b131_capture_enqueued","--");
+          const auto result=field(evidence,"b131_result","WAIT_RGBD");
+          const std::string hint=begin<marked_until?"已请求抓帧":count=="48"?"采集已满":"M 标记";
+          cv::rectangle(panel,cv::Rect(0,684,panel.cols,36),cv::Scalar(35,25,16),-1);
+          text.put(panel,"只读 #"+panel_sequence+"  "+result+"  "+count+"/48  "+hint,
+            "READ #"+panel_sequence+" "+result+" "+count+"/48  M mark",
+            {12,707},14,{100,220,250});
+        }
       }
       cv::Mat left,out;cv::vconcat(upper,bottom,left);cv::hconcat(left,panel,out);cv::imshow(win,out);
       node->traceGui(oldstamp,oldfresh&&!flow_enabled,old_compare,panel_task_stamp,panel_sequence,panel_state,panel_context,panel_action,panel_rebuilt,motion_segment,flow_shown,flow_inliers,flow_rms,flow_shown_stamp,flow_box_native,flow_sequence,flow_state,flow_ms,flow_enabled,panel_result_label,panel_result_current,panel_result_status,panel_veto_sources);
-      int key=cv::waitKey(1)&255;if(key==27||key=='q')break;
+      int key=cv::waitKey(1)&255;if(key==27||key=='q'||key=='Q')break;
+      if(debug_far&&(key=='m'||key=='M')){
+        // Remember the exact GUI sequence independently of the next sensor
+        // acquisition. The geometry worker saves nearby frames asynchronously.
+        std::ofstream mark(std::string(capture_dir)+"/marks.tsv",std::ios::app);
+        mark<<node->now().nanoseconds()<<"\t"<<panel_sequence<<"\t"<<panel_task_stamp<<"\n";
+        if(field(evidence,"b131_capture_enqueued","0")!="48"){
+          std::ofstream trigger(std::string(capture_dir)+"/TRIGGER",std::ios::app);
+          if(trigger&&mark)marked_until=Clock::now()+1200ms;
+        }
+        next=Clock::now();
+      }
       if(key=='v'||key=='V'){compact_towers=!compact_towers;next=Clock::now();}
       if(key=='f'||key=='F'){
         flow_enabled=!flow_enabled;++flow_generation;flow_frames.clear();flow_output.reset();

@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+import csv
+import gzip
+import tempfile
+import unittest
+from pathlib import Path
+
+from b131_audit import audit, bucket, GEOM, TRACE
+from b54_debug_capture import Log
+
+
+class AuditTests(unittest.TestCase):
+    def test_live_window(self):
+        from types import SimpleNamespace as S
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"session.jsonl.gz"
+            log = Log(path, {"b131_events": True})
+            values = dict(sequence="78", b131_parent="0", b131_crop_pass="true", b131_result="MATERIAL")
+            msg = S(header=S(stamp=S(sec=1, nanosec=2), frame_id="rgb"),
+                    status=[S(name="b53/frame", level=0, message="",
+                              values=[S(key=k, value=v) for k, v in values.items()])])
+            log.record(TRACE, msg)
+            log.report_window()
+            log.report_window()
+            log.close("test")
+            lines = (path.parent/"live.log").read_text().splitlines()
+            self.assertIn("seq=78 frames=1 targets=1 crops=1", lines[0])
+            self.assertIn("MATERIAL", lines[0])
+            self.assertIn("frames=0", lines[1])
+
+    def test_pair_and_rotation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = Log(root/"session_test.jsonl.gz", {"start_unix_ns": 1, "b131_events": True}, 1)
+            for seq in range(6):
+                def row(name, **data):
+                    return dict(name=name, values=list(data.items()), message="MASK_COVERAGE")
+                msg = dict(kind="diag", topic=TRACE, stamp_ns=seq*1000, rows=[
+                    row("b53/frame", sequence=str(seq), b131_parent="0", b131_result="NO_LAYER_EVIDENCE"),
+                    row(GEOM, sequence=str(seq), geometry_ms="3.0"),
+                    row(GEOM+"_audit", index="0", seg_class="1", geom_cad_available="true", coast_applied="true"),
+                    row("b53/instance/0", size_audit_median_z_m="2.3", upper_evidence_level="L0"),
+                    row("b53/instance/0", span_lattice_cell="0/2", size_audit_median_z_m="2.3"),
+                    row("b131/association", source="raw", index="0", pose="1", matched="-1"),
+                    row("b54/inferred_display/0", b130_stack_source="B131_RAW_PARENT",
+                        b130_stack_layer="1", upper_evidence_level="L2")])
+                log.emit(msg)
+                log.emit(msg)
+                if seq < 5:
+                    log.flush()
+            log.close("test")
+            (root/"latest.jsonl.gz").symlink_to(log.path)
+            stats = audit(root, root/"report")
+            self.assertEqual(len(stats["files"]), 4)
+            self.assertEqual(stats["counts"]["geometry_frames"], 4)
+            self.assertEqual(stats["counts"]["duplicate_frames"], 4)
+            self.assertEqual(stats["counts"]["cad_coast"], 4)
+            self.assertEqual(stats["counts"]["cad_without_coast"], 0)
+            self.assertEqual(stats["association"]["raw/MASK_COVERAGE"], 4)
+            self.assertEqual(stats["layer_levels"]["L2"], 4)
+            self.assertEqual(stats["class_range_m"]["1/2-2.5"]["candidates"], 4)
+            with (root/"report/parents.csv").open(encoding="utf-8-sig") as f:
+                self.assertEqual(len(list(csv.DictReader(f))), 4)
+            self.assertEqual(audit(root, start=4)["counts"]["geometry_frames"], 2)
+            self.assertTrue(audit(root, start=8)["errors"])
+            self.assertEqual(bucket("2.5"), "2.5-3")
+            self.assertEqual(bucket("nan"), "unknown")
+            with gzip.open(root/"broken.jsonl.gz", "wb") as f:
+                f.write(b'{"b53/frame": "b54/trace/geometry"')
+            self.assertTrue(audit(root)["errors"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,6 +2,8 @@
 #include "trt_seg_runtime.hpp"
 #include "trt_roi_pose_runtime.hpp"
 #include <nvwa_common/zoom128_tiles.hpp>
+#include <nvwa_common/b131_far_instance.hpp>
+#include <nvwa_common/b131_capture.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
 #include <nvwa_common/b129_surface_audit.hpp>
 #include <nvwa_common/b129_roi_split.hpp>
@@ -137,6 +139,14 @@ class BoxPipeline final:public rclcpp::Node {
     nvwa::zoom128::Tile zoom_tile;
     std::shared_ptr<Letterboxed> zoom_input;
     int zoom_mode=0;
+    bool crop_pass=false,debug_far=false;
+    std::vector<nvwa::PreviewMatchAudit> raw_matches,crop_matches;
+    std::string proposal_reason="NOT_RUN";
+    nvwa::b131::Target far_target;
+    nvwa::b131::Children far_children;
+    std::shared_ptr<const std::array<nvwa::SegInstance,2>> local_layers;
+    std::array<int,2> far_pose{{-1,-1}},far_corners{{0,0}};
+    bool targeted()const{return zoom_mode==6||zoom_mode==7;}
     std::vector<nvwa::PoseBox> zoom_pose;
     std::vector<nvwa::SegInstance> zoom_seg;
     std::string zoom_pose_reason="NOT_SCHEDULED",zoom_seg_reason="NOT_SCHEDULED";
@@ -633,20 +643,17 @@ private:
     dispatch_cv_.notify_one();
   }
   void poseLoop() {
-    uint64_t last_sequence=0;
     for(;;) {
       std::shared_ptr<Job> job;
       {
         std::unique_lock<std::mutex> lock(mutex_);
-        pose_cv_.wait(lock,[this,last_sequence]{
-          return stopping_||(pose_job_&&pose_job_->sequence!=last_sequence);
-        });
+        pose_cv_.wait(lock,[this]{return stopping_||bool(pose_job_);});
         if(stopping_)return;
-        job=pose_job_;last_sequence=job->sequence;
+        job=std::move(pose_job_);
       }
       const auto worker_start=steadyNs();
-      runPose(*job);
-      runZoomPose(*job);
+      if(!job->crop_pass)runPose(*job);
+      if(!job->targeted()||job->crop_pass)runZoomPose(*job);
       {
         std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
         pose_wall_latency_.record(worker_start,steadyNs());
@@ -660,20 +667,18 @@ private:
     }
   }
   void segLoop() {
-    uint64_t last_sequence=0;
     for(;;) {
       std::shared_ptr<Job> job;
       {
         std::unique_lock<std::mutex> lock(mutex_);
-        seg_cv_.wait(lock,[this,last_sequence]{
-          return stopping_||(seg_job_&&seg_job_->sequence!=last_sequence);
-        });
+        seg_cv_.wait(lock,[this]{return stopping_||bool(seg_job_);});
         if(stopping_)return;
-        job=seg_job_;last_sequence=job->sequence;
+        job=std::move(seg_job_);
       }
       const auto worker_start=steadyNs();
-      runSeg(*job);
-      runZoomSeg(*job);
+      if(!job->crop_pass)runSeg(*job);
+      if(!job->targeted()||job->crop_pass)runZoomSeg(*job);
+      else prepareZoom(*job,true); // Only Seg owns the target and crop until the join.
       {
         std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
         seg_wall_latency_.record(worker_start,steadyNs());
@@ -688,6 +693,17 @@ private:
   }
   // Called under mutex_ only when both inference workers finished this job.
   void finishPair(const std::shared_ptr<Job>& job) {
+    // The two global workers have joined. Hand at most one crop back to
+    // the same engine owners without releasing the dispatch slot. Neither
+    // worker waits on the other while holding a GPU admission guard.
+    if(!stopping_&&job->targeted()&&!job->crop_pass&&job->zoom_input&&
+       job->seg_ok&&job->pose_ok&&fresh(job->stamp_ns)){
+      job->crop_pass=true;
+      pose_busy_=seg_busy_=true;
+      pose_job_=seg_job_=job;
+      pose_cv_.notify_one();seg_cv_.notify_one();
+      return;
+    }
     job->pair_done_ns=steadyNs();
     if(observation_mode_!="legacy"){
       if(!stopping_){
@@ -753,7 +769,7 @@ private:
           mergeFlags(*job,merged_seg,merged_pose);
           const auto& im=*job->image;
           auto assoc=nvwa::fusePreviewInstances(job->pose_boxes,job->seg_frame.instances,
-            merged_pose,merged_seg,int(im.width),int(im.height));
+            merged_pose,merged_seg,int(im.width),int(im.height),job->debug_far?&job->raw_matches:nullptr);
           if(b123_shadow_){
             job->b123_roi_seg_to_pose=assoc.seg_to_pose;
             job->b123_roi_stage.assign(job->pose_boxes.size(),"UNMATCHED");
@@ -804,6 +820,27 @@ private:
               ++job->roi_processed;if(k.count>=4)++job->roi_valid;
             }
           }
+          if(job->targeted()&&job->far_children.valid()&&budget()){
+            try{
+              std::array<nvwa_trt::R9Roi,2> transforms;
+              int count=0;std::array<int,2> layers{};
+              for(int k=0;k<2;++k)if(job->far_pose[k]>=0){
+                const int index=k?job->far_children.upper:job->far_children.lower;
+                const auto roi=nvwa_trt::prepareR9Roi(rgb,job->zoom_seg.at(index),roi_engine_->input(count));
+                if(roi){transforms[count]=*roi;layers[count++]=k;}
+              }
+              if(count&&budget()){
+                const float* output=roi_engine_->infer(count,2);
+                ++job->roi_batches;job->roi_infer_ms+=roi_engine_->wall_ms;job->roi_wait_ms+=roi_engine_->wait_ms;
+                for(int j=0;j<count&&budget();++j){
+                  const auto local=nvwa_trt::decodeR9Roi(output+size_t(j)*nvwa_trt::r9_output_elements,
+                    transforms[j],int(im.width),int(im.height));
+                  job->far_corners[layers[j]]=local.count;
+                  job->zoom_pose[job->far_pose[layers[j]]].keypoints=local.points;
+                }
+              }
+            }catch(const std::exception&){job->far_corners={{-1,-1}};}
+          }
           job->roi_reason=job->roi_matched==0?"NO_MATCH":
             job->roi_processed<job->roi_matched?"PARTIAL_BUDGET_OR_CROP":
             job->roi_valid?"ROI_READY":"NO_VALID_CORNERS";
@@ -818,6 +855,18 @@ private:
       roi_ms_=job->roi_ms;roi_infer_ms_=job->roi_infer_ms;roi_wait_ms_=job->roi_wait_ms;
       roi_matched_+=job->roi_matched;roi_processed_+=job->roi_processed;roi_valid_+=job->roi_valid;roi_batches_+=job->roi_batches;
       if(!fresh(job->stamp_ns)){++roi_expired_;continue;}
+      if(job->targeted()){
+        if(job->far_children.valid()){
+          auto masks=std::make_shared<std::array<nvwa::SegInstance,2>>();
+          for(int i=0;i<2;++i){
+            auto& child=job->zoom_seg[i?job->far_children.upper:job->far_children.lower];
+            (*masks)[i].box=child.box;(*masks)[i].mask.swap(child.mask);
+          }
+          job->local_layers=std::move(masks);
+        }
+        job->zoom_input.reset();
+        for(auto& s:job->zoom_seg)std::vector<uint8_t>().swap(s.mask);
+      }
       // Keep wire format and acquisition header. Don't publish detector-only
       // boxes as keypoint observations. Sparse points remain confidence zero.
       std::vector<const nvwa::PoseBox*> valid;
@@ -1434,6 +1483,12 @@ private:
        (!info->d.empty()&&info->d.size()!=(info->distortion_model=="plumb_bob"?5u:8u)))
       {add(summary,"rgbd_sync","CALIB_INVALID");return "D CALIB_INVALID";}
     add(summary,"rgbd_sync",depth_delta==0&&info_delta==0&&!job.rgbd.cached_calibration?"EXACT":"APPROX");
+    // A delayed aligned depth may have missed Seg but arrived by geometry.
+    // Retry the same acquisition once, without invoking TRT from this thread.
+    if(job.targeted()&&!job.crop_pass&&job.proposal_reason=="NO_SYNC_OR_EPOCH"){
+      job.far_target=currentFarTarget(job);
+      if(job.far_target.parent>=0)job.proposal_reason="LATE_DEPTH_GEOMETRY_ONLY";
+    }
     add(summary,"size_audit_intrinsics",cv::format("fx=%.6f fy=%.6f cx=%.6f cy=%.6f",k[0],k[4],k[2],k[5]));
     add(summary,"size_audit_grid",cv::format("rgb=%ux%u depth=%ux%u info=%ux%u",im.width,im.height,d.width,d.height,info->width,info->height));
     add(summary,"size_audit_depth_encoding",d.encoding);
@@ -1548,7 +1603,7 @@ private:
       return cv::Point(int(std::lround(uv->x*sx)),int(std::lround(uv->y*sy)));
     };
     size_t dense_small_roi_samples=0,adaptive_depth_retries=0;
-    const auto sample=[&](const nvwa::SegInstance& inst,int requested,nvwa::PhysicalSamplingAudit* out=nullptr){
+    const auto sample=[&](const nvwa::SegInstance& inst,int requested,nvwa::PhysicalSamplingAudit* out=nullptr,const cv::Mat* exclude=nullptr){
       std::vector<nvwa::PhysicalSample> result;
       const auto& b=inst.box;
       const int x0=std::max(1,int(std::ceil(b.x1))),y0=std::max(1,int(std::ceil(b.y1)));
@@ -1568,7 +1623,9 @@ private:
       nvwa::PhysicalSamplingAudit audit;
       auto collect=[&](int step){
         uv.clear();z.clear();audit={};audit.stride=step;audit.available=true;
-        for(int y=y0;y<y1;y+=step)for(int x=x0;x<x1;x+=step){
+        const int offset=exclude?step/2:0;
+        for(int y=y0+offset;y<y1;y+=step)for(int x=x0+offset;x<x1;x+=step){
+          if(exclude&&exclude->at<uint8_t>(y-y0,x-x0))continue;
           ++audit.probes;
           const size_t q=size_t(y)*im.width+x;
           if(!inst.mask[q])continue;
@@ -2084,6 +2141,21 @@ private:
     };
     struct PnpWork {std::shared_ptr<RecoveryWork> w;size_t row;int pi,cls;};
     std::vector<PnpWork> pnp_work;
+    std::shared_ptr<RecoveryWork> far_work;
+    if(job.targeted()){
+      add(task.status[0],"b131_mode",job.zoom_mode==7?"preview":"shadow");
+      add(task.status[0],"b131_parent",std::to_string(job.far_target.parent));
+      add(task.status[0],"b131_parent_z_m",std::to_string(job.far_target.depth));
+      add(task.status[0],"b131_parent_h_m",std::to_string(job.far_target.height));
+      add(task.status[0],"b131_crop_pass",job.crop_pass?"true":"false");
+      add(task.status[0],"b131_proposal",job.proposal_reason);
+      add(task.status[0],"b131_crop_detect",job.zoom_pose_reason);
+      add(task.status[0],"b131_crop_seg",job.zoom_seg_reason);
+      add(task.status[0],"b131_children",job.far_children.reason);
+      add(task.status[0],"b131_coverage",std::to_string(job.far_children.evidence.parent_coverage));
+      add(task.status[0],"b131_child_pose",cv::format("%d,%d",job.far_pose[0],job.far_pose[1]));
+      add(task.status[0],"b131_kpts",cv::format("%d,%d",job.far_corners[0],job.far_corners[1]));
+    }
     for(int phase=0;phase<2;++phase){
     if(phase==1){
       add(task.status[0],"primary_geometry_ms",cv::format("%.1f",(steadyNs()-work_start)*1e-6));
@@ -3516,7 +3588,14 @@ private:
       // Defer B130 until both legacy phases have finished. Preserve all original
       // measured CAD, scheduling, association and task authorization.
       const double stack_height=(b.y2-b.y1)*w->z/k[4];
-      if(stack_enabled&&!material_stack_enabled&&!cube&&!inferred&&span_cells.empty()&&hint.source=="RAW_MASK"&&!hint.inferred&&
+      // A lattice or a coast is a hypothesis. Neither is a current CAD.
+      if(job.targeted()&&stack_enabled&&int(si)==job.far_target.parent&&
+         hint.source=="RAW_MASK"&&!hint.inferred&&(!cube||inferred)&&
+         nvwa::b131::tall(b,w->z,k[4],int(im.width),int(im.height))){
+        far_work=w;
+        add(task.status[primary_row],"b131_parent_candidate","true");
+      }
+      if(stack_enabled&&!material_stack_enabled&&(job.zoom_mode!=7||far_work!=w)&&!cube&&!inferred&&span_cells.empty()&&hint.source=="RAW_MASK"&&!hint.inferred&&
           b.class_id>=0&&b.class_id<=1&&samples.size()>=150&&w->z>=.9&&w->z<=4.&&
           stack_height>=.48&&stack_height<=.95){
         const int stack_color=int(b.class_id);
@@ -3643,12 +3722,128 @@ private:
       }
       if(phase==0){std::vector<bool> debt;for(auto i:original_order)debt.push_back(deferred[i]);geometry_fair_.finish(debt);}
     } // primary and optional recovery phases
+    // No references to phase-local data escape finalize(). The parent
+    // stays intact through the ordinary CAD, tracking and association paths.
+    int64_t far_elapsed_ns=0;
+    const auto remeasure=[&](){
+      if(!far_work){
+        add(task.status[0],"b131_result",job.far_target.parent<0?"NO_PARENT":
+          !stack_enabled?"STACK_OR_GRAVITY_DISABLED":"PARENT_NOT_ELIGIBLE");
+        return;
+      }
+      const auto& w=*far_work;
+      const auto& parent=job.seg_frame.instances.at(w.si);
+      const int color=parent.box.class_id;
+      const int64_t start=steadyNs();
+      const auto within=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&
+        steadyNs()-start<4500000LL;};
+      const auto depth_at=[&](int x,int y)->double{
+        if(x<0||y<0||x>=int(d.width)||y>=int(d.height))return 0.;
+        const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+        if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
+        float v;std::memcpy(&v,ptr,4);return v;
+      };
+      const auto evaluate=[&]()->const char*{
+        if(!within()||start-work_start>=21000000LL)return "BUDGET";
+        // Fit both child masks on their own native depth, including a
+        // competing TOP200 fit. Never split the parent at a synthetic seam.
+        const int x0=std::max(1,int(std::ceil(parent.box.x1))),y0=std::max(1,int(std::ceil(parent.box.y1)));
+        const cv::Rect bounds(x0,y0,int(std::ceil(parent.box.x2))-x0,int(std::ceil(parent.box.y2))-y0);
+        cv::Mat used=cv::Mat::zeros(bounds.size(),CV_8UC1);
+        const auto exclude=[&](const auto& points){
+          for(const auto& s:points)if(bounds.contains(s.pixel))used.at<uint8_t>(s.pixel.y-y0,s.pixel.x-x0)=1;
+        };
+        exclude(w.samples);
+        std::array<std::optional<nvwa::LocalCube>,2> children;
+        if(job.local_layers){
+          for(int j=0;j<2;++j){
+            if(!within())return "BUDGET";
+            const auto& layer=job.local_layers->at(j);
+            if(layer.mask.size()!=size_t(im.width)*im.height)return "MASK_SIZE";
+            const auto points=sample(layer,0);
+            exclude(points);
+            const auto cloud=nvwa::physicalCloud(points);
+            add(task.status[0],j?"b131_upper_points":"b131_lower_points",std::to_string(cloud.size()));
+            if(cloud.size()<80||cloud.size()>1600)continue;
+            const auto planes=nvwa::measureVisibleEdges(cloud);
+            if(!within())return "BUDGET";
+            if(nvwa::fitLocalCube(planes,cloud,.20,false,gravity_up))return "COMPETING_TOP";
+            children[j]=nvwa::fitLocalCube(planes,cloud,.35,false,gravity_up);
+          }
+        }
+        const bool contact=children[0]&&children[1]&&
+          nvwa::physicalLayerContact(*children[0],*children[1],gravity_up);
+        add(task.status[0],"b131_child_cad",cv::format("%d,%d",int(bool(children[0])),int(bool(children[1]))));
+        add(task.status[0],"b131_child_contact",contact?"true":"false");
+        if(children[0]&&children[1]&&!contact)return "CHILD_CONTACT";
+        if(!within())return "BUDGET";
+        auto fit=nvwa::b130StackPreview(w.samples,w.measured,gravity_up,w.full_mask,hsv,
+          sx,sy,K,D,w.roi,color,depth_at,within);
+        add(task.status[0],"b131_volume",fit.reason);
+        add(task.status[0],"b131_iou",std::to_string(fit.evidence.iou));
+        if(!within())return "BUDGET";
+        if(fit.cells.size()!=2)return fit.reason;
+        const bool local=nvwa::b131::agrees(job.far_children,job.zoom_seg,fit.boxes);
+        for(int j=0;j<2;++j)if(children[j]&&
+            (children[j]->center-fit.cells[j].center).norm()>.085)return "CHILD_CENTER";
+        if(job.far_children.valid()&&!local)return "CHILD_PROJECTION";
+        fit.evidence_mask=w.full_mask;
+        // Check span on a shifted native grid, excluding all cloud-fit pixels.
+        fit.evidence_samples=sample(parent,0,nullptr,&used);
+        add(task.status[0],"b131_holdout_points",std::to_string(fit.evidence_samples.size()));
+        const auto ev=nvwa::b130MeasureLayerEvidence(fit,color_raw,hsv,im.encoding=="rgb8",
+          color,K,D,depth_at,within);
+        if(!within())return "BUDGET";
+        const bool seam=ev[0].extent.valid&&ev[1].extent.valid&&
+          ev[0].face_axis==ev[1].face_axis&&ev[0].face_sign==ev[1].face_sign;
+        double lateral=0.;
+        if(contact){
+          const Eigen::Vector3d delta=children[1]->center-children[0]->center;
+          lateral=(delta-gravity_up*delta.dot(gravity_up)).norm();
+        }
+        add(task.status[0],"b131_offset_m",std::to_string(lateral));
+        add(task.status[0],"b131_seam_both",seam?"true":"false");
+        add(task.status[0],"b131_seam_hits",cv::format("%d,%d",ev[0].seam.hits,ev[1].seam.hits));
+        add(task.status[0],"b131_extent_m",cv::format("%.4f,%.4f,%.4f,%.4f",
+          ev[0].extent.width,ev[0].extent.height,ev[1].extent.width,ev[1].extent.height));
+        // A uniform long panel can explain two nominal cubes perfectly.
+        // Without a seam require measurable lateral displacement as well.
+        if(!nvwa::b131::supportsLayers(seam,local,contact,lateral))return "NO_LAYER_EVIDENCE";
+        if(job.zoom_mode!=7)return "SHADOW_SUPPORTED";
+        for(int j=0;j<2;++j){
+          const auto& c=fit.cells[j];
+          Status row;row.name="b54/inferred_display/"+std::to_string(w.si);
+          row.hardware_id=im.header.frame_id;row.message="B131_CURRENT_STACK_DISPLAY_ONLY";
+          add(row,"b130_stack_layer",std::to_string(j+1));add(row,"b130_stack_source","B131_RAW_PARENT");
+          add(row,"b131_parent",std::to_string(w.si));
+          add(row,"b131_evidence",seam?"SEAM_AND_SPANS":"LOCAL_PAIR_AND_CONTACT");
+          add(row,"top_candidate","false");add(row,"physical_top","false");add(row,"up","UNKNOWN");
+          add(row,"size_status","NOT_MEASURED");add(row,"inferred","true");
+          WeightedRow cell;cell.row=task.status.size();cell.seg_index=w.si;
+          cell.cube=c;cell.shown_cube=c;cell.inferred=true;cell.b130_layer=j;
+          cell.b130_layer_partial=seam;
+          auto& o=cell.observation;o.box=fit.boxes[j];o.depth=c.center.z();o.cls.id=color;
+          o.center={c.center.x(),c.center.y(),c.center.z()};o.has_center=true;o.edge=.35;
+          o.observed_color=color;o.veto_top=true;o.mixed=false;
+          weighted.push_back(std::move(cell));task.status.push_back(std::move(row));
+        }
+        return "PREVIEW_QUEUED";
+      };
+      const char* reason="EXCEPTION";
+      try{reason=evaluate();}catch(const cv::Exception&){reason="CV_EXCEPTION";}
+      far_elapsed_ns=steadyNs()-start;
+      add(task.status[0],"b131_result",reason);
+      add(task.status[0],"b131_ms",std::to_string(far_elapsed_ns*1e-6));
+    };
+    // Charge the new preview against the existing material compute pool.
+    // Shadow runs last and cannot insert or remove display candidates.
+    if(job.zoom_mode==7)remeasure();
     // Independent current-frame material proposals. This is the same input
     // route as the offline colour experiment, not a retry of failed YOLO CAD.
     // Keep detector instances, their associations, and ordinary CAD untouched.
     if(material_stack_enabled&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
       const auto started=steadyNs();
-      const auto within=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&steadyNs()-started<6500000LL;};
+      const auto within=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&far_elapsed_ns+steadyNs()-started<6500000LL;};
       const auto depth_at=[&](int x,int y)->double{
         if(x<0||y<0||x>=int(d.width)||y>=int(d.height))return 0.;
         const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
@@ -3850,6 +4045,7 @@ private:
       }
       pnp_elapsed_ns=steadyNs()-started;
     }
+    if(job.zoom_mode==6)remeasure();
     add(task.status[0],"b130_pnp_enabled",pnp_enabled?"true":"false");
     add(task.status[0],"b130_pnp_eligible",std::to_string(pnp_work.size()));
     add(task.status[0],"b130_pnp_attempts",std::to_string(pnp_attempts));
@@ -4144,6 +4340,10 @@ private:
     const std::string capture_dir=capture_env?capture_env:"";
     int64_t capture_next_ns=0;
     size_t capture_count=0;
+    const char* event_env=std::getenv("B131_CAPTURE");
+    const bool events=!capture_dir.empty()&&event_env&&std::string(event_env)=="events";
+    nvwa::b131::Capture recorder(events);
+    const auto trigger_file=std::filesystem::path(capture_dir)/"TRIGGER";
     nvwa::TrackReference track_reference;
     nvwa::TrackMotionFilter motion_filter;
     nvwa::FlipPreviewTarget flip_preview_target;
@@ -4342,14 +4542,12 @@ private:
         const bool display_kf=display_kalman_enabled_;
         add(task.status[0],"display_kalman_enabled",display_kf?"true":"false");
         geometry_display_kalman_.begin(r.job->stamp_ns);
-        const bool capture_frame=!capture_dir.empty()&&capture_count<48&&steadyNs()>=capture_next_ns&&
+        const bool capture_frame=!events&&!capture_dir.empty()&&capture_count<48&&steadyNs()>=capture_next_ns&&
           r.job->rgbd.depth&&r.job->rgbd.info;
-        std::vector<nvwa::SegInstance> capture_masks;
-        const size_t capture_original_count=r.job->seg_frame.instances.size();
-        if(capture_frame){
-          capture_next_ns=steadyNs()+1500000000LL;
-          const auto& seg=r.job->seg_frame.instances;
-          capture_masks.assign(seg.begin(),seg.begin()+std::min<size_t>(seg.size(),12));
+        if(capture_frame)capture_next_ns=steadyNs()+1500000000LL;
+        if(events){
+          add(task.status[0],"b131_capture_enqueued",std::to_string(recorder.count()));
+          add(task.status[0],"b131_capture_dropped",std::to_string(recorder.dropped()));
         }
         const auto detail=drawDepthGeometry(*r.job,r.base,r.sx,r.sy,r.merged_seg,r.merged_pose,task,
           association,rejected,measured_ok,weighted,track_pose,reference.world,gravity_valid,gravity_up,border_requests,b123_legacy,b123_sampling);
@@ -6726,48 +6924,82 @@ private:
         // Opt-in bounded raw evidence capture, AFTER the published snapshot.
         // Store exact native message bytes + strides + calibration and raw masks.
         // No image codec, new ROS subscription or perception runtime.
-        if(capture_frame){
-          ++capture_count;
-          try{
-            const auto path=std::filesystem::path(capture_dir)/("frame_"+std::to_string(r.job->sequence));
-            std::filesystem::create_directories(path);
-            const auto bytes_out=[&](const std::string& name,const auto& bytes){
-              std::ofstream f(path/name,std::ios::binary|std::ios::trunc);
-              f.exceptions(std::ios::badbit|std::ios::failbit);
-              if(!bytes.empty())f.write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));
-            };
-            const auto& d=*r.job->rgbd.depth;const auto& ci=*r.job->rgbd.info;
-            bytes_out("rgb.bin",im.data);bytes_out("depth.bin",d.data);
-            std::ofstream meta(path/"meta.txt");
-            meta.exceptions(std::ios::badbit|std::ios::failbit);
-            meta<<std::setprecision(17);
-            meta<<"sequence "<<r.job->sequence<<"\nstamp_ns "<<r.job->stamp_ns<<"\n";
-            const auto image_meta=[&](const char* name,const auto& msg){
-              meta<<name<<" "<<msg.width<<" "<<msg.height<<" "<<msg.step<<" "<<std::quoted(msg.encoding)<<" "
-                <<int(msg.is_bigendian)<<" "<<msg.header.stamp.sec<<" "<<msg.header.stamp.nanosec<<" "<<std::quoted(msg.header.frame_id)<<"\n";
-            };
-            image_meta("rgb",im);image_meta("depth",d);
-            meta<<"calibration "<<ci.width<<" "<<ci.height<<" "<<ci.header.stamp.sec<<" "<<ci.header.stamp.nanosec<<" "<<std::quoted(ci.header.frame_id)<<" "<<std::quoted(ci.distortion_model)<<"\n";
-            meta<<"K";for(double x:ci.k)meta<<" "<<x;meta<<"\nD";for(double x:ci.d)meta<<" "<<x;meta<<"\n";
-            meta<<"R";for(double x:ci.r)meta<<" "<<x;meta<<"\nP";for(double x:ci.p)meta<<" "<<x;meta<<"\n";
-            meta<<"gravity "<<gravity_valid<<" "<<gravity_up.x()<<" "<<gravity_up.y()<<" "<<gravity_up.z()<<"\n";
-            meta<<"geometry_ms "<<ms<<"\nraw_seg_count "<<capture_original_count<<"\nsaved_seg_count "<<capture_masks.size()<<"\n";
-            for(size_t i=0;i<capture_masks.size();++i){
-              const auto& inst=capture_masks[i];const auto& b=inst.box;
-              meta<<"mask "<<i<<" "<<b.class_id<<" "<<b.score<<" "<<b.x1<<" "<<b.y1<<" "<<b.x2<<" "<<b.y2<<" "<<inst.mask.size()<<"\n";
-              bytes_out("mask_"+std::to_string(i)+".bin",inst.mask);
+        std::error_code trigger_error;
+        const bool manual=events&&r.job->rgbd.depth&&r.job->rgbd.info&&recorder.count()<48&&std::filesystem::is_regular_file(trigger_file,trigger_error)&&
+          std::filesystem::remove(trigger_file,trigger_error);
+        const int64_t capture_now=steadyNs();
+        if((capture_frame||recorder.wants())&&r.job->rgbd.depth&&r.job->rgbd.info){
+          // request owns pre-recovery masks. r.job is the mutable geometry copy.
+          // Pin the acquisition actually used by geometry, not dispatch depth.
+          const int target_index=r.job->far_target.parent;
+          auto save=[this,request,rgbd=r.job->rgbd,gravity_valid,gravity_up,ms,capture_dir,target_index,manual,
+                     rows=task.status](){
+            try{
+              const auto& capture_masks=request->seg_frame.instances;
+              const size_t saved_count=std::min<size_t>(capture_masks.size(),
+                std::max(12,target_index+1));
+              const auto path=std::filesystem::path(capture_dir)/("frame_"+std::to_string(request->sequence));
+              std::filesystem::create_directories(path);
+              const auto bytes_out=[&](const std::string& name,const auto& bytes){
+                std::ofstream f(path/name,std::ios::binary|std::ios::trunc);
+                f.exceptions(std::ios::badbit|std::ios::failbit);
+                if(!bytes.empty())f.write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));
+              };
+              const auto& d=*rgbd.depth;const auto& ci=*rgbd.info;
+              const auto& im=*request->image;
+              bytes_out("rgb.bin",im.data);bytes_out("depth.bin",d.data);
+              std::ofstream meta(path/"meta.txt");
+              meta.exceptions(std::ios::badbit|std::ios::failbit);
+              meta<<std::setprecision(17);
+              meta<<"sequence "<<request->sequence<<"\nstamp_ns "<<request->stamp_ns<<"\n";
+              const auto image_meta=[&](const char* name,const auto& msg){
+                meta<<name<<" "<<msg.width<<" "<<msg.height<<" "<<msg.step<<" "<<std::quoted(msg.encoding)<<" "
+                  <<int(msg.is_bigendian)<<" "<<msg.header.stamp.sec<<" "<<msg.header.stamp.nanosec<<" "<<std::quoted(msg.header.frame_id)<<"\n";
+              };
+              image_meta("rgb",im);image_meta("depth",d);
+              meta<<"calibration "<<ci.width<<" "<<ci.height<<" "<<ci.header.stamp.sec<<" "<<ci.header.stamp.nanosec<<" "<<std::quoted(ci.header.frame_id)<<" "<<std::quoted(ci.distortion_model)<<"\n";
+              meta<<"K";for(double x:ci.k)meta<<" "<<x;meta<<"\nD";for(double x:ci.d)meta<<" "<<x;meta<<"\n";
+              meta<<"R";for(double x:ci.r)meta<<" "<<x;meta<<"\nP";for(double x:ci.p)meta<<" "<<x;meta<<"\n";
+              meta<<"gravity "<<gravity_valid<<" "<<gravity_up.x()<<" "<<gravity_up.y()<<" "<<gravity_up.z()<<"\n";
+              meta<<"geometry_ms "<<ms<<"\nraw_seg_count "<<capture_masks.size()<<"\nsaved_seg_count "<<saved_count<<"\n";
+              for(size_t i=0;i<saved_count;++i){
+                const auto& inst=capture_masks[i];const auto& b=inst.box;
+                meta<<"mask "<<i<<" "<<b.class_id<<" "<<b.score<<" "<<b.x1<<" "<<b.y1<<" "<<b.x2<<" "<<b.y2<<" "<<inst.mask.size()<<"\n";
+                bytes_out("mask_"+std::to_string(i)+".bin",inst.mask);
+              }
+              if(request->targeted()){
+                meta<<"b131_parent "<<target_index<<"\nb131_manual "<<manual<<"\n";
+                if(request->local_layers)for(int k=0;k<2;++k){
+                  const auto& local=request->local_layers->at(k);
+                  bytes_out("child_"+std::to_string(k)+".bin",local.mask);
+                  meta<<"child "<<k<<" "<<local.box.class_id<<" "<<local.box.score<<" "
+                      <<local.box.x1<<" "<<local.box.y1<<" "<<local.box.x2<<" "<<local.box.y2<<"\n";
+                }
+                std::ofstream poses(path/"poses.txt");
+                poses.exceptions(std::ios::badbit|std::ios::failbit);
+                const auto dump=[&](const char* source,const auto& boxes){
+                  for(const auto& b:boxes){
+                    poses<<source<<" "<<b.class_id<<" "<<b.score<<" "<<b.x1<<" "<<b.y1<<" "<<b.x2<<" "<<b.y2;
+                    for(const auto& p:b.keypoints)poses<<" "<<p.x<<" "<<p.y<<" "<<p.confidence;
+                    poses<<"\n";
+                  }
+                };
+                dump("global",request->pose_boxes);dump("crop",request->zoom_pose);poses.close();
+              }
+              std::ofstream decisions(path/"decisions.txt");
+              decisions.exceptions(std::ios::badbit|std::ios::failbit);
+              for(const auto& row:rows){
+                decisions<<"ROW "<<std::quoted(row.name)<<" "<<std::quoted(row.message)<<"\n";
+                for(const auto& v:row.values)decisions<<std::quoted(v.key)<<" "<<std::quoted(v.value)<<"\n";
+              }
+              meta.close();decisions.close();
+              std::ofstream done(path/"COMPLETE");done.exceptions(std::ios::badbit|std::ios::failbit);done<<"1\n";done.close();
+            }catch(const std::exception& ex){
+              RCLCPP_WARN(get_logger(),"RGB-D evidence capture failed: %s",ex.what());
             }
-            std::ofstream decisions(path/"decisions.txt");
-            decisions.exceptions(std::ios::badbit|std::ios::failbit);
-            for(const auto& row:task.status){
-              decisions<<"ROW "<<std::quoted(row.name)<<" "<<std::quoted(row.message)<<"\n";
-              for(const auto& v:row.values)decisions<<std::quoted(v.key)<<" "<<std::quoted(v.value)<<"\n";
-            }
-            meta.close();decisions.close();
-            std::ofstream done(path/"COMPLETE");done<<"1\n";done.close();
-          }catch(const std::exception& ex){
-            RCLCPP_WARN(get_logger(),"B130 raw evidence capture failed: %s",ex.what());
-          }
+          };
+          if(events)recorder.offer(capture_now,target_index>=0,manual,std::move(save));
+          else{++capture_count;save();}
         }
         // Border sampling is after the published snapshot and all task decisions.
         if(jitter_audit_enabled_){
@@ -6855,11 +7087,37 @@ private:
           // no confirmed track. Keep the legacy compact jitter topic intact.
           if(trace_pub_){
             Array trace=task;
+            if(request->debug_far){
+              const auto matches=[&](const char* source,const auto& logs,const auto& masks){
+                for(size_t i=0;i<logs.size()&&i<masks.size();++i){
+                  const auto& a=logs[i];const auto& b=masks[i].box;
+                  Status m;m.name="b131/association";m.message=a.reason;
+                  add(m,"source",source);add(m,"index",std::to_string(i));
+                  add(m,"class",std::to_string(b.class_id));add(m,"score",std::to_string(b.score));
+                  add(m,"box",cv::format("%.2f,%.2f,%.2f,%.2f",b.x1,b.y1,b.x2,b.y2));
+                  add(m,"pose",std::to_string(a.pose));add(m,"matched",std::to_string(a.matched));
+                  add(m,"iou",std::to_string(a.iou));add(m,"coverage",std::to_string(a.coverage));
+                  add(m,"match_score",std::to_string(a.score));
+                  add(m,"seg_gap",std::to_string(a.seg_gap));add(m,"pose_gap",std::to_string(a.pose_gap));
+                  trace.status.push_back(std::move(m));
+                }
+              };
+              matches("raw",request->raw_matches,request->seg_frame.instances);
+              matches("crop",request->crop_matches,request->zoom_seg);
+            }
             Status meta;meta.name="b54/trace/geometry";
             add(meta,"sequence",std::to_string(r.job->sequence));
             add(meta,"monotonic_ns",std::to_string(steadyNs()));
             add(meta,"geometry_ms",cv::format("%.3f",ms));
             add(meta,"detail",detail);
+            if(request->debug_far){
+              add(meta,"geometry_age_ms",std::to_string((now().nanoseconds()-request->stamp_ns)*1e-6));
+              add(meta,"depth_delta_ns",std::to_string(r.job->rgbd.depth_delta));
+              add(meta,"info_delta_ns",std::to_string(r.job->rgbd.info_delta));
+              add(meta,"geometry_skipped",std::to_string(geometry_skipped_.load()));
+              add(meta,"geometry_expired",std::to_string(geometry_expired_.load()));
+              add(meta,"geometry_errors",std::to_string(geometry_errors_.load()));
+            }
             add(meta,"pose_ok",r.job->pose_ok?"true":"false");
             add(meta,"seg_ok",r.job->seg_ok?"true":"false");
             add(meta,"pose_count",std::to_string(r.job->pose_boxes.size()));
@@ -7416,19 +7674,58 @@ private:
     const int cx=4*box.x+2*box.width,cy=4*box.y+2*box.height-32;
     return {std::clamp(cx-side/2,0,w-side),std::clamp(cy-side/2,0,h-side),side,side};
   }
-  void prepareZoom(Job& job){
-    const char* env=std::getenv("B128_ZOOM");
-    const std::string mode=env?env:"off";
-    job.zoom_mode=mode=="guided"?5:mode=="active"?2:mode=="shadow"?1:mode=="split"?3:mode=="split-shadow"?4:0;
+  nvwa::b131::Target currentFarTarget(Job& job){
+    job.proposal_reason="NO_SYNC_OR_EPOCH";
+    auto match=job.rgbd;
+    if(!coherent(match))improveRgbd(match,captureRgbd(*job.image,job.stamp_ns,"B131_CROP"));
+    if(!coherent(match)||match.calibration_epoch!=calibration_epoch_->load())return {};
+    job.proposal_reason="INVALID_RGBD_GRID";
+    const auto& d=*match.depth;const auto& im=*job.image;
+    const int bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
+    if(!bytes||d.is_bigendian||d.width!=im.width||d.height!=im.height||
+       match.info->width!=im.width||match.info->height!=im.height||
+       d.step<size_t(d.width)*bytes||d.data.size()<size_t(d.step)*d.height)return {};
+    job.proposal_reason=job.seg_frame.instances.empty()?"NO_SEG":"NO_ELIGIBLE_TALL_MASK";
+    return nvwa::b131::select(job.seg_frame.instances,int(im.width),int(im.height),
+      match.info->k[4],[&](int x,int y)->double{
+        const auto* p=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+        if(bytes==2){uint16_t v;std::memcpy(&v,p,2);return .001*v;}
+        float v;std::memcpy(&v,p,4);return v;
+      });
+  }
+  void prepareZoom(Job& job,bool after_seg=false){
+    if(!after_seg){
+      const char* env=std::getenv("B128_ZOOM");
+      const std::string mode=env?env:"off";
+      job.zoom_mode=mode=="guided"?5:mode=="active"?2:mode=="shadow"?1:mode=="split"?3:mode=="split-shadow"?4:0;
+      if(observation_mode_=="r9_three_models"&&collect_geometry_inputs_){
+        const char* far=std::getenv("B131_MODE");
+        if(far&&std::string(far)=="shadow")job.zoom_mode=6;
+        if(far&&std::string(far)=="preview")job.zoom_mode=7;
+      }
+      job.debug_far=job.targeted()&&std::getenv("B130_CAPTURE_DIR");
+      if(job.targeted())return; // material colours alone may miss the whole stack
+    }
     if(!job.zoom_mode||observation_mode_!="r9_three_models"||!collect_geometry_inputs_)return;
-    if((job.sequence-1)%2)return;
+    if(!job.targeted()&&(job.sequence-1)%2)return;
     const auto& image=*job.image;
     const auto start=steadyNs();
     try{
-      job.zoom_tile=job.zoom_mode==5?guidedZoomTile(job):nvwa::zoom128::tileFor(int(image.width),int(image.height),unsigned(((job.sequence-1)/2)%6));
+      if(job.targeted()){
+        if(!job.seg_ok||!fresh(job.stamp_ns)||image.step<size_t(image.width)*3||
+           image.data.size()<size_t(image.step)*image.height||
+           (image.encoding!="rgb8"&&image.encoding!="bgr8"))return;
+        job.far_target=currentFarTarget(job);
+        job.zoom_tile=job.far_target.tile;
+        if(job.far_target.parent>=0)job.proposal_reason="RAW_TALL";
+        else if(job.seg_frame.instances.empty()&&job.sequence%8==0){
+          job.zoom_tile=guidedZoomTile(job);
+          if(job.zoom_tile.w)job.proposal_reason="MATERIAL_EXPLORATION";
+        }
+      }else job.zoom_tile=job.zoom_mode==5?guidedZoomTile(job):nvwa::zoom128::tileFor(int(image.width),int(image.height),unsigned(((job.sequence-1)/2)%6));
       const auto t=job.zoom_tile;
       if(!t.w||!fresh(job.stamp_ns)){
-        if(job.zoom_mode==5)job.zoom_pose_reason=job.zoom_seg_reason="NO_CURRENT_FAR_PROPOSAL";
+        if(job.zoom_mode>=5)job.zoom_pose_reason=job.zoom_seg_reason="NO_CURRENT_FAR_PROPOSAL";
         job.zoom_pre_ms=(steadyNs()-start)*1e-6;return;
       }
       Image crop;crop.header=image.header;crop.encoding=image.encoding;
@@ -7609,8 +7906,28 @@ private:
       if(job.zoom_input&&job.pose_ok&&job.seg_ok&&fresh(job.stamp_ns)){
         merge_reason="OK";
         const auto assoc=nvwa::fusePreviewInstances(job.zoom_pose,job.zoom_seg,{}, {},
-          int(job.image->width),int(job.image->height));
-        if(job.zoom_mode>=3){
+          int(job.image->width),int(job.image->height),job.debug_far?&job.crop_matches:nullptr);
+        if(job.targeted()&&job.far_target.parent>=0&&size_t(job.far_target.parent)<global_seg){
+          // Local detections are diagnostic. A unique mask pair can still
+          // propose layers when the one-to-one detector association failed.
+          split.parent=job.far_target.parent;
+          job.far_children=nvwa::b131::children(job.seg_frame.instances[split.parent],
+            job.zoom_seg,int(job.image->width),int(job.image->height),
+            [&](){return fresh(job.stamp_ns)&&steadyNs()-start<4000000LL;});
+          const auto& pair=job.far_children;
+          split.reason=pair.reason;
+          if(pair.valid()){
+            split.child_a=pair.lower;split.child_b=pair.upper;split.evidence=pair.evidence;
+            split.eligible=1;
+            for(int k=0;k<2;++k){
+              const int j=k?pair.upper:pair.lower;
+              const int i=assoc.seg_to_pose.at(j);
+              if(i>=0&&job.zoom_pose.at(i).class_id==job.zoom_seg[j].box.class_id)
+                job.far_pose[k]=i;
+              decisions[j]=job.far_pose[k]>=0?"LOCAL_MATCH":"LOCAL_SEG_ONLY";
+            }
+          }
+        }else if(!job.targeted()&&job.zoom_mode>=3){
           splitZoom(job,assoc,decisions,split,start);
         }
         if(job.zoom_mode<3||(job.zoom_mode==5&&!job.zoom_split_applied)){
@@ -7652,7 +7969,7 @@ private:
     Array trace;trace.header=job.image->header;
     Status meta;meta.name="b128/zoom/frame";
     add(meta,"schema","B128_ZOOM_V2");add(meta,"sequence",std::to_string(job.sequence));
-    add(meta,"mode",job.zoom_mode==5?"guided":job.zoom_mode==3?"split":job.zoom_mode==4?"split-shadow":job.zoom_mode==2?"active":"shadow");
+    add(meta,"mode",job.zoom_mode==7?"b131-preview":job.zoom_mode==6?"b131-shadow":job.zoom_mode==5?"guided":job.zoom_mode==3?"split":job.zoom_mode==4?"split-shadow":job.zoom_mode==2?"active":"shadow");
     add(meta,"split_reason",split.reason);
     add(meta,"split_applied",job.zoom_split_applied?"true":"false");
     add(meta,"split_box_pairs",std::to_string(split.box_pairs));add(meta,"split_mask_tests",std::to_string(split.mask_tests));

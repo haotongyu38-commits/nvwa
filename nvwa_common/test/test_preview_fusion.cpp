@@ -15,6 +15,18 @@ int main(){
   f=fusePreviewInstances({pose,pose},{a,b},{},{},w,h);
   assert(f.pose_to_seg[0]==-1&&f.pose_to_seg[1]==-1);
   f=fusePreviewInstances({pose},{a,a},{},{},w,h);assert(f.pose_to_seg[0]==-1);
+  std::vector<PreviewMatchAudit> log;
+  auto half=pose;half.y2=46;
+  for(const auto& v:std::vector<std::vector<PoseBox>>{{pose},{half},{pose,pose},{},{half,pose}}){
+    const auto baseline=fusePreviewInstances(v,{a,b},{},{},w,h);
+    const auto audited=fusePreviewInstances(v,{a,b},{},{},w,h,&log);
+    assert(audited.pose_to_seg==baseline.pose_to_seg&&audited.seg_to_pose==baseline.seg_to_pose);
+    assert(log.size()==2&&log[0].matched==audited.seg_to_pose[0]);
+  }
+  fusePreviewInstances({half},{a},{},{},w,h,&log);
+  assert(std::string(log[0].reason)=="MASK_COVERAGE"&&log[0].coverage<.65);
+  fusePreviewInstances({pose,pose},{a},{},{},w,h,&log);
+  assert(std::string(log[0].reason)=="SEG_AMBIGUOUS"&&log[0].seg_gap==0.);
   assert(previewFusedClass(2,1,true,1,false).id==1);
   assert(previewFusedClass(2,1,false,1,false).id==-1);
   assert(previewFusedClass(-1,1,false,-1,false).id==1);

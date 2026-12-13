@@ -5,12 +5,21 @@ namespace nvwa {
 struct PreviewFusion {
   std::vector<int> pose_to_seg,seg_to_pose;
 };
+// Optional observer of the actual ROI association. The most competitive
+// rejected pose is useful when a single detection covers half a stack.
+struct PreviewMatchAudit {
+  int pose=-1,matched=-1;
+  double iou=0.,coverage=0.,score=0.,seg_gap=0.,pose_gap=0.;
+  const char* reason="INVALID_OR_MERGED";
+};
 // Same Job acquisition only. Compare independently of class so a wrong
 // high-score top cannot defeat a correct base merely by score. Require
 // mutual unique best matches; ambiguous competitors remain unmatched.
 inline PreviewFusion fusePreviewInstances(const std::vector<PoseBox>& poses,
     const std::vector<SegInstance>& segs,const std::vector<bool>& skip_p,
-    const std::vector<bool>& skip_s,int w,int h){
+    const std::vector<bool>& skip_s,int w,int h,
+    std::vector<PreviewMatchAudit>* audit=nullptr){
+  if(audit)audit->assign(segs.size(),{});
   PreviewFusion out{std::vector<int>(poses.size(),-1),std::vector<int>(segs.size(),-1)};
   if(w<=0||h<=0||w>4096||h>4096||poses.size()>100||segs.size()>32)return out;
   auto clip=[&](PoseBox b){
@@ -31,22 +40,38 @@ inline PreviewFusion fusePreviewInstances(const std::vector<PoseBox>& poses,
     std::vector<cv::Point> samples;
     for(int y=y0;y<y1;y+=step)for(int x=x0;x<x1;x+=step)
       if(s.mask[size_t(y)*w+x])samples.emplace_back(x,y);
+    auto* log=audit?&(*audit)[j]:nullptr;
+    if(log)log->reason=samples.size()<24?"SPARSE_MASK":"NO_ELIGIBLE_POSE";
     if(samples.size()<24)continue;
     for(size_t i=0;i<poses.size();++i){
       if((i<skip_p.size()&&skip_p[i])||!validMergeBox(poses[i]))continue;
       const auto a=clip(poses[i]);if(!validMergeBox(a))continue;
-      const double iou=bboxIoU(a,b);if(iou<.40)continue;
+      const double iou=bboxIoU(a,b);if(iou<.40&&!log)continue;
       size_t inside=0;
       for(const auto& q:samples)if(q.x>=a.x1&&q.x<a.x2&&q.y>=a.y1&&q.y<a.y2)++inside;
       const double coverage=double(inside)/samples.size();
-      if(coverage<.65)continue;
       const double score=.75*iou+.25*coverage;
+      const bool passes=iou>=.40&&coverage>=.65;
+      if(log&&(passes?sb[j].id<0||score>sb[j].first:
+          sb[j].id<0&&(log->pose<0||score>log->score))){
+        log->pose=int(i);log->iou=iou;log->coverage=coverage;log->score=score;
+        log->reason=iou<.40?"BOX_IOU":coverage<.65?"MASK_COVERAGE":"ELIGIBLE";
+      }
+      if(!passes)continue;
       pb[i].offer(int(j),score);sb[j].offer(int(i),score);
     }
   }
   for(size_t i=0;i<pb.size();++i)if(pb[i].unique()){
     const size_t j=size_t(pb[i].id);
     if(sb[j].unique()&&sb[j].id==int(i)){out.pose_to_seg[i]=int(j);out.seg_to_pose[j]=int(i);}
+  }
+  if(audit)for(size_t j=0;j<sb.size();++j){
+    auto& a=(*audit)[j];const auto& b=sb[j];
+    if(b.id<0)continue;
+    const auto& p=pb[b.id];a.matched=out.seg_to_pose[j];
+    a.seg_gap=b.first-b.second;a.pose_gap=p.first-p.second;
+    a.reason=b.first<.50?"SCORE":!b.unique()?"SEG_AMBIGUOUS":
+      p.id!=int(j)?"NON_MUTUAL":!p.unique()?"POSE_AMBIGUOUS":"MATCHED";
   }
   return out;
 }

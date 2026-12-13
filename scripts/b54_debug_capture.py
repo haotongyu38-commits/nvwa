@@ -49,6 +49,9 @@ class Log:
         self.count = self.segment = 0
         self.counts = Counter()
         self.record_errors = Counter()
+        self.window = Counter()
+        self.reasons = Counter()
+        self.last_frame = {}
         self.open()
 
     def open(self):
@@ -77,8 +80,30 @@ class Log:
         self.emit({"kind": "diag", "topic": topic, "rx_monotonic_ns": time.monotonic_ns(),
                    "stamp_ns": msg.header.stamp.sec*10**9+msg.header.stamp.nanosec,
                    "frame_id": msg.header.frame_id, "rows": rows})
+        if self.meta.get("b131_events") and topic == TOPICS[0] and rows and rows[0]["name"] == "b53/frame":
+            info = dict(rows[0]["values"])
+            self.last_frame = info
+            self.window["frames"] += 1
+            self.window["target"] += info.get("b131_parent", "-1") != "-1"
+            self.window["crop"] += info.get("b131_crop_pass") == "true"
+            self.window["pair"] += info.get("b131_children") == "CURRENT_LOCAL_MASK_PAIR"
+            self.window["queued"] += info.get("b131_result") == "PREVIEW_QUEUED"
+            self.reasons[info.get("b131_result", "FRAME_SKIPPED")] += 1
         self.count += 1
         self.counts[topic] += 1
+
+    def report_window(self):
+        if not self.meta.get("b131_events"):
+            return
+        v, w = self.last_frame, self.window
+        line = (f"{time.strftime('%H:%M:%S')} seq={v.get('sequence', '-')} frames={w['frames']} "
+                f"targets={w['target']} crops={w['crop']} pairs={w['pair']} preview_queued={w['queued']} "
+                f"capture_enqueued={v.get('b131_capture_enqueued', '-')} "
+                f"capture_dropped={v.get('b131_capture_dropped', '-')} results={dict(self.reasons)}")
+        with (self.path.parent/"live.log").open("a", encoding="utf-8") as f:
+            print(line, file=f)
+        self.window.clear()
+        self.reasons.clear()
 
     def flush(self):
         self.gz.flush()
@@ -86,6 +111,11 @@ class Log:
         if self.file.tell() >= self.limit:
             self.close("rotation")
             previous = self.path.with_name("previous.jsonl.gz")
+            if self.meta.get("b131_events") and previous.exists():
+                older = self.path.with_name("previous_2.jsonl.gz")
+                if older.exists():
+                    os.replace(older, self.path.with_name("previous_3.jsonl.gz"))
+                os.replace(previous, older)
             os.replace(self.path, previous)
             self.segment += 1
             self.open()
@@ -147,6 +177,10 @@ def main():
             "git_dirty": command("git", "status", "--porcelain", "--untracked-files=no"),
             "ros_domain": os.environ.get("ROS_DOMAIN_ID", ""),
             "config_yaml": config, "topics": TOPICS}
+    if os.environ.get("B131_CAPTURE") == "events":
+        meta["b131_events"] = True
+        meta["experiment_env"] = {k: v for k, v in os.environ.items() if k.startswith(
+            ("B123_", "B128_", "B129_", "B130_", "B131_"))}
     log = Log(path, meta)
     rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
     node = rclpy.create_node("b54_debug_capture")
@@ -169,6 +203,7 @@ def main():
     next_health = time.monotonic()+2.
     linked = False
     def health():
+        log.report_window()
         publishers = {t: node.count_publishers(t) for t in TOPICS}
         log.emit({"kind":"health","monotonic_ns":time.monotonic_ns(),
                   "publisher_counts":publishers,"topic_counts":dict(log.counts), "record_errors":dict(log.record_errors)})
@@ -207,6 +242,7 @@ def main():
             except OSError:
                 pass
         log.close(reason)
+        log.report_window()
         print("[B54] Debug recorder stopped:", reason, "messages:", log.count,
               "topics:", dict(log.counts), flush=True)
         node.destroy_node()
