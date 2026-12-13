@@ -144,7 +144,8 @@ public:
   std::atomic<uint64_t> received{0},depth_received{0},info_received{0},matched{0},done{0},dropped{0},errors{0};
   Live():Node("b54_live_cpp"){
     experimental_=declare_parameter<bool>("experimental_geometry",false);
-    stride_=declare_parameter<int>("stride",4);if(stride_<2||stride_>16)throw std::invalid_argument("stride 2..16");
+    stride_=declare_parameter<int>("stride",-1);  // B131: -1 = auto
+    if((stride_<2&&stride_!=-1)||stride_>16)throw std::invalid_argument("stride -1(auto) or 2..16");
     gravity_=declare_parameter<bool>("assume_level",false);
     up_=V(0,-1,0);auto u=declare_parameter<std::vector<double>>("optical_up",std::vector<double>{});
     if(!u.empty()){if(u.size()!=3)throw std::invalid_argument("optical_up must have 3 elements");up_=V(u[0],u[1],u[2]);if(!up_.allFinite()||up_.norm()<1e-8)throw std::invalid_argument("invalid optical_up");gravity_=true;}
