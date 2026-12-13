@@ -18,7 +18,7 @@ class Capture {
   std::deque<Save> history_,queue_;
   bool stop_=false;
   int post_=0;
-  int64_t next_=0,next_pair_=0;
+  int64_t next_=0,next_pair_=0,next_manual_=0;
   size_t total_=0,dropped_=0,automatic_=0;
   bool manual_burst_=false;
   std::thread writer_;
@@ -57,6 +57,10 @@ class Capture {
   }
   void offer(int64_t now,bool trigger,bool manual,Save save,bool pair=false){
     if(!wants())return;
+    // Keep every M timestamp in marks.tsv, coalesce key repeat in the raw
+    // writer. A held key must not exhaust 48 slots in a few seconds.
+    if(manual&&now<next_manual_)manual=false;
+    if(manual)next_manual_=now+1500000000LL;
     if(post_&&!manual){--post_;submit(std::move(save),manual_burst_);return;}
     // A tall box can otherwise consume the cooldown before a split appears.
     // Both triggers share the same queue and automatic/manual frame limits.

@@ -36,7 +36,9 @@ class AuditTests(unittest.TestCase):
                 def row(name, **data):
                     return dict(name=name, values=list(data.items()), message="MASK_COVERAGE")
                 msg = dict(kind="diag", topic=TRACE, stamp_ns=seq*1000, rows=[
-                    row("b53/frame", sequence=str(seq), b131_parent="0", b131_result="NO_LAYER_EVIDENCE"),
+                    row("b53/frame", sequence=str(seq), b131_parent="0", b131_result="NO_LAYER_EVIDENCE",
+                        b131_view="PAIR_SPANS", b131_band_step="true"),
+                    row("b54/inferred_display/4", b131_band_step="true", b130_seam_result="CURRENT_PARTIAL"),
                     row(GEOM, sequence=str(seq), geometry_ms="3.0"),
                     row(GEOM+"_audit", index="0", seg_class="1", geom_fail_reason="OK",
                         geom_plane_measured="true", geom_cad_available="true", coast_applied="true"),
@@ -57,7 +59,8 @@ class AuditTests(unittest.TestCase):
                     dict(name="b54/roi_duplicate/6", message="B131_LOCAL_RGBD_DISPLAY_ONLY",
                          values=[("b130_pnp_conflict_row", "1")]),
                     dict(name="b54/inferred_display/7", message="B131_LOCAL_RGBD_DISPLAY_ONLY",
-                         values=[("b131_local_roi", "DET_SEG"), ("upper_evidence_level", "L2")]),
+                         values=[("b131_local_roi", "DET_SEG"), ("upper_evidence_level", "L2"),
+                                 ("b131_replaced_placeholders", "1")]),
                     row("b131/association", source="raw", index="0", pose="1", matched="-1"),
                     row("b54/inferred_display/0", b130_stack_source="B131_RAW_PARENT",
                         b130_stack_layer="1", upper_evidence_level="L2")])
@@ -74,6 +77,9 @@ class AuditTests(unittest.TestCase):
             with (root/"report/local.csv").open(encoding="utf-8-sig") as f:
                 self.assertEqual([(r["b131_local_kpts"], r["range_m"], r["outcome"])
                                   for r in csv.DictReader(f)], [("5", "2.5-3", "FACE_UPDATE")]*4)
+            for field in ("view_frames", "pair_spans_frames", "band_parent_frames",
+                          "band_material_layers", "replaced_placeholders"):
+                self.assertEqual(stats["counts"][field], 4)
             self.assertEqual(len(stats["files"]), 4)
             self.assertEqual(stats["counts"]["geometry_frames"], 4)
             self.assertEqual(stats["counts"]["duplicate_frames"], 4)

@@ -151,7 +151,7 @@ struct B130LayerEvidence {
 template<class Depth,class Budget>
 inline std::array<B130LayerEvidence,2> b130MeasureLayerEvidence(
     const B130StackPreview& fit,const cv::Mat& raw,const cv::Mat& hsv,bool rgb,int color,
-    const cv::Mat& K,const cv::Mat& D,Depth depth,Budget budget){
+    const cv::Mat& K,const cv::Mat& D,Depth depth,Budget budget,bool band_step=false){
   std::array<B130LayerEvidence,2> out{};
   if(fit.cells.size()!=2||fit.evidence_samples.size()<150||raw.type()!=CV_8UC3||
       hsv.empty()||hsv.type()!=CV_8UC3||raw.size()!=fit.evidence_mask.size()||
@@ -191,7 +191,9 @@ inline std::array<B130LayerEvidence,2> b130MeasureLayerEvidence(
         fit.evidence_mask.at<uint8_t>(yy,xx)!=0&&pure(xx,yy);
       profile[k][i]={l,valid};
     }
-    const auto seam=b130_seam::findSeam(profile);
+    auto seam=b130_seam::findSeam(profile);
+    if(!seam.valid&&band_step&&low.center.z()>=1.5&&budget())
+      seam=b130_seam::findBandStep(profile);
     if(!seam.valid)continue;
     const double sides[2]={(uv[2]-uv[0]).dot(n)-seam.offset,(uv[3]-uv[0]).dot(n)-seam.offset};
     if(sides[0]*sides[1]>=0.)continue;

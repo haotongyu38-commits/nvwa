@@ -7,6 +7,15 @@
 // All indices below belong to ONE acquisition. A target is a search request,
 // never an observation. This header deliberately has no ROS/TRT dependencies.
 namespace nvwa::b131 {
+// A current, RGB-D validated child may displace only a nominal cell or
+// coast from its own parent. A neighbouring layer remains a separate conflict.
+inline bool replacesPlaceholder(int parent,size_t old_index,bool placeholder,bool measured,
+    int color,int old_color,double edge,double old_edge,double distance,double dz){
+  return parent>=0&&size_t(parent)==old_index&&placeholder&&!measured&&
+    color>=0&&color<=1&&old_color==color&&std::abs(edge-.35)<.01&&
+    std::abs(old_edge-.35)<.01&&distance>=0.&&distance<=.080&&std::abs(dz)<=.060;
+}
+
 struct Target {
   int parent=-1;
   double depth=0., height=0.;

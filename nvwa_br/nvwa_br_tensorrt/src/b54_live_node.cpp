@@ -269,6 +269,9 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   }
   const auto current=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current;});
   const auto full=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current&&c.structure=="FULL";});
+  const auto far_view=field(evidence,"b131_view","");
+  const bool far_pair=far_view=="PAIR_SPANS"||far_view=="PAIR_INFERRED";
+  const bool far_hint=far_pair||far_view=="UNSPLIT";
   put("当前 "+std::to_string(current)+" 座塔",16,34,26,white);
   put("完整 "+std::to_string(full)+"   待确认 "+std::to_string(current-full)+
       "   历史 "+std::to_string(cards.size()-size_t(current)),16,66,19,muted);
@@ -277,7 +280,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   put("RGB "+rgb+"  GEO "+geo+" FPS",130,95,15,muted);
   cv::line(panel,{12,108},{468,108},gray,1,cv::LINE_AA);
   if(cards.empty()){
-    put(evidence?"暂无确认塔体":"等待同步观测",92,205,22,amber);
+    if(!far_hint)put(evidence?"暂无确认塔体":"等待同步观测",92,205,22,amber);
   }else{
     const int n=std::min<int>(9,int(cards.size()));
     const int cols=3,rows=(n+cols-1)/cols;
@@ -336,9 +339,21 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
     }
     if(cards.size()>size_t(n))put("另有 "+std::to_string(cards.size()-size_t(n))+" 座未展开",16,461,14,amber);
   }
+  if(far_hint&&cards.size()<=6){
+    const bool blue_block=field(evidence,"b131_view_color")=="1";
+    const int y=cards.empty()?131:cards.size()<=3?244:361;
+    const std::string label=far_pair?"双层候选":"高块候选";
+    const std::string basis=far_view=="PAIR_SPANS"?"层缝与两侧跨度通过":
+      far_pair?"体积拟合，分层待核":"未确认层缝";
+    cv::rectangle(panel,{12,y,456,66},cv::Scalar(44,39,32),-1);
+    cv::rectangle(panel,{20,y+9,6,48},blue_block?blue:red,-1);
+    put(std::string(blue_block?"蓝色":"红色")+label+"   Z "+field(evidence,"b131_view_z")+" m",36,y+26,19,white);
+    put(basis+"  ·  仅预览",36,y+52,16,amber);
+  }
   const int shown=std::min<int>(9,int(cards.size()));
   const int summary_y=std::max(250,126+((shown+2)/3)*std::min(118,(328-(((shown+2)/3)-1)*6)/std::max(1,(shown+2)/3)+6));
   int y=std::min(470,summary_y);
+  if(far_hint&&!cards.empty()&&cards.size()<=6)y=std::max(y,cards.size()<=3?320:438);
   cv::line(panel,{12,y-5},{468,y-5},gray,1,cv::LINE_AA);
   for(size_t i=0;i<cards.size()&&i<3;++i){
     const auto& c=cards[i];

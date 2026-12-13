@@ -22,5 +22,19 @@ int main(){
  for(auto& a:pts)a[1]*=.5;
  assert(!extent(pts).valid);
  pts.resize(30);assert(!extent(pts).valid);
- std::cout<<"PASS 8 seam/extent assertions\n";
+  // Spread across several pixels at +7 px, outside the original narrow search.
+  for(int k=0;k<offsets;++k)for(auto& a:p[k])a={60.+std::clamp(2.*(k-17),0.,8.),true};
+  assert(!findSeam(p).valid);
+  auto wide=findBandStep(p);assert(wide.valid&&wide.band_step&&wide.hits==15);
+  for(int k=0;k<offsets;++k)for(int i=0;i<stations;++i){
+    if(i<5)p[k][i].valid=false;
+  }
+  assert(!findBandStep(p).valid); // missing one third
+  for(int k=0;k<offsets;++k)for(auto& a:p[k])a={60.+k*2.,true};
+  assert(!findBandStep(p).valid); // lighting ramp
+  for(int k=0;k<offsets;++k)for(int i=0;i<stations;++i)p[k][i]={60.+(k>=18?(i%2?12.:-12.):0.),true};
+  assert(!findBandStep(p).valid);
+  for(auto& row:p)for(auto& a:row)a={60.,true};
+  assert(!findBandStep(p).valid);
+  std::cout<<"PASS narrow and band seam/extent assertions\n";
 }

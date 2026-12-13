@@ -13,6 +13,16 @@ static SegInstance rect(int x,int y,int w,int h,int c=1){
   return s;
 }
 int main(){
+  using b131::replacesPlaceholder;
+  assert(replacesPlaceholder(2,2,true,false,1,1,.35,.35,.0142,.0033));
+  assert(!replacesPlaceholder(2,2,true,true,1,1,.35,.35,.0142,.0033));
+  assert(!replacesPlaceholder(2,1,true,false,1,1,.35,.35,.0142,.0033));
+  assert(!replacesPlaceholder(2,2,false,false,1,1,.35,.35,.0142,.0033));
+  assert(!replacesPlaceholder(2,2,true,false,1,0,.35,.35,.0142,.0033));
+  assert(!replacesPlaceholder(2,2,true,false,1,1,.35,.20,.0142,.0033));
+  assert(!replacesPlaceholder(2,2,true,false,1,1,.35,.35,.3247,.046));
+  assert(!replacesPlaceholder(2,2,true,false,1,1,.35,.35,.071,.070));
+  assert(!replacesPlaceholder(2,2,true,false,1,1,.35,.35,NAN,.0033));
   auto p=rect(530,270,134,204);
   const auto find=[&](const SegInstance& s,double z){
     return b131::select({s},W,H,632,[&](int,int){return z;});
@@ -94,6 +104,15 @@ int main(){
       recorder.offer(i*33000000LL,true,false,[&]{++done;},i>=3);
     // A split inside the high-box cooldown gets a burst of its own, once.
     assert(recorder.count()==6&&recorder.dropped()==0);
+  }
+  {
+    std::atomic<int> done{0};
+    b131::Capture recorder(true);
+    for(int i=0;i<40;++i)
+      recorder.offer(i*33000000LL,false,true,[&]{++done;});
+    assert(recorder.count()==3);
+    recorder.offer(1600000000LL,false,true,[&]{++done;});
+    assert(recorder.count()==6);
   }
   b131::Capture disabled(false);assert(!disabled.wants());
   std::cout<<"PASS B131 target, layer order, ambiguity, frame isolation, capture and drain\n";

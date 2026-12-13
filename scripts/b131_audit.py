@@ -22,7 +22,8 @@ FRAME = ("session stamp_ns sequence detail geometry_ms geometry_age_ms depth_del
          "b131_lower_points b131_upper_points b131_child_cad b131_child_contact b131_volume "
          "b131_iou b131_holdout_points b131_seam_both b131_seam_hits b131_extent_m b131_offset_m "
          "b131_result b131_ms b131_local_attempts b131_local_queued b131_local_total_ms "
-         "b131_capture_enqueued b131_capture_dropped layer_results").split()
+         "b131_view b131_view_color b131_view_z b131_band_step b131_material_band_layers "
+         "b131_replaced_placeholders b131_capture_enqueued b131_capture_dropped layer_results").split()
 PARENT = ("session stamp_ns sequence index seg_class box score geom_mask_source size_audit_median_z_m "
           "range_m pose_class geom_attempted geom_fit_input geom_plane_measured geom_fail_reason "
           "geom_cad_available coast_applied upper_evidence_level upper_evidence_reason "
@@ -97,6 +98,12 @@ def write_overview(path, stats, root):
     lines.extend(f"  {k}  {v}" for k, v in stats["layer_levels"].most_common())
     lines.append("独立局部复测（候选次数，非物理物体数）")
     lines.extend(f"  {k}  {v}" for k, v in stats["local_results"].most_common())
+    if c["view_frames"]:
+        lines.append(f"远景预览 {c['view_frames']} 帧，其中双层跨度通过 {c['pair_spans_frames']}，"
+                     f"体积推断 {c['pair_inferred_frames']}，未分层 {c['unsplit_frames']}。均不计入实测塔。")
+    if c["band_parent_frames"] or c["band_material_layers"] or c["replaced_placeholders"]:
+        lines.append(f"宽带层缝检出于父框 {c['band_parent_frames']} 帧，材质路径跨度通过 {c['band_material_layers']} 层。"
+                     f"局部复测替代同位推断或保持格 {c['replaced_placeholders']} 个。")
     lines.append("独立局部结果最终显示等级")
     lines.extend(f"  {k}  {v}" for k, v in stats["local_levels"].most_common())
     lines.append("局部 ROI 来源 / 关键点解码 / 复测结果")
@@ -189,6 +196,18 @@ def audit(root, output=None, start=0, end=None):
                         counts[k] += int(header[k])
                 parents, boxes, primary, layers = {}, {}, {}, []
                 local_rows, outcomes = [], {}
+                view = header.get("b131_view")
+                if view in ("UNSPLIT", "PAIR_INFERRED", "PAIR_SPANS"):
+                    counts["view_frames"] += 1
+                    counts[view.lower()+"_frames"] += 1
+                counts["band_parent_frames"] += header.get("b131_band_step") == "true"
+                frame["b131_material_band_layers"] = sum(
+                    v.get("b131_band_step") == "true" and v.get("b130_seam_result") == "CURRENT_PARTIAL"
+                    for _, v, _ in rows)
+                frame["b131_replaced_placeholders"] = sum(int(v.get("b131_replaced_placeholders", 0))
+                                                           for _, v, _ in rows)
+                counts["band_material_layers"] += frame["b131_material_band_layers"]
+                counts["replaced_placeholders"] += frame["b131_replaced_placeholders"]
                 for name, v, message in rows:
                     if name == GEOM+"_audit":
                         parents.setdefault(v["index"], v)

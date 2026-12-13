@@ -148,6 +148,8 @@ class BoxPipeline final:public rclcpp::Node {
     std::vector<nvwa::PreviewMatchAudit> raw_matches,crop_matches;
     std::string proposal_reason="NOT_RUN";
     nvwa::b131::Target far_target;
+    // A fitted tall silhouette is not evidence of a seam or a tower.
+    bool far_unsplit=false,far_band_step=false;
     nvwa::b131::Children far_children;
     std::shared_ptr<const std::array<nvwa::SegInstance,2>> local_layers;
     std::array<int,2> far_pose{{-1,-1}},far_corners{{0,0}};
@@ -1004,6 +1006,8 @@ private:
     nvwa::MeasuredCuboid completion_planes;
     int b130_layer=-1;
     bool b130_coasted=false;
+    bool b131_lattice=false;
+    int b131_child_parent=-1;
     bool b130_layer_partial=false;
     bool b130_pnp_preview=false,b130_pnp_partial=false,b130_pnp_volume=false,b130_pnp_face_supported=false;
   };
@@ -3707,6 +3711,7 @@ private:
           std::optional<nvwa::LocalCube>(span_cells[k]),true,si,red_axis,pi,supported_faces,
           display_box,pure_front_color,std::array<double,4>{{0.,0.,0.,0.}},false,false,
           std::optional<nvwa::LocalCube>(span_cells[k]),0,false});
+        weighted.back().b131_lattice=true;
         weighted.back().span_quality=0.;
         weighted.back().current_raw_mask=false;
         task.status.push_back(std::move(row));
@@ -3858,7 +3863,7 @@ private:
         fit.evidence_samples=sample(parent,0,nullptr,&used);
         add(task.status[0],"b131_holdout_points",std::to_string(fit.evidence_samples.size()));
         const auto ev=nvwa::b130MeasureLayerEvidence(fit,color_raw,hsv,im.encoding=="rgb8",
-          color,K,D,depth_at,within);
+          color,K,D,depth_at,within,job.far_band_step);
         if(!within())return "BUDGET";
         const bool seam=ev[0].extent.valid&&ev[1].extent.valid&&
           ev[0].face_axis==ev[1].face_axis&&ev[0].face_sign==ev[1].face_sign;
@@ -3869,12 +3874,16 @@ private:
         }
         add(task.status[0],"b131_offset_m",std::to_string(lateral));
         add(task.status[0],"b131_seam_both",seam?"true":"false");
+        add(task.status[0],"b131_band_step",ev[0].seam.band_step||ev[1].seam.band_step?"true":"false");
         add(task.status[0],"b131_seam_hits",cv::format("%d,%d",ev[0].seam.hits,ev[1].seam.hits));
         add(task.status[0],"b131_extent_m",cv::format("%.4f,%.4f,%.4f,%.4f",
           ev[0].extent.width,ev[0].extent.height,ev[1].extent.width,ev[1].extent.height));
         // A uniform long panel can explain two nominal cubes perfectly.
         // Without a seam require measurable lateral displacement as well.
-        if(!nvwa::b131::supportsLayers(seam,local,contact,lateral))return "NO_LAYER_EVIDENCE";
+        if(!nvwa::b131::supportsLayers(seam,local,contact,lateral)){
+          job.far_unsplit=job.zoom_mode==7;
+          return "NO_LAYER_EVIDENCE";
+        }
         if(job.zoom_mode!=7)return "SHADOW_SUPPORTED";
         for(int j=0;j<2;++j){
           const auto& c=fit.cells[j];
@@ -4021,6 +4030,7 @@ private:
             add(row,"size_status","NOT_MEASURED");add(row,"inferred","true");
             WeightedRow cell;cell.row=task.status.size();cell.seg_index=si;
             cell.cube=c;cell.shown_cube=c;cell.inferred=true;cell.current_raw_mask=false;
+            if(job.local_layers)cell.b131_child_parent=job.far_target.parent;
             cell.b130_pnp_preview=true;cell.b130_pnp_partial=partial;cell.b130_pnp_volume=volume;
             auto& o=cell.observation;o.box=std::array<double,4>{box.x1,box.y1,box.x2,box.y2};
             o.depth=c.center.z();o.cls.id=cls;o.center=std::array<double,3>{c.center.x(),c.center.y(),c.center.z()};
@@ -4157,11 +4167,12 @@ private:
           ++seam_attempts;
           try{
             const auto independent=nvwa::b130MeasureLayerEvidence(pending.fit,color_raw,small_hsv,im.encoding=="rgb8",
-              pending.color,K,D,depth_at,seam_budget);
+              pending.color,K,D,depth_at,seam_budget,job.zoom_mode==7&&job.far_band_step);
             for(size_t j=0;j<2;++j){
               auto& w=weighted[pending.first_row+j];auto& row=task.status[w.row];
               const auto& e=independent[j];
               w.b130_layer_partial=e.extent.valid;
+              if(e.seam.band_step)add(row,"b131_band_step","true");
               if(w.b130_layer_partial)++seam_supported_layers;
               add(row,"b130_seam_result",e.extent.valid?"CURRENT_PARTIAL":e.seam.valid?"SIZE_OR_POINTS":"NO_SUPPORTED_SEAM");
               if(capture_detail){
@@ -4523,6 +4534,46 @@ private:
       }else {zh+=" · 分割";en+=" SEG";}
       overlayText(img,zh,en,{a.x,std::max(32,a.y-4)},.40,col);
       ++count;
+    }
+    if(r.job->zoom_mode==7){
+      // Pair only the two retained rows of one draw-only solver result.
+      // Never feed a display hypothesis back into the measured tower list.
+      const WeightedRow* pair=nullptr;
+      bool partial_pair=false;
+      for(const auto& low:inferred_only){
+        if(low.b130_layer!=0||!low.cube||low.b130_coasted||low.cube->center.z()<1.5)continue;
+        for(const auto& high:inferred_only){
+          if(high.b130_layer!=1||!high.cube||high.b130_coasted||low.row+1!=high.row||
+             low.seg_index!=high.seg_index||low.observation.observed_color!=high.observation.observed_color)continue;
+          if(!pair||low.cube->center.z()>pair->cube->center.z()){
+            pair=&low;partial_pair=low.b130_layer_partial&&high.b130_layer_partial;
+          }
+        }
+      }
+      if(pair){
+        add(task.status[0],"b131_view",partial_pair?"PAIR_SPANS":"PAIR_INFERRED");
+        add(task.status[0],"b131_view_color",std::to_string(pair->observation.observed_color));
+        add(task.status[0],"b131_view_z",cv::format("%.2f",pair->cube->center.z()));
+      }else if(r.job->far_unsplit&&r.job->far_target.parent>=0&&
+               size_t(r.job->far_target.parent)<r.job->seg_frame.instances.size()){
+        const auto& target=r.job->far_target;
+        const auto& b=r.job->seg_frame.instances[size_t(target.parent)].box;
+        const cv::Point a(px(b.x1),py(b.y1)),z(px(b.x2),py(b.y2));
+        const cv::Rect box(a,z);
+        const bool covered=std::any_of(kept.begin(),kept.end(),[&](const UpperPlan* plan){
+          const cv::Rect other(plan->a,plan->z);
+          return (box&other).area()>.35*std::min(box.area(),other.area());
+        });
+        if(!covered&&box.area()>0){
+          const cv::Scalar col(170,190,205);
+          dashed(a,z,col);
+          overlayText(img,b.class_id==1?"蓝色 · 层数待核":"红色 · 层数待核",
+            "HEIGHT ONLY / UNSPLIT",{a.x,std::max(32,a.y-4)},.40,col);
+          add(task.status[0],"b131_view","UNSPLIT");
+          add(task.status[0],"b131_view_color",std::to_string(b.class_id));
+          add(task.status[0],"b131_view_z",cv::format("%.2f",target.depth));
+        }
+      }
     }
     add(task.status[0],"b130_upper_duplicates",std::to_string(upper_duplicates));
     pose_supported=std::count(supported.begin(),supported.end(),true);
@@ -5022,6 +5073,17 @@ private:
                 if(extent-std::abs(delta.dot(axis))<=penetration_limit)substantial=false;
               }
               if(!substantial&&!(same_size&&delta.norm()<.12))continue;
+              // Tentative until all remaining overlaps have been checked.
+              // A 350 mm lattice cell inherits its whole parent's 2D box.
+              // Compare the actual 3D cell, never IoU with that parent box.
+              if((cur.b130_pnp_partial||cur.b130_pnp_volume)&&!is_stack(old)&&!old.b130_pnp_preview&&
+                 nvwa::b131::replacesPlaceholder(cur.b131_child_parent,old.seg_index,
+                   old.b131_lattice||old.b130_coasted,
+                   !old.inferred||!old.cube->inferred||old.metric_top||old.observation.cls.id==2,
+                   cur.observation.observed_color,old.observation.observed_color,
+                   cur.cube->edge,old.cube->edge,delta.norm(),delta.z())){
+                stale.push_back(j);continue;
+              }
               // A currently validated face can add PARTIAL evidence to the
               // same independently ray-validated stack cell. Keep its original
               // nominal volume and identity if the new volume itself is partial.
@@ -5033,6 +5095,8 @@ private:
               }
               conflict=true;add(task.status[cur.row],"b130_pnp_conflict_row",std::to_string(old.row));break;
             }
+            if(!conflict&&cur.b131_child_parent>=0&&!stale.empty())
+              add(task.status[cur.row],"b131_replaced_placeholders",std::to_string(stale.size()));
             if(conflict){drop[i]=true;++pnp_duplicate;}
             else if(face_update<weighted.size()){
               auto& old=weighted[face_update];
@@ -7925,6 +7989,8 @@ private:
         if(far&&std::string(far)=="preview")job.zoom_mode=7;
       }
       job.debug_far=job.targeted()&&std::getenv("B130_CAPTURE_DIR");
+      const auto* band_flag=std::getenv("B131_BAND_STEP");
+      job.far_band_step=job.targeted()&&(!band_flag||std::string(band_flag)!="0");
       if(job.targeted())return; // material colours alone may miss the whole stack
     }
     if(!job.zoom_mode||observation_mode_!="r9_three_models"||!collect_geometry_inputs_)return;
