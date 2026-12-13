@@ -4385,7 +4385,7 @@ private:
         add(geometry_summary,"track_confirmed",std::to_string(b129_track_confirmed_));
         add(geometry_summary,"track_coasted",std::to_string(b129_track_coasted_));
         add(geometry_summary,"track_live",std::to_string(b129_tracker_.live()));
-        add(geometry_summary,"zoom_prepared",std::to_string(zoom_prepared_));
+        add(geometry_summary,"zoom_prepared",std::to_string(zoom_prepared_.load()));
         add(geometry_summary,"coast_marked",std::to_string(b129_coast_marked_));
         add(geometry_summary,"coast_outrange",std::to_string(b129_coast_outrange_));
         add(geometry_summary,"coast_lost",std::to_string(b129_coast_lost_));
@@ -7352,18 +7352,85 @@ private:
   }
   // B128_ZOOM=shadow/active, default off. No new GPU contexts, no
   // changes to weights or confidence; keep global workers as owners.
+  // B130 guided slicing: use only current RGB-D material to choose a crop.
+  // It is a proposal, not a measured object or a synthetic segmentation.
+  nvwa::zoom128::Tile guidedZoomTile(const Job& job){
+    const auto& im=*job.image;
+    if(!coherent(job.rgbd)||!job.rgbd.depth||!job.rgbd.info)return {};
+    const auto& d=*job.rgbd.depth;
+    const int w=int(im.width),h=int(im.height);
+    if(w<480||h<480||d.width!=im.width||d.height!=im.height||
+       d.encoding!="16UC1"||d.is_bigendian||im.step<size_t(w)*3||
+       d.step<size_t(w)*2||im.data.size()<size_t(im.step)*h||
+       d.data.size()<size_t(d.step)*h||
+       (im.encoding!="rgb8"&&im.encoding!="bgr8"))return {};
+    const double fy=job.rgbd.info->k[4],fx=job.rgbd.info->k[0];
+    if(!(fx>0&&fy>0))return {};
+    const int sw=w/4,sh=h/4;
+    cv::Mat rgb(h,w,CV_8UC3,const_cast<uint8_t*>(im.data.data()),im.step),small,hsv;
+    cv::resize(rgb,small,{sw,sh},0.,0.,cv::INTER_AREA);
+    cv::cvtColor(small,hsv,im.encoding=="rgb8"?cv::COLOR_RGB2HSV:cv::COLOR_BGR2HSV);
+    cv::Mat masks[2]={cv::Mat::zeros(sh,sw,CV_8UC1),cv::Mat::zeros(sh,sw,CV_8UC1)};
+    cv::Mat depth(sh,sw,CV_16UC1,cv::Scalar(0));
+    for(int y=0;y<sh;++y)for(int x=0;x<sw;++x){
+      uint16_t z=0;std::memcpy(&z,d.data.data()+size_t(y*4+2)*d.step+size_t(x*4+2)*2,2);
+      const auto v=hsv.at<cv::Vec3b>(y,x);
+      if(z<1500||z>4000||v[1]<85||v[2]<45)continue;
+      const int c=(v[0]<=18||v[0]>=165)?0:(v[0]>=90&&v[0]<=140)?1:-1;
+      if(c>=0){masks[c].at<uint8_t>(y,x)=255;depth.at<uint16_t>(y,x)=z;}
+    }
+    struct Proposal {cv::Rect box;double score;int color;};
+    std::vector<Proposal> proposals;
+    for(int c=0;c<2;++c){
+      cv::Mat labels,stats,centers;
+      const int n=cv::connectedComponentsWithStats(masks[c],labels,stats,centers,8,CV_32S);
+      for(int i=1;i<n;++i){
+        const int a=stats.at<int>(i,cv::CC_STAT_AREA);
+        const cv::Rect box(stats.at<int>(i,cv::CC_STAT_LEFT),stats.at<int>(i,cv::CC_STAT_TOP),
+          stats.at<int>(i,cv::CC_STAT_WIDTH),stats.at<int>(i,cv::CC_STAT_HEIGHT));
+        if(a<35||box.width<5||box.height<6||a<.30*box.area()||box.width>145||box.height>145)continue;
+        std::vector<uint16_t> zs;
+        for(int y=box.y;y<box.y+box.height;y+=2)for(int x=box.x;x<box.x+box.width;x+=2)
+          if(labels.at<int>(y,x)==i)zs.push_back(depth.at<uint16_t>(y,x));
+        if(zs.size()<8)continue;
+        auto mid=zs.begin()+zs.size()/2;std::nth_element(zs.begin(),mid,zs.end());
+        const double z=*mid*.001, mw=4.*box.width*z/fx,mh=4.*box.height*z/fy;
+        // Broad proposal scale only; original measured CAD gates are unchanged.
+        if(mw<.10||mw>.85||mh<.12||mh>1.05)continue;
+        const size_t consistent=std::count_if(zs.begin(),zs.end(),[&](uint16_t v){return std::abs(v*.001-z)<.25;});
+        if(consistent<.65*zs.size())continue;
+        proposals.push_back({box,double(a)*(mh>.48?1.5:1.),c});
+      }
+    }
+    if(proposals.empty())return {};
+    std::stable_sort(proposals.begin(),proposals.end(),[](const auto& a,const auto& b){return a.score>b.score;});
+    // Alternate colours where possible, and rotate the best two of that colour.
+    const unsigned turn=unsigned((job.sequence-1)/2);
+    std::vector<size_t> choices;
+    for(size_t i=0;i<proposals.size()&&choices.size()<2;++i)if(proposals[i].color==int(turn%2))choices.push_back(i);
+    if(choices.empty())for(size_t i=0;i<proposals.size()&&i<2;++i)choices.push_back(i);
+    const auto box=proposals[choices[(turn/2)%choices.size()]].box;
+    // Include context above the base for the 200 mm top. No optical zoom;
+    // native pixels and the original camera calibration are retained.
+    const int side=std::min(std::min(w,h),std::clamp(4*std::max(box.width,box.height)+96,384,640));
+    const int cx=4*box.x+2*box.width,cy=4*box.y+2*box.height-32;
+    return {std::clamp(cx-side/2,0,w-side),std::clamp(cy-side/2,0,h-side),side,side};
+  }
   void prepareZoom(Job& job){
     const char* env=std::getenv("B128_ZOOM");
     const std::string mode=env?env:"off";
-    job.zoom_mode=mode=="active"?2:mode=="shadow"?1:mode=="split"?3:mode=="split-shadow"?4:0;
+    job.zoom_mode=mode=="guided"?5:mode=="active"?2:mode=="shadow"?1:mode=="split"?3:mode=="split-shadow"?4:0;
     if(!job.zoom_mode||observation_mode_!="r9_three_models"||!collect_geometry_inputs_)return;
     if((job.sequence-1)%2)return;
     const auto& image=*job.image;
-    job.zoom_tile=nvwa::zoom128::tileFor(int(image.width),int(image.height),unsigned(((job.sequence-1)/2)%6));
-    const auto t=job.zoom_tile;
-    if(!t.w||!fresh(job.stamp_ns))return;
     const auto start=steadyNs();
     try{
+      job.zoom_tile=job.zoom_mode==5?guidedZoomTile(job):nvwa::zoom128::tileFor(int(image.width),int(image.height),unsigned(((job.sequence-1)/2)%6));
+      const auto t=job.zoom_tile;
+      if(!t.w||!fresh(job.stamp_ns)){
+        if(job.zoom_mode==5)job.zoom_pose_reason=job.zoom_seg_reason="NO_CURRENT_FAR_PROPOSAL";
+        job.zoom_pre_ms=(steadyNs()-start)*1e-6;return;
+      }
       Image crop;crop.header=image.header;crop.encoding=image.encoding;
       crop.is_bigendian=image.is_bigendian;crop.width=t.w;crop.height=t.h;crop.step=3*t.w;
       crop.data.resize(size_t(crop.step)*t.h);
@@ -7499,7 +7566,7 @@ private:
     audit.parent=int(c.p);audit.child_a=int(c.a);audit.child_b=int(c.b);audit.evidence=c.e;
     decisions[c.a]=decisions[c.b]="SPLIT_ELIGIBLE";
     audit.reason="SHADOW_ELIGIBLE";
-    if(job.zoom_mode!=3)return;
+    if(job.zoom_mode!=3&&job.zoom_mode!=5)return;
     if(global.size()>=32||job.pose_boxes.size()>98||
        !fresh(job.stamp_ns)||steadyNs()-start>=4000000LL){audit.reason="SPLIT_COMMIT_BUDGET";return;}
     // Drop only detector boxes conflicting with the two replacement children.
@@ -7545,7 +7612,8 @@ private:
           int(job.image->width),int(job.image->height));
         if(job.zoom_mode>=3){
           splitZoom(job,assoc,decisions,split,start);
-        }else{
+        }
+        if(job.zoom_mode<3||(job.zoom_mode==5&&!job.zoom_split_applied)){
         for(size_t j=0;j<job.zoom_seg.size();++j){
           if(assoc.seg_to_pose[j]<0)continue;
           const size_t i=size_t(assoc.seg_to_pose[j]);
@@ -7566,7 +7634,7 @@ private:
           if(!zoomMaterial(*job.image,inst)){decisions[j]="MATERIAL_GATE";continue;}
           add_p.push_back(i);add_s.push_back(j);decisions[j]="SHADOW_NOVEL";
         }
-        if(job.zoom_mode==2&&!add_s.empty()&&fresh(job.stamp_ns)&&steadyNs()-start<4000000LL){
+        if((job.zoom_mode==2||job.zoom_mode==5)&&!add_s.empty()&&fresh(job.stamp_ns)&&steadyNs()-start<4000000LL){
           // Reserve both vectors first. If allocation fails, no semantic
           // change. Moves of vector-backed masks are allocation-free.
           job.pose_boxes.reserve(job.pose_boxes.size()+add_p.size());
@@ -7584,7 +7652,7 @@ private:
     Array trace;trace.header=job.image->header;
     Status meta;meta.name="b128/zoom/frame";
     add(meta,"schema","B128_ZOOM_V2");add(meta,"sequence",std::to_string(job.sequence));
-    add(meta,"mode",job.zoom_mode==3?"split":job.zoom_mode==4?"split-shadow":job.zoom_mode==2?"active":"shadow");
+    add(meta,"mode",job.zoom_mode==5?"guided":job.zoom_mode==3?"split":job.zoom_mode==4?"split-shadow":job.zoom_mode==2?"active":"shadow");
     add(meta,"split_reason",split.reason);
     add(meta,"split_applied",job.zoom_split_applied?"true":"false");
     add(meta,"split_box_pairs",std::to_string(split.box_pairs));add(meta,"split_mask_tests",std::to_string(split.mask_tests));
@@ -7895,7 +7963,7 @@ private:
   bool b129_track_on_=true;
   size_t b129_track_new_=0,b129_track_confirmed_=0,b129_track_coasted_=0;
   size_t b129_coast_marked_=0,b129_coast_outrange_=0,b129_coast_lost_=0;
-  size_t zoom_prepared_=0;
+  std::atomic<size_t> zoom_prepared_{0};
   rclcpp::Publisher<Keypoints>::SharedPtr pose_pub_;
   rclcpp::Publisher<Array>::SharedPtr pose_status_pub_,seg_pub_,stats_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_,preview_pub_,replay_geometry_pub_;
