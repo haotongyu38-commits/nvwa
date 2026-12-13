@@ -2,6 +2,7 @@
 #include "trt_seg_runtime.hpp"
 #include "trt_roi_pose_runtime.hpp"
 #include <nvwa_common/zoom128_tiles.hpp>
+#include <nvwa_common/b131_single.hpp>
 #include <nvwa_common/b131_far_instance.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
@@ -149,6 +150,8 @@ class BoxPipeline final:public rclcpp::Node {
     std::string proposal_reason="NOT_RUN";
     nvwa::b131::Target far_target;
     // A fitted tall silhouette is not evidence of a seam or a tower.
+    std::vector<nvwa::b131::SingleHint> single_hints;
+    int single_attempts=0;
     bool far_unsplit=false,far_band_step=false;
     nvwa::b131::Children far_children;
     std::shared_ptr<const std::array<nvwa::SegInstance,2>> local_layers;
@@ -4255,6 +4258,42 @@ private:
       pnp_elapsed_ns=steadyNs()-started;
     }
     if(job.zoom_mode==6){remeasure();remeasureLocal();}
+    // Missing Seg on a current detection. Keep this outside weighted/task geometry.
+    const auto* singles=std::getenv("B131_SINGLE");
+    if(job.zoom_mode==7&&job.pose_ok&&job.seg_ok&&(!singles||std::string(singles)!="0")){
+      const auto pixel=[&](int x,int y){
+        const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+        double z;
+        if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}
+        else{float n;std::memcpy(&n,ptr,4);z=n;}
+        const auto v=hsv.at<cv::Vec3b>(int(double(y)*hsv.rows/im.height),int(double(x)*hsv.cols/im.width));
+        int c=-1;
+        if(v[1]>=85&&v[2]>=45){
+          if(v[0]<=18||v[0]>=165)c=0;
+          else if(v[0]>=95&&v[0]<=140)c=1;
+        }
+        return nvwa::b131::PixelEvidence{z,c};
+      };
+      std::string checks;
+      for(size_t i=0;i<job.pose_boxes.size()&&job.single_attempts<6&&job.single_hints.size()<3;++i){
+        if(!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL)break;
+        const auto& b=job.pose_boxes[i];
+        if(b.score<.70f||i>=merged_pose.size()||merged_pose[i])continue;
+        bool covered=false;
+        for(size_t j=0;j<std::min(primary_count,segs.size());++j)
+          if(nvwa::bboxIoU(b,segs[j].box)>=.35f){covered=true;break;}
+        for(const auto& old:job.single_hints)if(nvwa::bboxIoU(b,old.box)>=.35f)covered=true;
+        if(covered)continue;
+        ++job.single_attempts;
+        const auto hint=nvwa::b131::checkSingle(b,im.width,im.height,k[0],k[4],pixel);
+        checks+=std::to_string(i)+":"+hint.reason+":"+std::to_string(hint.z)+" ";
+        if(hint.color>=0&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL)
+          job.single_hints.push_back(hint);
+      }
+      add(task.status[0],"b131_single_checks",checks);
+      add(task.status[0],"b131_single_attempts",std::to_string(job.single_attempts));
+      add(task.status[0],"b131_single_ready",std::to_string(job.single_hints.size()));
+    }
     add(task.status[0],"b130_pnp_enabled",pnp_enabled?"true":"false");
     add(task.status[0],"b130_pnp_eligible",std::to_string(pnp_work.size()));
     add(task.status[0],"b130_pnp_attempts",std::to_string(pnp_attempts));
@@ -4536,6 +4575,22 @@ private:
       ++count;
     }
     if(r.job->zoom_mode==7){
+      size_t single_drawn=0;
+      for(const auto& hint:r.job->single_hints){
+        const auto& b=hint.box;
+        const cv::Point a(px(b.x1),py(b.y1)),z(px(b.x2),py(b.y2));
+        const cv::Rect box(a,z);
+        if(box.empty()||std::any_of(kept.begin(),kept.end(),[&](const auto* old){
+          const cv::Rect other(old->a,old->z);
+          return (box&other).area()>.45*std::min(box.area(),other.area());
+        }))continue;
+        const cv::Scalar col(0,205,255);
+        dashed(a,z,col);
+        overlayText(img,hint.color?"蓝 · RGB-D 候选":"红 · RGB-D 候选",
+          hint.color?"BLUE RGB-D CANDIDATE":"RED RGB-D CANDIDATE",{a.x,std::max(32,a.y-4)},.40,col);
+        ++partial_count;++single_drawn;
+      }
+      add(task.status[0],"b131_single_drawn",std::to_string(single_drawn));
       // Pair only the two retained rows of one draw-only solver result.
       // Never feed a display hypothesis back into the measured tower list.
       const WeightedRow* pair=nullptr;
@@ -7270,7 +7325,7 @@ private:
               RCLCPP_WARN(get_logger(),"RGB-D evidence capture failed: %s",ex.what());
             }
           };
-          if(events)recorder.offer(capture_now,target_index>=0,manual,std::move(save),
+          if(events)recorder.offer(capture_now,target_index>=0||r.job->single_attempts>0,manual,std::move(save),
             bool(request->local_layers));
           else{++capture_count;save();}
         }

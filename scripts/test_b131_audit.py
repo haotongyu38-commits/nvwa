@@ -37,7 +37,8 @@ class AuditTests(unittest.TestCase):
                     return dict(name=name, values=list(data.items()), message="MASK_COVERAGE")
                 msg = dict(kind="diag", topic=TRACE, stamp_ns=seq*1000, rows=[
                     row("b53/frame", sequence=str(seq), b131_parent="0", b131_result="NO_LAYER_EVIDENCE",
-                        b131_view="PAIR_SPANS", b131_band_step="true"),
+                        b131_view="PAIR_SPANS", b131_band_step="true",
+                        b131_single_attempts="2", b131_single_ready="1", b131_single_drawn="1"),
                     row("b54/inferred_display/4", b131_band_step="true", b130_seam_result="CURRENT_PARTIAL"),
                     row(GEOM, sequence=str(seq), geometry_ms="3.0"),
                     row(GEOM+"_audit", index="0", seg_class="1", geom_fail_reason="OK",
@@ -77,7 +78,8 @@ class AuditTests(unittest.TestCase):
             with (root/"report/local.csv").open(encoding="utf-8-sig") as f:
                 self.assertEqual([(r["b131_local_kpts"], r["range_m"], r["outcome"])
                                   for r in csv.DictReader(f)], [("5", "2.5-3", "FACE_UPDATE")]*4)
-            for field in ("view_frames", "pair_spans_frames", "band_parent_frames",
+            self.assertEqual(stats["counts"]["b131_single_attempts"], 8)
+            for field in ("b131_single_ready", "b131_single_drawn", "view_frames", "pair_spans_frames", "band_parent_frames",
                           "band_material_layers", "replaced_placeholders"):
                 self.assertEqual(stats["counts"][field], 4)
             self.assertEqual(len(stats["files"]), 4)

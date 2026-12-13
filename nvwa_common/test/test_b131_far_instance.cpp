@@ -1,3 +1,4 @@
+#include <nvwa_common/b131_single.hpp>
 #include <nvwa_common/b131_far_instance.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <cassert>
@@ -13,6 +14,21 @@ static SegInstance rect(int x,int y,int w,int h,int c=1){
   return s;
 }
 int main(){
+  {
+    const PoseBox near{214,334,485,553,.93f,1},far{848,312,1015,442,.86f,2};
+    auto test=[](PoseBox box,double z,int c){
+      return b131::checkSingle(box,W,H,633,633,[=](int,int){return b131::PixelEvidence{z,c};}).color;
+    };
+    assert(test(near,1.14,1)==1&&test(far,2.04,1)==1);
+    assert(test(near,1.14,0)<0&&test(far,2.04,-1)<0);
+    assert(test(far,NAN,1)<0&&test(far,1.,1)<0);
+    assert(test({848,312,912,376,.96f,2},2.,1)<0);
+    auto weak=near;weak.score=.69f;assert(test(weak,1.14,1)<0);
+    auto split=b131::checkSingle(far,W,H,633,633,[](int x,int){
+      return b131::PixelEvidence{x<915?1.:2.,1};
+    });
+    assert(split.color<0);
+  }
   using b131::replacesPlaceholder;
   assert(replacesPlaceholder(2,2,true,false,1,1,.35,.35,.0142,.0033));
   assert(!replacesPlaceholder(2,2,true,true,1,1,.35,.35,.0142,.0033));
