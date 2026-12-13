@@ -4677,7 +4677,7 @@ private:
       const auto& o=w.observation;
       const int tier=p.tier;
       const int cls=p.cls;
-      const auto col=p.col;auto& zh=p.zh;auto& en=p.en;auto a=p.a,z=p.z;
+      auto col=p.col;auto& zh=p.zh;auto& en=p.en;auto a=p.a,z=p.z;
       const auto audit=[&](const char* level,const char* reason){add(task.status[w.row],"upper_evidence_level",level);add(task.status[w.row],"upper_evidence_reason",reason);};
       const UpperPlan* duplicate=nullptr;
       if(v6_draw&&tier<3&&group(w)>=0)for(const auto* old:kept){
@@ -4706,14 +4706,22 @@ private:
       }
       kept.push_back(&p);
       if(tier==3&&cls>=0)stabilize(cls,a,z);
+      // Only current partial evidence may share the measured track.
+      // Keep inferred outlines and TOP200 out of the 350 association.
+      const int color=group(w);
+      if(stable_view&&tier==2&&(color==0||color==1)){
+        stabilize(color,a,z);
+        col=color?cv::Scalar(255,255,0):cv::Scalar(65,65,255);
+        zh=color?"蓝 · 候选":"红 · 候选";
+        en=color?"BLUE CANDIDATE":"RED CANDIDATE";
+      }
       if(std::getenv("B130_CAPTURE_DIR")){
         add(task.status[w.row],"b130_upper_drawn","true");
         add(task.status[w.row],"b130_upper_box_px",cv::format("%d,%d,%d,%d",a.x,a.y,z.x,z.y));
         add(task.status[w.row],"b130_upper_style",tier==3?"B129_SOLID_HATCH":tier==2?"B129_PARTIAL_DASH":"B129_INFERRED_DASH");
       }
       if(tier!=3){
-        // Only the current observed mask extent, never a predicted full CAD
-        // envelope, receives a partial/inference outline.
+        // The outline is based on the observed box, never a full CAD envelope.
         dashed(a,z,col);
         overlayText(img,zh,en,{a.x,std::max(32,a.y-4)},.40,col);
         if(tier==2){++partial_count;audit("L2",(w.b130_pnp_preview||w.b130_pnp_face_supported)?"CURRENT_PNP_RGBD_FACE_SPAN":w.b130_layer_partial?"CURRENT_RGB_SEAM_DEPTH_SPAN":"CURRENT_SIZE_COLOR_SPAN");}
@@ -4878,6 +4886,7 @@ private:
     }
     if(r.job->zoom_mode==7){
       size_t single_drawn=0,scan_drawn=0;
+      std::vector<cv::Rect> visible_hint_boxes;
       std::string observed;
       size_t isolated=0;
       for(const auto& hint:r.job->single_hints){
@@ -4902,10 +4911,11 @@ private:
           const cv::Rect other(old->a,old->z);
           return (box&other).area()>.45*std::min(box.area(),other.area());
         }))continue;
+        visible_hint_boxes.push_back(box);
         stabilize(hint.color,a,z);
         const cv::Scalar col=stable_view?(hint.color?cv::Scalar(255,255,0):cv::Scalar(65,65,255)):cv::Scalar(0,205,255);
         dashed(a,z,col);
-        overlayText(img,hint.seam?(hint.color?"蓝 · 层缝候选":"红 · 层缝候选"):
+        overlayText(img,stable_view?(hint.color?"蓝 · 候选":"红 · 候选"):hint.seam?(hint.color?"蓝 · 层缝候选":"红 · 层缝候选"):
           (hint.color?"蓝 · RGB-D 候选":"红 · RGB-D 候选"),
           hint.color?"BLUE RGB-D CANDIDATE":"RED RGB-D CANDIDATE",{a.x,std::max(32,a.y-4)},.40,col);
         ++partial_count;
@@ -4944,6 +4954,8 @@ private:
         const bool covered=std::any_of(kept.begin(),kept.end(),[&](const UpperPlan* plan){
           const cv::Rect other(plan->a,plan->z);
           return (box&other).area()>.35*std::min(box.area(),other.area());
+        })||std::any_of(visible_hint_boxes.begin(),visible_hint_boxes.end(),[&](const cv::Rect& other){
+          return (box&other).area()>.60*other.area();
         });
         if(!covered&&box.area()>0){
           const cv::Scalar col(170,190,205);

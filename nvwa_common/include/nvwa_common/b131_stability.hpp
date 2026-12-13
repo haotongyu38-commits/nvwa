@@ -21,7 +21,7 @@ public:
     const PoseBox* anchor=nullptr;
     float best=.56f;
     for(const auto& d:detections){
-      if(!(d.score>=.70f&&d.score<=1.f)||(d.class_id!=b.class_id&&d.class_id!=2))continue;
+      if(!(d.score>=.70f&&d.score<=1.f)||d.class_id!=b.class_id)continue;
       const float iou=bboxIoU(b,d);
       if(iou>best){best=iou;anchor=&d;}
     }
@@ -29,24 +29,38 @@ public:
       b.x1+=fraction*(q.x1-b.x1);b.x2+=fraction*(q.x2-b.x2);
       b.y1+=fraction*(q.y1-b.y1);b.y2+=fraction*(q.y2-b.y2);
     };
-    if(anchor)blend(*anchor,.75f);
+    // A tall or clipped detection can overlap one layer without matching its scale.
+    const auto comparable=[&](const PoseBox& q){
+      const float w=b.x2-b.x1,h=b.y2-b.y1;
+      return q.x2-q.x1>=.70f*w&&q.x2-q.x1<=1.43f*w&&
+             q.y2-q.y1>=.70f*h&&q.y2-q.y1<=1.43f*h;
+    };
+    if(anchor&&comparable(*anchor))blend(*anchor,.35f);
     auto match=last_.end();
     best=.50f;
     for(auto it=last_.begin();it!=last_.end();++it){
-      if(it->class_id!=b.class_id)continue;
+      if(it->class_id!=b.class_id||!comparable(*it))continue;
       const float iou=bboxIoU(b,*it);
       if(iou>best){match=it;best=iou;}
     }
     if(match!=last_.end()){
       const float dx=(b.x1+b.x2-match->x1-match->x2)*.5f;
       const float dy=(b.y1+b.y2-match->y1-match->y2)*.5f;
-      const float motion=std::hypot(dx,dy)/std::max(1.f,std::min(b.x2-b.x1,b.y2-b.y1));
-      // Fast camera movement follows the live center. Damp width/height separately.
-      const float x=(b.x1+b.x2)*.5f,y=(b.y1+b.y2)*.5f;
-      blend(*match,.73f);
-      const float follow=std::clamp((motion-.012f)*10.f,0.f,1.f);
-      const float tx=follow*(x-(b.x1+b.x2)*.5f),ty=follow*(y-(b.y1+b.y2)*.5f);
-      b.x1+=tx;b.x2+=tx;b.y1+=ty;b.y2+=ty;
+      // Damp scale changes independently. A pan on one axis should not
+      // release filtering on the other. Limit center lag to 4% of each side.
+      const auto shift=[](float delta,float extent){
+        const float limit=std::max(1.f,.04f*extent);
+        return std::clamp(.80f*delta,-limit,limit);
+      };
+      const float x=(b.x1+b.x2)*.5f-shift(dx,b.x2-b.x1);
+      const float y=(b.y1+b.y2)*.5f-shift(dy,b.y2-b.y1);
+      const auto radius=[](float current,float previous){
+        return .5f*std::clamp(.18f*current+.82f*previous,.90f*current,1.10f*current);
+      };
+      const float rx=radius(b.x2-b.x1,match->x2-match->x1);
+      const float ry=radius(b.y2-b.y1,match->y2-match->y1);
+      b.x1=std::max(0.f,x-rx);b.x2=std::min(float(width_),x+rx);
+      b.y1=std::max(0.f,y-ry);b.y2=std::min(float(height_),y+ry);
       last_.erase(match);
     }
     now_.push_back(b);

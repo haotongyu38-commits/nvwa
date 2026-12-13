@@ -120,6 +120,21 @@ int main(){
     }
   }
   {
+    b131::OverlayFilter layers;
+    PoseBox upper{600,160,720,260,.95f,1},lower{600,260,720,360,.95f,1};
+    layers.begin(1,W,H);
+    auto top=upper;top.class_id=2;top.y2+=40;
+    assert(layers.update(upper,{top}).y2==260);
+    layers.update(lower,{});
+    layers.begin(33333334,W,H);
+    lower.y1+=4;
+    assert(layers.update(lower,{}).y1<262);
+    upper.x1+=22;upper.x2+=22;upper.y2+=6;
+    auto moved=layers.update(upper,{});
+    assert(moved.x1>=617&&moved.y2<262);
+    assert(layers.update(upper,{}).y2==266); // prior track consumed once
+    layers.begin(33333334,W,H);
+    assert(layers.update(top,{}).y2==300);
     b131::OverlayFilter filter;
     PoseBox b{200,100,480,320,.95f,0};
     filter.begin(1,W,H);

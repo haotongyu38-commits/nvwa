@@ -272,7 +272,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   const auto far_view=field(evidence,"b131_view","");
   const bool far_pair=far_view=="PAIR_SPANS"||far_view=="PAIR_INFERRED";
   const auto reds=field(evidence,"b131_red_pairs","0"),blues=field(evidence,"b131_blue_pairs","0");
-  const bool components=cards.empty()&&(reds!="0"||blues!="0");
+  const bool components=cards.size()<=6&&(reds!="0"||blues!="0");
   const bool far_hint=components||far_pair||far_view=="UNSPLIT";
   put("当前 "+std::to_string(current)+" 座塔",16,34,26,white);
   put("完整 "+std::to_string(full)+"   待确认 "+std::to_string(current-full)+
@@ -342,9 +342,10 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
     if(cards.size()>size_t(n))put("另有 "+std::to_string(cards.size()-size_t(n))+" 座未展开",16,461,14,amber);
   }
   if(components){
-    cv::rectangle(panel,{12,131,456,76},cv::Scalar(44,39,32),-1);
-    put("双层候选   红 "+reds+"   蓝 "+blues,26,160,20,white);
-    put("当前帧层缝与跨度支持，待几何确认",26,190,16,amber);
+    const int y=cards.size()<=3?244:361;
+    cv::rectangle(panel,{12,y,456,66},cv::Scalar(44,39,32),-1);
+    put("双层候选   红 "+reds+"   蓝 "+blues,26,y+26,20,white);
+    put("同帧层缝观测，可能与塔卡重叠",26,y+52,16,amber);
   }else if(far_hint&&cards.size()<=6){
     const bool blue_block=field(evidence,"b131_view_color")=="1";
     const int y=cards.empty()?131:cards.size()<=3?244:361;
@@ -359,7 +360,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   const int shown=std::min<int>(9,int(cards.size()));
   const int summary_y=std::max(250,126+((shown+2)/3)*std::min(118,(328-(((shown+2)/3)-1)*6)/std::max(1,(shown+2)/3)+6));
   int y=std::min(470,summary_y);
-  if(far_hint&&!cards.empty()&&cards.size()<=6)y=std::max(y,cards.size()<=3?320:438);
+  if(far_hint&&cards.size()<=6)y=std::max(y,cards.size()<=3?320:438);
   cv::line(panel,{12,y-5},{468,y-5},gray,1,cv::LINE_AA);
   for(size_t i=0;i<cards.size()&&i<3;++i){
     const auto& c=cards[i];
