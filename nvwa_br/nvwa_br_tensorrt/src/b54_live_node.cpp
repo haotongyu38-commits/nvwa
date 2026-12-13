@@ -134,6 +134,7 @@ class Live : public rclcpp::Node{
         cv::Mat K(3,3,CV_64F,const_cast<double*>(ci.k.data())),D(ci.d,true);
         s->K=K.clone();s->D=D.clone();s->up={up_.x(),up_.y(),up_.z()};
         if(gravity_)s->result=detect(s->depth,s->rgb,K,D,up_,stride_);
+            if(!s->result.log_summary.empty())RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),1000,"%s",s->result.log_summary.c_str());  // B131: per-frame geometry state
         else {int valid=0,usable=0;for(int y=0;y<s->depth.rows;++y)for(int x=0;x<s->depth.cols;++x){float z=s->depth.at<float>(y,x);valid+=std::isfinite(z)&&z>0;usable+=std::isfinite(z)&&z>=.35&&z<=4.;}s->result.valid=double(valid)/s->depth.total();s->result.usable=double(usable)/s->depth.total();}
         s->ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();s->skew=(stamp(*f->depth)-stamp(*f->rgb))*1e-6;
         std::lock_guard<std::mutex> l(m_);if(Clock::now()-f->arrival>250ms){++dropped;continue;}latest_=std::move(s);++done;
