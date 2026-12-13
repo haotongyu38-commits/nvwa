@@ -134,6 +134,11 @@ class BoxPipeline final:public rclcpp::Node {
     std::vector<std::string> b123_roi_stage;
     std::vector<nvwa_trt::R9Keypoints> b123_roi_audit;
     nvwa::SegFrame seg_frame;
+    // Same acquisition, crop-only proposals. Never append these to raw Seg.
+    std::vector<nvwa::SegInstance> far_proposals;
+    std::string far_proposal_decode="DISABLED";
+    bool far_low_conf=false;
+    double far_proposal_decode_ms=0.;
     // B128: same acquisition, separate worker-owned results. The existing
     // pair mutex joins both workers before ROI observes these fields.
     nvwa::zoom128::Tile zoom_tile;
@@ -2159,6 +2164,10 @@ private:
       add(task.status[0],"b131_parent_h_m",std::to_string(job.far_target.height));
       add(task.status[0],"b131_crop_pass",job.crop_pass?"true":"false");
       add(task.status[0],"b131_proposal",job.proposal_reason);
+      add(task.status[0],"b131_low_conf_crop",job.far_low_conf?"true":"false");
+      add(task.status[0],"b131_proposal_decode",job.far_proposal_decode);
+      add(task.status[0],"b131_proposal_count",std::to_string(job.far_proposals.size()));
+      add(task.status[0],"b131_proposal_decode_ms",cv::format("%.3f",job.far_proposal_decode_ms));
       add(task.status[0],"b131_crop_detect",job.zoom_pose_reason);
       add(task.status[0],"b131_crop_seg",job.zoom_seg_reason);
       add(task.status[0],"b131_children",job.far_children.reason);
@@ -3740,7 +3749,7 @@ private:
     bool far_stack_supported=false;
     const auto remeasure=[&](){
       if(!far_work){
-        add(task.status[0],"b131_result",job.far_target.parent<0?"NO_PARENT":
+        add(task.status[0],"b131_result",job.far_low_conf?"LOW_CONF_LOCAL_ONLY":job.far_target.parent<0?"NO_PARENT":
           !stack_enabled?"STACK_OR_GRAVITY_DISABLED":"PARENT_NOT_ELIGIBLE");
         return;
       }
@@ -7808,12 +7817,24 @@ private:
        match.info->width!=im.width||match.info->height!=im.height||
        d.step<size_t(d.width)*bytes||d.data.size()<size_t(d.step)*d.height)return {};
     job.proposal_reason=job.seg_frame.instances.empty()?"NO_SEG":"NO_ELIGIBLE_TALL_MASK";
-    return nvwa::b131::select(job.seg_frame.instances,int(im.width),int(im.height),
-      match.info->k[4],[&](int x,int y)->double{
-        const auto* p=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
-        if(bytes==2){uint16_t v;std::memcpy(&v,p,2);return .001*v;}
-        float v;std::memcpy(&v,p,4);return v;
-      });
+    job.far_low_conf=false;
+    const auto depth_at=[&](int x,int y)->double{
+      const auto* p=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+      if(bytes==2){uint16_t v;std::memcpy(&v,p,2);return .001*v;}
+      float v;std::memcpy(&v,p,4);return v;
+    };
+    auto target=nvwa::b131::select(job.seg_frame.instances,int(im.width),int(im.height),match.info->k[4],depth_at);
+    if(target.parent>=0)return target;
+    if(!job.far_proposals.empty()){
+      auto local=nvwa::b131::select(job.far_proposals,int(im.width),int(im.height),match.info->k[4],depth_at);
+      if(local.parent>=0){
+        job.far_low_conf=true;
+        job.proposal_reason="LOW_CONF_CROP_ONLY";
+        local.parent=-1; // No global Seg index: independent local recovery.
+        return local;
+      }
+    }
+    return target;
   }
   void prepareZoom(Job& job,bool after_seg=false){
     if(!after_seg){
@@ -7840,7 +7861,7 @@ private:
         job.far_target=currentFarTarget(job);
         job.zoom_tile=job.far_target.tile;
         if(job.far_target.parent>=0)job.proposal_reason="RAW_TALL";
-        else if(job.sequence%8==0){
+        else if(!job.far_low_conf&&job.sequence%8==0){
           job.zoom_tile=guidedZoomTile(job);
           if(job.zoom_tile.w)job.proposal_reason="MATERIAL_EXPLORATION";
         }
@@ -8235,6 +8256,22 @@ private:
         collect_geometry_inputs_?nvwa::SegDecodePolicy::Preview:nvwa::SegDecodePolicy::Strict);
       seg_decode_ms_=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-decode_begin).count();
+      // Explicitly opt-in: the retained archives lack raw logits for same-input A/B.
+      const char* proposal_flag=std::getenv("B131_LOW_CONF_PROPOSALS");
+      if(job.targeted()&&proposal_flag&&std::string(proposal_flag)=="1"&&
+         seg_conf_>.30&&fresh(job.stamp_ns)){
+        const auto begin_proposal=std::chrono::steady_clock::now();
+        try{
+          auto p=seg_engine_->decode(raw,job.input->info,int(image.width),int(image.height),
+            .30f,float(iou_),nvwa::SegDecodePolicy::Preview,float(seg_conf_));
+          job.far_proposal_decode=p.reason;
+          job.far_proposals=std::move(p.instances);
+        }catch(const std::exception&){
+          job.far_proposal_decode="ERROR";
+        }
+        job.far_proposal_decode_ms=std::chrono::duration<double,std::milli>(
+          std::chrono::steady_clock::now()-begin_proposal).count();
+      }
       if(!fresh(job.stamp_ns)) {
         ++seg_expired_;
         publishSegInvalid(image,"RESULT_EXPIRED");

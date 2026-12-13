@@ -21,7 +21,8 @@ struct SegFrame {
 enum class SegDecodePolicy { Strict, Preview };
 inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& proto,
     size_t classes,size_t masks,int pw,int ph,int nw,int nh,int iw,int ih,
-    LetterboxTransform lb,float conf=.5f,float iou=.5f,SegDecodePolicy policy=SegDecodePolicy::Strict){
+    LetterboxTransform lb,float conf=.5f,float iou=.5f,SegDecodePolicy policy=SegDecodePolicy::Strict,
+    float proposal_max_conf=0.f){
   if(!det.values||!det.anchors||det.anchors>100000||classes<1||classes>128||
      masks<1||masks>64||det.channels!=4+classes+masks||
      pw<1||ph<1||pw>512||ph>512||nw<1||nh<1||nw>2048||nh>2048||
@@ -29,7 +30,8 @@ inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& pr
      !std::isfinite(lb.scale)||lb.scale<=0||!std::isfinite(lb.pad_x)||
      !std::isfinite(lb.pad_y)||lb.pad_x<0||lb.pad_y<0||
      lb.pad_x+iw*lb.scale>nw+.51f||lb.pad_y+ih*lb.scale>nh+.51f||
-     !(conf>0&&conf<=1)||!(iou>0&&iou<1))
+     !(conf>0&&conf<=1)||!(iou>0&&iou<1)||
+     (proposal_max_conf!=0.f&&(!std::isfinite(proposal_max_conf)||proposal_max_conf<=conf||proposal_max_conf>1.f)))
     return {};
   if(!std::all_of(proto.begin(),proto.end(),[](float x){return std::isfinite(x);}))
     return {"INVALID_PROTOTYPES",{}};
@@ -45,6 +47,8 @@ inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& pr
       if(p>score){score=p;cls=int(c);}
     }
     if(score<conf)continue;
+    // Optional crop-only proposals: original global admission is unchanged.
+    if(proposal_max_conf>0.f&&(score>=proposal_max_conf||cls>1))continue;
     const float x=det.at(a,0),y=det.at(a,1),w=det.at(a,2),h=det.at(a,3);
     PoseBox box;
     box.x1=(x-w/2-lb.pad_x)/lb.scale;box.y1=(y-h/2-lb.pad_y)/lb.scale;
@@ -62,6 +66,8 @@ inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& pr
       box.y1=std::clamp(box.y1,0.f,float(ih));box.y2=std::clamp(box.y2,0.f,float(ih));
       if(box.x2<=box.x1||box.y2<=box.y1)continue;
     }
+    if(proposal_max_conf>0.f&&(box.x1<5||box.y1<5||box.x2>iw-5||box.y2>ih-5||
+        box.x2-box.x1<12.f||box.y2-box.y1<1.12f*(box.x2-box.x1)))continue;
     candidates.push_back({box,a});
     if(candidates.size()>1024)return {"CANDIDATE_BUDGET",{}};
   }
@@ -79,6 +85,8 @@ inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& pr
       suppressed=true;
     }
     if(!suppressed)selected.push_back(c);
+    // Limit extra mask allocations; proposals are not detections.
+    if(proposal_max_conf>0.f&&selected.size()>=4)break;
     if(selected.size()>32||selected.size()*size_t(iw)*ih>64000000)
       return {"MASK_BUDGET",{}};
   }
@@ -125,10 +133,11 @@ inline SegFrame decodeSeg(const PoseTensorView& det,const std::vector<float>& pr
 inline SegFrame decodeSegBuffer(const std::vector<float>& raw,size_t anchors,
     size_t classes,size_t masks,bool channels_first,const std::vector<float>& proto,
     int pw,int ph,int nw,int nh,int iw,int ih,LetterboxTransform lb,
-    float conf=.5f,float iou=.5f,SegDecodePolicy policy=SegDecodePolicy::Strict){
+    float conf=.5f,float iou=.5f,SegDecodePolicy policy=SegDecodePolicy::Strict,
+    float proposal_max_conf=0.f){
   if(!anchors||anchors>100000||classes<1||classes>128||masks<1||masks>64||
      raw.size()!=anchors*(4+classes+masks))return {};
   return decodeSeg({raw.data(),anchors,4+classes+masks,channels_first},proto,
-    classes,masks,pw,ph,nw,nh,iw,ih,lb,conf,iou,policy);
+    classes,masks,pw,ph,nw,nh,iw,ih,lb,conf,iou,policy,proposal_max_conf);
 }
 } // namespace nvwa

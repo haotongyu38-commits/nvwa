@@ -21,4 +21,9 @@ Same-input mask admission check (Python reproduction of C++ sampling/selection t
 - tests: assertions for inferred merges and coast-versus-failure accounting.
 
 ## Limits
-No full ROS/TRT build or hardware A/B executed here. No unverified changes to physical gates, stack policy, tracker, DSU threshold, class2 acceptance or global confidence. Low-confidence crop decoder still requires implementation and same-input logits/weights validation. Native PT comparison blocked by unavailable weights. No hardware pass or recall gain claimed. No upstream, TR, or legacy changes.
+No full ROS/TRT build or hardware A/B executed here. No unverified changes to physical gates, stack policy, tracker, DSU threshold, class2 acceptance or global confidence. Low-confidence crop decoder implemented in the follow-up commit as an opt-in experiment; same-input logits/weights validation remains outstanding. Native PT comparison blocked by unavailable weights. No hardware pass or recall gain claimed. No upstream, TR, or legacy changes.
+
+## Isolated proposal follow-up
+- B131_LOW_CONF_PROPOSALS=1 enables a second CPU decode of the same raw Seg tensors: [.30, global threshold), class 0/1, tall unclipped boxes, at most four masks. Existing global .50 decode, TRT binding contract, physical gates and raw outputs are unchanged.
+- The ordinary current RGB-D target has priority; only a failed global selection may use the secondary candidate, and it may schedule a crop but never masquerade as a global parent index. Native independent local recovery still applies its normal evidence gates. No additional inference model or thread.
+- Per-frame proposal status, count and decode duration go into frames.csv. Added C++ decoder isolation regression to CMake and check. Default OFF pending same-input end-to-end evidence. No hardware or build pass claimed.

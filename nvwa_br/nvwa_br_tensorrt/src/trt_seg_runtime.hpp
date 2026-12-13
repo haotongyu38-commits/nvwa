@@ -143,9 +143,9 @@ public:
   size_t gpuFreeAfterLoadBytes()const{return gpu_free_after_bytes_;}
   size_t gpuTotalBytes()const{return gpu_total_bytes_;}
   nvwa::SegFrame decode(const Output& o,nvwa::LetterboxTransform lb,int iw,int ih,float conf=.5f,float iou=.5f,
-      nvwa::SegDecodePolicy policy=nvwa::SegDecodePolicy::Strict)const{
+      nvwa::SegDecodePolicy policy=nvwa::SegDecodePolicy::Strict,float proposal_max_conf=0.f)const{
     return nvwa::decodeSegBuffer(o.detections,anchors_,classes_,masks_,channels_first_,
-      o.prototypes,pw_,ph_,width,height,iw,ih,lb,conf,iou,policy);
+      o.prototypes,pw_,ph_,width,height,iw,ih,lb,conf,iou,policy,proposal_max_conf);
   }
 };
 } // namespace nvwa_trt

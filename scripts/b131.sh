@@ -17,7 +17,7 @@ case "$cmd" in
   check)
     tmp="$(mktemp -d)"
     trap 'rm -f "$tmp/check"; rmdir "$tmp"' EXIT
-    for t in b131_far_instance b130_stack b130_seam_core b130_display_policy; do
+    for t in b131_far_instance b131_seg_proposal b130_stack b130_seam_core b130_display_policy; do
       g++ -std=c++17 -O2 -pthread -Invwa_common/include "nvwa_common/test/test_$t.cpp" -o "$tmp/check"
       "$tmp/check"
     done
