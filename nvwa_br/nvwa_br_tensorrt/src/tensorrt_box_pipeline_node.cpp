@@ -4603,6 +4603,105 @@ private:
       overlayText(img,zh,en,{a.x,std::max(32,a.y-4)},.40,col);
       ++count;
     }
+    // Debug-only visibility for current network candidates that fail to
+    // produce a measured/partial CAD plan. These boxes are explicitly
+    // unverified and never enter geometry, tracking, ROS outputs or task gates.
+    const char* unverified_env=std::getenv("B131_SHOW_UNVERIFIED");
+    if(r.job->zoom_mode==7&&unverified_env&&std::string(unverified_env)=="1"){
+      std::vector<nvwa::DisplayBoxSample> pose_samples,seg_samples;
+      std::vector<size_t> pose_indices,seg_indices;
+      if(r.job->pose_ok)for(size_t i=0;i<r.job->pose_boxes.size();++i){
+        const auto& b=r.job->pose_boxes[i];
+        if(b.class_id<0||b.class_id>2||!std::isfinite(b.score)||b.score<pose_conf_||
+           !nvwa::validMergeBox(b))continue;
+        auto sample=displaySample(b,int(im.width),int(im.height),true);
+        if(!sample.valid)continue;
+        pose_samples.push_back(sample);pose_indices.push_back(i);
+      }
+      if(r.job->seg_ok)for(size_t i=0;i<r.job->seg_frame.instances.size();++i){
+        const auto& b=r.job->seg_frame.instances[i].box;
+        if(b.class_id<0||b.class_id>2||!std::isfinite(b.score)||b.score<seg_conf_||
+           !nvwa::validMergeBox(b))continue;
+        auto sample=displaySample(b,int(im.width),int(im.height),true);
+        if(!sample.valid)continue;
+        seg_samples.push_back(sample);seg_indices.push_back(i);
+      }
+      const auto displayCandidates=[&](nvwa::PreviewDisplayKalman& filter,
+          const std::vector<nvwa::DisplayBoxSample>& samples){
+        if(display_kalman_enabled_)return filter.update(samples,r.job->stamp_ns,true);
+        filter.reset();
+        std::vector<nvwa::DisplayBoxResult> out(samples.size());
+        for(size_t i=0;i<samples.size();++i)out[i].sample=samples[i];
+        return out;
+      };
+      const auto pose_display=displayCandidates(b131_unverified_pose_kalman_,pose_samples);
+      const auto seg_display=displayCandidates(b131_unverified_seg_kalman_,seg_samples);
+      std::vector<cv::Rect> candidate_boxes;
+      const auto represented=[&](const cv::Rect& box){
+        if(box.empty())return true;
+        for(const auto* old:kept){
+          const cv::Rect other(old->a,old->z);
+          if(other.area()>0&&(box&other).area()>.45*std::min(box.area(),other.area()))return true;
+        }
+        for(const auto& hint:r.job->single_hints){
+          const cv::Rect other({px(hint.box.x1),py(hint.box.y1)},
+                               {px(hint.box.x2),py(hint.box.y2)});
+          if(other.area()>0&&(box&other).area()>.45*std::min(box.area(),other.area()))return true;
+        }
+        for(const auto& old:candidate_boxes)
+          if(old.area()>0&&(box&old).area()>.45*std::min(box.area(),old.area()))return true;
+        return false;
+      };
+      const auto draw_candidate=[&](const std::array<double,4>& b,int cls,bool merged,
+          bool paired,const char* source){
+        const cv::Point a(px(b[0]),py(b[1])),z(px(b[2]),py(b[3]));
+        const cv::Rect box(a,z);
+        if(represented(box)||candidate_boxes.size()>=16)return false;
+        const cv::Scalar col=merged?cv::Scalar(165,165,165):
+          cls==0?cv::Scalar(65,65,255):cls==1?cv::Scalar(255,255,0):cv::Scalar(0,205,255);
+        dashed(a,z,col);
+        const std::string cls_zh=cls==0?"红350":cls==1?"蓝350":"顶块200";
+        const std::string cls_en=cls==0?"RED350":cls==1?"BLUE350":"TOP200";
+        const std::string why=merged?"合并过滤":paired?"双模型重叠":"单模型候选";
+        const std::string en_why=merged?"MERGED FILTER":paired?"POSE+SEG OVERLAP":"SINGLE MODEL";
+        const int tx=std::clamp(a.x,0,std::max(0,img.cols-190));
+        overlayText(img,cls_zh+"候选 · "+why+"（未验证）",
+          cls_en+" / "+en_why+" / NOT CAD",{tx,std::max(32,a.y-4)},.40,col);
+        candidate_boxes.push_back(box);
+        (void)source;
+        return true;
+      };
+      size_t pose_drawn=0,seg_drawn=0,pose_merged=0,seg_merged=0;
+      for(size_t k=0;k<pose_display.size();++k){
+        const size_t i=pose_indices[k];
+        const auto& raw=r.job->pose_boxes[i];
+        const bool merged=i<r.merged_pose.size()&&r.merged_pose[i];
+        pose_merged+=merged;
+        const bool paired=std::any_of(r.job->seg_frame.instances.begin(),
+          r.job->seg_frame.instances.end(),[&](const auto& s){
+            return s.box.class_id==raw.class_id&&nvwa::bboxIoU(raw,s.box)>=.35f;
+          });
+        if(draw_candidate(pose_display[k].sample.box,raw.class_id,merged,paired,"POSE"))++pose_drawn;
+      }
+      for(size_t k=0;k<seg_display.size();++k){
+        const size_t i=seg_indices[k];
+        const auto& raw=r.job->seg_frame.instances[i].box;
+        const bool merged=i<r.merged_seg.size()&&r.merged_seg[i];
+        seg_merged+=merged;
+        const bool paired=std::any_of(r.job->pose_boxes.begin(),
+          r.job->pose_boxes.end(),[&](const auto& p){
+            return p.class_id==raw.class_id&&nvwa::bboxIoU(p,raw)>=.35f;
+          });
+        if(draw_candidate(seg_display[k].sample.box,raw.class_id,merged,paired,"SEG"))++seg_drawn;
+      }
+      add(task.status[0],"b131_unverified_display","ON");
+      add(task.status[0],"b131_unverified_pose_count",std::to_string(pose_samples.size()));
+      add(task.status[0],"b131_unverified_pose_drawn",std::to_string(pose_drawn));
+      add(task.status[0],"b131_unverified_pose_merged",std::to_string(pose_merged));
+      add(task.status[0],"b131_unverified_seg_count",std::to_string(seg_samples.size()));
+      add(task.status[0],"b131_unverified_seg_drawn",std::to_string(seg_drawn));
+      add(task.status[0],"b131_unverified_seg_merged",std::to_string(seg_merged));
+    }
     if(r.job->zoom_mode==7){
       size_t single_drawn=0,scan_drawn=0;
       std::string observed;
@@ -4704,7 +4803,7 @@ private:
     const auto reset_consensus=[&](bool reset_display=true){
       ++cert_reset_count;
       multi_tower_rotation=0;b121_tracker_.reset();
-      if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();tower_semantic.reset();cropped_base_verdict={};}
+      if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();cropped_base_verdict={};}
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();weighted_tracker_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
     };
     for(;;){
@@ -8642,6 +8741,7 @@ private:
   nvwa::PreviewClassStabilizer preview_class_stabilizer_;
   // Each filter has exactly one worker owner; never share mutable state.
   nvwa::PreviewDisplayKalman upper_pose_kalman_,lower_pose_kalman_,geometry_box_kalman_;
+  nvwa::PreviewDisplayKalman b131_unverified_pose_kalman_,b131_unverified_seg_kalman_;
   nvwa::PreviewGeometryKalman geometry_display_kalman_;
   nvwa::B121TowerTracker b121_tracker_;
   bool b121_tracking_=false,b121_legacy_rigid_=false,b121_disable_missing_projection_=false,b121_full_box_debug_=false;
