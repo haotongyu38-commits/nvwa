@@ -1,4 +1,4 @@
-#include <nvwa_common/b131_single.hpp>
+#include <nvwa_common/b131_stability.hpp>
 #include <nvwa_common/b131_far_instance.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <cassert>
@@ -52,6 +52,40 @@ int main(){
       });
       assert(bad.empty());
     }
+  }
+  {
+    b131::OverlayFilter filter;
+    PoseBox b{200,100,480,320,.95f,0};
+    filter.begin(1,W,H);
+    assert(filter.update(b,{}).x1==200);
+    filter.begin(33333334,W,H);
+    auto jitter=b;jitter.x1+=10;
+    auto stable=filter.update(jitter,{});
+    assert(stable.x1>200&&stable.x1<206);
+    jitter.class_id=1;
+    assert(filter.update(jitter,{}).x1==210);
+    filter.begin(70000000,W,H); // no observation
+    filter.begin(100000000,W,H);
+    assert(filter.update(b,{}).x1==200);
+    filter.begin(300000000,W,H);
+    jitter.class_id=0;
+    assert(filter.update(jitter,{}).x1==210);
+    auto parent=rect(200,100,280,440,2);
+    std::vector<PoseBox> det{b,{200,320,480,540,.92f,1}};
+    auto run=[&](double z){
+      return b131::separatePair(parent,det,W,H,633,633,[&](int,int y){
+        return b131::PixelEvidence{z,y<320?0:1};
+      });
+    };
+    auto pair=run(1.05);
+    parent.box.class_id=1; // merged blue Seg in capture #446
+    assert(run(1.05).size()==2);
+    assert(pair.size()==2&&pair[0].mask[200*W+300]&&!pair[1].mask[200*W+300]);
+    assert(pair[1].mask[400*W+300]&&!pair[0].mask[400*W+300]);
+    assert(run(.61).empty()&&run(NAN).empty());
+    det.push_back(b);assert(run(1.05).empty());det.pop_back();
+    det[1].class_id=0;assert(run(1.05).empty());det[1].class_id=1;
+    parent.mask.assign(W*H,0);assert(run(1.05).empty());
   }
   using b131::replacesPlaceholder;
   assert(replacesPlaceholder(2,2,true,false,1,1,.35,.35,.0142,.0033));

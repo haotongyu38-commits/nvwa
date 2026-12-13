@@ -38,6 +38,8 @@ class AuditTests(unittest.TestCase):
                 msg = dict(kind="diag", topic=TRACE, stamp_ns=seq*1000, rows=[
                     row("b53/frame", sequence=str(seq), b131_parent="0", b131_result="NO_LAYER_EVIDENCE",
                         b131_view="PAIR_SPANS", b131_band_step="true",
+                        tower_display_count=str(seq%2), b131_pair_masks="2",
+                        b131_filtered_wires="1", b131_overlap_retries="1", b131_overlap_recovered="0",
                         b131_scan_count="3", b131_scan_drawn="1", b131_scan_ms="0.4",
                         b131_single_attempts="2", b131_single_ready="1", b131_single_drawn="1"),
                     row("b54/inferred_display/4", b131_band_step="true", b130_seam_result="CURRENT_PARTIAL"),
@@ -81,6 +83,9 @@ class AuditTests(unittest.TestCase):
                                   for r in csv.DictReader(f)], [("5", "2.5-3", "FACE_UPDATE")]*4)
             self.assertEqual(stats["counts"]["b131_single_attempts"], 8)
             self.assertEqual(stats["counts"]["b131_scan_count"], 12)
+            self.assertEqual(stats["counts"]["b131_pair_masks"], 8)
+            self.assertEqual(stats["counts"]["b131_filtered_wires"], 4)
+            self.assertEqual(stats["counts"]["b131_overlap_recovered"], 0)
             self.assertEqual(stats["timing"]["b131_scan_ms"]["p95"], 0.4)
             for field in ("b131_scan_drawn", "b131_single_ready", "b131_single_drawn", "view_frames", "pair_spans_frames", "band_parent_frames",
                           "band_material_layers", "replaced_placeholders"):

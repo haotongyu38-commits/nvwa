@@ -21,7 +21,8 @@ FRAME = ("session stamp_ns sequence detail geometry_ms geometry_age_ms depth_del
          "b131_crop_detect b131_crop_seg b131_children b131_coverage b131_child_pose b131_kpts "
          "b131_lower_points b131_upper_points b131_child_cad b131_child_contact b131_volume "
          "b131_iou b131_holdout_points b131_seam_both b131_seam_hits b131_extent_m b131_offset_m "
-         "b131_scan_ms b131_scan_count b131_scan_rois b131_scan_added b131_scan_drawn b131_visible_hints "
+         "b131_partial_top_drawn b131_filtered_wires b131_overlap_retries b131_overlap_recovered "
+         "b131_pair_parent b131_pair_masks b131_filtered_px b131_scan_ms b131_scan_count b131_scan_rois b131_scan_added b131_scan_drawn b131_visible_hints "
          "b131_single_attempts b131_single_ready b131_single_drawn b131_single_checks "
          "b131_result b131_ms b131_local_attempts b131_local_queued b131_local_total_ms "
          "b131_view b131_view_color b131_view_z b131_band_step b131_material_band_layers "
@@ -29,7 +30,7 @@ FRAME = ("session stamp_ns sequence detail geometry_ms geometry_age_ms depth_del
 PARENT = ("session stamp_ns sequence index seg_class box score geom_mask_source size_audit_median_z_m "
           "range_m pose_class geom_attempted geom_fit_input geom_plane_measured geom_fail_reason "
           "geom_cad_available coast_applied upper_evidence_level upper_evidence_reason "
-          "span_lattice_cells size_reject_reason outline_mm supported_span_mm size_audit_top_veto "
+          "b131_top_state span_lattice_cells size_reject_reason outline_mm supported_span_mm size_audit_top_veto "
           "size_audit_top_requested size_audit_clipped size_audit_span_rejects_top "
           "far_mask_reason far_mask_350 far_mask_200 far_mask_quad far_mask_quad_iou "
           "far_mask_rectified_iou far_mask_distance_m far_mask_band_mm far_mask_rms_mm "
@@ -89,6 +90,8 @@ def write_overview(path, stats, root):
         "NVWA B131 远景诊断",
         f"有效几何帧 {c['geometry_frames']}，完整 RGB-D 样本 {raw} 帧。",
         f"缺分割单块复核 {c.get('b131_single_attempts', 0)} 次，通过 {c.get('b131_single_ready', 0)} 次，显示 {c.get('b131_single_drawn', 0)} 次。",
+        f"滤波 CAD 线框 {c.get('b131_filtered_wires', 0)} 个，重叠复核 {c.get('b131_overlap_retries', 0)} 次，进入几何恢复 {c.get('b131_overlap_recovered', 0)} 次。",
+        f"双层大框分离新增 {c.get('b131_pair_masks', 0)} 个掩膜，塔卡片有无切换 {c.get('tower_transitions', 0)} 次。",
         f"独立 RGB-D 扫描找到 {c.get('b131_scan_count', 0)} 个候选，新增搜索区 {c.get('b131_scan_rois', 0)} 个，最终补显 {c.get('b131_scan_drawn', 0)} 个。",
         f"高框目标 {c['target_frames']} 帧，局部重推调度 {c['crop_frames']} 帧，找到子掩膜对 {c['pair_frames']} 帧。",
         f"几何候选 {c['candidates']} 个，平面 {c['plane']} 个，CAD 可用 {c['cad']} 个，其中历史保持 {c['cad_coast']} 个。",
@@ -153,6 +156,7 @@ def audit(root, output=None, start=0, end=None):
     counts, results, levels, matches = Counter(), Counter(), Counter(), Counter()
     local_results, local_levels = Counter(), Counter()
     local_roi_results, local_outcomes = Counter(), Counter()
+    previous_tower = {}
     bins, timings = defaultdict(Counter), defaultdict(list)
     failure_bins = defaultdict(Counter)
     proposal_results = Counter()
@@ -179,6 +183,12 @@ def audit(root, output=None, start=0, end=None):
                 ids = dict(session=session, stamp_ns=stamp, sequence=seq)
                 frame = {**header, **geom, **ids}
                 counts["geometry_frames"] += 1
+                if frame.get("tower_display_count", "").isdigit():
+                    present = int(frame["tower_display_count"]) > 0
+                    last = previous_tower.get(session)
+                    if last and last[0]+1 == seq and last[1] != present:
+                        counts["tower_transitions"] += 1
+                    previous_tower[session] = seq, present
                 counts["no_pose_frames"] += geom.get("pose_count") == "0"
                 counts["no_input_seg_frames"] += header.get("seg_total") == "0"
                 counts["target_frames"] += int(header.get("b131_parent", -1)) >= 0
@@ -196,7 +206,8 @@ def audit(root, output=None, start=0, end=None):
                 results[header.get("b131_result", "NO_TRACE_FIELD")] += 1
                 proposal_results[header.get("b131_proposal") or "NO_TRACE_FIELD"] += 1
                 for k in ("b131_local_attempts", "b131_local_queued", "b131_single_attempts", "b131_single_ready", "b131_single_drawn",
-                          "b131_scan_count", "b131_scan_rois", "b131_scan_added", "b131_scan_drawn"):
+                          "b131_partial_top_drawn", "b131_filtered_wires", "b131_overlap_retries", "b131_overlap_recovered",
+                          "b131_pair_masks", "b131_scan_count", "b131_scan_rois", "b131_scan_added", "b131_scan_drawn"):
                     if k in header:
                         counts[k] += int(header[k])
                 parents, boxes, primary, layers = {}, {}, {}, []

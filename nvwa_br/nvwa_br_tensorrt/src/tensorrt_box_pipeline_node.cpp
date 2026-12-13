@@ -2,7 +2,7 @@
 #include "trt_seg_runtime.hpp"
 #include "trt_roi_pose_runtime.hpp"
 #include <nvwa_common/zoom128_tiles.hpp>
-#include <nvwa_common/b131_single.hpp>
+#include <nvwa_common/b131_stability.hpp>
 #include <nvwa_common/b131_far_instance.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
@@ -151,6 +151,7 @@ class BoxPipeline final:public rclcpp::Node {
     nvwa::b131::Target far_target;
     // A fitted tall silhouette is not evidence of a seam or a tower.
     std::vector<nvwa::b131::SingleHint> single_hints;
+    std::vector<nvwa::PoseBox> partial_top_hints;
     int single_attempts=0;
     bool far_unsplit=false,far_band_step=false;
     nvwa::b131::Children far_children;
@@ -1754,30 +1755,6 @@ private:
     nvwa::rebuildPhysicalMasks(job.seg_frame.instances,merged_seg,hints,int(im.width),int(im.height),
       color_clean,hsv,gravity_valid,split_assumed_,sample,project,budget,gravity_up);
     auto& segs=job.seg_frame.instances;
-    const size_t primary_count=segs.size();
-    const bool display_kf=display_kalman_enabled_;
-    std::vector<nvwa::DisplayBoxSample> display_samples;
-    for(size_t i=0;i<primary_count;++i){
-      auto v=displaySample(segs[i].box,int(im.width),int(im.height),
-        i<merged_seg.size()&&!merged_seg[i]&&hints[i].source=="RAW_MASK"&&!hints[i].inferred);
-      v.points={};display_samples.push_back(v);
-    }
-    std::vector<nvwa::DisplayBoxResult> display_tracks;
-    if(display_kf)display_tracks=geometry_box_kalman_.update(display_samples,job.stamp_ns,false);
-    else geometry_box_kalman_.reset();
-    size_t display_filtered_cubes=0,rigid_depth_tracks=0,rigid_pose_rejected=0;
-    rejected.resize(primary_count,false);measured_ok.resize(primary_count,false);
-    const auto initial=nvwa::fusePreviewInstances(job.pose_boxes,segs,merged_pose,merged_seg,int(im.width),int(im.height));
-    auto fused=initial;
-    association=fused.pose_to_seg;
-    // Primary reconstruction/geometry is processed before optional recovery.
-    add(task.status[0],"physical_merged",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.source=="MERGED_COLOR_HALVES";})));
-    add(task.status[0],"physical_split",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.inferred;})));
-    std::map<size_t,nvwa::LocalCube> pose_recovered_cad;
-    const auto* singles=std::getenv("B131_SINGLE");
-    const bool singles_enabled=job.zoom_mode==7&&(!singles||std::string(singles)!="0");
-    const auto* scan_flag=std::getenv("B131_SCAN");
-    const bool scan_enabled=singles_enabled&&(!scan_flag||std::string(scan_flag)!="0");
     const auto single_pixel=[&](int x,int y){
       const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
       double z;
@@ -1791,6 +1768,61 @@ private:
       }
       return nvwa::b131::PixelEvidence{z,c};
     };
+    const auto* split_flag=std::getenv("B131_PAIR");
+    if(job.zoom_mode==7&&job.pose_ok&&job.seg_ok&&(!split_flag||std::string(split_flag)!="0")&&
+       segs.size()<=14&&merged_seg.size()==segs.size()&&hints.size()==segs.size()){
+      size_t added=0;
+      for(size_t i=0;i<segs.size()&&budget();++i){
+        if(merged_seg[i]||hints[i].source!="RAW_MASK")continue;
+        auto pair=nvwa::b131::separatePair(segs[i],job.pose_boxes,im.width,im.height,k[0],k[4],single_pixel);
+        if(pair.empty()||!budget())continue;
+        bool exists[2]={},conflict=false;
+        for(size_t j=0;j<segs.size();++j)if(i!=j&&!merged_seg[j]){
+          for(int m=0;m<2;++m){
+            const auto overlap=nvwa::bboxIoU(pair[m].box,segs[j].box);
+            if(overlap<.30f)continue;
+            if(overlap>.60f&&pair[m].box.class_id==segs[j].box.class_id)exists[m]=true;
+            else conflict=true;
+          }
+        }
+        if(conflict)continue;
+        merged_seg[i]=true;
+        for(int m=0;m<2;++m)if(!exists[m]){
+          segs.push_back(std::move(pair[m]));merged_seg.push_back(false);
+          hints.emplace_back();hints.back().source="POSE_RGBD_RECOVERY";++added;
+        }
+        add(task.status[0],"b131_pair_parent",std::to_string(i));
+        break;
+      }
+      add(task.status[0],"b131_pair_masks",std::to_string(added));
+    }
+    const size_t primary_count=segs.size();
+    const bool display_kf=display_kalman_enabled_;
+    std::vector<nvwa::DisplayBoxSample> display_samples;
+    for(size_t i=0;i<primary_count;++i){
+      auto v=displaySample(segs[i].box,int(im.width),int(im.height),
+        i<merged_seg.size()&&!merged_seg[i]&&hints[i].source=="RAW_MASK"&&!hints[i].inferred);
+      v.points={};display_samples.push_back(v);
+    }
+    std::vector<nvwa::DisplayBoxResult> display_tracks;
+    if(display_kf)display_tracks=geometry_box_kalman_.update(display_samples,job.stamp_ns,false);
+    else geometry_box_kalman_.reset();
+    const auto* wire_flag=std::getenv("B131_WIRE_FILTER");
+    const bool stable_wire=job.zoom_mode==7&&(!wire_flag||std::string(wire_flag)!="0");
+    size_t filtered_wires=0,overlap_retries=0,overlap_recovered=0;
+    size_t display_filtered_cubes=0,rigid_depth_tracks=0,rigid_pose_rejected=0;
+    rejected.resize(primary_count,false);measured_ok.resize(primary_count,false);
+    const auto initial=nvwa::fusePreviewInstances(job.pose_boxes,segs,merged_pose,merged_seg,int(im.width),int(im.height));
+    auto fused=initial;
+    association=fused.pose_to_seg;
+    // Primary reconstruction/geometry is processed before optional recovery.
+    add(task.status[0],"physical_merged",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.source=="MERGED_COLOR_HALVES";})));
+    add(task.status[0],"physical_split",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.inferred;})));
+    std::map<size_t,nvwa::LocalCube> pose_recovered_cad;
+    const auto* singles=std::getenv("B131_SINGLE");
+    const bool singles_enabled=job.zoom_mode==7&&(!singles||std::string(singles)!="0");
+    const auto* scan_flag=std::getenv("B131_SCAN");
+    const bool scan_enabled=singles_enabled&&(!scan_flag||std::string(scan_flag)!="0");
     std::vector<nvwa::b131::SingleHint> components;
     auto recover=[&](){
     size_t recovery_count=0,pose_guided=0,local_scans=0;
@@ -1996,15 +2028,29 @@ private:
     add(task.status[0],"pose_top_recovery_mask_recovered",std::to_string(top_mask_recovered));
     add(task.status[0],"pose_top_recovery_mask_size_veto",std::to_string(top_mask_veto));
     std::vector<cv::Rect> rois;
+    // A TOP veto alone does not invalidate a good 350. Retry only failed
+    // primary masks backed by an independent same-frame RGB-D component.
+    const auto* retry_flag=std::getenv("B131_RETRY");
+    const auto retryable=[&](size_t j,const nvwa::PoseBox& window){
+      if(!scan_enabled||(retry_flag&&std::string(retry_flag)=="0")||
+         j>=primary_count||j>=b123_sampling.size()||hints[j].source!="RAW_MASK")return false;
+      const auto& audit=b123_sampling[j];
+      if(!audit.attempted||audit.cad_available||audit.coast_applied||audit.geom_fail_reason=="BUDGET")return false;
+      if(std::any_of(weighted.begin(),weighted.end(),[&](const auto& row){
+        return row.seg_index==j&&row.cube.has_value();
+      }))return false;
+      return std::any_of(components.begin(),components.end(),[&](const auto& region){
+        return nvwa::bboxIoU(window,region.box)>.55f&&nvwa::bboxIoU(segs[j].box,region.box)>.32f;
+      });
+    };
     auto offer=[&](const std::array<double,4>& b){
       if(!std::all_of(b.begin(),b.end(),[](double x){return std::isfinite(x);})||
          b[2]<=b[0]||b[3]<=b[1])return;
       nvwa::PoseBox q;q.x1=float(b[0]);q.y1=float(b[1]);q.x2=float(b[2]);q.y2=float(b[3]);
       if(!nvwa::validMergeBox(q))return;
-      // A present mask is not a missing instance; do not cut it into
-      // another material. Original reconstruction handles those cases.
+      // Protect accepted and ambiguous observations from duplicate recovery.
       for(size_t j=0;j<segs.size();++j)
-        if(!merged_seg[j]&&nvwa::bboxIoU(q,segs[j].box)>=.40)return;
+        if(!merged_seg[j]&&nvwa::bboxIoU(q,segs[j].box)>=.40&&!retryable(j,q))return;
       const double px=std::max(16.,.16*(b[2]-b[0])),py=std::max(16.,.16*(b[3]-b[1]));
       const int x0=int(std::clamp(std::floor(b[0]-px),0.,double(im.width)));
       const int y0=int(std::clamp(std::floor(b[1]-py),0.,double(im.height)));
@@ -2119,8 +2165,8 @@ private:
           if(!global&&(region.x0==0||region.y0==0||region.x1==gw-1||region.y1==gh-1))continue;
           const auto b=boxOf(region);
           bool overlap=false;
-          // Never create a second physical candidate by erasing part of
-          // an existing mask. Reject overlapping components as a whole.
+          // Keep the whole component for refitting, never subtract a mask.
+          bool retry_overlap=false;
           for(size_t i=0;i<segs.size();++i){
             if(merged_seg[i]||segs[i].mask.size()!=size_t(im.width)*im.height)continue;
             if(nvwa::mergeIntersection(b,segs[i].box)<=0.)continue;
@@ -2130,9 +2176,13 @@ private:
               const int y=std::min(roi.y+roi.height-1,roi.y+(cell/gw)*step+step/2);
               covered+=segs[i].mask[size_t(y)*im.width+x]!=0;
             }
-            if(double(covered)>=.15*region.cells.size()){overlap=true;break;}
+            if(double(covered)>=.15*region.cells.size()){
+              if(retryable(i,b)){retry_overlap=true;continue;}
+              overlap=true;break;
+            }
           }
           if(overlap)continue;
+          if(retry_overlap)++overlap_retries;
           nvwa::SegInstance candidate;candidate.box=b;
           candidate.mask.assign(size_t(im.width)*im.height,0);
           int bx0=int(im.width),by0=int(im.height),bx1=0,by1=0;
@@ -2162,6 +2212,8 @@ private:
           // proposals: require a full supported square, no cropped fit.
           const auto base=nvwa::fitLocalCube(measured,cloud,nvwa::v3_material::base_edge,false,up);
           const auto top=nvwa::fitLocalCube(measured,cloud,nvwa::v3_material::top_edge,false,up);
+          // Retry cannot turn a rejected TOP into a smaller cube.
+          if(retry_overlap&&(!base||base->inferred||top))continue;
           if(bool(base)==bool(top)||!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL)continue;
           // Do not certify a 200 mm colored patch on a larger plane.
           // Require all four measured face sides plus color structure or
@@ -2196,6 +2248,7 @@ private:
           const bool guided=poseSupport(region);
           segs.push_back(std::move(candidate));merged_seg.push_back(false);
           hints.push_back({guided?"POSE_RGBD_RECOVERY":"RGBD_RECOVERY",false,std::move(samples),std::move(measured),recovery_sample});
+          if(retry_overlap)++overlap_recovered;
           ++recovery_count;pose_guided+=guided;
         }
       }
@@ -2811,7 +2864,7 @@ private:
       }
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
       std::optional<nvwa::DisplayCubeEstimate> display_cube;
-      if(display_kf&&cube&&!inferred){
+      if(display_kf&&cube&&!inferred&&!track_state.coasted){
         std::vector<nvwa::DisplayObservedCorner> observed;
         for(const auto& p:measured.corners)observed.push_back({p,3});
         for(const auto& p:measured.edge_corners)observed.push_back({p,2});
@@ -2844,7 +2897,10 @@ private:
       // 3-D wire. Draw only the current independently observed mask outline.
       const char* fresh_wire_env=std::getenv("B130_FRESH_WIRE");
       const bool fresh_wire=!fresh_wire_env||std::string(fresh_wire_env)!="0";
-      const bool suppress_coast_wire=fresh_wire&&track_state.coasted;
+      const bool suppress_coast_wire=(job.zoom_mode==7||fresh_wire)&&track_state.coasted;
+      const bool filtered_wire=stable_wire&&use_display_pose&&display_cube->filtered&&!suppress_coast_wire;
+      const bool raw_wire=fresh_wire&&!filtered_wire;
+      if(filtered_wire)++filtered_wires;
       if(suppress_coast_wire&&hint.source=="RAW_MASK"&&!hint.inferred&&!small_mask.empty()){
         std::vector<std::vector<cv::Point>> contours;
         cv::findContours(small_mask.clone(),contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
@@ -2869,8 +2925,8 @@ private:
           const Eigen::Vector3d fc=(vs[f[0]]+vs[f[1]]+vs[f[2]]+vs[f[3]])*.25;
           if((fc-cube->center).dot(fc)>=0.)continue;
           for(int k=0;k<4;++k){
-            auto a=fresh_wire?project(vs[f[k]],false):drawProject(vs[f[k]],false);
-            auto b=fresh_wire?project(vs[f[(k+1)%4]],false):drawProject(vs[f[(k+1)%4]],false);
+            auto a=raw_wire?project(vs[f[k]],false):drawProject(vs[f[k]],false);
+            auto b=raw_wire?project(vs[f[(k+1)%4]],false):drawProject(vs[f[(k+1)%4]],false);
             if(!a||!b||!cv::clipLine(display.size(),*a,*b))continue;
             const double len=cv::norm(*b-*a);
             if(len<1.)continue;
@@ -2931,7 +2987,8 @@ private:
           if(longest>.40)continue;
         }
         std::array<std::optional<cv::Point>,4> raw_uv;
-        if(v6)for(size_t i=0;i<4;++i)raw_uv[i]=project(face.corners[i]);
+        if(v6)for(size_t i=0;i<4;++i)raw_uv[i]=filtered_wire&&!raw_outline?
+          drawMeasuredProject(face.corners[i]):project(face.corners[i]);
         for(size_t i=0;i<4;++i){
           if(v6){
             if(!raw_uv[i]||!raw_uv[(i+1)%4]||!face.side_supported[i])continue;
@@ -3035,6 +3092,22 @@ private:
       add(evidence,"size_audit_top_fit",top_cube?(top_cube->inferred?"INFERRED":"MEASURED"):"NONE");
       add(evidence,"size_audit_top_veto",veto_top?"true":"false");
       add(evidence,"size_audit_top_requested",top?"true":"false");
+      // A partial fit is diagnostic only. Never use it as a cube, pose or
+      // orientation source. A supported oversize span remains a hard veto.
+      if(job.zoom_mode==7&&top){
+        const char* state=veto_top?"SIZE_CONFLICT":top_cube&&!inferred&&!track_state.coasted?"FULL_FIT":"INSUFFICIENT";
+        if(!veto_top&&!cube&&!top_cube&&gravity_valid&&hint.source=="RAW_MASK"&&
+           !hint.inferred&&b.class_id==2&&b.y1>=5&&size.outline_m<=.26&&
+           size.supported_span_m<=.26&&job.partial_top_hints.size()<2&&
+           fresh(job.stamp_ns)&&steadyNs()-work_start<21000000LL){
+          const auto part=nvwa::fitLocalCube(measured,points,nvwa::v3_material::top_edge,true,gravity_up);
+          if(part&&part->inferred&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
+            job.partial_top_hints.push_back(b);
+            state="PARTIAL_ONLY";
+          }
+        }
+        add(evidence,"b131_top_state",state);
+      }
       add(evidence,"size_audit_clipped",b.x1<5||b.y1<5||b.x2>im.width-5||b.y2>im.height-5?"true":"false");
       add(evidence,"size_audit_mask_source",hint.source);
       add(evidence,"size_audit_span_rejects_top",size.rejects_top?"true":"false");
@@ -4299,7 +4372,9 @@ private:
         if(b.score<.70f||i>=merged_pose.size()||merged_pose[i])continue;
         bool covered=false;
         for(size_t j=0;j<std::min(primary_count,segs.size());++j)
-          if(nvwa::bboxIoU(b,segs[j].box)>=.35f){covered=true;break;}
+          if(j<merged_seg.size()&&!merged_seg[j]&&nvwa::bboxIoU(b,segs[j].box)>=.35f&&
+             !(b.class_id!=2&&
+               segs[j].box.y2-segs[j].box.y1>1.5f*(b.y2-b.y1))){covered=true;break;}
         for(const auto& old:job.single_hints)if(nvwa::bboxIoU(b,old.box)>=.35f)covered=true;
         if(covered)continue;
         ++job.single_attempts;
@@ -4346,6 +4421,9 @@ private:
     add(task.status[0],"b130_stack_queued",std::to_string(stack_queued));
     add(task.status[0],"b130_stack_budget_skips",std::to_string(stack_budget_skips));
     add(task.status[0],"b130_stack_ms",cv::format("%.4f",stack_elapsed_ns*1e-6));
+    add(task.status[0],"b131_filtered_wires",std::to_string(filtered_wires));
+    add(task.status[0],"b131_overlap_retries",std::to_string(overlap_retries));
+    add(task.status[0],"b131_overlap_recovered",std::to_string(overlap_recovered));
     add(task.status[0],"display_kalman_cubes",std::to_string(display_filtered_cubes));
     add(task.status[0],"rigid_depth_tracks",std::to_string(rigid_depth_tracks));
     add(task.status[0],"rigid_pose_rejected",std::to_string(rigid_pose_rejected));
@@ -4446,8 +4524,9 @@ private:
     const char* raw=std::getenv("B56_RAW_CANDIDATES");
     return observation_mode_!="legacy"&&depth_preview_&&!(raw&&std::string(raw)=="1");
   }
-  // Only draw current independently measured CAD + current material evidence.
+  // Render same-frame measurements and explicitly labeled preview candidates.
   // This is a display gate, NOT a change to the detector or task observations.
+  nvwa::b131::OverlayFilter upper_filter_;
   size_t drawVerifiedUpper(const GeometryRequest& r,const std::vector<WeightedRow>& weighted,
       const std::vector<WeightedRow>& inferred_only,Array& task,cv::Mat& img,
       size_t& pose_supported,size_t& partial_count,size_t& inferred_count){
@@ -4463,6 +4542,16 @@ private:
     };
     const char* v6_env=std::getenv("B130_PNP_V6");
     const bool v6_draw=observation_mode_=="r9_three_models"&&(!v6_env||std::string(v6_env)!="0");
+    const char* stable_flag=std::getenv("B131_STABLE");
+    const bool stable_view=r.job->zoom_mode==7&&(!stable_flag||std::string(stable_flag)!="0");
+    upper_filter_.begin(r.job->stamp_ns,im.width,im.height);
+    std::string filtered;
+    const auto stabilize=[&](int color,cv::Point& lo,cv::Point& hi){
+      if(!stable_view||color<0||color>2)return;
+      const auto b=upper_filter_.update({float(lo.x/r.sx),float(lo.y/r.sy),float(hi.x/r.sx),float(hi.y/r.sy),0,color},r.job->pose_boxes);
+      lo={px(b.x1),py(b.y1)};hi={px(b.x2),py(b.y2)};
+      filtered+=cv::format("%d,%d,%d,%d,%d ",color,lo.x,lo.y,hi.x,hi.y);
+    };
     struct UpperPlan {
       const WeightedRow* w;int tier,cls;cv::Scalar col;std::string zh,en;cv::Point a,z;
     };
@@ -4546,7 +4635,7 @@ private:
       const auto& o=w.observation;
       const int tier=p.tier;
       const int cls=p.cls;
-      const auto col=p.col;auto& zh=p.zh;auto& en=p.en;const auto a=p.a,z=p.z;
+      const auto col=p.col;auto& zh=p.zh;auto& en=p.en;auto a=p.a,z=p.z;
       const auto audit=[&](const char* level,const char* reason){add(task.status[w.row],"upper_evidence_level",level);add(task.status[w.row],"upper_evidence_reason",reason);};
       const UpperPlan* duplicate=nullptr;
       if(v6_draw&&tier<3&&group(w)>=0)for(const auto* old:kept){
@@ -4567,6 +4656,7 @@ private:
         continue;
       }
       kept.push_back(&p);
+      if(tier==3&&cls>=0)stabilize(cls,a,z);
       if(std::getenv("B130_CAPTURE_DIR")){
         add(task.status[w.row],"b130_upper_drawn","true");
         add(task.status[w.row],"b130_upper_box_px",cv::format("%d,%d,%d,%d",a.x,a.y,z.x,z.y));
@@ -4582,14 +4672,14 @@ private:
         continue;
       }
       audit("L3","CURRENT_METRIC_MATERIAL");
-      b54::hatchBox(img,a,z,col,6);
+      if(!stable_view||cls<0||cls>1)b54::hatchBox(img,a,z,col,6);
       cv::rectangle(img,a,z,col,2,cv::LINE_AA);
       const int pi=w.pose_index;
       if(pi>=0&&size_t(pi)<r.job->pose_boxes.size()&&
          (size_t(pi)>=r.merged_pose.size()||!r.merged_pose[size_t(pi)])){
         supported[size_t(pi)]=true;
         const auto& points=r.job->pose_boxes[size_t(pi)].keypoints;
-        for(size_t k=0;k<points.size();++k){
+        if(!stable_view||cls<0||cls>1)for(size_t k=0;k<points.size();++k){
           const auto& v=points[k];
           if(!std::isfinite(v.x)||!std::isfinite(v.y)||!std::isfinite(v.confidence)||
              v.confidence<.5f||v.x<0||v.y<0||v.x>=im.width||v.y>=im.height)continue;
@@ -4600,8 +4690,32 @@ private:
         }
         zh+=" · ROI";en+=" ROI";
       }else {zh+=" · 分割";en+=" SEG";}
+      if(stable_view&&(cls==0||cls==1)){zh=cls?"蓝 · 实测":"红 · 实测";en=cls?"BLUE MEASURED":"RED MEASURED";}
       overlayText(img,zh,en,{a.x,std::max(32,a.y-4)},.40,col);
       ++count;
+    }
+    std::vector<cv::Rect> partial_tops;
+    if(r.job->zoom_mode==7){
+      for(const auto& b:r.job->partial_top_hints){
+        const cv::Point lo(px(b.x1),py(b.y1)),hi(px(b.x2),py(b.y2));
+        const cv::Rect box(lo,hi);
+        const auto overlaps=[&](const cv::Rect& q){
+          return (q&box).area()>.4*std::min(q.area(),box.area());
+        };
+        if(box.empty()||std::any_of(kept.begin(),kept.end(),[&](const auto* other){
+             return overlaps(cv::Rect(other->a,other->z));
+           })||std::any_of(partial_tops.begin(),partial_tops.end(),overlaps)||
+           std::any_of(r.job->single_hints.begin(),r.job->single_hints.end(),[&](const auto& hint){
+             const auto& q=hint.box;
+             return overlaps(cv::Rect(cv::Point(px(q.x1),py(q.y1)),cv::Point(px(q.x2),py(q.y2))));
+           }))continue;
+        partial_tops.push_back(box);
+        dashed(lo,hi,{0,185,255});
+        overlayText(img,"顶块局部 · 未确认","PARTIAL TOP / UNVERIFIED",
+                    {lo.x,std::max(32,lo.y-4)},.40,{0,185,255});
+        ++partial_count;
+      }
+      add(task.status[0],"b131_partial_top_drawn",std::to_string(partial_tops.size()));
     }
     // Debug-only visibility for current network candidates that fail to
     // produce a measured/partial CAD plan. These boxes are explicitly
@@ -4628,7 +4742,7 @@ private:
       }
       const auto displayCandidates=[&](nvwa::PreviewDisplayKalman& filter,
           const std::vector<nvwa::DisplayBoxSample>& samples){
-        if(display_kalman_enabled_)return filter.update(samples,r.job->stamp_ns,true);
+        if(display_kalman_enabled_&&!stable_view)return filter.update(samples,r.job->stamp_ns,true);
         filter.reset();
         std::vector<nvwa::DisplayBoxResult> out(samples.size());
         for(size_t i=0;i<samples.size();++i)out[i].sample=samples[i];
@@ -4644,24 +4758,27 @@ private:
           if(other.area()>0&&(box&other).area()>.45*std::min(box.area(),other.area()))return true;
         }
         for(const auto& hint:r.job->single_hints){
-          const cv::Rect other({px(hint.box.x1),py(hint.box.y1)},
-                               {px(hint.box.x2),py(hint.box.y2)});
+          const cv::Rect other(cv::Point(px(hint.box.x1),py(hint.box.y1)),
+                               cv::Point(px(hint.box.x2),py(hint.box.y2)));
           if(other.area()>0&&(box&other).area()>.45*std::min(box.area(),other.area()))return true;
         }
+        for(const auto& old:partial_tops)
+          if((box&old).area()>.45*std::min(box.area(),old.area()))return true;
         for(const auto& old:candidate_boxes)
           if(old.area()>0&&(box&old).area()>.45*std::min(box.area(),old.area()))return true;
         return false;
       };
       const auto draw_candidate=[&](const std::array<double,4>& b,int cls,bool merged,
           bool paired,const char* source){
-        const cv::Point a(px(b[0]),py(b[1])),z(px(b[2]),py(b[3]));
+        cv::Point a(px(b[0]),py(b[1])),z(px(b[2]),py(b[3]));
         const cv::Rect box(a,z);
         if(represented(box)||candidate_boxes.size()>=16)return false;
+        if(!merged)stabilize(cls,a,z);
         const cv::Scalar col=merged?cv::Scalar(165,165,165):
           cls==0?cv::Scalar(65,65,255):cls==1?cv::Scalar(255,255,0):cv::Scalar(0,205,255);
         dashed(a,z,col);
-        const std::string cls_zh=cls==0?"红350":cls==1?"蓝350":"顶块200";
-        const std::string cls_en=cls==0?"RED350":cls==1?"BLUE350":"TOP200";
+        const std::string cls_zh=cls==0?"红350":cls==1?"蓝350":"TOP类别";
+        const std::string cls_en=cls==0?"RED350":cls==1?"BLUE350":"TOP CLASS";
         const std::string why=merged?"合并过滤":paired?"双模型重叠":"单模型候选";
         const std::string en_why=merged?"MERGED FILTER":paired?"POSE+SEG OVERLAP":"SINGLE MODEL";
         const int tx=std::clamp(a.x,0,std::max(0,img.cols-190));
@@ -4672,27 +4789,33 @@ private:
         return true;
       };
       size_t pose_drawn=0,seg_drawn=0,pose_merged=0,seg_merged=0;
-      for(size_t k=0;k<pose_display.size();++k){
-        const size_t i=pose_indices[k];
-        const auto& raw=r.job->pose_boxes[i];
-        const bool merged=i<r.merged_pose.size()&&r.merged_pose[i];
-        pose_merged+=merged;
-        const bool paired=std::any_of(r.job->seg_frame.instances.begin(),
-          r.job->seg_frame.instances.end(),[&](const auto& s){
-            return s.box.class_id==raw.class_id&&nvwa::bboxIoU(raw,s.box)>=.35f;
-          });
-        if(draw_candidate(pose_display[k].sample.box,raw.class_id,merged,paired,"POSE"))++pose_drawn;
-      }
-      for(size_t k=0;k<seg_display.size();++k){
-        const size_t i=seg_indices[k];
-        const auto& raw=r.job->seg_frame.instances[i].box;
-        const bool merged=i<r.merged_seg.size()&&r.merged_seg[i];
-        seg_merged+=merged;
-        const bool paired=std::any_of(r.job->pose_boxes.begin(),
-          r.job->pose_boxes.end(),[&](const auto& p){
-            return p.class_id==raw.class_id&&nvwa::bboxIoU(p,raw)>=.35f;
-          });
-        if(draw_candidate(seg_display[k].sample.box,raw.class_id,merged,paired,"SEG"))++seg_drawn;
+      // Prefer individual materials over a containing TOP, even if its
+      // network confidence was higher. Preserve incomplete edge boxes.
+      for(int pass=0;pass<2;++pass){
+        for(size_t k=0;k<pose_display.size();++k){
+          const size_t i=pose_indices[k];
+          const auto& raw=r.job->pose_boxes[i];
+          if((raw.class_id==2)!=(pass==1))continue;
+          const bool merged=i<r.merged_pose.size()&&r.merged_pose[i];
+          pose_merged+=merged;
+          const bool paired=std::any_of(r.job->seg_frame.instances.begin(),
+            r.job->seg_frame.instances.end(),[&](const auto& s){
+              return s.box.class_id==raw.class_id&&nvwa::bboxIoU(raw,s.box)>=.35f;
+            });
+          if(draw_candidate(pose_display[k].sample.box,raw.class_id,merged,paired,"POSE"))++pose_drawn;
+        }
+        for(size_t k=0;k<seg_display.size();++k){
+          const size_t i=seg_indices[k];
+          const auto& raw=r.job->seg_frame.instances[i].box;
+          if((raw.class_id==2)!=(pass==1))continue;
+          const bool merged=i<r.merged_seg.size()&&r.merged_seg[i];
+          seg_merged+=merged;
+          const bool paired=std::any_of(r.job->pose_boxes.begin(),
+            r.job->pose_boxes.end(),[&](const auto& p){
+              return p.class_id==raw.class_id&&nvwa::bboxIoU(p,raw)>=.35f;
+            });
+          if(draw_candidate(seg_display[k].sample.box,raw.class_id,merged,paired,"SEG"))++seg_drawn;
+        }
       }
       add(task.status[0],"b131_unverified_display","ON");
       add(task.status[0],"b131_unverified_pose_count",std::to_string(pose_samples.size()));
@@ -4707,13 +4830,14 @@ private:
       std::string observed;
       for(const auto& hint:r.job->single_hints){
         const auto& b=hint.box;
-        const cv::Point a(px(b.x1),py(b.y1)),z(px(b.x2),py(b.y2));
+        cv::Point a(px(b.x1),py(b.y1)),z(px(b.x2),py(b.y2));
         const cv::Rect box(a,z);
         if(box.empty()||std::any_of(kept.begin(),kept.end(),[&](const auto* old){
           const cv::Rect other(old->a,old->z);
           return (box&other).area()>.45*std::min(box.area(),other.area());
         }))continue;
-        const cv::Scalar col(0,205,255);
+        stabilize(hint.color,a,z);
+        const cv::Scalar col=stable_view?(hint.color?cv::Scalar(255,255,0):cv::Scalar(65,65,255)):cv::Scalar(0,205,255);
         dashed(a,z,col);
         overlayText(img,hint.color?"蓝 · RGB-D 候选":"红 · RGB-D 候选",
           hint.color?"BLUE RGB-D CANDIDATE":"RED RGB-D CANDIDATE",{a.x,std::max(32,a.y-4)},.40,col);
@@ -4723,6 +4847,7 @@ private:
       }
       add(task.status[0],"b131_scan_drawn",std::to_string(scan_drawn));
       add(task.status[0],"b131_visible_hints",observed);
+      add(task.status[0],"b131_filtered_px",filtered);
       add(task.status[0],"b131_single_drawn",std::to_string(single_drawn));
       // Pair only the two retained rows of one draw-only solver result.
       // Never feed a display hypothesis back into the measured tower list.
@@ -4803,7 +4928,7 @@ private:
     const auto reset_consensus=[&](bool reset_display=true){
       ++cert_reset_count;
       multi_tower_rotation=0;b121_tracker_.reset();
-      if(reset_display){++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();cropped_base_verdict={};weighted_tracker_.reset();}
+      if(reset_display){upper_filter_={};++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();cropped_base_verdict={};weighted_tracker_.reset();}
       // Expired RGB-D work is not evidence that an object disappeared. Keep material
       // track IDs across reset_consensus(false); clear them only on a full reset.
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
