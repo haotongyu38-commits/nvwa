@@ -29,6 +29,30 @@ int main(){
     });
     assert(split.color<0);
   }
+  {
+    // The first row of a lower block may straddle the upper red block.
+    PoseBox b{200,344,480,576,.94f,1};
+    for(int red_end:{360,440}){
+      auto hint=b131::checkSingle(b,W,H,633,633,[&](int,int y){
+        return b131::PixelEvidence{1.1,y<red_end?0:1};
+      });
+      assert((hint.color==1)==(red_end==360));
+    }
+    for(int frame=0;frame<6;++frame){
+      auto found=b131::scanSingles(W,H,633,633,[&](int x,int y){
+        if(x>=200&&x<480&&y>=120&&y<568)return b131::PixelEvidence{1.1,y<344?0:1};
+        if(frame<5&&x>=840&&x<992&&y>=328&&y<448)return b131::PixelEvidence{2.08,1};
+        return b131::PixelEvidence{0,-1};
+      });
+      assert(found.size()==(frame<5?3u:2u));
+    }
+    for(double z:{0.,1.,2.}){
+      auto bad=b131::scanSingles(W,H,633,633,[=](int x,int y){
+        return b131::PixelEvidence{z,(x<128&&y>=320&&y<448)||(x>=560&&x<624&&y>=320&&y<384)?1:-1};
+      });
+      assert(bad.empty());
+    }
+  }
   using b131::replacesPlaceholder;
   assert(replacesPlaceholder(2,2,true,false,1,1,.35,.35,.0142,.0033));
   assert(!replacesPlaceholder(2,2,true,true,1,1,.35,.35,.0142,.0033));

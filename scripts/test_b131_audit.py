@@ -38,6 +38,7 @@ class AuditTests(unittest.TestCase):
                 msg = dict(kind="diag", topic=TRACE, stamp_ns=seq*1000, rows=[
                     row("b53/frame", sequence=str(seq), b131_parent="0", b131_result="NO_LAYER_EVIDENCE",
                         b131_view="PAIR_SPANS", b131_band_step="true",
+                        b131_scan_count="3", b131_scan_drawn="1", b131_scan_ms="0.4",
                         b131_single_attempts="2", b131_single_ready="1", b131_single_drawn="1"),
                     row("b54/inferred_display/4", b131_band_step="true", b130_seam_result="CURRENT_PARTIAL"),
                     row(GEOM, sequence=str(seq), geometry_ms="3.0"),
@@ -79,7 +80,9 @@ class AuditTests(unittest.TestCase):
                 self.assertEqual([(r["b131_local_kpts"], r["range_m"], r["outcome"])
                                   for r in csv.DictReader(f)], [("5", "2.5-3", "FACE_UPDATE")]*4)
             self.assertEqual(stats["counts"]["b131_single_attempts"], 8)
-            for field in ("b131_single_ready", "b131_single_drawn", "view_frames", "pair_spans_frames", "band_parent_frames",
+            self.assertEqual(stats["counts"]["b131_scan_count"], 12)
+            self.assertEqual(stats["timing"]["b131_scan_ms"]["p95"], 0.4)
+            for field in ("b131_scan_drawn", "b131_single_ready", "b131_single_drawn", "view_frames", "pair_spans_frames", "band_parent_frames",
                           "band_material_layers", "replaced_placeholders"):
                 self.assertEqual(stats["counts"][field], 4)
             self.assertEqual(len(stats["files"]), 4)

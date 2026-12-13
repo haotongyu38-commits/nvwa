@@ -21,6 +21,7 @@ FRAME = ("session stamp_ns sequence detail geometry_ms geometry_age_ms depth_del
          "b131_crop_detect b131_crop_seg b131_children b131_coverage b131_child_pose b131_kpts "
          "b131_lower_points b131_upper_points b131_child_cad b131_child_contact b131_volume "
          "b131_iou b131_holdout_points b131_seam_both b131_seam_hits b131_extent_m b131_offset_m "
+         "b131_scan_ms b131_scan_count b131_scan_rois b131_scan_added b131_scan_drawn b131_visible_hints "
          "b131_single_attempts b131_single_ready b131_single_drawn b131_single_checks "
          "b131_result b131_ms b131_local_attempts b131_local_queued b131_local_total_ms "
          "b131_view b131_view_color b131_view_z b131_band_step b131_material_band_layers "
@@ -88,6 +89,7 @@ def write_overview(path, stats, root):
         "NVWA B131 远景诊断",
         f"有效几何帧 {c['geometry_frames']}，完整 RGB-D 样本 {raw} 帧。",
         f"缺分割单块复核 {c.get('b131_single_attempts', 0)} 次，通过 {c.get('b131_single_ready', 0)} 次，显示 {c.get('b131_single_drawn', 0)} 次。",
+        f"独立 RGB-D 扫描找到 {c.get('b131_scan_count', 0)} 个候选，新增搜索区 {c.get('b131_scan_rois', 0)} 个，最终补显 {c.get('b131_scan_drawn', 0)} 个。",
         f"高框目标 {c['target_frames']} 帧，局部重推调度 {c['crop_frames']} 帧，找到子掩膜对 {c['pair_frames']} 帧。",
         f"几何候选 {c['candidates']} 个，平面 {c['plane']} 个，CAD 可用 {c['cad']} 个，其中历史保持 {c['cad_coast']} 个。",
         f"画面中累计 L3 {c['b56_upper_verified_count']} 个，塔卡片 {c['tower_display_count']} 个，严格位姿 {c['tower_pose_valid_count']} 个。",
@@ -188,12 +190,13 @@ def audit(root, output=None, start=0, end=None):
                 for k in ("geometry_skipped", "geometry_expired", "geometry_errors", "b131_capture_dropped"):
                     if k in frame:
                         counts[k+"_max"] = max(counts[k+"_max"], int(frame[k]))
-                for k in ("geometry_ms", "geometry_age_ms", "b131_ms", "b131_local_total_ms", "roi_stage_ms"):
+                for k in ("geometry_ms", "geometry_age_ms", "b131_scan_ms", "b131_ms", "b131_local_total_ms", "roi_stage_ms"):
                     if frame.get(k) not in (None, "--"):
                         timings[k].append(float(frame[k]))
                 results[header.get("b131_result", "NO_TRACE_FIELD")] += 1
                 proposal_results[header.get("b131_proposal") or "NO_TRACE_FIELD"] += 1
-                for k in ("b131_local_attempts", "b131_local_queued", "b131_single_attempts", "b131_single_ready", "b131_single_drawn"):
+                for k in ("b131_local_attempts", "b131_local_queued", "b131_single_attempts", "b131_single_ready", "b131_single_drawn",
+                          "b131_scan_count", "b131_scan_rois", "b131_scan_added", "b131_scan_drawn"):
                     if k in header:
                         counts[k] += int(header[k])
                 parents, boxes, primary, layers = {}, {}, {}, []

@@ -1774,6 +1774,24 @@ private:
     add(task.status[0],"physical_merged",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.source=="MERGED_COLOR_HALVES";})));
     add(task.status[0],"physical_split",std::to_string(std::count_if(hints.begin(),hints.end(),[](const auto& h){return h.inferred;})));
     std::map<size_t,nvwa::LocalCube> pose_recovered_cad;
+    const auto* singles=std::getenv("B131_SINGLE");
+    const bool singles_enabled=job.zoom_mode==7&&(!singles||std::string(singles)!="0");
+    const auto* scan_flag=std::getenv("B131_SCAN");
+    const bool scan_enabled=singles_enabled&&(!scan_flag||std::string(scan_flag)!="0");
+    const auto single_pixel=[&](int x,int y){
+      const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+      double z;
+      if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}
+      else{float n;std::memcpy(&n,ptr,4);z=n;}
+      const auto v=hsv.at<cv::Vec3b>(int(double(y)*hsv.rows/im.height),int(double(x)*hsv.cols/im.width));
+      int c=-1;
+      if(v[1]>=85&&v[2]>=45){
+        if(v[0]<=18||v[0]>=165)c=0;
+        else if(v[0]>=95&&v[0]<=140)c=1;
+      }
+      return nvwa::b131::PixelEvidence{z,c};
+    };
+    std::vector<nvwa::b131::SingleHint> components;
     auto recover=[&](){
     size_t recovery_count=0,pose_guided=0,local_scans=0;
     bool scanned=false;
@@ -1785,6 +1803,12 @@ private:
     // remaining frame budget. The individual fit is not preemptible.
     const auto recoveryBudget=[&](){return fresh(job.stamp_ns)&&
       steadyNs()-work_start<24000000LL&&steadyNs()-recovery_start<7000000LL;};
+    if(scan_enabled&&recoveryBudget()){
+      auto found=nvwa::b131::scanSingles(im.width,im.height,k[0],k[4],single_pixel);
+      if(recoveryBudget())components=std::move(found);
+      add(task.status[0],"b131_scan_ms",cv::format("%.3f",(steadyNs()-tick)*1e-6));
+      add(task.status[0],"b131_scan_count",std::to_string(components.size()));
+    }
     // Prioritize a visible TOP pose with missing/fragmented Seg geometry.
     // Use RGB-D pixels inside its current box, never the rectangle itself
     // as geometry. Require a metric full 200mm fit and reject 350mm support.
@@ -1996,6 +2020,14 @@ private:
       if(merged_pose[i]||initial.pose_to_seg[i]>=0)continue;
       const auto& b=job.pose_boxes[i];offer({b.x1,b.y1,b.x2,b.y2});
     }
+    // Seed only a search window. Native depth, overlap checks, measured
+    // outlines and the competing 200/350 mm fits remain mandatory.
+    const auto before_scan=rois.size();
+    for(const auto& hint:components){
+      const auto& b=hint.box;
+      offer({b.x1,b.y1,b.x2,b.y2});
+    }
+    if(scan_enabled)add(task.status[0],"b131_scan_rois",std::to_string(rois.size()-before_scan));
     size_t projected_hints=0;
     if(world){
       for(const auto& corners:weighted_tracker_.recoveryWorldVertices(job.stamp_ns)){
@@ -4259,23 +4291,9 @@ private:
     }
     if(job.zoom_mode==6){remeasure();remeasureLocal();}
     // Missing Seg on a current detection. Keep this outside weighted/task geometry.
-    const auto* singles=std::getenv("B131_SINGLE");
-    if(job.zoom_mode==7&&job.pose_ok&&job.seg_ok&&(!singles||std::string(singles)!="0")){
-      const auto pixel=[&](int x,int y){
-        const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
-        double z;
-        if(bytes==2){uint16_t n;std::memcpy(&n,ptr,2);z=.001*n;}
-        else{float n;std::memcpy(&n,ptr,4);z=n;}
-        const auto v=hsv.at<cv::Vec3b>(int(double(y)*hsv.rows/im.height),int(double(x)*hsv.cols/im.width));
-        int c=-1;
-        if(v[1]>=85&&v[2]>=45){
-          if(v[0]<=18||v[0]>=165)c=0;
-          else if(v[0]>=95&&v[0]<=140)c=1;
-        }
-        return nvwa::b131::PixelEvidence{z,c};
-      };
+    if(singles_enabled){
       std::string checks;
-      for(size_t i=0;i<job.pose_boxes.size()&&job.single_attempts<6&&job.single_hints.size()<3;++i){
+      for(size_t i=0;job.pose_ok&&job.seg_ok&&i<job.pose_boxes.size()&&job.single_attempts<6&&job.single_hints.size()<3;++i){
         if(!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL)break;
         const auto& b=job.pose_boxes[i];
         if(b.score<.70f||i>=merged_pose.size()||merged_pose[i])continue;
@@ -4285,14 +4303,25 @@ private:
         for(const auto& old:job.single_hints)if(nvwa::bboxIoU(b,old.box)>=.35f)covered=true;
         if(covered)continue;
         ++job.single_attempts;
-        const auto hint=nvwa::b131::checkSingle(b,im.width,im.height,k[0],k[4],pixel);
+        const auto hint=nvwa::b131::checkSingle(b,im.width,im.height,k[0],k[4],single_pixel);
         checks+=std::to_string(i)+":"+hint.reason+":"+std::to_string(hint.z)+" ";
         if(hint.color>=0&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL)
           job.single_hints.push_back(hint);
       }
+      // Defer suppression against Seg until draw time: a Seg box can
+      // survive decode but fail all display gates. Never reuse past frames.
+      const auto prior=job.single_hints.size();
+      for(const auto& hint:components){
+        if(!fresh(job.stamp_ns)||steadyNs()-work_start>=24000000LL)break;
+        if(std::any_of(job.single_hints.begin(),job.single_hints.end(),[&](const auto& old){
+          return nvwa::bboxIoU(old.box,hint.box)>=.35f;
+        }))continue;
+        job.single_hints.push_back(hint);
+      }
+      add(task.status[0],"b131_scan_added",std::to_string(job.single_hints.size()-prior));
       add(task.status[0],"b131_single_checks",checks);
       add(task.status[0],"b131_single_attempts",std::to_string(job.single_attempts));
-      add(task.status[0],"b131_single_ready",std::to_string(job.single_hints.size()));
+      add(task.status[0],"b131_single_ready",std::to_string(prior));
     }
     add(task.status[0],"b130_pnp_enabled",pnp_enabled?"true":"false");
     add(task.status[0],"b130_pnp_eligible",std::to_string(pnp_work.size()));
@@ -4575,7 +4604,8 @@ private:
       ++count;
     }
     if(r.job->zoom_mode==7){
-      size_t single_drawn=0;
+      size_t single_drawn=0,scan_drawn=0;
+      std::string observed;
       for(const auto& hint:r.job->single_hints){
         const auto& b=hint.box;
         const cv::Point a(px(b.x1),py(b.y1)),z(px(b.x2),py(b.y2));
@@ -4588,8 +4618,12 @@ private:
         dashed(a,z,col);
         overlayText(img,hint.color?"蓝 · RGB-D 候选":"红 · RGB-D 候选",
           hint.color?"BLUE RGB-D CANDIDATE":"RED RGB-D CANDIDATE",{a.x,std::max(32,a.y-4)},.40,col);
-        ++partial_count;++single_drawn;
+        ++partial_count;
+        if(b.score==0.f)++scan_drawn;else ++single_drawn;
+        observed+=cv::format("%d,%.0f,%.0f,%.0f,%.0f,%.3f ",hint.color,b.x1,b.y1,b.x2,b.y2,hint.z);
       }
+      add(task.status[0],"b131_scan_drawn",std::to_string(scan_drawn));
+      add(task.status[0],"b131_visible_hints",observed);
       add(task.status[0],"b131_single_drawn",std::to_string(single_drawn));
       // Pair only the two retained rows of one draw-only solver result.
       // Never feed a display hypothesis back into the measured tower list.
@@ -7325,7 +7359,8 @@ private:
               RCLCPP_WARN(get_logger(),"RGB-D evidence capture failed: %s",ex.what());
             }
           };
-          if(events)recorder.offer(capture_now,target_index>=0||r.job->single_attempts>0,manual,std::move(save),
+          if(events)recorder.offer(capture_now,target_index>=0||r.job->single_attempts>0||std::any_of(
+            task.status[0].values.begin(),task.status[0].values.end(),[](const auto& v){return v.key=="b131_scan_drawn"&&v.value!="0";}),manual,std::move(save),
             bool(request->local_layers));
           else{++capture_count;save();}
         }
