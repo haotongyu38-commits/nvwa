@@ -4674,7 +4674,7 @@ private:
         add(task.status[w.row],"b130_upper_duplicate_of_row",std::to_string(duplicate->w->row));
         continue;
       }
-      if(tier==1&&edge>=.30&&std::any_of(r.job->single_hints.begin(),r.job->single_hints.end(),
+      if(tier==1&&w.cube&&w.cube->edge>=.30&&std::any_of(r.job->single_hints.begin(),r.job->single_hints.end(),
           [&](const auto& h){
             return h.seam&&h.color==o.observed_color&&nvwa::bboxIoU(h.box,
               nvwa::PoseBox{float(o.box[0]),float(o.box[1]),float(o.box[2]),float(o.box[3]),0,h.color})>.55f;
