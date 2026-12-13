@@ -96,13 +96,16 @@ def write_overview(path, stats, root):
     lines.extend(f"  {k}  {v}" for k, v in stats["local_results"].most_common())
     lines.append("独立局部结果最终显示等级")
     lines.extend(f"  {k}  {v}" for k, v in stats["local_levels"].most_common())
-    lines.append("逐候选 CAD 终态拒因（按类别/距离；CAD 包含历史保持）")
+    lines.append("每帧裁剪提议结果（非逐候选拒因）")
+    lines.extend(f"  {k}  {v}" for k, v in stats["proposal_results"].most_common())
+    lines.append("逐候选平面后无 CAD 拒因（按类别/距离；CAD 包含历史保持）")
     for key, values in sorted(stats["class_range_m"].items()):
         fail = stats["class_range_failures"].get(key, {})
         fail_text = ", ".join(f"{k}={v}" for k, v in sorted(fail.items()) if k != "OK") or "无拒绝"
         lines.append(
             f"  {key}: candidate={values['candidates']} plane={values['plane']} "
             f"CAD={values['cad']} coast={values['cad_coast']} direct={values['cad_without_coast']} "
+            f"post_plane_no_cad={values['post_plane_no_cad']} no_plane_no_cad={values['no_plane_no_cad']} "
             f"fail[{fail_text}]")
         detail = stats["class_range_details"].get(key, {})
         for field in ("far_mask_quad", "far_mask_350", "far_mask_200", "size_reject_reason",
@@ -133,6 +136,7 @@ def audit(root, output=None, start=0, end=None):
     local_results, local_levels = Counter(), Counter()
     bins, timings = defaultdict(Counter), defaultdict(list)
     failure_bins = defaultdict(Counter)
+    proposal_results = Counter()
     detail_bins = defaultdict(lambda: defaultdict(Counter))
     with ExitStack() as stack:
         writers = {}
@@ -171,6 +175,7 @@ def audit(root, output=None, start=0, end=None):
                     if frame.get(k) not in (None, "--"):
                         timings[k].append(float(frame[k]))
                 results[header.get("b131_result", "NO_TRACE_FIELD")] += 1
+                proposal_results[header.get("b131_proposal") or "NO_TRACE_FIELD"] += 1
                 for k in ("b131_local_attempts", "b131_local_queued"):
                     if k in header:
                         counts[k] += int(header[k])
@@ -208,15 +213,20 @@ def audit(root, output=None, start=0, end=None):
                     cad, coast = a.get("geom_cad_available") == "true", a.get("coast_applied") == "true"
                     group_key = a["seg_class"]+"/"+row["range_m"]
                     group = bins[group_key]
-                    failure_bins[group_key][a.get("geom_fail_reason") or "UNKNOWN"] += 1
-                    for field in ("far_mask_quad", "far_mask_350", "far_mask_200",
-                                  "size_reject_reason", "b128_metric_rect_reason"):
-                        value = row.get(field, "")
-                        if value not in ("", "--"):
-                            detail_bins[group_key][field][value] += 1
+                    plane = a.get("geom_plane_measured") == "true"
+                    # Keep frame-level events separate from candidate-level post-plane failures.
+                    if plane and not cad:
+                        failure_bins[group_key][a.get("geom_fail_reason") or "UNKNOWN"] += 1
+                        for field in ("far_mask_quad", "far_mask_350", "far_mask_200",
+                                      "size_reject_reason", "b128_metric_rect_reason"):
+                            value = row.get(field, "")
+                            if value not in ("", "--"):
+                                detail_bins[group_key][field][value] += 1
                     for c in (counts, group):
                         c["candidates"] += 1
-                        c["plane"] += a.get("geom_plane_measured") == "true"
+                        c["plane"] += plane
+                        c["post_plane_no_cad"] += plane and not cad
+                        c["no_plane_no_cad"] += not plane and not cad
                         c["cad"] += cad
                         c["cad_coast"] += cad and coast
                         c["cad_without_coast"] += cad and not coast
@@ -229,6 +239,7 @@ def audit(root, output=None, start=0, end=None):
                            for s, q in sequences.items()}, results=results, layer_levels=levels,
                  association=matches, class_range_m=bins,
                  class_range_failures=failure_bins, class_range_details=detail_bins,
+                 proposal_results=proposal_results,
                  local_results=local_results, local_levels=local_levels,
                  timing={k: percentiles(v) for k, v in timings.items()})
     if output:

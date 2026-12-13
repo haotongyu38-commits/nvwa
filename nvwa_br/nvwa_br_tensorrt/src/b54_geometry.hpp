@@ -11,6 +11,7 @@
 #include <string>
 #include <limits>
 #include <sstream>  // B131: log_summary
+#include <array>
 namespace b54 {
 using V=Eigen::Vector3d;
 struct Patch {
@@ -41,19 +42,7 @@ inline void assemble(Result& out,const V& up){
     // Only an upward-facing, complete 200 mm patch may propose a top block.
     // Its underside/center are nominal hypotheses, not measured faces.
     if(p.horizontal&&(p.kind!=1||p.clipped||p.normal.dot(up)<.94))continue;
-    // B131: kind==3 = 两块方块被深度 DSU 合并为单个高 Patch。
-    // 按 seam=hi-base_edge 拆成两个独立 Block，各 layers=1, inferred=false，
-    // 由 contact() 自然组成 2 层塔，不再走 inferred 路径。
-    if(p.kind==3&&!p.horizontal){
-      const double bE=nvwa::v3_material::base_edge;
-      const double seam=p.hi-bE;
-      auto bPush=[&](double lo2,double hi2){
-        V c=p.center+up*((lo2+hi2)*.5-p.center.dot(up));
-        c-=p.normal*(bE*.5);c-=up*c.dot(up);
-        blocks.push_back({c,lo2,hi2,bE,1,p.direction,p.box,false,false,-1});
-      };
-      bPush(seam,p.hi);bPush(p.lo,seam);continue;
-    }
+    // Keep nominal merged layers inferred; no independently measured seam.
     const double edge=p.kind==1?nvwa::v3_material::top_edge:nvwa::v3_material::base_edge;
     const double hi=p.horizontal?p.center.dot(up):p.hi;
     const double lo=p.horizontal?hi-edge:p.clipped&&p.inferred?hi-edge*p.count:p.lo;
@@ -236,12 +225,19 @@ inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,co
     out.patches.push_back(std::move(q));
   }
   assemble(out,up);
-  // B131 structured log ─ caller: RCLCPP_DEBUG(get_logger(), "%s", result.log_summary.c_str());
+  // B131 structured INFO log in the independent DSU worker.
   {
     int k1=0,k2=0,k3=0,ki=0;
+    // Classified patch counts, NOT raw DSU component counts.
+    // z bins: <1.5,1.5-2,2-2.5,2.5-3,3-4; all/top/base/merged/inferred/unclassified.
+    std::array<std::array<int,6>,5> ranges{};
     for(auto&q:out.patches){
       if(q.kind==1)++k1;else if(q.kind==2)++k2;else if(q.kind==3)++k3;
       if(q.inferred)++ki;
+      const double z=q.center.z();
+      if(!std::isfinite(z)||z<=0.||z>4.)continue;
+      auto& row=ranges[z<1.5?0:z<2.?1:z<2.5?2:z<3.?3:4];
+      ++row[0];++row[q.kind>=1&&q.kind<=3?q.kind:5];if(q.inferred)++row[4];
     }
     std::ostringstream ss;
     ss<<"[b54_geo] stride="<<stride
@@ -249,6 +245,10 @@ inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,co
       <<" top="<<k1<<" base="<<k2<<" merged="<<k3<<" inf="<<ki
       <<" towers="<<out.towers.size()
       <<" usable="<<int(out.usable*100)<<"%";
+    for(size_t i=0;i<ranges.size();++i){
+      ss<<" patches_z"<<i<<"=";
+      for(size_t j=0;j<ranges[i].size();++j)ss<<(j?",":"")<<ranges[i][j];
+    }
     for(auto&t:out.towers)
       ss<<" [L"<<t.layers<<(t.inferred?"i":"")
         <<" dir="<<t.direction<<"]";

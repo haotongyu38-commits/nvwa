@@ -38,8 +38,11 @@ class AuditTests(unittest.TestCase):
                 msg = dict(kind="diag", topic=TRACE, stamp_ns=seq*1000, rows=[
                     row("b53/frame", sequence=str(seq), b131_parent="0", b131_result="NO_LAYER_EVIDENCE"),
                     row(GEOM, sequence=str(seq), geometry_ms="3.0"),
-                    row(GEOM+"_audit", index="0", seg_class="1", geom_fail_reason="NO_QUAD",
+                    row(GEOM+"_audit", index="0", seg_class="1", geom_fail_reason="OK",
                         geom_plane_measured="true", geom_cad_available="true", coast_applied="true"),
+                    row(GEOM+"_audit", index="1", seg_class="1", geom_fail_reason="NO_QUAD",
+                        geom_plane_measured="true", geom_cad_available="false", coast_applied="false"),
+                    row("b53/instance/1", size_audit_median_z_m="2.3", far_mask_quad="MASK_IOU"),
                     row("b53/instance/0", size_audit_median_z_m="2.3", upper_evidence_level="L0",
                         far_mask_quad="MASK_IOU", far_mask_quad_iou="0.8840",
                         far_mask_350="SIDE_SUPPORT", far_mask_200="EDGE_LENGTH",
@@ -62,12 +65,14 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(stats["counts"]["cad_without_coast"], 0)
             self.assertEqual(stats["association"]["raw/MASK_COVERAGE"], 4)
             self.assertEqual(stats["layer_levels"]["L2"], 4)
-            self.assertEqual(stats["class_range_m"]["1/2-2.5"]["candidates"], 4)
+            self.assertEqual(stats["class_range_m"]["1/2-2.5"]["candidates"], 8)
+            self.assertEqual(stats["class_range_m"]["1/2-2.5"]["post_plane_no_cad"], 4)
+            self.assertNotIn("OK", stats["class_range_failures"]["1/2-2.5"])
             self.assertEqual(stats["class_range_failures"]["1/2-2.5"]["NO_QUAD"], 4)
             self.assertEqual(stats["class_range_details"]["1/2-2.5"]["far_mask_quad"]["MASK_IOU"], 4)
             with (root/"report/parents.csv").open(encoding="utf-8-sig") as f:
                 parent_rows = list(csv.DictReader(f))
-                self.assertEqual(len(parent_rows), 4)
+                self.assertEqual(len(parent_rows), 8)
                 self.assertEqual(parent_rows[0]["far_mask_quad_iou"], "0.8840")
             self.assertEqual(audit(root, start=4)["counts"]["geometry_frames"], 2)
             self.assertTrue(audit(root, start=8)["errors"])

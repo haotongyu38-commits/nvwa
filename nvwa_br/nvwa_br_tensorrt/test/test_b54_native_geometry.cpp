@@ -15,6 +15,8 @@ int main(){
   for(const auto& p:a.patches){top|=p.kind==1&&p.direction==0;base|=p.kind==3;}
   for(const auto& t:a.towers)tower|=t.layers==3;
   assert(top&&base&&tower);
+  for(const auto& t:a.towers)if(t.layers>=2)assert(t.inferred);
+  assert(a.log_summary.find("patches_z0=")!=std::string::npos);
   z.setTo(0);z(cv::Rect(110,195,420,210)).setTo(1.f);
   auto b=detect(z,{},K,D,up,3);
   for(const auto& p:b.patches)assert(p.kind!=1);
@@ -40,6 +42,7 @@ int main(){
   assert(probe.towers.size()==1&&probe.towers[0].layers==3&&probe.towers[0].direction==0);
   face.normal=-up;probe.patches={lower,face};assemble(probe,up);
   assert(probe.towers.size()==1&&probe.towers[0].layers==2&&!probe.towers[0].horizontal_top_candidate);
+  assert(probe.towers[0].inferred);
   face.normal=up;face.center.x()=.4;probe.patches={lower,face};assemble(probe,up);
   assert(probe.towers.size()==1&&probe.towers[0].layers==2);
   std::cout<<"PASS B54 native organized geometry fixtures\n";

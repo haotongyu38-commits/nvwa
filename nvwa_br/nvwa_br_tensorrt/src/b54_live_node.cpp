@@ -103,7 +103,7 @@ class Live : public rclcpp::Node{
   std::deque<std::pair<Image::ConstSharedPtr,Clock::time_point>> rgb_;
   std::deque<Image::ConstSharedPtr> depth_;std::deque<Info::ConstSharedPtr> info_;
   std::shared_ptr<Frame> pending_;std::shared_ptr<Snapshot> latest_;
-  int64_t last_=0;int stride_;V up_;bool gravity_,experimental_;
+  int64_t last_=0;int stride_;V up_;bool gravity_,experimental_,geometry_diagnostics_;
   Diag::ConstSharedPtr task_,stats_;Clock::time_point task_at_{},stats_at_{};
   rclcpp::Subscription<Diag>::SharedPtr task_sub_,stats_sub_;
   rclcpp::Publisher<Diag>::SharedPtr gui_trace_;
@@ -133,8 +133,10 @@ class Live : public rclcpp::Node{
           (ci.distortion_model.empty()&&std::any_of(ci.d.begin(),ci.d.end(),[](double x){return x!=0.;})))throw std::runtime_error("invalid CameraInfo");
         cv::Mat K(3,3,CV_64F,const_cast<double*>(ci.k.data())),D(ci.d,true);
         s->K=K.clone();s->D=D.clone();s->up={up_.x(),up_.y(),up_.z()};
-        if(gravity_)s->result=detect(s->depth,s->rgb,K,D,up_,stride_);
-            if(!s->result.log_summary.empty())RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),1000,"%s",s->result.log_summary.c_str());  // B131: per-frame geometry state
+        if(gravity_){
+          s->result=detect(s->depth,s->rgb,K,D,up_,stride_);
+          if(!s->result.log_summary.empty())RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),1000,"%s",s->result.log_summary.c_str());
+        }
         else {int valid=0,usable=0;for(int y=0;y<s->depth.rows;++y)for(int x=0;x<s->depth.cols;++x){float z=s->depth.at<float>(y,x);valid+=std::isfinite(z)&&z>0;usable+=std::isfinite(z)&&z>=.35&&z<=4.;}s->result.valid=double(valid)/s->depth.total();s->result.usable=double(usable)/s->depth.total();}
         s->ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();s->skew=(stamp(*f->depth)-stamp(*f->rgb))*1e-6;
         std::lock_guard<std::mutex> l(m_);if(Clock::now()-f->arrival>250ms){++dropped;continue;}latest_=std::move(s);++done;
@@ -145,6 +147,7 @@ public:
   std::atomic<uint64_t> received{0},depth_received{0},info_received{0},matched{0},done{0},dropped{0},errors{0};
   Live():Node("b54_live_cpp"){
     experimental_=declare_parameter<bool>("experimental_geometry",false);
+    geometry_diagnostics_=declare_parameter<bool>("geometry_diagnostics",false);
     stride_=declare_parameter<int>("stride",-1);  // B131: -1 = auto
     if((stride_<2&&stride_!=-1)||stride_>16)throw std::invalid_argument("stride -1(auto) or 2..16");
     gravity_=declare_parameter<bool>("assume_level",false);
@@ -157,7 +160,9 @@ public:
       std::lock_guard<std::mutex> l(m_);stats_=std::move(x);stats_at_=Clock::now();});
     if(const char* flag=std::getenv("B54_JITTER_AUDIT");flag&&std::string(flag)=="1")
       gui_trace_=create_publisher<Diag>("/br/diagnostics/b54_gui_trace",rclcpp::QoS(20).best_effort());
-    if(!experimental_)return; // No duplicate full-resolution DDS readers or geometry worker in normal mode.
+    RCLCPP_INFO(get_logger(),"[b54_geo_mode] experimental=%d diagnostic=%d gravity=%d stride=%d",int(experimental_),int(geometry_diagnostics_),int(gravity_),stride_);
+    if(!experimental_&&!geometry_diagnostics_)return; // Normal mode has no duplicate RGB-D readers.
+    if(geometry_diagnostics_&&!gravity_)RCLCPP_WARN(get_logger(),"[b54_geo_mode] no gravity reference; DSU classification will not run");
     r_=create_subscription<Image>("/br/wrist/color/image_raw",qos,[this](Image::ConstSharedPtr x){std::lock_guard<std::mutex> l(m_);++received;push(rgb_,std::make_pair(x,Clock::now()));match();});
     d_=create_subscription<Image>("/br/wrist/aligned_depth_to_color/image_raw",qos,[this](Image::ConstSharedPtr x){std::lock_guard<std::mutex> l(m_);++depth_received;push(depth_,x);match();});
     k_=create_subscription<Info>("/br/wrist/color/camera_info",qos,[this](Info::ConstSharedPtr x){std::lock_guard<std::mutex> l(m_);++info_received;push(info_,x);match();});
