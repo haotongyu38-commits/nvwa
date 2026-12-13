@@ -3927,7 +3927,7 @@ private:
         if(accepted){
           reason=job.zoom_mode==7?"PREVIEW_QUEUED":"SHADOW_SUPPORTED";
           if(job.zoom_mode==7){
-            auto c=*accepted;c.inferred=true;c.size_status=CadSizeStatus::NOT_MEASURED;
+            auto c=*accepted;c.inferred=true;c.size_status=nvwa::CadSizeStatus::NOT_MEASURED;
             const size_t si=job.seg_frame.instances.size()+64+size_t(j);
             Status row;row.name="b54/inferred_display/"+std::to_string(si);
             row.hardware_id=im.header.frame_id;row.level=Status::OK;row.message="B131_LOCAL_RGBD_DISPLAY_ONLY";
