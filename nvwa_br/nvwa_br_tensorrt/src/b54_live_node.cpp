@@ -271,7 +271,9 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   const auto full=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current&&c.structure=="FULL";});
   const auto far_view=field(evidence,"b131_view","");
   const bool far_pair=far_view=="PAIR_SPANS"||far_view=="PAIR_INFERRED";
-  const bool far_hint=far_pair||far_view=="UNSPLIT";
+  const auto reds=field(evidence,"b131_red_pairs","0"),blues=field(evidence,"b131_blue_pairs","0");
+  const bool components=cards.empty()&&(reds!="0"||blues!="0");
+  const bool far_hint=components||far_pair||far_view=="UNSPLIT";
   put("当前 "+std::to_string(current)+" 座塔",16,34,26,white);
   put("完整 "+std::to_string(full)+"   待确认 "+std::to_string(current-full)+
       "   历史 "+std::to_string(cards.size()-size_t(current)),16,66,19,muted);
@@ -339,7 +341,11 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
     }
     if(cards.size()>size_t(n))put("另有 "+std::to_string(cards.size()-size_t(n))+" 座未展开",16,461,14,amber);
   }
-  if(far_hint&&cards.size()<=6){
+  if(components){
+    cv::rectangle(panel,{12,131,456,76},cv::Scalar(44,39,32),-1);
+    put("双层候选   红 "+reds+"   蓝 "+blues,26,160,20,white);
+    put("当前帧层缝与跨度支持，待几何确认",26,190,16,amber);
+  }else if(far_hint&&cards.size()<=6){
     const bool blue_block=field(evidence,"b131_view_color")=="1";
     const int y=cards.empty()?131:cards.size()<=3?244:361;
     const std::string label=far_pair?"双层候选":"高块候选";

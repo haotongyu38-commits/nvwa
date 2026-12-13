@@ -60,7 +60,7 @@ template<class Sample>
 std::optional<SegInstance> missingLayer(const SingleHint* pair,const std::vector<SegInstance>& segs,
     const std::vector<bool>& merged,int width,int height,Sample sample){
   if(!pair||!pair[0].seam||pair[0].seam!=pair[1].seam||
-     pair[0].color!=pair[1].color||merged.size()!=segs.size())return {};
+     merged.size()!=segs.size())return {};
   int anchor=-1;
   for(size_t i=0;i<segs.size();++i){
     if(merged[i])continue;
@@ -109,6 +109,82 @@ std::optional<SegInstance> missingLayer(const SingleHint* pair,const std::vector
   }
   if(count<.62*(b.x2-b.x1)*(b.y2-b.y1)||bboxIoU(out.box,b)<.74f)return {};
   return out;
+}
+
+// Match two independently checked components against the original segmentation.
+// A tall mask must have failed geometry before it can supply pixels. Never
+// replace an accepted layer or split a same-color patch by height alone.
+template<class Sample>
+std::vector<SegInstance> recoverComponents(const std::vector<SingleHint>& regions,
+    const std::vector<SegInstance>& segs,const std::vector<bool>& merged,
+    const std::vector<bool>& failed,int width,int height,Sample sample){
+  if(merged.size()!=segs.size()||failed.size()!=segs.size())return {};
+  for(const auto& top:regions)for(const auto& bottom:regions){
+    const auto& a=top.box;const auto& b=bottom.box;
+    const bool same=top.color==bottom.color;
+    if(same?(!top.seam||top.seam!=bottom.seam||a.y2!=top.seam||b.y1!=bottom.seam):
+             (top.seam||bottom.seam))continue;
+    const float w=std::min(a.x2-a.x1,b.x2-b.x1),h=std::min(a.y2-a.y1,b.y2-b.y1);
+    if(!(w>0&&h>0&&std::abs(top.z-bottom.z)<.16&&std::abs(a.y2-b.y1)<.14*h&&
+         std::abs(a.x1+a.x2-b.x1-b.x2)<.42*w&&std::abs(a.y2-a.y1-b.y2+b.y1)<.32*h&&
+         std::abs(a.x2-a.x1-b.x2+b.x1)<.32*w))continue;
+    PoseBox whole{std::min(a.x1,b.x1),a.y1,std::max(a.x2,b.x2),b.y2,0,0};
+    if(!(whole.x1>=2&&whole.y1>=2&&whole.x2<=width-2&&whole.y2<=height-2))continue;
+    const SegInstance* parent=nullptr;
+    bool present[2]={},conflict=false;
+    const SingleHint* rows[]={&top,&bottom};
+    for(size_t i=0;i<segs.size();++i){
+      if(merged[i])continue;
+      const auto& s=segs[i];
+      if(failed[i]&&s.box.score>=.70f&&bboxIoU(whole,s.box)>=.72f&&
+         s.mask.size()==size_t(width)*height&&(!same||s.box.class_id==top.color)){
+        if(parent)conflict=true;
+        parent=&s;continue;
+      }
+      for(int j=0;j<2;++j){
+        float overlap=bboxIoU(s.box,rows[j]->box);
+        if(overlap<.25f)continue;
+        if(overlap<.60f||s.box.class_id!=rows[j]->color||s.box.score<.70f)conflict=true;
+        present[j]=true;
+      }
+    }
+    if(conflict||(present[0]&&present[1]))continue;
+    if(!parent){
+      if(same||(!present[0]&&!present[1]))continue;
+      SingleHint pair[]={top,bottom};
+      pair[0].seam=pair[1].seam=int((a.y2+b.y1)*.5);
+      auto mask=missingLayer(pair,segs,merged,width,height,sample);
+      if(mask){std::vector<SegInstance> out;out.push_back(std::move(*mask));return out;}
+      continue;
+    }
+    std::vector<SegInstance> out;
+    for(int j=0;j<2;++j){
+      const auto& r=*rows[j];const auto& box=r.box;
+      SegInstance layer;
+      layer.box={float(width),float(height),0,0,0,r.color};
+      if(!present[j])layer.mask.resize(size_t(width)*height);
+      int count=0;
+      for(int y=int(box.y1);y<box.y2;++y)for(int x=int(box.x1);x<box.x2;++x){
+        const auto index=size_t(y)*width+x;
+        if(!parent->mask[index])continue;
+        if(same){
+          const double cut=r.seam+r.slope*10.*((x-box.x1)/(box.x2-box.x1)-.5);
+          if(j?y<=cut+1:y>=cut-1)continue;
+        }
+        const auto v=sample(x,y);
+        if(v.color!=r.color||!(std::abs(v.z-r.z)<.20))continue;
+        if(!present[j])layer.mask[index]=1;
+        ++count;
+        auto& q=layer.box;
+        q.x1=std::min(q.x1,float(x));q.y1=std::min(q.y1,float(y));
+        q.x2=std::max(q.x2,float(x+1));q.y2=std::max(q.y2,float(y+1));
+      }
+      if(count<.58*(box.x2-box.x1)*(box.y2-box.y1)||bboxIoU(layer.box,box)<.70f)return {};
+      if(!present[j])out.push_back(std::move(layer));
+    }
+    return out;
+  }
+  return {};
 }
 
 // A tall segmentation can enclose two separately detected 350 blocks.

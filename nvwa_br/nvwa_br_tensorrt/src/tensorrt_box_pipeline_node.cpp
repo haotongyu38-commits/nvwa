@@ -1766,7 +1766,7 @@ private:
         if(v[0]<=18||v[0]>=165)c=0;
         else if(v[0]>=95&&v[0]<=140)c=1;
       }
-      return nvwa::b131::PixelEvidence{z,c,v[2]};
+      return nvwa::b131::PixelEvidence{z,c,v[2],v[1]};
     };
     const auto* split_flag=std::getenv("B131_PAIR");
     if(job.zoom_mode==7&&job.pose_ok&&job.seg_ok&&(!split_flag||std::string(split_flag)!="0")&&
@@ -2044,7 +2044,30 @@ private:
       ++recovery_count;++seam_masks;
     }
     add(task.status[0],"b131_seam_pairs",std::to_string(seam_pairs));
+    const auto red_layers=std::count_if(components.begin(),components.end(),
+      [](const auto& q){return q.seam&&q.color==0;});
+    add(task.status[0],"b131_red_pairs",std::to_string(red_layers/2));
+    add(task.status[0],"b131_blue_pairs",std::to_string(seam_pairs-red_layers/2));
     add(task.status[0],"b131_seam_masks",std::to_string(seam_masks));
+    size_t component_masks=0;
+    const auto* component_flag=std::getenv("B131_COMPONENT_PAIR");
+    if(!recovery_count&&job.seg_ok&&components.size()>=2&&segs.size()<=14&&
+       (!component_flag||std::string(component_flag)!="0")&&recoveryBudget()){
+      std::vector<bool> failed(segs.size(),false);
+      for(size_t i=0;i<segs.size()&&i<b123_sampling.size();++i){
+        const auto& a=b123_sampling[i];
+        failed[i]=hints[i].source=="RAW_MASK"&&a.attempted&&!a.cad_available&&!a.coast_applied&&
+          a.geom_fail_reason!="BUDGET"&&std::none_of(weighted.begin(),weighted.end(),
+            [&](const auto& row){return row.seg_index==i&&row.cube.has_value();});
+      }
+      auto extra=nvwa::b131::recoverComponents(components,segs,merged_seg,failed,im.width,im.height,single_pixel);
+      if(recoveryBudget()&&processed+extra.size()<=8)for(auto& mask:extra){
+        segs.push_back(std::move(mask));merged_seg.push_back(false);
+        hints.emplace_back();hints.back().source="RGBD_RECOVERY";
+        ++component_masks;++recovery_count;
+      }
+    }
+    add(task.status[0],"b131_component_masks",std::to_string(component_masks));
     std::vector<cv::Rect> rois;
     // A TOP veto alone does not invalidate a good 350. Retry only failed
     // primary masks backed by an independent same-frame RGB-D component.

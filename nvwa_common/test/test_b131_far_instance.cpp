@@ -39,6 +39,31 @@ int main(){
       });
       for(auto& v:bad)assert(!v.seam);
     }
+    auto bright=scan([&](int x,int y){
+      auto v=sample(x,y);v.value=130;v.sat=190;
+      if(x>=648&&std::abs(y-316)<3){v.value=150;v.sat=164;}
+      return v;
+    });
+    assert(bright.size()==2&&bright[0].seam);
+    auto tall=rect(600,224,96,192);
+    auto recovered=b131::recoverComponents(pair,{tall},{false},{true},W,H,sample);
+    assert(recovered.size()==2&&recovered[0].mask[260*W+620]&&!recovered[1].mask[260*W+620]);
+    assert(b131::recoverComponents(pair,{tall},{false},{false},W,H,sample).empty());
+    assert(b131::recoverComponents(pair,{},{},{},W,H,sample).empty());
+    auto different=[](int x,int y){
+      if(x<600||x>=696||y<224||y>=416)return b131::PixelEvidence{0,-1};
+      return b131::PixelEvidence{2.5,y<320?0:1};
+    };
+    auto mixed=scan(different);
+    tall.box.class_id=2;
+    auto red=rect(600,224,96,96,0);
+    auto both=b131::recoverComponents(mixed,{tall},{false},{true},W,H,different);
+    assert(both.size()==2&&both[0].box.class_id==0&&both[1].box.class_id==1);
+    auto one=b131::recoverComponents(mixed,{tall,red},{false,false},{true,false},W,H,different);
+    assert(one.size()==1&&one[0].box.class_id==1);
+    auto alone=b131::recoverComponents(mixed,{red},{false},{false},W,H,different);
+    assert(alone.size()==1&&alone[0].box.class_id==1);
+    assert(b131::recoverComponents(mixed,{},{},{},W,H,different).empty());
     auto upper=rect(600,224,96,92),lower=rect(600,316,96,100);
     auto recover=[&](std::vector<SegInstance> segs){
       return b131::missingLayer(pair.data(),segs,std::vector<bool>(segs.size()),W,H,sample);

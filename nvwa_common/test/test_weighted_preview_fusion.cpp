@@ -57,6 +57,9 @@ int main(){
   assert(upperPartialEvidence(partial_base,false,false,.75,true)==2);
   assert(upperPartialEvidence(partial_base,false,false,0.,true)==0);
   assert(upperPartialEvidence(partial_base,false,false,.75,false)==0);
+  auto screen=partial_base;
+  screen.box={637.67,622.80,1278.19,720.00};screen.depth=.365;
+  assert(upperPartialEvidence(screen,false,false,1.,true)==0);
   partial_base.has_center=true;partial_base.edge=.35;
   assert(upperPartialEvidence(partial_base,true,true,.75,true)==1);
   assert(upperPartialEvidence(partial_base,true,false,.75,true)==0);

@@ -22,7 +22,7 @@ FRAME = ("session stamp_ns sequence detail geometry_ms geometry_age_ms depth_del
          "b131_lower_points b131_upper_points b131_child_cad b131_child_contact b131_volume "
          "b131_iou b131_holdout_points b131_seam_both b131_seam_hits b131_extent_m b131_offset_m "
          "b131_partial_top_drawn b131_filtered_wires b131_overlap_retries b131_overlap_recovered "
-         "b131_unverified_display b131_isolated_hidden b131_seam_pairs b131_seam_masks b131_pair_parent b131_pair_masks b131_filtered_px b131_scan_ms b131_scan_count b131_scan_rois b131_scan_added b131_scan_drawn b131_visible_hints "
+         "b131_unverified_display b131_red_pairs b131_blue_pairs b131_component_masks b131_isolated_hidden b131_seam_pairs b131_seam_masks b131_pair_parent b131_pair_masks b131_filtered_px b131_scan_ms b131_scan_count b131_scan_rois b131_scan_added b131_scan_drawn b131_visible_hints "
          "b131_single_attempts b131_single_ready b131_single_drawn b131_single_checks "
          "b131_result b131_ms b131_local_attempts b131_local_queued b131_local_total_ms "
          "b131_view b131_view_color b131_view_z b131_band_step b131_material_band_layers "
@@ -92,6 +92,7 @@ def write_overview(path, stats, root):
         f"缺分割单块复核 {c.get('b131_single_attempts', 0)} 次，通过 {c.get('b131_single_ready', 0)} 次，显示 {c.get('b131_single_drawn', 0)} 次。",
         f"滤波 CAD 线框 {c.get('b131_filtered_wires', 0)} 个，重叠复核 {c.get('b131_overlap_retries', 0)} 次，进入几何恢复 {c.get('b131_overlap_recovered', 0)} 次。",
         f"双层大框分离新增 {c.get('b131_pair_masks', 0)} 个掩膜，塔卡片有无切换 {c.get('tower_transitions', 0)} 次。",
+        f"分层候选中红 {c.get('b131_red_pairs', 0)} 对，蓝 {c.get('b131_blue_pairs', 0)} 对。连通区域补测新增 {c.get('b131_component_masks', 0)} 个待拟合掩膜。",
         f"隐藏孤立色块 {c.get('b131_isolated_hidden', 0)} 个。同色层缝候选 {c.get('b131_seam_pairs', 0)} 对，其中新增待拟合掩膜 {c.get('b131_seam_masks', 0)} 个。候选不计为实测。",
         f"独立 RGB-D 扫描找到 {c.get('b131_scan_count', 0)} 个候选，新增搜索区 {c.get('b131_scan_rois', 0)} 个，最终补显 {c.get('b131_scan_drawn', 0)} 个。",
         f"高框目标 {c['target_frames']} 帧，局部重推调度 {c['crop_frames']} 帧，找到子掩膜对 {c['pair_frames']} 帧。",
@@ -208,7 +209,7 @@ def audit(root, output=None, start=0, end=None):
                 proposal_results[header.get("b131_proposal") or "NO_TRACE_FIELD"] += 1
                 for k in ("b131_local_attempts", "b131_local_queued", "b131_single_attempts", "b131_single_ready", "b131_single_drawn",
                           "b131_partial_top_drawn", "b131_filtered_wires", "b131_overlap_retries", "b131_overlap_recovered",
-                          "b131_isolated_hidden", "b131_seam_pairs", "b131_seam_masks", "b131_pair_masks", "b131_scan_count", "b131_scan_rois", "b131_scan_added", "b131_scan_drawn"):
+                          "b131_component_masks", "b131_red_pairs", "b131_blue_pairs", "b131_isolated_hidden", "b131_seam_pairs", "b131_seam_masks", "b131_pair_masks", "b131_scan_count", "b131_scan_rois", "b131_scan_added", "b131_scan_drawn"):
                     if k in header:
                         counts[k] += int(header[k])
                 parents, boxes, primary, layers = {}, {}, {}, []

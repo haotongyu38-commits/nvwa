@@ -141,6 +141,9 @@ inline int upperPartialEvidence(const FusionObservation& o,bool has_cube,bool in
     double span_quality,bool current_mask){
   if(!current_mask||o.mixed||(o.observed_color!=0&&o.observed_color!=1)||
      o.cls.id!=o.observed_color||!o.veto_top)return 0;
+  // A single supported edge on a thin screen strip is not a block.
+  const double width=o.box[2]-o.box[0],height=o.box[3]-o.box[1];
+  if(!(width>0&&height>0&&width<=2.4*height&&height<=2.4*width))return 0;
   if(has_cube&&inferred&&o.edge>=.30&&o.edge<=.40)return 1;
   if(!has_cube&&span_quality>=.60)return 2;
   return 0;

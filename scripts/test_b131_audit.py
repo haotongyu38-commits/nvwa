@@ -40,6 +40,7 @@ class AuditTests(unittest.TestCase):
                         b131_view="PAIR_SPANS", b131_band_step="true",
                         tower_display_count=str(seq%2), b131_pair_masks="2",
                         b131_filtered_wires="1", b131_overlap_retries="1", b131_overlap_recovered="0",
+                        b131_component_masks="2", b131_red_pairs="1", b131_blue_pairs="1",
                         b131_seam_pairs="2", b131_seam_masks="1", b131_isolated_hidden="3",
                         b131_scan_count="3", b131_scan_drawn="1", b131_scan_ms="0.4",
                         b131_single_attempts="2", b131_single_ready="1", b131_single_drawn="1"),
@@ -86,6 +87,9 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(stats["counts"]["b131_scan_count"], 12)
             self.assertEqual(stats["counts"]["b131_pair_masks"], 8)
             self.assertEqual(stats["counts"]["b131_seam_pairs"], 8)
+            self.assertEqual(stats["counts"]["b131_component_masks"], 8)
+            self.assertEqual(stats["counts"]["b131_red_pairs"], 4)
+            self.assertEqual(stats["counts"]["b131_blue_pairs"], 4)
             self.assertEqual(stats["counts"]["b131_seam_masks"], 4)
             self.assertEqual(stats["counts"]["b131_isolated_hidden"], 12)
             self.assertEqual(stats["counts"]["b131_filtered_wires"], 4)

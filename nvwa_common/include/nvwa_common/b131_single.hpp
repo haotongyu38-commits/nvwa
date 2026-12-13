@@ -4,7 +4,7 @@
 
 namespace nvwa::b131 {
 // Preview evidence only. A detector rectangle supplies neither a mask nor a pose.
-struct PixelEvidence { double z; int color; int value=0; }; // -1 unknown, 0 red, 1 blue
+struct PixelEvidence { double z; int color; int value=0,sat=0; }; // -1 unknown, 0 red, 1 blue
 struct SingleHint {
   PoseBox box;
   int color=-1;
@@ -78,15 +78,19 @@ std::vector<SingleHint> sameColorLayers(const RecoveryRegion& r,int stride,int s
   if(w<40||h<1.18*w||h>2.45*w)return {};
   const int d=std::clamp(h/32,5,10);
   int best=0,cut=0,tilt=0;
-  for(int y=y0+int(.40*h);y<=y0+int(.60*h);y+=2){
+  for(int y=y0+int(.40*h);y<=y0+int(.60*h);++y){
     for(int slope=-4;slope<=4;++slope){
-      int score=0,hits[3]={},up=0,down=0;
+      int score=0,hits[3]={},up=0,down=0,glints=0;
       for(int j=0;j<15;++j){
         int x=x0+w*(j+3)/20,yy=y+slope*(j-7)/2;
         auto a=sample(x,yy-d),b=sample(x,yy),e=sample(x,yy+d);
         if(a.color!=c||b.color!=c||e.color!=c)continue;
         const int delta=a.value-e.value;
-        const int valley=std::min(a.value,e.value)-b.value;
+        // A narrow reflection along a joint can be brighter and less
+        // saturated than both faces. Require both changes at the same pixel.
+        const int glint=std::min(b.value-std::max(a.value,e.value),std::min(a.sat,e.sat)-b.sat);
+        const int valley=std::max(std::min(a.value,e.value)-b.value,glint);
+        if(glint>=7)++glints;
         if(std::abs(delta)<7&&valley<4)continue;
         if(valley<4){
           // Reject a smooth lighting gradient with no localized change.
@@ -98,7 +102,9 @@ std::vector<SingleHint> sameColorLayers(const RecoveryRegion& r,int stride,int s
         score+=std::min(20,std::abs(delta))+std::clamp(2*valley,0,32);
       }
       const int n=hits[0]+hits[1]+hits[2];
-      if(n<10||*std::min_element(hits,hits+3)<2||score<=best)continue;
+      const bool broad=n>=10&&*std::min_element(hits,hits+3)>=2;
+      const bool ridge=glints>=6&&n>=7&&hits[1]>=2&&std::max(hits[0],hits[2])>=3;
+      if((!broad&&!ridge)||score<=best)continue;
       if(std::min(up,down)>2)continue;
       best=score;cut=y;tilt=slope;
     }
