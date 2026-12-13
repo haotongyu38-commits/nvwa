@@ -10,6 +10,7 @@
 #include <vector>
 #include <string>
 #include <limits>
+#include <sstream>  // B131: log_summary
 namespace b54 {
 using V=Eigen::Vector3d;
 struct Patch {
@@ -19,7 +20,7 @@ struct Patch {
   int count=0,kind=0,color=-1,direction=-1; bool clipped=false,inferred=false,horizontal=false;
 };
 struct Tower {cv::Rect box;int layers=0;bool inferred=false;int direction=-1;bool horizontal_top_candidate=false;int direct_color_candidate=-1;};
-struct Result {std::vector<Patch> patches;std::vector<Tower> towers;double valid=0,usable=0;int components=0;};
+struct Result {std::vector<Patch> patches;std::vector<Tower> towers;double valid=0,usable=0;int components=0;std::string log_summary;};  // B131: per-frame structured diagnostic
 inline bool near(double x,double y,double t){return std::abs(x-y)<=t;}
 struct DSU {
   std::vector<int> p,sz;
@@ -40,6 +41,19 @@ inline void assemble(Result& out,const V& up){
     // Only an upward-facing, complete 200 mm patch may propose a top block.
     // Its underside/center are nominal hypotheses, not measured faces.
     if(p.horizontal&&(p.kind!=1||p.clipped||p.normal.dot(up)<.94))continue;
+    // B131: kind==3 = 两块方块被深度 DSU 合并为单个高 Patch。
+    // 按 seam=hi-base_edge 拆成两个独立 Block，各 layers=1, inferred=false，
+    // 由 contact() 自然组成 2 层塔，不再走 inferred 路径。
+    if(p.kind==3&&!p.horizontal){
+      const double bE=nvwa::v3_material::base_edge;
+      const double seam=p.hi-bE;
+      auto bPush=[&](double lo2,double hi2){
+        V c=p.center+up*((lo2+hi2)*.5-p.center.dot(up));
+        c-=p.normal*(bE*.5);c-=up*c.dot(up);
+        blocks.push_back({c,lo2,hi2,bE,1,p.direction,p.box,false,false,-1});
+      };
+      bPush(seam,p.hi);bPush(p.lo,seam);continue;
+    }
     const double edge=p.kind==1?nvwa::v3_material::top_edge:nvwa::v3_material::base_edge;
     const double hi=p.horizontal?p.center.dot(up):p.hi;
     const double lo=p.horizontal?hi-edge:p.clipped&&p.inferred?hi-edge*p.count:p.lo;
@@ -83,8 +97,22 @@ inline void assemble(Result& out,const V& up){
 }
 // Organized local normal/plane graph. No global top-N plane competition.
 // The grid is a bounded sampling resolution, not a limit on plane count.
-inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,const cv::Mat& D,V up,int stride=4){
-  Result out;if(depth.empty()||depth.type()!=CV_32FC1||stride<2||stride>16||!up.allFinite()||up.norm()<1e-8)return out;
+inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,const cv::Mat& D,V up,int stride=-1){
+  Result out;if(depth.empty()||depth.type()!=CV_32FC1||!up.allFinite()||up.norm()<1e-8)return out;
+  // B131 auto-stride: 中值深度 >1.5m 时用 stride=2 保住侧面采样密度
+  if(stride<0){
+    const int cx=depth.cols/2;
+    std::vector<float> cd;cd.reserve(size_t(depth.rows));
+    for(int y=0;y<depth.rows;++y){
+      float z=depth.at<float>(y,cx);
+      if(std::isfinite(z)&&z>0.f)cd.push_back(z);
+    }
+    if(!cd.empty()){
+      std::nth_element(cd.begin(),cd.begin()+ptrdiff_t(cd.size()/2),cd.end());
+      stride=cd[cd.size()/2]>1.5f?2:4;
+    }else stride=4;
+  }
+  if(stride<2||stride>16)return out;
   up.normalize();const int w=depth.cols,h=depth.rows,gw=(w+stride-1)/stride,gh=(h+stride-1)/stride,N=gw*gh;
   int valid=0,usable=0;
   for(int y=0;y<h;++y){const float* row=depth.ptr<float>(y);for(int x=0;x<w;++x){float z=row[x];valid+=std::isfinite(z)&&z>0;usable+=std::isfinite(z)&&z>=.35&&z<=4.;}}
@@ -207,6 +235,25 @@ inline Result detect(const cv::Mat& depth,const cv::Mat& bgr,const cv::Mat& K,co
     }
     out.patches.push_back(std::move(q));
   }
-  assemble(out,up);return out;
+  assemble(out,up);
+  // B131 structured log ─ caller: RCLCPP_DEBUG(get_logger(), "%s", result.log_summary.c_str());
+  {
+    int k1=0,k2=0,k3=0,ki=0;
+    for(auto&q:out.patches){
+      if(q.kind==1)++k1;else if(q.kind==2)++k2;else if(q.kind==3)++k3;
+      if(q.inferred)++ki;
+    }
+    std::ostringstream ss;
+    ss<<"[b54_geo] stride="<<stride
+      <<" comp="<<out.components
+      <<" top="<<k1<<" base="<<k2<<" merged="<<k3<<" inf="<<ki
+      <<" towers="<<out.towers.size()
+      <<" usable="<<int(out.usable*100)<<"%";
+    for(auto&t:out.towers)
+      ss<<" [L"<<t.layers<<(t.inferred?"i":"")
+        <<" dir="<<t.direction<<"]";
+    out.log_summary=ss.str();
+  }
+  return out;
 }
 } // namespace b54
