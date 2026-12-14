@@ -5356,6 +5356,13 @@ private:
             if(v.key=="span_lattice"&&v.value=="INFERRED")return true;
           return false;
         };
+        std::vector<nvwa::TowerImageLayer> image_layers;
+        if(r.job->zoom_mode==7)for(const auto& w:weighted){
+          const auto& o=w.observation;
+          if(w.current_raw_mask&&!w.b130_coasted&&!w.inferred&&(!w.cube||!w.cube->inferred)&&
+             o.observed_color>=0&&o.observed_color<=1)
+            image_layers.push_back({o.observed_color,o.box});
+        }
         const bool detail_v4=std::getenv("B130_CAPTURE_DIR")!=nullptr;
         add(task.status[0],"b130_contact_v4",contact_v4?"true":"false");
         if(detail_v4){
@@ -7008,7 +7015,8 @@ private:
             s.missing_slot_state=="CONFIRMED_EMPTY";
         });
         add(task.status[0],"tower_current_structure_contradiction",current_structure_contradiction?"true":"false");
-        const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns,single_slots);
+        const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns,single_slots,
+          r.job->zoom_mode==7?&image_layers:nullptr);
         // The raw middle material track and the semantic display ID are
         // different namespaces. Match through this frame's explicit source.
         const bool completed=completed_previews.size()==1&&tower_display_input.size()==1&&

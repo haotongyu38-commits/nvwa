@@ -63,10 +63,17 @@ struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=f
     std::array<uint64_t,3> evidence_slots{};
     int64_t evidence_at=0;
  };
+struct TowerImageLayer {int color;std::array<double,4> box;};
 class TowerSemanticDisplay {
  struct Entry : TowerModel {
    TowerDisplaySample stable,raw;
    int64_t seen=0,box_seen=0;
+   // Association only. A mask can move the search window, never the
+   // measured pose, evidence time, output rectangle or semantic state.
+   int64_t image_stamp=0;
+   bool isolated=false,image_ambiguous=false;
+   double vx=0.,vy=0.;
+   std::array<double,4> image_box{};
    std::array<DisplayKalmanAxis,4> filter;
    // Constant-velocity anchor prediction used for association only. It never
    // replaces a measurement and never creates evidence: it only lets a moving
@@ -107,6 +114,73 @@ class TowerSemanticDisplay {
      std::max(0.,std::min(a[3],b[3])-std::max(a[1],b[1]));
    const double smaller=std::min((a[2]-a[0])*(a[3]-a[1]),(b[2]-b[0])*(b[3]-b[1]));
    return smaller>0.?inter/smaller:0.;
+ }
+ static bool measuredPair(const TowerDisplaySample& s){
+   const auto& ids=s.observed_slot_tracks;
+   return valid(s)&&s.anchor_valid&&ids[0]&&ids[1]&&ids[0]!=ids[1]&&!ids[2]&&
+     !s.metric_full_observed&&!s.projected_history&&!s.partial_supported&&
+     (s.type=="BB PARTIAL"||s.type=="RR PARTIAL"||s.type=="BR PARTIAL"||s.type=="RB PARTIAL");
+ }
+ static bool follows(const std::array<double,4>& a,const std::array<double,4>& b,int64_t dt){
+   if(dt<0||dt>240000000LL)return false;
+   const double w=a[2]-a[0],h=a[3]-a[1],u=b[2]-b[0],v=b[3]-b[1];
+   if(!(w>0&&h>0&&u>.55*w&&u<1.8*w&&v>.72*h&&v<1.4*h))return false;
+   const double dx=(a[0]+a[2]-b[0]-b[2])/(w+u),dy=(a[1]+a[3]-b[1]-b[3])/(h+v);
+   return std::hypot(dx,dy)<=std::min(.83,.18+dt*1.e-8)&&overlap(a,b)>.08;
+ }
+ static bool inSearch(const Entry& e,const std::array<double,4>& box,int64_t now){
+   const auto dt=now-e.image_stamp;
+   if(follows(e.image_box,box,dt))return true;
+   if(dt<50000000LL||dt>180000000LL)return false;
+   auto predicted=e.image_box;
+   const double w=predicted[2]-predicted[0],h=predicted[3]-predicted[1];
+   const double dx=std::clamp(e.vx*dt,-.65*w,.65*w);
+   const double dy=std::clamp(e.vy*dt,-.30*h,.30*h);
+   for(int k=0;k<4;++k)predicted[k]+=k%2?dy:dx;
+   return overlap(predicted,box)>.22&&follows(predicted,box,dt);
+ }
+ static void followMasks(Entry& e,const std::vector<TowerImageLayer>& masks,int64_t now){
+   if(!measuredPair(e.raw)||now-e.seen>750000000LL||masks.size()>32)return;
+   // Use only the translation of a compatible current mask. Never
+   // manufacture the missing layer. Keep the last measured search size.
+   const auto& old=e.image_box;
+   const double w=old[2]-old[0],h=old[3]-old[1];
+   double dx=0.,dy=0.;int count=0;
+   for(const auto& layer:masks){
+     const auto& b=layer.box;
+     const double width=b[2]-b[0],height=b[3]-b[1];
+     if(!(width>.60*w&&width<1.55*w&&height>.32*h&&height<1.30*h))continue;
+     double y=(b[1]+b[3]-old[1]-old[3])*.5;
+     if(height>.78*h){
+       if(e.raw.type[0]!=e.raw.type[1]||layer.color!=int(e.raw.type[0]=='B'))continue;
+     }else{
+       const auto elapsed=now-e.image_stamp;
+       const double relative=y-(elapsed<=180000000LL?std::clamp(e.vy*elapsed,-.30*h,.30*h):0.);
+       if(height>.68*h||std::abs(relative)<.07*h||layer.color!=int(e.raw.type[relative>0?0:1]=='B'))continue;
+       y-=std::copysign(.25*h,relative);
+     }
+     const double x=(b[0]+b[2]-old[0]-old[2])*.5;
+     const std::array<double,4> moved{old[0]+x,old[1]+y,old[2]+x,old[3]+y};
+     if(!inSearch(e,moved,now))continue;
+     if(count&&(std::abs(x-dx/count)>.24*std::max(w,width)||std::abs(y-dy/count)>.14*h)){
+       e.image_ambiguous=true;return;
+     }
+     dx+=x;dy+=y;++count;
+   }
+   if(count&&now>e.image_stamp){
+     e.vx=dx/count/(now-e.image_stamp);e.vy=dy/count/(now-e.image_stamp);
+     for(int k=0;k<4;++k)e.image_box[k]+=(k%2?dy:dx)/count;
+     e.image_stamp=now;
+   }
+ }
+ static bool reconnect(const Entry& e,const TowerDisplaySample& s,int64_t now){
+   if(e.image_ambiguous||!measuredPair(s)||!measuredPair(e.raw)||s.type!=e.raw.type||
+      now-e.seen>750000000LL||!inSearch(e,s.box,now))return false;
+   // A pan changes optical XYZ rapidly but preserves radial distance.
+   const auto& a=e.raw.anchor;const auto& b=s.anchor;
+   const double range=std::hypot(a[0],a[1],a[2]),other=std::hypot(b[0],b[1],b[2]);
+   const double move=std::hypot(b[0]-a[0],b[1]-a[1],b[2]-a[2]);
+   return a[2]>0&&b[2]>0&&std::abs(range-other)<.09&&move<.07+3.8e-9*(now-e.seen);
  }
  static bool spatial(const TowerDisplaySample& a,const TowerDisplaySample& b){
    if(!a.anchor_valid||!b.anchor_valid||overlap(a.box,b.box)<.40)return false;
@@ -150,7 +224,8 @@ public:
    e.empty_slot=-1;e.empty_streak=0;
  }}
  std::vector<TowerDisplayResult> update(const std::vector<TowerDisplaySample>& input,int64_t now,
-     const std::vector<TowerSingleSlotCandidate>& single_slots={}){
+     const std::vector<TowerSingleSlotCandidate>& single_slots={},
+     const std::vector<TowerImageLayer>* image_layers=nullptr){
    if(now<=0||input.size()>32){reset();return {};}
    if(now<=last_||now-last_>1000000000LL)reset();last_=now;
    std::vector<bool> used(tracks_.size(),false);
@@ -278,13 +353,25 @@ public:
      }
    }
    const auto assoc=previewAssignment(costs);
+   // B131 only. Recover a serial only after ordinary association failed.
+   // Never copy posterior, history or action across this re-identification.
+   uint64_t recovered_id=0;
+   if(image_layers&&!tracks_.empty()&&tracks_[0].isolated){
+     if(input.empty())followMasks(tracks_[0],*image_layers,now);
+     else if(input.size()==1&&eligible[0]&&assoc[0]<0&&reconnect(tracks_[0],input[0],now)){
+       const bool competing=std::any_of(tracks_.begin()+1,tracks_.end(),[&](const Entry& old){
+         return now-old.seen<=750000000LL&&overlap(old.raw.box,input[0].box)>.25;
+       });
+       if(!competing){recovered_id=tracks_[0].stable.id;used[0]=true;}
+     }
+   }
    for(int j:assoc)if(j>=0)used[size_t(j)]=true;
    std::vector<Entry> next;std::vector<TowerDisplayResult> out;
    for(size_t i=0;i<input.size();++i){
      if(!eligible[i])continue;auto s=input[i];Entry e;
      const bool fresh=assoc[i]<0;
      if(!fresh)e=tracks_[size_t(assoc[i])];
-     else {e.stable=s;e.stable.id=++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}
+     else {e.stable=s;e.stable.id=recovered_id?recovered_id:++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}
      const bool base_reused=!fresh&&(
        (s.observed_slot_tracks[0]&&s.observed_slot_tracks[0]==e.raw.observed_slot_tracks[0])||
        (s.observed_slot_tracks[1]&&s.observed_slot_tracks[1]==e.raw.observed_slot_tracks[1]));
@@ -508,6 +595,8 @@ public:
        // current confirmed observation, not resurrected by later probes.
        e.evidence_action="UNKNOWN";e.evidence_type.clear();e.evidence_slots={};e.evidence_at=0;
      }
+     e.isolated=image_layers&&input.size()==1;e.image_ambiguous=false;
+     e.image_box=s.box;e.image_stamp=now;e.vx=e.vy=0.;
      e.raw=s;e.seen=now;next.push_back(std::move(e));
    }
    for(size_t j=0;j<tracks_.size();++j){

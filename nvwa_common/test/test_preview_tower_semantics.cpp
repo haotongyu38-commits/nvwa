@@ -330,5 +330,44 @@ int main(){
  // A new WRONG is distinct from missing evidence from its first sample.
  f.reset();a=step(wrong);assert(a.value.type=="RT WRONG"&&a.value.action=="NO_ACT");
  f.reset();a=step(partial);assert(towerDisplayCategory(a.value.type,a.value.action,false,a.confirming)=="PENDING");
+ // B131: moving camera, both upstream layer IDs change, but the
+ // independently measured pair reappears at the same radial range.
+ {
+   TowerSemanticDisplay tracker;
+   std::vector<TowerImageLayer> masks;
+   TowerDisplaySample a{105,{880,224,1016,474},"BB PARTIAL","NO_ACT",true};
+   a.anchor_valid=true;a.anchor={.991,-.262,1.961};a.observed_slot_tracks={107,105,0};
+   auto b=a;b.id=114;b.box={827,194,960,432};b.anchor={.831,-.382,2.027};
+   b.observed_slot_tracks={111,114,0};
+   const auto start=[&](){
+     tracker.reset();masks.clear();
+     return tracker.update({a},1000000000LL,{},&masks).at(0).value.id;
+   };
+   const auto id=start();
+   assert(tracker.update({},1067000000LL,{},&masks).empty());
+   const auto r=tracker.update({b},1133000000LL,{},&masks).at(0);
+   assert(r.value.id==id&&r.current_source_id==114&&r.value.observed_slot_tracks==b.observed_slot_tracks);
+   assert(!r.held&&!r.value.remembered_full&&r.current_veto);
+   const auto prior=start();
+   for(int i=1;i<=5;++i){
+     masks={{1,{880.-i*26,224,1016.-i*26,349}}};
+     assert(tracker.update({},1000000000LL+i*33333333LL,{},&masks).empty());
+   }
+   auto moved=b;moved.box={730,224,866,474};moved.anchor={.51,-.262,2.137};
+   assert(tracker.update({moved},1200000000LL,{},&masks).at(0).value.id==prior);
+   const auto expired=start();
+   assert(tracker.update({b},1850000000LL,{},&masks).at(0).value.id!=expired);
+   const auto changed=start();auto other=b;other.anchor[2]+=.40;
+   assert(tracker.update({other},1133000000LL,{},&masks).at(0).value.id!=changed);
+   const auto ambiguous=start();
+   masks={{1,{850,224,986,349}},{1,{912,224,1048,349}}};
+   assert(tracker.update({},1067000000LL,{},&masks).empty());
+   assert(tracker.update({b},1133000000LL,{},&masks).at(0).value.id!=ambiguous);
+   const auto multiple=start();
+   other=b;other.id=400;other.observed_slot_tracks={399,400,0};
+   other.box={560,194,694,432};other.anchor[0]=-.4;
+   auto pair=tracker.update({b,other},1133000000LL,{},&masks);
+   assert(pair.size()==2&&pair[0].value.id!=multiple&&pair[0].value.id!=pair[1].value.id);
+ }
  std::cout<<"PASS tower hysteresis, four-frame outlier, blue/red, identity, history and wrong/partial separation\n";
 }
