@@ -8,18 +8,18 @@
 
 namespace nvwa {
 
-// Preview-only temporal class consensus for mutually associated Pose+Seg
-// detections. It never changes inference messages or task authorization.
-// A class is displayed as stable only after two matching paired observations
-// in a three-frame window. Missing/disagreeing pairs vote UNKNOWN.
+// Preview-only temporal class consensus for YOLO Pose detections.
+// It never changes inference messages or task authorization. A class is
+// displayed as stable only after two matching YOLO observations in a
+// three-frame window. Missing/invalid detections vote UNKNOWN.
 class PreviewClassStabilizer {
 public:
   static constexpr int64_t kMaxGapNs=250000000LL;
 
   std::vector<int> update(const std::vector<PoseBox>& boxes,
-      const std::vector<int>& paired_classes,int64_t stamp_ns) {
+      const std::vector<int>& yolo_classes,int64_t stamp_ns) {
     std::vector<int> result(boxes.size(),-1);
-    if(stamp_ns<=0||boxes.size()>100||paired_classes.size()!=boxes.size()){
+    if(stamp_ns<=0||boxes.size()>100||yolo_classes.size()!=boxes.size()){
       reset();return result;
     }
     if(last_stamp_ns_>0&&stamp_ns<=last_stamp_ns_)reset();
@@ -63,7 +63,7 @@ public:
       }else used[size_t(track)]=true;
       auto& t=tracks_[size_t(track)];
       t.box=boxes[i];t.stamp_ns=stamp_ns;
-      t.push(paired_classes[i]);
+      t.push(yolo_classes[i]);
       result[i]=t.consensus();
     }
     if(tracks_.size()>128){
