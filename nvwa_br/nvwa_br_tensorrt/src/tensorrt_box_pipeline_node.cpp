@@ -1826,7 +1826,10 @@ private:
     const auto* singles=std::getenv("B131_SINGLE");
     const bool singles_enabled=job.zoom_mode==7&&(!singles||std::string(singles)!="0");
     const auto* scan_flag=std::getenv("B131_SCAN");
-    const bool scan_enabled=singles_enabled&&(!scan_flag||std::string(scan_flag)!="0");
+    // RGB-D color components are recovery hints, never a detector. Keep the
+    // independent full-frame color scan opt-in; normal B131 candidates must
+    // originate from the YOLO Pose/Seg outputs above.
+    const bool scan_enabled=singles_enabled&&scan_flag&&std::string(scan_flag)=="1";
     std::vector<nvwa::b131::SingleHint> components;
     auto recover=[&](){
     size_t recovery_count=0,pose_guided=0,local_scans=0;
@@ -2156,7 +2159,9 @@ private:
       std::rotate(rois.begin(),rois.begin()+offset,rois.end());
       if(rois.size()>2)rois.resize(2);
     }
-    const bool global_due=tick>=next_recovery_ns_;
+    // Do not create detections from a full-frame color/depth scan. The
+    // global recovery path is available only when explicitly enabled.
+    const bool global_due=scan_enabled&&tick>=next_recovery_ns_;
     const cv::Rect full(0,0,int(im.width),int(im.height));
     // Global scan gets a turn when due, rather than being permanently
     // starved by repeatedly failing local hints.
@@ -8103,13 +8108,12 @@ private:
           display_width=im.width;display_height=im.height;
         }
         const bool display_kf=display_kalman_enabled_;
-        // R9 network audit uses exact current coordinates. Old independent
-        // per-axis KF can freeze a moving bbox hundreds of pixels behind RGB.
-        // Keep legacy behavior and lower CAD filtering unchanged.
-        const bool upper_kf=display_kf&&observation_mode_=="legacy";
+        // Stabilize only the rendered YOLO Pose overlay in R9. Raw YOLO
+        // boxes, scores, keypoints and all task/geometry inputs stay untouched.
+        // The filter associates by geometry, not the transient class ID.
+        const bool upper_kf=display_kf&&
+          (observation_mode_=="legacy"||observation_mode_=="r9_three_models");
         const auto upper_pose=displayPose(upper_pose_kalman_,*job,merged_pose,valid&&upper_kf);
-        cv::Mat preview_hsv;
-        if(valid&&job->pose_ok)cv::cvtColor(display,preview_hsv,cv::COLOR_BGR2HSV);
         nvwa::PreviewFusion preview_fusion;
         std::vector<int> stable_classes(job->pose_boxes.size(),-1);
         if(valid&&job->pose_ok&&job->seg_ok){
@@ -8177,17 +8181,13 @@ private:
             if(edge)++edge_boxes;
             const int paired_seg=bi<preview_fusion.pose_to_seg.size()?preview_fusion.pose_to_seg[bi]:-1;
             const int stable_class=bi<stable_classes.size()?stable_classes[bi]:-1;
-            const auto* support_mask=paired_seg>=0&&size_t(paired_seg)<instances.size()?&instances[size_t(paired_seg)].mask:nullptr;
-            const int rgb_hint=nvwa::previewRegionColor(preview_hsv,box,int(im.width),int(im.height),support_mask);
             const int display_class=stable_class>=0?stable_class:box.class_id;
+            // Class and box identity come from YOLO. A matched Pose+Seg pair
+            // must earn temporal consensus before it is shown as confirmed;
+            // RGB color is deliberately not allowed to relabel a detection.
             const bool pending_class=(paired_seg>=0&&stable_class<0)||
-              (box.class_id==2&&paired_seg<0)||
-              (display_class==2&&(rgb_hint==0||rgb_hint==1))||
-              (display_class>=0&&display_class<2&&rgb_hint>=0&&rgb_hint!=display_class);
-            // Color hints are provisional; never advertise a pure visible
-            // face as a confirmed BASE or an unpaired TOP as a real top.
-            const cv::Scalar color=pending_class?(rgb_hint==0||rgb_hint==1?classColor(rgb_hint):
-              cv::Scalar(175,175,175)):classColor(display_class);
+              (box.class_id==2&&paired_seg<0);
+            const cv::Scalar color=pending_class?cv::Scalar(175,175,175):classColor(display_class);
             const auto& shown_box=upper_pose[bi].sample.box;
             const cv::Point a(px(shown_box[0]),py(shown_box[1])),b(px(shown_box[2]),py(shown_box[3]));
             if(merged_pose[bi]){
@@ -8206,7 +8206,7 @@ private:
             }
             b54::hatchBox(display,a,b,color,6);
             std::string name=display_class>=0&&display_class<3?names[display_class]:"unknown";
-            if(pending_class)name=rgb_hint==0?"RED REGION?":rgb_hint==1?"BLUE REGION?":rgb_hint==2?"TWO COLOR?":"MODEL CANDIDATE?";
+            if(pending_class)name="YOLO CANDIDATE?";
             const bool seg_support=paired_seg>=0&&size_t(paired_seg)<instances.size()&&
               instances[size_t(paired_seg)].box.class_id==box.class_id;
             const std::string fusion_tag=paired_seg<0?"":
@@ -8215,7 +8215,7 @@ private:
               (conflict[bi]?" !X":"")+(edge?" EDGE":"")+
               (seg_support?(job->seg_frame.strict_rejection.empty()?" S+":" Sp+"):" S-")+fusion_tag;
             int baseline=0;
-            const std::string zh_name=pending_class?(rgb_hint==0?"红色候选":rgb_hint==1?"蓝色候选":rgb_hint==2?"双色候选":"网络候选"):
+            const std::string zh_name=pending_class?"YOLO候选":
               (display_class==0?"红块":display_class==1?"蓝块":display_class==2?"塔顶":"未知");
             const std::string zh_tag=zh_name+cv::format(" %.2f",box.score)+(conflict[bi]?" !X":"")+(edge?" 出画":"")+(seg_support?" S+":" S-")+fusion_tag;
             const auto text_size=overlayExtent(zh_tag,tag,.4,&baseline);
