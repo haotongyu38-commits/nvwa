@@ -3,6 +3,7 @@
 #include "trt_roi_pose_runtime.hpp"
 #include <nvwa_common/zoom128_tiles.hpp>
 #include <nvwa_common/b131_stability.hpp>
+#include <nvwa_common/b131_face_preview.hpp>
 #include <nvwa_common/b131_far_instance.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
@@ -1809,6 +1810,7 @@ private:
     else geometry_box_kalman_.reset();
     const auto* wire_flag=std::getenv("B131_WIRE_FILTER");
     const bool stable_wire=job.zoom_mode==7&&(!wire_flag||std::string(wire_flag)!="0");
+    face_preview_.begin(job.stamp_ns);
     size_t filtered_wires=0,overlap_retries=0,overlap_recovered=0;
     size_t display_filtered_cubes=0,rigid_depth_tracks=0,rigid_pose_rejected=0;
     rejected.resize(primary_count,false);measured_ok.resize(primary_count,false);
@@ -3029,7 +3031,15 @@ private:
           if(longest>.40)continue;
         }
         std::array<std::optional<cv::Point>,4> raw_uv;
-        if(v6)for(size_t i=0;i<4;++i)raw_uv[i]=filtered_wire&&!raw_outline?
+        if(v6&&stable_wire&&stabilise_outlines&&!raw_outline){
+          auto corners3d=face.corners;
+          // A single rigid transform for the whole face. Never apply
+          // independent Kalman corrections to its four vertices.
+          if(filtered_wire)for(auto& pt:corners3d)pt=display_cube->map(pt);
+          const uint64_t id=si<display_tracks.size()?display_tracks[si].id:0;
+          const auto shown=face_preview_.update(b.class_id,id,corners3d);
+          for(size_t i=0;i<4;++i)raw_uv[i]=project(shown[i]);
+        }else if(v6)for(size_t i=0;i<4;++i)raw_uv[i]=filtered_wire&&!raw_outline?
           drawMeasuredProject(face.corners[i]):project(face.corners[i]);
         for(size_t i=0;i<4;++i){
           if(v6){
@@ -3205,8 +3215,11 @@ private:
           for(size_t k:plane.inliers)if(k<points.size())request.inliers.push_back(points[k]);
         }
       }
-      for(size_t j=0;j<measured.edges.size();++j)
+      for(size_t j=0;j<measured.edges.size();++j){
         add(evidence,"size_audit_seam_mm_"+std::to_string(j),cv::format("%.3f",1000.*measured.edges[j].length()));
+        if(stable_wire)if(auto length=nvwa::b131::boundaryLength(measured,measured.edges[j]))
+          add(evidence,"b131_boundary_estimate_mm_"+std::to_string(j),cv::format("%.3f",1000.*(*length)));
+      }
       add(evidence,"physical_source",dual_scale_preview?"B129_DUAL_SCALE_PREVIEW":metric_rect_preview?"B128_METRIC_RECT_PREVIEW":far_mask_recovery?"FAR_MASK_DEPTH":dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
       add(evidence,"far_mask_recovery",far_mask_recovery?"true":"false");
       add(evidence,"b128_metric_rect_mode",metric_rect_mode);
@@ -3873,7 +3886,8 @@ private:
         auto a=project(segment.first),z=project(segment.second);if(!a||!z)continue;
         cv::line(display,*a,*z,black,3);cv::line(display,*a,*z,white,1,cv::LINE_AA);
         const auto at=(*a+*z)*.5;
-        const auto label=cv::format("D %.0fmm",e.length()*1000.);
+        const auto estimate=stable_wire?nvwa::b131::boundaryLength(measured,e):std::optional<double>{};
+        const auto label=estimate?cv::format("E %.0fmm",*estimate*1000.):cv::format("D %.0fmm",e.length()*1000.);
         const auto label_size=cv::getTextSize(label,cv::FONT_HERSHEY_SIMPLEX,.4,1,nullptr);
         cv::rectangle(display,at+cv::Point(0,-label_size.height-1),at+cv::Point(label_size.width+1,2),black,-1);
         cv::putText(display,label,at,cv::FONT_HERSHEY_SIMPLEX,.4,white,1,cv::LINE_AA);
@@ -4568,6 +4582,7 @@ private:
   }
   // Render same-frame measurements and explicitly labeled preview candidates.
   // This is a display gate, NOT a change to the detector or task observations.
+  nvwa::b131::FacePreview face_preview_;
   nvwa::b131::OverlayFilter upper_filter_;
   size_t drawVerifiedUpper(const GeometryRequest& r,const std::vector<WeightedRow>& weighted,
       const std::vector<WeightedRow>& inferred_only,Array& task,cv::Mat& img,
@@ -4593,6 +4608,12 @@ private:
       const auto b=upper_filter_.update({float(lo.x/r.sx),float(lo.y/r.sy),float(hi.x/r.sx),float(hi.y/r.sy),0,color},r.job->pose_boxes);
       lo={px(b.x1),py(b.y1)};hi={px(b.x2),py(b.y2)};
       filtered+=cv::format("%d,%d,%d,%d,%d ",color,lo.x,lo.y,hi.x,hi.y);
+    };
+    // A thin continuous guide keeps the silhouette visible when evidence
+    // changes. Wide dashes and the candidate label distinguish it from L3.
+    const auto candidateOutline=[&](cv::Point lo,cv::Point hi,const cv::Scalar& col){
+      if(stable_view)cv::rectangle(img,lo,hi,col,1,cv::LINE_AA);
+      dashed(lo,hi,col);
     };
     struct UpperPlan {
       const WeightedRow* w;int tier,cls;cv::Scalar col;std::string zh,en;cv::Point a,z;
@@ -4722,7 +4743,8 @@ private:
       }
       if(tier!=3){
         // The outline is based on the observed box, never a full CAD envelope.
-        dashed(a,z,col);
+        if(tier==2&&(color==0||color==1))candidateOutline(a,z,col);
+        else dashed(a,z,col);
         overlayText(img,zh,en,{a.x,std::max(32,a.y-4)},.40,col);
         if(tier==2){++partial_count;audit("L2",(w.b130_pnp_preview||w.b130_pnp_face_supported)?"CURRENT_PNP_RGBD_FACE_SPAN":w.b130_layer_partial?"CURRENT_RGB_SEAM_DEPTH_SPAN":"CURRENT_SIZE_COLOR_SPAN");}
         else {++inferred_count;audit("L1",w.b130_pnp_preview?"CURRENT_PNP_RGBD_VOLUME_DISPLAY_ONLY":"CURRENT_INFERRED_MASK_DISPLAY_ONLY");}
@@ -4914,7 +4936,7 @@ private:
         visible_hint_boxes.push_back(box);
         stabilize(hint.color,a,z);
         const cv::Scalar col=stable_view?(hint.color?cv::Scalar(255,255,0):cv::Scalar(65,65,255)):cv::Scalar(0,205,255);
-        dashed(a,z,col);
+        candidateOutline(a,z,col);
         overlayText(img,stable_view?(hint.color?"蓝 · 候选":"红 · 候选"):hint.seam?(hint.color?"蓝 · 层缝候选":"红 · 层缝候选"):
           (hint.color?"蓝 · RGB-D 候选":"红 · RGB-D 候选"),
           hint.color?"BLUE RGB-D CANDIDATE":"RED RGB-D CANDIDATE",{a.x,std::max(32,a.y-4)},.40,col);
@@ -5008,7 +5030,7 @@ private:
     const auto reset_consensus=[&](bool reset_display=true){
       ++cert_reset_count;
       multi_tower_rotation=0;b121_tracker_.reset();
-      if(reset_display){upper_filter_={};++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();cropped_base_verdict={};weighted_tracker_.reset();}
+      if(reset_display){face_preview_={};upper_filter_={};++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();cropped_base_verdict={};weighted_tracker_.reset();}
       // Expired RGB-D work is not evidence that an object disappeared. Keep material
       // track IDs across reset_consensus(false); clear them only on a full reset.
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
@@ -5741,7 +5763,7 @@ private:
             const std::string label=std::string(w.inferred?"I ":st.id>=0?"F ":st.display_id>=0?"H ":"? ")+name;
             const std::string zh=w.pure_front_color>=0?(w.pure_front_color==0?"200塔顶 红面朝前":"200塔顶 蓝面朝前"):w.metric_top?"塔顶200 尺寸支持":std::string(w.inferred?"推断 ":st.id>=0?"融合 ":st.display_id>=0?"保持 ":"待定 ")+(shown==0?"红350":shown==1?"蓝350":shown==2?"塔顶200":"未知");
             const cv::Scalar hatch=shown==0?cv::Scalar(65,65,255):shown==1?cv::Scalar(255,255,0):shown==2||w.pure_front_color>=0?cv::Scalar(0,240,255):cv::Scalar(150,150,150);
-            b54::hatchBox(r.base,{int(b[0]*r.sx),int(b[1]*r.sy)},{int(b[2]*r.sx),int(b[3]*r.sy)},hatch,6);
+            if(r.job->zoom_mode!=7||w.metric_top)b54::hatchBox(r.base,{int(b[0]*r.sx),int(b[1]*r.sy)},{int(b[2]*r.sx),int(b[3]*r.sy)},hatch,6);
             const auto ts=overlayExtent(zh,label,.36);
             cv::rectangle(r.base,at+cv::Point(0,-ts.height-1),at+cv::Point(ts.width+2,2),cv::Scalar(15,15,15),-1);
             overlayText(r.base,zh,label,at,.36,hatch);
@@ -7088,6 +7110,7 @@ private:
             }
           }
           if(history_structure||v.projected_unconfirmed)b54::dashedTowerBox(r.base,a,b,col);
+          else if(r.job->zoom_mode==7)cv::rectangle(r.base,a,b,col,1,cv::LINE_AA);
           else b54::hatchBox(r.base,a,b,col,8);
           const auto current_action=nvwa::towerCurrentAdvisory(t);
           // Ownership is independent of base colors. Require current full

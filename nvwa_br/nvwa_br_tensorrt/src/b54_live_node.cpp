@@ -273,6 +273,20 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   const bool far_pair=far_view=="PAIR_SPANS"||far_view=="PAIR_INFERRED";
   const auto reds=field(evidence,"b131_red_pairs","0"),blues=field(evidence,"b131_blue_pairs","0");
   const bool components=cards.size()<=6&&(reds!="0"||blues!="0");
+  // A single observed pair can occupy the empty first slot. It has
+  // no identity, pose, action or effect on the measured tower count.
+  const bool one_pair=(reds=="1"&&blues=="0")||(reds=="0"&&blues=="1");
+  const bool pair_preview=cards.empty()&&one_pair;
+  // Keep the same two outline glyphs across candidate/current transitions.
+  // Only the adjacent evidence markers and text indicate verification.
+  const auto pairGlyph=[&](bool bb,bool lower,bool upper){
+    for(int k=0;k<2;++k){
+      const cv::Rect slot(63,186-25*k,44,22);
+      cv::rectangle(panel,slot,bb?blue:red,3,cv::LINE_AA);
+      if(k?upper:lower)cv::circle(panel,{117,slot.y+11},3,white,-1,cv::LINE_AA);
+      else cv::putText(panel,"?",{112,slot.y+16},cv::FONT_HERSHEY_SIMPLEX,.45,muted,1,cv::LINE_AA);
+    }
+  };
   const bool far_hint=components||far_pair||far_view=="UNSPLIT";
   put("当前 "+std::to_string(current)+" 座塔",16,34,26,white);
   put("完整 "+std::to_string(full)+"   待确认 "+std::to_string(current-full)+
@@ -281,7 +295,14 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
       target=="RED_UP"?red:target=="BLUE_UP"?blue:muted);
   put("RGB "+rgb+"  GEO "+geo+" FPS",130,95,15,muted);
   cv::line(panel,{12,108},{468,108},gray,1,cv::LINE_AA);
-  if(cards.empty()){
+  if(pair_preview){
+    const bool bb=blues=="1";
+    cv::rectangle(panel,{12,118,146,112},{40,38,35},-1);
+    cv::rectangle(panel,{12,118,146,112},amber,2,cv::LINE_AA);
+    put(bb?"候选 BB":"候选 RR",18,135,14,white);
+    pairGlyph(bb,false,false);
+    put("层缝 / 待确认",17,225,12,amber);
+  }else if(cards.empty()){
     if(!far_hint)put(evidence?"暂无确认塔体":"等待同步观测",92,205,22,amber);
   }else{
     const int n=std::min<int>(9,int(cards.size()));
@@ -301,7 +322,9 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
         std::all_of(c.code.begin(),c.code.end(),[](char ch){return ch=='R'||ch=='B'||ch=='T';});
       const int bh=std::min(22,std::max(12,(h-43)/3)),bw=std::min(w-24,bh*2);
       int bottom=y+h-22;
-      if(code_ok){
+      if(one_pair&&cards.size()==1&&c.code==(blues=="1"?"BB":"RR")){
+        pairGlyph(c.code=="BB",c.current&&c.measured[0],c.current&&c.measured[1]);
+      }else if(code_ok){
         for(size_t k=0;k<c.code.size();++k){
           const char ch=c.code[k];const int slot=c.code.size()==2&&c.code.back()=='T'?int(k)+1:
             c.code.size()==1&&ch=='T'?2:int(k);
@@ -375,7 +398,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   put("深度 "+depth+" ms  同步 "+sync,16,y+38,16,white);
   put("重力 "+gravity,16,y+60,14,muted);
   if(current==1&&cards.size()==1){put("XYZ "+xyz,16,y+81,14,muted);put("RPY "+rpy,16,y+100,14,muted);}
-  put("实心=实测  空心=参考  黄点=方向待复核",16,675,14,muted);
+  put("实心或白点=实测  ?=待核  D=支持段  E=双面估长",16,675,14,muted);
   put("V 详细数据   F 跟随   Q 退出",16,703,16,muted);
 }
 static std::string chineseSource(const std::string& s){
