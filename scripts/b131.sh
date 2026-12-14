@@ -25,6 +25,9 @@ case "$cmd" in
     python3 -B scripts/test_b131_audit.py
     ;;
   baseline|shadow|run)
+    # Show the real YOLO Pose/Seg candidates in the upper pane by default.
+    # Set B56_RAW_CANDIDATES=0 explicitly to inspect verified geometry instead.
+    export B56_RAW_CANDIDATES="${B56_RAW_CANDIDATES:-1}"
     case "$cmd" in
       baseline) export B131_MODE=off ;;
       shadow) export B131_MODE=shadow ;;
@@ -33,6 +36,7 @@ case "$cmd" in
     unset B130_CAPTURE_DIR B131_CAPTURE
     exec bash scripts/b123.sh run three ;;
   debug|capture)
+    export B56_RAW_CANDIDATES="${B56_RAW_CANDIDATES:-1}"
     export B131_MODE="${1:-preview}" B131_CAPTURE=events
     case "$B131_MODE" in
       preview) export B131_SHOW_UNVERIFIED="${B131_SHOW_UNVERIFIED:-0}" ;;
