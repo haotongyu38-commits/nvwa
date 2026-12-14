@@ -7062,7 +7062,7 @@ private:
         const auto b121_append_reason=[](std::string& dst,const std::string& reason){
           if(!dst.empty())dst+="|";dst+=reason;
         };
-        size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0;
+        size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0,short_top_holds=0;
         add(task.status[0],"tower_debug_team",flip_target_=="RED_UP"?"RED":flip_target_=="BLUE_UP"?"BLUE":"UNKNOWN");
         std::string debug_tower_codes;
         [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V4";
@@ -7070,6 +7070,8 @@ private:
         size_t debug_tower_row=0;
         for(const auto& t:shown_towers){
           const auto& v=t.value;held_towers+=t.held;
+          const bool short_top_hold=t.held&&v.missing_slot_state=="SHORT_DISPLAY_HOLD";
+          short_top_holds+=short_top_hold;
           const auto category=t.visual_category.empty()?nvwa::towerDisplayCategory(v.type,v.action,t.held,t.confirming):t.visual_category;
           const auto col=b54::towerCategoryColor(category);
           complete_towers+=category=="COMPLETE";three_layer_towers+=category=="THREE_LAYER";wrong_towers+=category=="WRONG";
@@ -7166,7 +7168,7 @@ private:
               add(task.status[0],"b121_missing_draw_box_"+std::to_string(v.id),cv::format("%.3f,%.3f,%.3f,%.3f",mb[0],mb[1],mb[2],mb[3]));
             }
           }
-          if(history_structure||v.projected_unconfirmed)b54::dashedTowerBox(r.base,a,b,col);
+          if(history_structure||v.projected_unconfirmed||t.held)b54::dashedTowerBox(r.base,a,b,col);
           else if(r.job->zoom_mode==7)cv::rectangle(r.base,a,b,col,1,cv::LINE_AA);
           else b54::hatchBox(r.base,a,b,col,8);
           const auto current_action=nvwa::towerCurrentAdvisory(t);
@@ -7204,9 +7206,11 @@ private:
           const std::string row_prefix="ID"+team_id+" "+debug_state.code+" ";
           const bool reference_only=debug_state.source=="HISTORY"||debug_state.source=="CURRENT_WITH_HISTORY";
           const auto row_suffix=team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
+            short_top_hold?"两层·顶层待查·短时保持":
             nvwa::towerDebugStructure(debug_state.structure,true)+(reference_only?"·历史参考":
               debug_state.structure=="FULL"?"·方向待查":"");
           const auto row_suffix_en=team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
+            short_top_hold?"2 LAYERS / TOP UNVERIFIED / SHORT HOLD":
             nvwa::towerDebugStructure(debug_state.structure,false)+(reference_only?" / HISTORY":
               debug_state.structure=="FULL"?" / DIR UNKNOWN":"");
           add(task.status[0],"tower_debug_row_"+std::to_string(debug_tower_row),row_prefix+row_suffix);
@@ -7244,16 +7248,18 @@ private:
           // Text only: distinguish the unobserved layer from a proven empty
           // slot. Never derive a current layer from a historical rectangle.
           const auto& slots=v.observed_slot_tracks;
-          const bool pending_layer=!t.held&&v.current&&!v.metric_full_observed&&!v.single_slot_history&&
+          const bool pending_layer=short_top_hold||(!t.held&&v.current&&!v.metric_full_observed&&!v.single_slot_history&&
             v.missing_slot_state!="EMPTY_CANDIDATE"&&v.missing_slot_state!="CONFIRMED_EMPTY"&&
-            v.type.find(" WRONG")==std::string::npos;
-          const int unknown_layer=!pending_layer?-1:
+            v.type.find(" WRONG")==std::string::npos);
+          const int unknown_layer=short_top_hold?2:!pending_layer?-1:
             slots[0]&&slots[1]&&!slots[2]?2:
             !slots[0]&&slots[1]&&slots[2]?0:
             slots[0]&&!slots[1]&&slots[2]?1:-1;
-          const std::string pending_zh=unknown_layer==2?"顶层待查":
+          const std::string pending_zh=short_top_hold?"顶层待查·短时保持":
+            unknown_layer==2?"顶层待查":
             unknown_layer==0?"底层待查":unknown_layer==1?"中层待查":"";
-          const std::string pending_en=unknown_layer==2?"TOP UNVERIFIED":
+          const std::string pending_en=short_top_hold?"TOP UNVERIFIED / SHORT HOLD":
+            unknown_layer==2?"TOP UNVERIFIED":
             unknown_layer==0?"BASE UNVERIFIED":unknown_layer==1?"MIDDLE UNVERIFIED":"";
           const std::string action=!pending_zh.empty()?pending_zh:
             v.projected_unconfirmed?"缺槽外形假设·未确认":v.single_slot_history?"单层锚定·待复核":t.held?"历史复核":v.projected_history?"缺测槽位·待复核":v.remembered_full?"底层出画·待复核":
@@ -7262,7 +7268,7 @@ private:
             current_action=="KEEP"?"无需翻转":"证据不足·待复核";
           const bool team_known=team_view.relation!="UNKNOWN";
           const std::string prefix="ID"+std::to_string(v.id)+" "+debug_state.code+" ";
-          const std::string historical=debug_state.source=="HISTORY"||debug_state.source=="CURRENT_WITH_HISTORY"?"历史参考·":"";
+          const std::string historical=!short_top_hold&&(debug_state.source=="HISTORY"||debug_state.source=="CURRENT_WITH_HISTORY")?"历史参考·":"";
           const std::string top_up=team_view.up=="RED_UP"?"红上":team_view.up=="BLUE_UP"?"蓝上":"双色上";
           const std::string label=prefix+(team_known?
             (team_view.relation=="UNCLAIMED"?nvwa::towerTeamLabel(team_view,true):
@@ -7316,6 +7322,7 @@ private:
         add(task.status[0],"b121_track_ms",cv::format("%.3f",b121_elapsed_ns*1e-6));
         add(task.status[0],"tower_display_count",std::to_string(shown_towers.size()));
         add(task.status[0],"tower_display_held",std::to_string(held_towers));
+        add(task.status[0],"tower_display_short_top_holds",std::to_string(short_top_holds));
         add(task.status[0],"tower_display_complete",std::to_string(complete_towers));
         add(task.status[0],"tower_display_three_layer",std::to_string(three_layer_towers));
         add(task.status[0],"tower_display_wrong",std::to_string(wrong_towers));
@@ -7346,7 +7353,8 @@ private:
           add(task.status[0],"tower_display_missing_slot_state",t.value.missing_slot_state);
           add(task.status[0],"tower_structure_p",cv::format("%.4f,%.4f",t.structure_p[0],t.structure_p[1]));
           add(task.status[0],"tower_direction_p",cv::format("%.4f,%.4f,%.4f",t.direction_p[0],t.direction_p[1],t.direction_p[2]));
-          add(task.status[0],"tower_display_state",t.held?"HISTORY":t.action_held?"ACTION_HISTORY":t.confirming?"CONFIRMING":"CURRENT");
+          const bool short_top_hold=t.held&&t.value.missing_slot_state=="SHORT_DISPLAY_HOLD";
+          add(task.status[0],"tower_display_state",short_top_hold?"SHORT_DISPLAY_HOLD":t.held?"HISTORY":t.action_held?"ACTION_HISTORY":t.confirming?"CONFIRMING":"CURRENT");
         }
         add(task.status[0],"tower_no_cad",std::to_string(no_cad));
         add(task.status[0],"tower_no_class",std::to_string(no_class));

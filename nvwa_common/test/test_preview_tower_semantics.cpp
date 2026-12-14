@@ -413,5 +413,65 @@ int main(){
     assert(result.size()==1);
     assert(result[0].value.id!=seeded[0].value.id&&result[0].value.id!=seeded[1].value.id);
   }
- std::cout<<"PASS tower hysteresis, four-frame outlier, blue/red, identity, history and wrong/partial separation\n";
+
+  // A measured two-base tower keeps its grey top-unverified outline for a
+  // bounded RGB-D/PnP coast, including while another tower remains current.
+  // The held sample is explicitly non-current and carries no old slot IDs.
+  {
+    TowerSemanticDisplay tracker;
+    int64_t ts=9000000000LL;
+    TowerDisplaySample left{901,{100,100,240,360},"BB PARTIAL","NO_ACT",true};
+    left.anchor_valid=true;left.anchor={-.35,-.20,1.8};
+    left.observed_slot_tracks={910,911,0};left.missing_slot=2;
+    left.missing_slot_state="SIZE_UNKNOWN";
+    TowerDisplaySample right{902,{500,100,640,360},"RR PARTIAL","NO_ACT",true};
+    right.anchor_valid=true;right.anchor={.35,-.20,1.8};
+    right.observed_slot_tracks={920,921,0};right.missing_slot=2;
+    right.missing_slot_state="SIZE_UNKNOWN";
+    const auto seeded=tracker.update({left,right},ts);
+    assert(seeded.size()==2);
+    const auto left_id=seeded[0].value.id,right_id=seeded[1].value.id;
+    auto right_now=right;right_now.box={504,101,644,361};
+    const auto gap=tracker.update({right_now},ts+=33333333LL);
+    assert(gap.size()==2);
+    const auto held=std::find_if(gap.begin(),gap.end(),[](const auto& x){return x.held;});
+    assert(held!=gap.end()&&held->value.id==left_id);
+    assert(held->current_source_id==0&&!held->value.current);
+    assert(held->value.missing_slot==2&&held->value.missing_slot_state=="SHORT_DISPLAY_HOLD");
+    assert((held->value.observed_slot_tracks==std::array<uint64_t,3>{}));
+    assert((held->value.measured_slot_tracks==std::array<uint64_t,3>{}));
+    assert(!held->value.metric_full_observed&&!held->value.remembered_full);
+    assert(held->visual_category=="PENDING"&&held->current_veto);
+    assert(towerCurrentAdvisory(*held)=="UNKNOWN");
+    assert(std::any_of(gap.begin(),gap.end(),[&](const auto& x){
+      return !x.held&&x.value.id==right_id&&x.current_source_id==right_now.id;
+    }));
+    // A fresh matching observation replaces the hold immediately.
+    auto left_now=left;left_now.id=903;left_now.box={102,100,242,360};
+    const auto restored=tracker.update({right_now,left_now},ts+=33333333LL);
+    assert(restored.size()==2);
+    const auto current_left=std::find_if(restored.begin(),restored.end(),[&](const auto& x){return x.value.id==left_id;});
+    assert(current_left!=restored.end()&&!current_left->held&&current_left->current_source_id==left_now.id);
+  }
+  // A current overlapping/contradictory observation must suppress the old
+  // grey outline; an expired gap must not leave a ghost box.
+  {
+    TowerSemanticDisplay tracker;
+    int64_t ts=10000000000LL;
+    TowerDisplaySample base{1001,{100,100,240,360},"RR PARTIAL","NO_ACT",true};
+    base.anchor_valid=true;base.anchor={0.,-.2,1.8};base.observed_slot_tracks={1010,1011,0};
+    base.missing_slot=2;base.missing_slot_state="SIZE_UNKNOWN";
+    auto other=base;other.id=1002;other.box={500,100,640,360};
+    other.anchor={.5,-.2,1.8};other.observed_slot_tracks={1020,1021,0};
+    tracker.update({base,other},ts);
+    auto changed=base;changed.id=1003;changed.box={104,100,244,360};
+    changed.anchor={.005,-.2,1.8};changed.observed_slot_tracks={1030,1031,0};
+    const auto current=tracker.update({changed,other},ts+=33333333LL);
+    assert(std::none_of(current.begin(),current.end(),[](const auto& x){return x.held;}));
+    tracker.reset();ts+=100000000LL;
+    tracker.update({base},ts);
+    const auto expired=tracker.update({},ts+=133333334LL);
+    assert(expired.empty());
+  }
+ std::cout<<"PASS tower hysteresis, short top-pending hold, ambiguity, history and wrong/partial separation\n";
 }

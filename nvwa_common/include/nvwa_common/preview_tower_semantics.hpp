@@ -614,6 +614,46 @@ public:
    }
    for(size_t j=0;j<tracks_.size();++j){
      auto e=tracks_[j];if(used[j]||now-e.seen>1000000000LL||next.size()>=32)continue;
+     // Keep a just-measured two-base tower's grey "top unverified" outline
+     // through a very short RGB-D/PnP coast. This is strictly display-only:
+     // no stale slot IDs, anchor, CAD, pose, history, or action is exported.
+     // Any overlapping/current candidate suppresses the hold so a new or
+     // contradictory observation is never hidden by the previous rectangle.
+     const bool short_top_pending=measuredPair(e.raw)&&e.raw.missing_slot==2&&
+       e.raw.missing_slot_state=="SIZE_UNKNOWN"&&now>=e.seen&&
+       now-e.seen<=120000000LL;
+     bool current_conflict=false;
+     if(short_top_pending)for(const auto& s:input)if(valid(s)){
+       bool shared=false;
+       for(size_t k=0;k<3;++k)if(s.observed_slot_tracks[k]&&e.raw.observed_slot_tracks[k]&&
+           s.observed_slot_tracks[k]==e.raw.observed_slot_tracks[k])shared=true;
+       double distance=1e9;
+       if(s.anchor_valid&&e.raw.anchor_valid){
+         distance=0.;for(int k=0;k<3;++k){const double d=s.anchor[k]-e.raw.anchor[k];distance+=d*d;}
+         distance=std::sqrt(distance);
+       }
+       if(shared||overlap(s.box,e.raw.box)>.25||containment(s.box,e.raw.box)>.72||distance<.11){
+         current_conflict=true;break;
+       }
+     }
+     if(short_top_pending&&!current_conflict){
+       auto shown=e.raw;
+       shown.id=e.stable.id;shown.box=e.stable.box;shown.type=e.raw.type;
+       shown.action="NO_ACT";shown.current=false;shown.anchor={};shown.anchor_valid=false;
+       shown.rigid_box=false;shown.partial_supported=false;shown.metric_full_observed=false;
+       shown.bottom_out_of_frame=false;shown.cropped_extent_valid=false;shown.cropped_extent={};
+       shown.remembered_full=false;shown.missing_slot=2;shown.missing_slot_state="SHORT_DISPLAY_HOLD";
+       shown.missing_depth_support=false;shown.missing_extent_valid=false;shown.missing_extent={};
+       shown.projected_history=false;shown.common_model=false;
+       shown.projection_reason="SHORT_DISPLAY_HOLD";shown.measured_slot_tracks={};
+       shown.observed_slot_tracks={};shown.single_slot_history=false;shown.projected_unconfirmed=false;
+       shown.raw_veto_sources="SHORT_PARTIAL_DISPLAY_HOLD,NOT_CURRENT,NOT_FULL_MEASURED";
+       TowerDisplayResult held;held.value=std::move(shown);held.held=true;held.confirming=true;
+       held.current_veto=true;held.visual_category="PENDING";held.direction_p=e.direction.p;
+       held.structure_p=e.structure.p;
+       held.veto_sources="SHORT_PARTIAL_DISPLAY_HOLD,NOT_CURRENT,NOT_FULL_MEASURED";
+       out.push_back(std::move(held));
+     }
      // No stale pixels. One current base may bridge a SHORT chain loss,
      // only by a unique historical slot identity and compatible geometry.
      // Do not refresh full evidence or last assembled-chain timestamp.

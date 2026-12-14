@@ -441,6 +441,10 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     const auto category=field(evidence,"tower_display_category");
     h.context="目标："+goal+" · "+b54::towerCategoryLabel(type,category);
     h.color=b54::towerCategoryColor(category);
+    if(ds_tower=="SHORT_DISPLAY_HOLD"){
+      h.state="顶层待查 · 短时保持";
+      h.next="等待当前 RGB-D 重新确认；不作为实测层或翻转依据";return h;
+    }
     if(ds_tower=="HISTORY"){h.state=field(evidence,"tower_display_single_slot_history")=="true"?
       "单层锚定 · 历史投影":"历史塔 · 复核";h.next="非当前完整测量，不翻动";return h;}
     if(field(evidence,"tower_display_remembered_full")=="true"){
