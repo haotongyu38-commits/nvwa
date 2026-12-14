@@ -8116,17 +8116,16 @@ private:
         const auto upper_pose=displayPose(upper_pose_kalman_,*job,merged_pose,valid&&upper_kf);
         nvwa::PreviewFusion preview_fusion;
         std::vector<int> stable_classes(job->pose_boxes.size(),-1);
-        if(valid&&job->pose_ok&&job->seg_ok){
-          preview_fusion=nvwa::fusePreviewInstances(job->pose_boxes,instances,
-            merged_pose,merged_seg,int(im.width),int(im.height));
-          std::vector<int> paired_classes(job->pose_boxes.size(),-1);
-          for(size_t i=0;i<paired_classes.size();++i){
-            const int si=preview_fusion.pose_to_seg[i];
-            if(si>=0&&size_t(si)<instances.size()&&
-               job->pose_boxes[i].class_id==instances[size_t(si)].box.class_id)
-              paired_classes[i]=job->pose_boxes[i].class_id;
-          }
-          stable_classes=preview_class_stabilizer_.update(job->pose_boxes,paired_classes,steadyNs());
+        if(valid&&job->pose_ok){
+          if(job->seg_ok)
+            preview_fusion=nvwa::fusePreviewInstances(job->pose_boxes,instances,
+              merged_pose,merged_seg,int(im.width),int(im.height));
+          // YOLO Pose is the class source. Seg may support an observation, but
+          // a temporary Pose/Seg disagreement must not reset the YOLO vote.
+          std::vector<int> yolo_classes(job->pose_boxes.size(),-1);
+          for(size_t i=0;i<yolo_classes.size();++i)
+            yolo_classes[i]=job->pose_boxes[i].class_id;
+          stable_classes=preview_class_stabilizer_.update(job->pose_boxes,yolo_classes,steadyNs());
         }else preview_class_stabilizer_.reset();
         if(!verified_upper&&valid&&job->seg_ok&&!job->seg_frame.instances.empty()) {
           // Decode returns score-ordered masks. Paint low scores first so
@@ -8182,11 +8181,9 @@ private:
             const int paired_seg=bi<preview_fusion.pose_to_seg.size()?preview_fusion.pose_to_seg[bi]:-1;
             const int stable_class=bi<stable_classes.size()?stable_classes[bi]:-1;
             const int display_class=stable_class>=0?stable_class:box.class_id;
-            // Class and box identity come from YOLO. A matched Pose+Seg pair
-            // must earn temporal consensus before it is shown as confirmed;
-            // RGB color is deliberately not allowed to relabel a detection.
-            const bool pending_class=(paired_seg>=0&&stable_class<0)||
-              (box.class_id==2&&paired_seg<0);
+            // Show the YOLO class only after a two-of-three-frame consensus.
+            // Until then the YOLO box remains visible, but its label is neutral.
+            const bool pending_class=stable_class<0;
             const cv::Scalar color=pending_class?cv::Scalar(175,175,175):classColor(display_class);
             const auto& shown_box=upper_pose[bi].sample.box;
             const cv::Point a(px(shown_box[0]),py(shown_box[1])),b(px(shown_box[2]),py(shown_box[3]));
