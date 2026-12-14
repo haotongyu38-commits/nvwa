@@ -47,6 +47,7 @@ struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=f
  uint64_t current_source_id=0; // current input namespace, not display ID
  std::string top_action_raw="UNKNOWN",top_action_visual="UNKNOWN",top_action_pending="UNKNOWN";
  int top_action_streak=0;bool top_action_current=false,base_identity_reused=false;
+ bool image_supported=false; // current image-only support for a held outline; never physical evidence
 };
 // Semantic state belongs to the associated object, not the current rectangle.
  // Evidence timestamps describe freshness; they never erase an associated model.
@@ -141,36 +142,67 @@ class TowerSemanticDisplay {
  }
  static void followMasks(Entry& e,const std::vector<TowerImageLayer>& masks,int64_t now){
    if(!measuredPair(e.raw)||now-e.seen>750000000LL||masks.size()>32)return;
-   // Use only the translation of a compatible current mask. Never
-   // manufacture the missing layer. Keep the last measured search size.
+   // Raw segmentation is an image-only identity cue. It may follow a prior
+   // measured pair through CAD/PnP dropouts, but can never add a layer or
+   // refresh depth, CAD, structure, pose, or action evidence.
    const auto& old=e.image_box;
    const double w=old[2]-old[0],h=old[3]-old[1];
-   double dx=0.,dy=0.;int count=0;
+   if(!(w>1.&&h>1.))return;
+   double dx=0.,dy=0.;int count=0,presence=0;
    for(const auto& layer:masks){
      const auto& b=layer.box;
      const double width=b[2]-b[0],height=b[3]-b[1];
-     if(!(width>.60*w&&width<1.55*w&&height>.32*h&&height<1.30*h))continue;
+     if(!(width>1.&&height>1.))continue;
+     if(layer.color==2){
+       // A TOP/merged-class box may keep an old partial outline visible only
+       // when it still covers that measured pair. It is presence-only unless
+       // its extent is close enough to safely follow the image translation.
+       if(containment(old,b)<.72&&overlap(old,b)<.20)continue;
+       if(width>.60*w&&width<1.55*w&&height>.32*h&&height<1.30*h){
+         const double x=(b[0]+b[2]-old[0]-old[2])*.5;
+         const double y=(b[1]+b[3]-old[1]-old[3])*.5;
+         const std::array<double,4> moved{old[0]+x,old[1]+y,old[2]+x,old[3]+y};
+         if(inSearch(e,moved,now)||(containment(moved,b)>.72&&overlap(moved,b)>.20)){
+           if(count&&(std::abs(x-dx/count)>.24*std::max(w,width)||
+                      std::abs(y-dy/count)>.14*h)){
+             e.image_ambiguous=true;return;
+           }
+           dx+=x;dy+=y;++count;continue;
+         }
+       }
+       ++presence;continue;
+     }
+     if(layer.color<0||layer.color>1||
+        !(width>.60*w&&width<1.55*w&&height>.32*h&&height<1.30*h))continue;
      double y=(b[1]+b[3]-old[1]-old[3])*.5;
      if(height>.78*h){
        if(e.raw.type[0]!=e.raw.type[1]||layer.color!=int(e.raw.type[0]=='B'))continue;
      }else{
        const auto elapsed=now-e.image_stamp;
        const double relative=y-(elapsed<=180000000LL?std::clamp(e.vy*elapsed,-.30*h,.30*h):0.);
-       if(height>.68*h||std::abs(relative)<.07*h||layer.color!=int(e.raw.type[relative>0?0:1]=='B'))continue;
+       if(height>.68*h||std::abs(relative)<.07*h||
+          layer.color!=int(e.raw.type[relative>0?0:1]=='B'))continue;
        y-=std::copysign(.25*h,relative);
      }
      const double x=(b[0]+b[2]-old[0]-old[2])*.5;
      const std::array<double,4> moved{old[0]+x,old[1]+y,old[2]+x,old[3]+y};
-     if(!inSearch(e,moved,now))continue;
+     // After a longer detector dropout, a layer still contained by the
+     // translated prior extent is sufficient for image-only following.
+     if(!inSearch(e,moved,now)&&containment(moved,b)<.65)continue;
      if(count&&(std::abs(x-dx/count)>.24*std::max(w,width)||std::abs(y-dy/count)>.14*h)){
        e.image_ambiguous=true;return;
      }
      dx+=x;dy+=y;++count;
    }
+   if(presence>1){e.image_ambiguous=true;return;}
    if(count&&now>e.image_stamp){
      e.vx=dx/count/(now-e.image_stamp);e.vy=dy/count/(now-e.image_stamp);
      for(int k=0;k<4;++k)e.image_box[k]+=(k%2?dy:dx)/count;
      e.image_stamp=now;
+   }else if(presence==1&&now>e.image_stamp){
+     // A compatible merged/TOP mask proves only that the old image region
+     // remains occupied. Keep the previous box, but refresh no geometry.
+     e.vx=e.vy=0.;e.image_stamp=now;
    }
  }
  static bool reconnect(const Entry& e,const TowerDisplaySample& s,int64_t now){
@@ -615,13 +647,18 @@ public:
    for(size_t j=0;j<tracks_.size();++j){
      auto e=tracks_[j];if(used[j]||now-e.seen>1000000000LL||next.size()>=32)continue;
      // Keep a just-measured two-base tower's grey "top unverified" outline
-     // through a very short RGB-D/PnP coast. This is strictly display-only:
-     // no stale slot IDs, anchor, CAD, pose, history, or action is exported.
-     // Any overlapping/current candidate suppresses the hold so a new or
-     // contradictory observation is never hidden by the previous rectangle.
-     const bool short_top_pending=measuredPair(e.raw)&&e.raw.missing_slot==2&&
-       e.raw.missing_slot_state=="SIZE_UNKNOWN"&&now>=e.seen&&
-       now-e.seen<=120000000LL;
+     // while a compatible current raw mask still supports its image region.
+     // This is strictly display-only: no stale slot IDs, anchor, CAD, pose,
+     // history, or action is exported. Without current image support the old
+     // 120ms coast remains the hard fallback; with support, cap the hold at
+     // 650ms (SIZE_UNKNOWN) / 450ms (CLIPPED).
+     const bool top_unknown=e.raw.missing_slot_state=="SIZE_UNKNOWN";
+     const bool top_clipped=e.raw.missing_slot_state=="CLIPPED";
+     const bool partial_pair=measuredPair(e.raw)&&e.raw.missing_slot==2&&(top_unknown||top_clipped);
+     const bool image_supported=partial_pair&&!e.image_ambiguous&&e.image_stamp>e.seen&&
+       now>=e.image_stamp&&now-e.image_stamp<=100000000LL;
+     const int64_t hold_limit=image_supported?(top_clipped?450000000LL:650000000LL):120000000LL;
+     const bool short_top_pending=partial_pair&&now>=e.seen&&now-e.seen<=hold_limit;
      bool current_conflict=false;
      if(short_top_pending)for(const auto& s:input)if(valid(s)){
        bool shared=false;
@@ -638,7 +675,19 @@ public:
      }
      if(short_top_pending&&!current_conflict){
        auto shown=e.raw;
-       shown.id=e.stable.id;shown.box=e.stable.box;shown.type=e.raw.type;
+       auto held_box=e.stable.box;
+       if(image_supported){
+         const double raw_cx=(e.raw.box[0]+e.raw.box[2])*.5;
+         const double raw_cy=(e.raw.box[1]+e.raw.box[3])*.5;
+         const double image_cx=(e.image_box[0]+e.image_box[2])*.5;
+         const double image_cy=(e.image_box[1]+e.image_box[3])*.5;
+         const double w=e.image_box[2]-e.image_box[0],h=e.image_box[3]-e.image_box[1];
+         const double dt=double(now-e.image_stamp);
+         const double dx=image_cx-raw_cx+std::clamp(e.vx*dt,-.65*w,.65*w);
+         const double dy=image_cy-raw_cy+std::clamp(e.vy*dt,-.30*h,.30*h);
+         for(size_t k=0;k<4;++k)held_box[k]+=k%2?dy:dx;
+       }
+       shown.id=e.stable.id;shown.box=held_box;shown.type=e.raw.type;
        shown.action="NO_ACT";shown.current=false;shown.anchor={};shown.anchor_valid=false;
        shown.rigid_box=false;shown.partial_supported=false;shown.metric_full_observed=false;
        shown.bottom_out_of_frame=false;shown.cropped_extent_valid=false;shown.cropped_extent={};
@@ -647,11 +696,11 @@ public:
        shown.projected_history=false;shown.common_model=false;
        shown.projection_reason="SHORT_DISPLAY_HOLD";shown.measured_slot_tracks={};
        shown.observed_slot_tracks={};shown.single_slot_history=false;shown.projected_unconfirmed=false;
-       shown.raw_veto_sources="SHORT_PARTIAL_DISPLAY_HOLD,NOT_CURRENT,NOT_FULL_MEASURED";
+       shown.raw_veto_sources="DISPLAY_ONLY_IMAGE_HOLD,NOT_CURRENT,NOT_FULL_MEASURED";
        TowerDisplayResult held;held.value=std::move(shown);held.held=true;held.confirming=true;
        held.current_veto=true;held.visual_category="PENDING";held.direction_p=e.direction.p;
-       held.structure_p=e.structure.p;
-       held.veto_sources="SHORT_PARTIAL_DISPLAY_HOLD,NOT_CURRENT,NOT_FULL_MEASURED";
+       held.structure_p=e.structure.p;held.image_supported=image_supported;
+       held.veto_sources="DISPLAY_ONLY_IMAGE_HOLD,NOT_CURRENT,NOT_FULL_MEASURED";
        out.push_back(std::move(held));
      }
      // No stale pixels. One current base may bridge a SHORT chain loss,

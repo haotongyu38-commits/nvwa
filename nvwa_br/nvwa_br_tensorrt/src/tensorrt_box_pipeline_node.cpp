@@ -5357,11 +5357,19 @@ private:
           return false;
         };
         std::vector<nvwa::TowerImageLayer> image_layers;
-        if(r.job->zoom_mode==7)for(const auto& w:weighted){
-          const auto& o=w.observation;
-          if(w.current_raw_mask&&!w.b130_coasted&&!w.inferred&&(!w.cube||!w.cube->inferred)&&
-             o.observed_color>=0&&o.observed_color<=1)
-            image_layers.push_back({o.observed_color,o.box});
+        // Current raw Seg boxes are used only to follow a previously measured
+        // partial tower's image outline through CAD/PnP dropouts. Class 2 is a
+        // presence-only reclassification cue; none of these boxes enters CAD,
+        // tower assembly, task evidence, pose, or action authorization.
+        if(r.job->zoom_mode==7&&r.job->seg_ok){
+          const auto& raw_masks=r.job->seg_frame.instances;
+          for(size_t i=0;i<raw_masks.size()&&image_layers.size()<32;++i){
+            if(i<r.merged_seg.size()&&r.merged_seg[i])continue;
+            const auto& b=raw_masks[i].box;
+            if(b.class_id<0||b.class_id>2||!std::isfinite(b.score)||b.score<seg_conf_||
+               !nvwa::validMergeBox(b))continue;
+            image_layers.push_back({b.class_id,{{double(b.x1),double(b.y1),double(b.x2),double(b.y2)}}});
+          }
         }
         const bool detail_v4=std::getenv("B130_CAPTURE_DIR")!=nullptr;
         add(task.status[0],"b130_contact_v4",contact_v4?"true":"false");
@@ -7062,7 +7070,7 @@ private:
         const auto b121_append_reason=[](std::string& dst,const std::string& reason){
           if(!dst.empty())dst+="|";dst+=reason;
         };
-        size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0,short_top_holds=0;
+        size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0,short_top_holds=0,image_supported_holds=0;
         add(task.status[0],"tower_debug_team",flip_target_=="RED_UP"?"RED":flip_target_=="BLUE_UP"?"BLUE":"UNKNOWN");
         std::string debug_tower_codes;
         [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V4";
@@ -7072,6 +7080,7 @@ private:
           const auto& v=t.value;held_towers+=t.held;
           const bool short_top_hold=t.held&&v.missing_slot_state=="SHORT_DISPLAY_HOLD";
           short_top_holds+=short_top_hold;
+          image_supported_holds+=short_top_hold&&t.image_supported;
           const auto category=t.visual_category.empty()?nvwa::towerDisplayCategory(v.type,v.action,t.held,t.confirming):t.visual_category;
           const auto col=b54::towerCategoryColor(category);
           complete_towers+=category=="COMPLETE";three_layer_towers+=category=="THREE_LAYER";wrong_towers+=category=="WRONG";
@@ -7206,11 +7215,11 @@ private:
           const std::string row_prefix="ID"+team_id+" "+debug_state.code+" ";
           const bool reference_only=debug_state.source=="HISTORY"||debug_state.source=="CURRENT_WITH_HISTORY";
           const auto row_suffix=team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
-            short_top_hold?"两层·顶层待查·短时保持":
+            short_top_hold?"两层·顶层待查·显示保持":
             nvwa::towerDebugStructure(debug_state.structure,true)+(reference_only?"·历史参考":
               debug_state.structure=="FULL"?"·方向待查":"");
           const auto row_suffix_en=team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
-            short_top_hold?"2 LAYERS / TOP UNVERIFIED / SHORT HOLD":
+            short_top_hold?"2 LAYERS / TOP UNVERIFIED / DISPLAY HOLD":
             nvwa::towerDebugStructure(debug_state.structure,false)+(reference_only?" / HISTORY":
               debug_state.structure=="FULL"?" / DIR UNKNOWN":"");
           add(task.status[0],"tower_debug_row_"+std::to_string(debug_tower_row),row_prefix+row_suffix);
@@ -7255,10 +7264,10 @@ private:
             slots[0]&&slots[1]&&!slots[2]?2:
             !slots[0]&&slots[1]&&slots[2]?0:
             slots[0]&&!slots[1]&&slots[2]?1:-1;
-          const std::string pending_zh=short_top_hold?"顶层待查·短时保持":
+          const std::string pending_zh=short_top_hold?"顶层待查·显示保持":
             unknown_layer==2?"顶层待查":
             unknown_layer==0?"底层待查":unknown_layer==1?"中层待查":"";
-          const std::string pending_en=short_top_hold?"TOP UNVERIFIED / SHORT HOLD":
+          const std::string pending_en=short_top_hold?"TOP UNVERIFIED / DISPLAY HOLD":
             unknown_layer==2?"TOP UNVERIFIED":
             unknown_layer==0?"BASE UNVERIFIED":unknown_layer==1?"MIDDLE UNVERIFIED":"";
           const std::string action=!pending_zh.empty()?pending_zh:
@@ -7323,6 +7332,7 @@ private:
         add(task.status[0],"tower_display_count",std::to_string(shown_towers.size()));
         add(task.status[0],"tower_display_held",std::to_string(held_towers));
         add(task.status[0],"tower_display_short_top_holds",std::to_string(short_top_holds));
+        add(task.status[0],"tower_display_image_supported_holds",std::to_string(image_supported_holds));
         add(task.status[0],"tower_display_complete",std::to_string(complete_towers));
         add(task.status[0],"tower_display_three_layer",std::to_string(three_layer_towers));
         add(task.status[0],"tower_display_wrong",std::to_string(wrong_towers));

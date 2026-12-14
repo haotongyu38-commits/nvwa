@@ -414,9 +414,8 @@ int main(){
     assert(result[0].value.id!=seeded[0].value.id&&result[0].value.id!=seeded[1].value.id);
   }
 
-  // A measured two-base tower keeps its grey top-unverified outline for a
-  // bounded RGB-D/PnP coast, including while another tower remains current.
-  // The held sample is explicitly non-current and carries no old slot IDs.
+  // A measured two-base tower follows compatible raw masks through long
+  // RGB-D/PnP gaps. The hold is display-only and never carries old slot IDs.
   {
     TowerSemanticDisplay tracker;
     int64_t ts=9000000000LL;
@@ -428,15 +427,16 @@ int main(){
     right.anchor_valid=true;right.anchor={.35,-.20,1.8};
     right.observed_slot_tracks={920,921,0};right.missing_slot=2;
     right.missing_slot_state="SIZE_UNKNOWN";
-    const auto seeded=tracker.update({left,right},ts);
+    std::vector<TowerImageLayer> masks{{2,{90,90,250,370}}};
+    const auto seeded=tracker.update({left,right},ts,{},&masks);
     assert(seeded.size()==2);
     const auto left_id=seeded[0].value.id,right_id=seeded[1].value.id;
     auto right_now=right;right_now.box={504,101,644,361};
-    const auto gap=tracker.update({right_now},ts+=33333333LL);
+    const auto gap=tracker.update({right_now},ts+=33333333LL,{},&masks);
     assert(gap.size()==2);
     const auto held=std::find_if(gap.begin(),gap.end(),[](const auto& x){return x.held;});
     assert(held!=gap.end()&&held->value.id==left_id);
-    assert(held->current_source_id==0&&!held->value.current);
+    assert(held->current_source_id==0&&!held->value.current&&held->image_supported);
     assert(held->value.missing_slot==2&&held->value.missing_slot_state=="SHORT_DISPLAY_HOLD");
     assert((held->value.observed_slot_tracks==std::array<uint64_t,3>{}));
     assert((held->value.measured_slot_tracks==std::array<uint64_t,3>{}));
@@ -446,15 +446,40 @@ int main(){
     assert(std::any_of(gap.begin(),gap.end(),[&](const auto& x){
       return !x.held&&x.value.id==right_id&&x.current_source_id==right_now.id;
     }));
-    // A fresh matching observation replaces the hold immediately.
+    // Repeated compatible image-only support bridges a 533ms dropout.
+    auto long_gap=tracker.update({right_now},ts+=200000000LL,{},&masks);
+    auto long_held=std::find_if(long_gap.begin(),long_gap.end(),[](const auto& x){return x.held;});
+    assert(long_held!=long_gap.end()&&long_held->value.id==left_id&&long_held->image_supported);
+    long_gap=tracker.update({right_now},ts+=300000000LL,{},&masks);
+    long_held=std::find_if(long_gap.begin(),long_gap.end(),[](const auto& x){return x.held;});
+    assert(long_held!=long_gap.end()&&long_held->value.id==left_id);
+    long_gap=tracker.update({right_now},ts+=150000000LL,{},&masks);
+    assert(std::none_of(long_gap.begin(),long_gap.end(),[](const auto& x){return x.held;}));
     auto left_now=left;left_now.id=903;left_now.box={102,100,242,360};
-    const auto restored=tracker.update({right_now,left_now},ts+=33333333LL);
+    const auto restored=tracker.update({right_now,left_now},ts+=33333333LL,{},&masks);
     assert(restored.size()==2);
     const auto current_left=std::find_if(restored.begin(),restored.end(),[&](const auto& x){return x.value.id==left_id;});
     assert(current_left!=restored.end()&&!current_left->held&&current_left->current_source_id==left_now.id);
   }
+  // A clipped pair can follow a current base mask; its grey outline follows
+  // the image translation but expires when image support disappears.
+  {
+    TowerSemanticDisplay tracker;
+    int64_t ts=9500000000LL;
+    TowerDisplaySample base{951,{100,100,240,360},"RR PARTIAL","NO_ACT",true};
+    base.anchor_valid=true;base.anchor={0.,-.2,1.8};base.observed_slot_tracks={9510,9511,0};
+    base.missing_slot=2;base.missing_slot_state="CLIPPED";
+    std::vector<TowerImageLayer> masks{{0,{120,240,260,370}}};
+    tracker.update({base},ts,{},&masks);
+    const auto followed=tracker.update({},ts+=150000000LL,{},&masks);
+    assert(followed.size()==1&&followed[0].held&&followed[0].image_supported);
+    assert(std::abs(followed[0].value.box[0]-120.)<1.);
+    assert(std::abs(followed[0].value.box[1]-110.)<1.);
+    const auto expired=tracker.update({},ts+=350000000LL);
+    assert(expired.empty());
+  }
   // A current overlapping/contradictory observation must suppress the old
-  // grey outline; an expired gap must not leave a ghost box.
+  // grey outline; without current image support the 120ms fallback still expires.
   {
     TowerSemanticDisplay tracker;
     int64_t ts=10000000000LL;
@@ -473,5 +498,5 @@ int main(){
     const auto expired=tracker.update({},ts+=133333334LL);
     assert(expired.empty());
   }
- std::cout<<"PASS tower hysteresis, short top-pending hold, ambiguity, history and wrong/partial separation\n";
+ std::cout<<"PASS tower hysteresis, image-followed partial hold, ambiguity, history and wrong/partial separation\n";
 }

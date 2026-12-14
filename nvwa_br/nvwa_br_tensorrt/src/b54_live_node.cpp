@@ -442,7 +442,7 @@ static TaskHint taskHint(const Diag::ConstSharedPtr& evidence,bool experimental,
     h.context="目标："+goal+" · "+b54::towerCategoryLabel(type,category);
     h.color=b54::towerCategoryColor(category);
     if(ds_tower=="SHORT_DISPLAY_HOLD"){
-      h.state="顶层待查 · 短时保持";
+      h.state="顶层待查 · 显示保持";
       h.next="等待当前 RGB-D 重新确认；不作为实测层或翻转依据";return h;
     }
     if(ds_tower=="HISTORY"){h.state=field(evidence,"tower_display_single_slot_history")=="true"?
