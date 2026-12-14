@@ -367,7 +367,51 @@ int main(){
    other=b;other.id=400;other.observed_slot_tracks={399,400,0};
    other.box={560,194,694,432};other.anchor[0]=-.4;
    auto pair=tracker.update({b,other},1133000000LL,{},&masks);
-   assert(pair.size()==2&&pair[0].value.id!=multiple&&pair[0].value.id!=pair[1].value.id);
+   assert(pair.size()==2&&pair[0].value.id==multiple&&
+     pair[1].value.id!=multiple&&pair[0].value.id!=pair[1].value.id);
  }
+
+  // B131: independently reconnect multiple partial towers after a pan.
+  // Each old tower must claim exactly one current observation and vice versa.
+  {
+    TowerSemanticDisplay tracker;
+    std::vector<TowerImageLayer> masks;
+    int64_t ts=6000000000LL;
+    TowerDisplaySample left{105,{880,224,1016,474},"BB PARTIAL","NO_ACT",true};
+    left.anchor_valid=true;left.anchor={.991,-.262,1.961};left.observed_slot_tracks={107,105,0};
+    TowerDisplaySample right{205,{380,224,516,474},"RR PARTIAL","NO_ACT",true};
+    right.anchor_valid=true;right.anchor={-.991,-.262,1.961};right.observed_slot_tracks={207,205,0};
+    const auto seeded=tracker.update({left,right},ts,{},&masks);
+    assert(seeded.size()==2&&seeded[0].value.id!=seeded[1].value.id);
+    const auto left_id=seeded[0].value.id,right_id=seeded[1].value.id;
+    masks={{1,{854,349,990,474}},{0,{354,349,490,474}}};
+    assert(tracker.update({},ts+=66666667LL,{},&masks).empty());
+    auto left2=left;left2.id=114;left2.box={827,194,960,432};
+    left2.anchor={.831,-.382,2.027};left2.observed_slot_tracks={111,114,0};
+    auto right2=right;right2.id=214;right2.box={327,194,460,432};
+    right2.anchor={-.831,-.382,2.027};right2.observed_slot_tracks={211,214,0};
+    masks={{1,{828,349,964,474}},{0,{328,349,464,474}}};
+    const auto recovered=tracker.update({right2,left2},ts+=66666667LL,{},&masks);
+    assert(recovered.size()==2);
+    assert(recovered[0].value.id==right_id&&recovered[1].value.id==left_id);
+    assert(recovered[0].current_source_id==right2.id&&recovered[1].current_source_id==left2.id);
+    assert(recovered[0].semantic_state=="UNKNOWN"&&recovered[1].semantic_state=="UNKNOWN");
+    assert(!recovered[0].value.remembered_full&&!recovered[1].value.remembered_full);
+  }
+  // Ambiguous re-identification must not choose an old tower by vector order.
+  {
+    TowerSemanticDisplay tracker;
+    std::vector<TowerImageLayer> masks{{1,{474,349,610,474}}};
+    int64_t ts=7000000000LL;
+    TowerDisplaySample first{701,{500,224,636,474},"BB PARTIAL","NO_ACT",true};
+    first.anchor_valid=true;first.anchor={.2,-.262,2.2};first.observed_slot_tracks={7011,7012,0};
+    auto second=first;second.id=801;second.observed_slot_tracks={8011,8012,0};
+    const auto seeded=tracker.update({first,second},ts,{},&masks);
+    assert(seeded.size()==2&&seeded[0].value.id!=seeded[1].value.id);
+    auto current=first;current.id=901;current.observed_slot_tracks={9011,9012,0};
+    const auto result=tracker.update({current},ts+=33333333LL,{},&masks);
+    assert(result.size()==1);
+    assert(result[0].value.id!=seeded[0].value.id&&result[0].value.id!=seeded[1].value.id);
+  }
  std::cout<<"PASS tower hysteresis, four-frame outlier, blue/red, identity, history and wrong/partial separation\n";
 }

@@ -71,7 +71,7 @@ class TowerSemanticDisplay {
    // Association only. A mask can move the search window, never the
    // measured pose, evidence time, output rectangle or semantic state.
    int64_t image_stamp=0;
-   bool isolated=false,image_ambiguous=false;
+   bool image_reconnectable=false,image_ambiguous=false;
    double vx=0.,vy=0.;
    std::array<double,4> image_box{};
    std::array<DisplayKalmanAxis,4> filter;
@@ -353,25 +353,38 @@ public:
      }
    }
    const auto assoc=previewAssignment(costs);
-   // B131 only. Recover a serial only after ordinary association failed.
-   // Never copy posterior, history or action across this re-identification.
-   uint64_t recovered_id=0;
-   if(image_layers&&!tracks_.empty()&&tracks_[0].isolated){
-     if(input.empty())followMasks(tracks_[0],*image_layers,now);
-     else if(input.size()==1&&eligible[0]&&assoc[0]<0&&reconnect(tracks_[0],input[0],now)){
-       const bool competing=std::any_of(tracks_.begin()+1,tracks_.end(),[&](const Entry& old){
-         return now-old.seen<=750000000LL&&overlap(old.raw.box,input[0].box)>.25;
-       });
-       if(!competing){recovered_id=tracks_[0].stable.id;used[0]=true;}
+   for(int j:assoc)if(j>=0)used[size_t(j)]=true;
+   // B131: re-identify every eligible partial tower, not only tracks_[0]
+   // in a one-observation scene. Mask following is association-only; a
+   // reconnected entry starts with fresh semantic evidence and no old action.
+   std::vector<uint64_t> recovered_ids(input.size(),0);
+   if(image_layers&&!tracks_.empty()){
+     for(size_t j=0;j<tracks_.size();++j){
+       if(used[j]||!tracks_[j].image_reconnectable||now-tracks_[j].seen>750000000LL)continue;
+       followMasks(tracks_[j],*image_layers,now);
+     }
+     std::vector<std::vector<bool>> reconnects(input.size(),std::vector<bool>(tracks_.size(),false));
+     std::vector<size_t> row_count(input.size(),0),column_count(tracks_.size(),0);
+     for(size_t i=0;i<input.size();++i)if(eligible[i]&&assoc[i]<0){
+       for(size_t j=0;j<tracks_.size();++j){
+         if(used[j]||!tracks_[j].image_reconnectable||!reconnect(tracks_[j],input[i],now))continue;
+         reconnects[i][j]=true;++row_count[i];++column_count[j];
+       }
+     }
+     // Only mutual one-to-one candidates may reuse a display serial. A tie
+     // remains a fresh identity; never transfer history by input order.
+     for(size_t i=0;i<input.size();++i)if(row_count[i]==1){
+       for(size_t j=0;j<tracks_.size();++j)if(reconnects[i][j]&&column_count[j]==1){
+         recovered_ids[i]=tracks_[j].stable.id;used[j]=true;break;
+       }
      }
    }
-   for(int j:assoc)if(j>=0)used[size_t(j)]=true;
    std::vector<Entry> next;std::vector<TowerDisplayResult> out;
    for(size_t i=0;i<input.size();++i){
      if(!eligible[i])continue;auto s=input[i];Entry e;
      const bool fresh=assoc[i]<0;
      if(!fresh)e=tracks_[size_t(assoc[i])];
-     else {e.stable=s;e.stable.id=recovered_id?recovered_id:++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}
+     else {e.stable=s;e.stable.id=recovered_ids[i]?recovered_ids[i]:++serial_;e.stable.action="UNKNOWN";e.type_seen=now;}
      const bool base_reused=!fresh&&(
        (s.observed_slot_tracks[0]&&s.observed_slot_tracks[0]==e.raw.observed_slot_tracks[0])||
        (s.observed_slot_tracks[1]&&s.observed_slot_tracks[1]==e.raw.observed_slot_tracks[1]));
@@ -595,7 +608,7 @@ public:
        // current confirmed observation, not resurrected by later probes.
        e.evidence_action="UNKNOWN";e.evidence_type.clear();e.evidence_slots={};e.evidence_at=0;
      }
-     e.isolated=image_layers&&input.size()==1;e.image_ambiguous=false;
+     e.image_reconnectable=image_layers!=nullptr;e.image_ambiguous=false;
      e.image_box=s.box;e.image_stamp=now;e.vx=e.vy=0.;
      e.raw=s;e.seen=now;next.push_back(std::move(e));
    }

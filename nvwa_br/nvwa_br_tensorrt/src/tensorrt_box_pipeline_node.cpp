@@ -7017,6 +7017,13 @@ private:
         add(task.status[0],"tower_current_structure_contradiction",current_structure_contradiction?"true":"false");
         const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns,single_slots,
           r.job->zoom_mode==7?&image_layers:nullptr);
+        // Pose smoothing follows the persistent semantic tower identity.
+        // The bottom CAD track may be recreated as layers enter/leave the view.
+        uint64_t best_pose_display_id=0;
+        for(const auto& shown:shown_towers)if(shown.current_source_id==best_pose_source_id){
+          best_pose_display_id=shown.value.id;break;
+        }
+        if(!best_pose_display_id)best_pose_display_id=best_pose_source_id;
         // The raw middle material track and the semantic display ID are
         // different namespaces. Match through this frame's explicit source.
         const bool completed=completed_previews.size()==1&&tower_display_input.size()==1&&
@@ -7371,10 +7378,12 @@ private:
         add(task.status[0],"tower_pose_solver_ms",cv::format("%.3f",pnp_elapsed_ns*1e-6));
         add(task.status[0],"tower_pose_pnp_method",best_pose.pnp_method);
         add(task.status[0],"tower_pose_depth_planes_raw",std::to_string(best_pose_planes));
-        const auto shown_faces=tower_face_mode.update(best_pose.valid?best_pose_track:0,best_pose_planes,r.job->stamp_ns);
+        const auto shown_faces=tower_face_mode.update(best_pose.valid?best_pose_display_id:0,best_pose_planes,r.job->stamp_ns);
         add(task.status[0],"tower_pose_depth_planes",std::to_string(shown_faces));
-        const auto displayed_pose=tower_pose_display.update(best_pose,best_pose_track,best_layers,r.job->stamp_ns);
+        const auto displayed_pose=tower_pose_display.update(best_pose,best_pose_display_id,best_layers,r.job->stamp_ns);
         add(task.status[0],"tower_pose_bottom_track_id",std::to_string(best_pose_track));
+        add(task.status[0],"tower_pose_source_identity_id",std::to_string(best_pose_source_id));
+        add(task.status[0],"tower_pose_display_identity_id",std::to_string(best_pose_display_id));
         add(task.status[0],"tower_pose_pnp_weight",cv::format("%.3f",best_pose.pnp_weight));
         add(task.status[0],"tower_pose_aligned_bases",std::to_string(best_pose.valid?best_pose.aligned_base_layers:0));
         if(best_pose.valid){

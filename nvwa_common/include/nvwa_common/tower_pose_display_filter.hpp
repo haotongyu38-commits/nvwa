@@ -3,7 +3,8 @@
 #include <cstdint>
 namespace nvwa {
 // Current-observation-only preview, never a historical measurement or an
-// execution pose. A missing frame or changed bottom target clears it.
+// execution pose. The track argument is a stable tower-display identity,
+// not the detector ID of the currently visible bottom block.
 class TowerPoseDisplayFilter {
   TowerPosePreview previous_;
   uint64_t track_=0;
