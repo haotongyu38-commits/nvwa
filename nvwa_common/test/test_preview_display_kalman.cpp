@@ -52,5 +52,17 @@ int main(){
   assert(pair[0].id==swapped[1].id&&pair[1].id==swapped[0].id);
   f.reset();f.update({box(0.),box(10.)},t+=33333333LL);
   a=f.update({box(5.)},t+=33333333LL)[0];assert(!a.continued);
-  std::cout<<"PASS display KF static, motion, jump, loss, gap, low confidence, multi-target ambiguity\n";
+  // A missed YOLO frame keeps a visibly unconfirmed prediction for at most
+  // two frames; the third miss removes it instead of drawing a stale ghost.
+  f.reset();
+  const auto detected=f.update({box(0.)},t+=33333333LL)[0];
+  assert(f.coasted().empty());
+  f.update({},t+=33333333LL);
+  auto coast=f.coasted();assert(coast.size()==1&&coast[0].id==detected.id);
+  assert(coast[0].sample.valid&&!coast[0].sample.points[0].valid);
+  f.update({},t+=33333333LL);
+  coast=f.coasted();assert(coast.size()==1&&coast[0].id==detected.id);
+  f.update({},t+=33333333LL);
+  assert(f.coasted().empty());
+  std::cout<<"PASS display KF static, motion, jump, loss, gap, low confidence, multi-target ambiguity, two-frame coast\n";
 }
