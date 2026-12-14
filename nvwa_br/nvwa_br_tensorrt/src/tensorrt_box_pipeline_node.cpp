@@ -8241,6 +8241,34 @@ private:
             }
           }
         }
+        // A one/two-frame YOLO miss should not make a target blink out of the
+        // preview. Draw the predicted continuation as a dashed, explicitly
+        // unconfirmed outline; never reuse stale keypoints or call it a hit.
+        if(!verified_upper&&valid&&upper_kf){
+          for(const auto& ghost:upper_pose_kalman_.coasted()){
+            const auto& q=ghost.sample.box;
+            if(!std::all_of(q.begin(),q.end(),[](double v){return std::isfinite(v);})||
+               q[2]<=q[0]||q[3]<=q[1])continue;
+            const cv::Point a(
+              int(std::lround(std::clamp(q[0]*sx,0.,double(w-1)))),
+              int(std::lround(std::clamp(q[1]*sy,0.,double(h-1)))));
+            const cv::Point b(
+              int(std::lround(std::clamp(q[2]*sx,0.,double(w-1)))),
+              int(std::lround(std::clamp(q[3]*sy,0.,double(h-1)))));
+            if(b.x-a.x<4||b.y-a.y<4)continue;
+            const cv::Scalar coast_color(145,145,145);
+            for(int x=a.x;x<b.x;x+=12){
+              cv::line(display,{x,a.y},{std::min(x+6,b.x),a.y},coast_color,1,cv::LINE_AA);
+              cv::line(display,{x,b.y},{std::min(x+6,b.x),b.y},coast_color,1,cv::LINE_AA);
+            }
+            for(int y=a.y;y<b.y;y+=12){
+              cv::line(display,{a.x,y},{a.x,std::min(y+6,b.y)},coast_color,1,cv::LINE_AA);
+              cv::line(display,{b.x,y},{b.x,std::min(y+6,b.y)},coast_color,1,cv::LINE_AA);
+            }
+            overlayText(display,"YOLO短暂丢帧","YOLO COAST",
+              {a.x,std::max(32,a.y-3)},.36,coast_color);
+          }
+        }
         cv::rectangle(display,cv::Point(0,0),cv::Point(w-1,18),ink,-1);
         const std::string label=valid?
           "Pose "+(job->pose_ok?std::to_string(job->pose_boxes.size()):"INVALID")+
