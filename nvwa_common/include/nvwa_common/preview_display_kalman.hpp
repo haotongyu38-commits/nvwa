@@ -56,7 +56,7 @@ struct DisplayBoxSample {
 struct DisplayBoxResult {DisplayBoxSample sample;uint64_t id=0;bool continued=false;};
 class PreviewDisplayKalman {
   struct Track {
-    uint64_t id=0;DisplayBoxSample raw;int64_t stamp=0;
+    uint64_t id=0;DisplayBoxSample raw;int64_t stamp=0;int misses=0;
     std::array<DisplayKalmanAxis,4> box;
     std::array<std::array<DisplayKalmanAxis,2>,8> points;
     std::array<int64_t,8> point_stamp{};
@@ -128,6 +128,7 @@ public:
       Track t;const int j=assigned[i];
       const bool cont=j>=0;
       if(cont)t=last_[size_t(j)];else t.id=++next_;
+      t.misses=0;
       double dt=cont?std::min(.10,(stamp-t.stamp)*1e-9):0.;
       const double w=s.box[2]-s.box[0],h=s.box[3]-s.box[1];
       const double scale=std::max(w,h),jump=std::clamp(scale*.13,12.,60.);
@@ -158,11 +159,32 @@ public:
       }
       t.raw=s;t.stamp=stamp;next.push_back(std::move(t));
     }
-    // Retain missed state for short reacquisition only. No ghost drawing.
+    // Retain missed state for short reacquisition. coasted() exposes only
+    // the first two missed frames as explicitly unconfirmed preview outlines.
     for(auto& t:last_)if(stamp-t.stamp<=300000000LL&&next.size()<100&&
-      std::none_of(next.begin(),next.end(),[&](const auto& q){return q.id==t.id;}))
+      std::none_of(next.begin(),next.end(),[&](const auto& q){return q.id==t.id;})){
+      ++t.misses;
       next.push_back(std::move(t));
+    }
     last_=std::move(next);
+    return out;
+  }
+
+  std::vector<DisplayBoxResult> coasted() const {
+    std::vector<DisplayBoxResult> out;
+    for(const auto& t:last_){
+      if(t.misses<1||t.misses>2||stamp_<=t.stamp||stamp_-t.stamp>100000000LL)continue;
+      const double dt=std::min(.10,(stamp_-t.stamp)*1e-9);
+      const double cx=t.box[0].x+t.box[0].v*dt;
+      const double cy=t.box[1].x+t.box[1].v*dt;
+      const double w=std::max(4.,t.box[2].x+t.box[2].v*dt);
+      const double h=std::max(4.,t.box[3].x+t.box[3].v*dt);
+      DisplayBoxResult result;
+      result.id=t.id;result.continued=true;result.sample=t.raw;
+      result.sample.box={cx-w*.5,cy-h*.5,cx+w*.5,cy+h*.5};
+      for(auto& p:result.sample.points)p.valid=false;
+      out.push_back(std::move(result));
+    }
     return out;
   }
 };
