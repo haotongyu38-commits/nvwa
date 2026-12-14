@@ -4,6 +4,8 @@
 #include <nvwa_common/zoom128_tiles.hpp>
 #include <nvwa_common/b131_stability.hpp>
 #include <nvwa_common/b131_face_preview.hpp>
+#include <nvwa_common/b131_measured_stack.hpp>
+#include <nvwa_common/b131_far_face.hpp>
 #include <nvwa_common/b131_far_instance.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
@@ -1011,7 +1013,7 @@ private:
     nvwa::MeasuredCuboid completion_planes;
     int b130_layer=-1;
     bool b130_coasted=false;
-    bool b131_lattice=false;
+    bool b131_lattice=false,b131_far_face=false;
     int b131_child_parent=-1;
     bool b130_layer_partial=false;
     bool b130_pnp_preview=false,b130_pnp_partial=false,b130_pnp_volume=false,b130_pnp_face_supported=false;
@@ -2812,6 +2814,17 @@ private:
       // Let the original measurement/recovery/refinement paths finish
       // first. A new R1 hypothesis cannot displace a measured cube or
       // enter ordered PnP/refinement. Use only as the last display fallback.
+      bool far_face=false;
+      if(job.zoom_mode==7&&!base_cube&&!top_cube&&hint.source=="RAW_MASK"&&!hint.inferred&&
+         size.rejects_top&&size.outline_m<=.40&&size.supported_span_m<=.40&&
+         (original_material==0||original_material==1)&&w->z>=2.&&w->z<=3.5&&
+         b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5&&
+         steadyNs()-work_start<21000000LL&&fresh(job.stamp_ns)){
+        auto fit=nvwa::b131::farFace(measured,points,gravity_up);
+        if(fit&&steadyNs()-work_start<24000000LL&&fresh(job.stamp_ns)){
+          base_cube=fit;far_face=true;
+        }
+      }
       bool dual_scale_preview=false;
       if(dual_scale_candidate&&!base_cube&&!top_cube&&
          fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
@@ -3220,7 +3233,7 @@ private:
         if(stable_wire)if(auto length=nvwa::b131::boundaryLength(measured,measured.edges[j]))
           add(evidence,"b131_boundary_estimate_mm_"+std::to_string(j),cv::format("%.3f",1000.*(*length)));
       }
-      add(evidence,"physical_source",dual_scale_preview?"B129_DUAL_SCALE_PREVIEW":metric_rect_preview?"B128_METRIC_RECT_PREVIEW":far_mask_recovery?"FAR_MASK_DEPTH":dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
+      add(evidence,"physical_source",far_face?"B131_FAR_FACE":dual_scale_preview?"B129_DUAL_SCALE_PREVIEW":metric_rect_preview?"B128_METRIC_RECT_PREVIEW":far_mask_recovery?"FAR_MASK_DEPTH":dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
       add(evidence,"far_mask_recovery",far_mask_recovery?"true":"false");
       add(evidence,"b128_metric_rect_mode",metric_rect_mode);
       add(evidence,"b128_metric_rect_reason",metric_rect.reason);
@@ -3661,6 +3674,7 @@ private:
       }
       if(!span_cells.empty())add(evidence,"span_lattice_cells",std::to_string(span_cells.size()));
       weighted.push_back({task.status.size(),observation,direction,red_angle,cube,inferred,si,red_axis,pi,supported_faces,display_box,pure_front_color,cad_box,cad_box_valid,metric_top,use_display_pose?std::optional<nvwa::LocalCube>(display_cube->shown):cube,display_cube?display_cube->track_id:0,display_cube&&display_cube->pose_rejected});
+      weighted.back().b131_far_face=far_face;
       weighted.back().span_quality=span_quality;
       weighted.back().b130_coasted=track_state.coasted;
       weighted.back().current_raw_mask=hint.source=="RAW_MASK";
@@ -5778,6 +5792,22 @@ private:
         std::vector<nvwa::LocalLayerMetric> layers;
         size_t no_cad=0,no_class=0,not_upright=0,provisional_layers=0;
         size_t no_gravity_reference=0,axis_outside_level_gate=0;
+        // Only the uncalibrated B131 preview may recover a tilted pair.
+        // Keep the reference local to that exact pair. Never extend it to TOP.
+        const size_t unmatched_layer=weighted.size();
+        std::vector<size_t> mate(unmatched_layer,unmatched_layer);
+        std::vector<Eigen::Vector3d> pair_up(unmatched_layer,gravity_up);
+        if(r.job->zoom_mode==7&&gravity_valid&&gravity_source=="OPTICAL_LEVEL_ASSUMPTION"){
+          std::vector<const nvwa::LocalCube*> measured(unmatched_layer,nullptr);
+          for(size_t i=0;i<unmatched_layer;++i){
+            const auto& w=weighted[i];const auto& o=w.observation;
+            if(w.cube&&!w.metric_top&&!w.inferred&&!w.b130_coasted&&!w.cube->inferred&&
+               w.cad_display_valid&&!o.mixed&&o.observed_color>=0&&o.observed_color<=1&&
+               std::abs(w.cube->edge-.35)<.001&&w.cube->coverage>=.78)
+              measured[i]=&*w.cube;
+          }
+          nvwa::b131::matchTiltedStacks(measured,mate,pair_up);
+        }
         for(size_t i=0;i<weighted.size();++i){
           const auto& w=weighted[i];const auto& st=stable[i];
           int layer_class=nvwa::towerPreviewClass(w.observation,st);
@@ -5794,14 +5824,14 @@ private:
           // Reject non-upright CAD hypotheses for stacked tower contact.
           double vertical=0.;for(int k=0;k<3;++k)vertical=std::max(vertical,std::abs(q.axes.col(k).dot(gravity_up)));
           add(task.status[w.row],"tower_vertical_alignment",cv::format("%.6f",vertical));
-          if(!gravity_valid||vertical<.9659){
+          if(!gravity_valid||(vertical<.9659&&mate[i]==unmatched_layer)){
             ++not_upright;
             if(!gravity_valid)++no_gravity_reference;else ++axis_outside_level_gate;
             add(task.status[w.row],"tower_layer_gate",!gravity_valid?"NO_GRAVITY_REFERENCE":"AXIS_OUTSIDE_LEVEL_GATE");
             add(task.status[w.row],"not_upright_reason",!gravity_valid?gravity_source:cv::format("AXIS_TILT_DEG=%.3f",57.295779513*std::acos(std::clamp(vertical,0.,1.))));
             continue;
           }
-          add(task.status[w.row],"tower_layer_gate","UPRIGHT_OK");
+          add(task.status[w.row],"tower_layer_gate",vertical<.9659?"LOCAL_STACK_AXIS":"UPRIGHT_OK");
           if(st.id<0)++provisional_layers;
           candidates.push_back(i);
           const Eigen::Vector3d c=level_from_optical*q.center;
@@ -5834,8 +5864,13 @@ private:
           // Conservative, rotation-invariant distance bound. Includes the
           // face-center offsets plus both allowed gap components.
           if((up.center-lo.center).norm()>(lo.edge+up.edge)*.5+.100)continue;
+          const auto li=candidates[i],ui_index=candidates[j];
+          const bool local=mate[li]==ui_index;
+          if(!local&&((mate[li]!=unmatched_layer&&lo.axes.row(1).cwiseAbs().maxCoeff()<.9659)||
+                      (mate[ui_index]!=unmatched_layer&&up.axes.row(1).cwiseAbs().maxCoeff()<.9659)))continue;
+          if(weighted[li].b131_far_face&&layers[j].cls==2)continue;
           ++contact_tested;
-          const auto m=nvwa::measurePreviewLayerContact(lo,up,gravity_up);
+          const auto m=nvwa::measurePreviewLayerContact(lo,up,local?pair_up[li]:gravity_up);
           contact_ok[i][j]=m.within_limits;
           if(m.within_limits){++contact_pairs;if(!nominal)++contact_local_recovered;}
           if(contact_logged<32){
@@ -5929,6 +5964,10 @@ private:
           }
           if(ambiguous){++assembly_ambiguous;continue;}
           if(chain.size()<2){++assembly_short;continue;}
+          if(chain.size()>2&&std::any_of(chain.begin(),chain.end(),[&](size_t j){
+            const auto i=candidates[j];
+            return weighted[i].b131_far_face||(mate[i]!=unmatched_layer&&weighted[i].cube->axes.row(1).cwiseAbs().maxCoeff()<.9659);
+          }))continue;
           ++towers;bool inferred=false;double x0=im.width,y0=im.height,x1=0,y1=0;
           for(auto j:chain){
             used[j]=true;inferred=inferred||layers[j].inferred;
@@ -6186,8 +6225,9 @@ private:
                 candidates[chain[k]]==identity_i?1:0;
               if(w.cube&&!w.inferred&&!w.cube->inferred)observed[slot_index]=&*w.cube;
             }
-            common_reject_reason=="";
-            common=nvwa::fitPreviewTowerModel(observed,gravity_up,&common_reject_reason);
+            const auto lower=candidates[chain.back()];
+            const bool local=chain.size()==2&&mate[lower]==candidates[chain.front()];
+            common=nvwa::fitPreviewTowerModel(observed,local?pair_up[lower]:gravity_up,&common_reject_reason);
             if(b121_tracking_&&common&&r.job->rgbd.depth&&tower_id){
               const auto start=steadyNs();
               if(b121_attempts>=b121_attempt_limit||start-begin>=22000000LL||!fresh(r.job->stamp_ns)){
@@ -6858,6 +6898,8 @@ private:
         size_t soft_full_towers=0;
         std::vector<std::array<size_t,3>> soft_chains;
         const auto nearContact=[&](size_t lower,size_t upper){
+          for(const auto k:{candidates[lower],candidates[upper]})
+            if(weighted[k].b131_far_face||mate[k]!=unmatched_layer)return false;
           if(lower==upper||layers[lower].cls>=2)return false;
           const auto& a=weighted[candidates[lower]];const auto& b=weighted[candidates[upper]];
           if(!a.cube||!b.cube||a.inferred||b.inferred||a.cube->inferred||b.cube->inferred)return false;
