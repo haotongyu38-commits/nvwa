@@ -16,3 +16,4 @@ models/b56/r9/*.onnx
 
 # 本地对比输出
 runs/
+models/b56/r9/export/
