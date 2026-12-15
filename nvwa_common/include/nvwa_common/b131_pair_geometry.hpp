@@ -163,6 +163,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   const StackUpperMaterial upper_layer_material{cv::Mat(raw.size(),CV_8UC1,const_cast<uint8_t*>(layers(1).mask.data())),
     layers(1).box.class_id};
   const auto* upper_material=mixed?&upper_layer_material:nullptr;
+  const cv::Mat lower_mask(raw.size(),CV_8UC1,const_cast<uint8_t*>(lower.mask.data()));
   const char* rejected=nullptr;
   const auto validate_layers=[&](const B130StackPreview& volume)->bool{
     if(refit&&!physicalLayerContact(volume.cells[0],volume.cells[1],up)){
@@ -211,7 +212,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   };
   const auto volume=b130StackPreview(train,whole,up,mask,hsv,double(hsv.cols)/raw.cols,
     double(hsv.rows)/raw.rows,K,D,cv::boundingRect(mask),layers(0).box.class_id,
-    fit_depth,budget,3,upper_material,validate_layers);
+    fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask);
   a.volume_trials=volume.trials;
   if(!budget())return "PAIR_BUDGET";
   if(volume.cells.size()!=2){

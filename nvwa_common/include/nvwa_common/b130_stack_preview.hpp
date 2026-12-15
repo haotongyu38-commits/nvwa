@@ -37,7 +37,8 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
     const cv::Mat& K,const cv::Mat& D,const cv::Rect& box,int color,
     Depth depth,Budget budget,int padding_divisor=3,
     const StackUpperMaterial* upper=nullptr,
-    const std::function<bool(const B130StackPreview&)>& accept={}){
+    const std::function<bool(const B130StackPreview&)>& accept={},
+    const cv::Mat& lower_mask={}){
   using namespace b130_stack;
   B130StackPreview out;
   if(samples.size()<150||samples.size()>1600||color<0||color>1||!up.allFinite()||
@@ -48,9 +49,15 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
   auto pure=[&](int x,int y){const auto v=hsv.at<cv::Vec3b>(std::clamp(int(y*sy),0,hsv.rows-1),std::clamp(int(x*sx),0,hsv.cols-1));
     const int expected=upper?upper->at(x,y,color):color;
     return v[1]>=85&&v[2]>=45&&(expected==0?(v[0]<19||v[0]>164):(v[0]>=90&&v[0]<=140));};
+  if(!lower_mask.empty()&&(lower_mask.type()!=CV_8UC1||lower_mask.size()!=mask.size()||!upper)){
+    out.reason="INVALID_LAYER_MASKS";return out;
+  }
   std::vector<V> p,normals;std::vector<double> heights,zs;
+  std::vector<unsigned char> labels;
   for(const auto& s:samples){if(s.pixel.x<0||s.pixel.y<0||s.pixel.x>=mask.cols||s.pixel.y>=mask.rows||!s.point.allFinite()||!pure(s.pixel.x,s.pixel.y))continue;
-    p.push_back({s.point.x(),s.point.y(),s.point.z()});heights.push_back(s.point.dot(up));zs.push_back(s.point.z());}
+    p.push_back({s.point.x(),s.point.y(),s.point.z()});heights.push_back(s.point.dot(up));zs.push_back(s.point.z());
+    if(!lower_mask.empty())labels.push_back(lower_mask.at<uint8_t>(s.pixel)?0:1);
+  }
   out.sampled=samples.size();out.valid=p.size();
   if(p.size()<150||p.size()<.70*samples.size()){out.reason="MATERIAL";return out;}
   const double z=q(zs,.5),height=q(heights,.985)-q(heights,.015);
@@ -102,7 +109,7 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
       if(project(fit,evidence,candidate)||!budget()||!accept(candidate))return false;
       selected=std::move(candidate);
       return true;
-    });
+    },labels);
   out.evidence=sol.evidence;out.trials=sol.tried;out.reason=sol.reason;
   if(!sol.evidence.valid||!budget())return out;
   if(accept){
