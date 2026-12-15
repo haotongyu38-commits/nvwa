@@ -102,6 +102,17 @@ case "$cmd" in
     ;;
   baseline|shadow|run)
     verify_engines
+    # 编译记录与 HEAD 不一致时，b123.sh 会直接拒绝并给出难懂的提示；这里讲清楚。
+    receipt="build/nvwa_br_tensorrt/b123_build_receipt"
+    if [[ ! -r "$receipt" || "$(head -n 1 "$receipt")" != "$(git rev-parse HEAD)" ]]; then
+      echo "[B132] 当前 HEAD $(git rev-parse --short HEAD) 与上次编译记录" \
+           "$([[ -r "$receipt" ]] && head -c 7 "$receipt" || echo '（无记录）') 不一致。" >&2
+      echo "       先编译（约 3 分钟，Release + 自适应并行）：" >&2
+      echo "         bash scripts/b132.sh build" >&2
+      echo "       或设 B132_AUTOBUILD=1 让本命令自动先编译。" >&2
+      if [[ "${B132_AUTOBUILD:-0}" != "1" ]]; then exit 2; fi
+      bash scripts/b132.sh build || exit 2
+    fi
     case "$cmd" in
       baseline) export B131_MODE=off ;;
       shadow) export B131_MODE=shadow ;;
