@@ -32,7 +32,7 @@ int main(){
     b131::PairAudit audit;
     auto intrinsics=K.clone();
     if(small)intrinsics.at<double>(0,0)=intrinsics.at<double>(1,1)=1225.;
-    std::string result=b131::checkPair(layers,det,raw,hsv,false,intrinsics,{},Eigen::Vector3d(0,-1,0),
+    std::string result=b131::checkPair(layers[0],layers[1],det,raw,hsv,false,intrinsics,{},Eigen::Vector3d(0,-1,0),
       sample,depth,[&]{return allow;},true,audit);
     std::cerr<<result<<"\n";
     return result;

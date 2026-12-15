@@ -10,8 +10,10 @@ struct PairSearch {
 // A crop request only. The two raw instance indices must survive unchanged.
 template<class Depth>
 PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double fy,Depth depth,
-                      const std::vector<SegInstance>* weak=nullptr,bool allow_mixed=false){
+                      const std::vector<SegInstance>* weak=nullptr,bool allow_mixed=false,
+                      PairSearch* second=nullptr){
   PairSearch out;
+  if(second)*second={};
   if(w<384||h<384||w>4096||h>4096||!(fy>0.)||!std::isfinite(fy)||masks.size()>32)return out;
   const size_t strong=masks.size();
   const size_t count=strong+std::min(32-strong,weak?weak->size():size_t(0));
@@ -42,6 +44,7 @@ PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double f
     z[i]=d;
   }
   double best=-1.;
+  std::vector<std::pair<double,PairSearch>> alternatives;
   for(size_t i=0;i<count;++i)for(size_t j=0;j<count;++j){
     if((i>=strong)==(j>=strong)&&weak)continue; // second pass needs one accepted Seg
     if(!z[i]||!z[j]||std::abs(z[i]-z[j])>.18)continue;
@@ -59,7 +62,24 @@ PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double f
     const int y=std::clamp(int(.5*(a.y2+b.y1-side)),0,h-side);
     if(left<x+5||right>x+side-5||b.y1<y+5||a.y2>y+side-5)continue;
     const double score=a.score+b.score-std::abs(dy-.35)-std::abs(z[i]-z[j]);
-    if(score>best){out={int(i),int(j),{-1,d,height*d/fy,{x,y,side,side}}};best=score;}
+    const PairSearch candidate{int(i),int(j),{-1,d,height*d/fy,{x,y,side,side}}};
+    if(score>best){out=candidate;best=score;}
+    if(second&&i<strong&&j<strong)alternatives.emplace_back(score,candidate);
+  }
+  if(second&&out.valid()){
+    const auto distinct=[&](int a,int b){
+      if(a==b)return false;
+      const auto& x=maskAt(a).box;
+      const auto& y=maskAt(b).box;
+      return zoom128::intersectionArea(x,y)<.25*std::min(zoom128::area(x),zoom128::area(y));
+    };
+    double second_score=-1.;
+    for(const auto& [score,pair]:alternatives)
+      if(score>second_score&&distinct(pair.lower,out.lower)&&distinct(pair.lower,out.upper)&&
+         distinct(pair.upper,out.lower)&&distinct(pair.upper,out.upper)){
+        *second=pair;
+        second_score=score;
+      }
   }
   return out;
 }

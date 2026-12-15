@@ -36,6 +36,13 @@ int main(){
     assert(!b131::selectPair({hi,rect(700,310,92,90)},W,H,635,depth).valid());
     assert(!b131::selectPair({hi,lo},W,H,635,[](int,int y){return y<310?2.5:0.;}).valid());
     assert(!b131::selectPair({hi,lo},W,H,635,[](int,int y){return y<310?2.5:2.9;}).valid());
+    b131::PairSearch second;
+    const auto other_hi=rect(900,220,92,90),other_lo=rect(900,310,92,90,0);
+    const auto first=b131::selectPair({hi,lo,other_hi,other_lo},W,H,635,depth,nullptr,true,&second);
+    assert(first.valid()&&second.valid());
+    assert((first.lower==1&&second.lower==3)||(first.lower==3&&second.lower==1));
+    b131::selectPair({hi,lo,hi,lo},W,H,635,depth,nullptr,true,&second);
+    assert(!second.valid());
     const auto match=[&](std::vector<int> indices){
       return b131::associatePair(request,{hi,lo},{lo,hi},{hi.box,lo.box},indices,W,H);
     };

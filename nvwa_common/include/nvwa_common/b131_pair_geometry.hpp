@@ -64,16 +64,19 @@ inline int cornerSupport(const LocalCube& c,const PoseBox& det,const cv::Mat& K,
   return count;
 }
 
+// Refer to the original masks so a second pair needs no full-frame mask copies.
 template<class Sample,class Depth,class Budget>
-const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<PoseBox,2>& det,
+const char* checkPair(const SegInstance& lower,const SegInstance& upper,const std::array<PoseBox,2>& det,
     const cv::Mat& raw,const cv::Mat& hsv,bool rgb,const cv::Mat& K,const cv::Mat& D,
     const Eigen::Vector3d& up,Sample sample,Depth depth,Budget budget,bool band_step,PairAudit& a,
     std::optional<VerifiedPair>* verified=nullptr){
   if(verified)verified->reset();
   if(!up.allFinite()||std::abs(up.norm()-1.)>1e-5)return "PAIR_GRAVITY";
   if(raw.empty()||hsv.empty())return "PAIR_INPUT";
-  for(const auto& layer:layers)if(layer.box.class_id<0||layer.box.class_id>1)return "PAIR_INPUT";
-  const bool mixed=layers[0].box.class_id!=layers[1].box.class_id;
+  const SegInstance* const layer_refs[]{&lower,&upper};
+  const auto layers=[&](int k)->const SegInstance&{return *layer_refs[k];};
+  for(int k=0;k<2;++k)if(layers(k).box.class_id<0||layers(k).box.class_id>1)return "PAIR_INPUT";
+  const bool mixed=layers(0).box.class_id!=layers(1).box.class_id;
   std::array<std::optional<LocalCube>,2> cubes;
   std::array<std::vector<PhysicalSample>,2> hold;
   std::vector<PhysicalSample> train;
@@ -82,8 +85,8 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
 
   for(int k=0;k<2;++k){
     if(!budget())return "PAIR_BUDGET";
-    const auto& m=layers[k];const auto& b=m.box;
-    if(m.mask.size()!=raw.total()||layers[1-k].mask.size()!=raw.total()||
+    const auto& m=layers(k);const auto& b=m.box;
+    if(m.mask.size()!=raw.total()||layers(1-k).mask.size()!=raw.total()||
        !(b.x1>=1&&b.y1>=1&&b.x2<=raw.cols-1&&b.y2<=raw.rows-1&&b.x2>b.x1&&b.y2>b.y1))
       return "PAIR_GRID";
     const cv::Rect bounds(int(b.x1),int(b.y1),int(std::ceil(b.x2))-int(b.x1),
@@ -94,7 +97,7 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
     // Spatial hash avoids a row/stride alias. Drop every shared mask pixel.
     for(const auto& s:sample(m,0)){
       const auto p=s.pixel;
-      if(!bounds.contains(p)||layers[1-k].mask[size_t(p.y)*raw.cols+p.x])continue;
+      if(!bounds.contains(p)||layers(1-k).mask[size_t(p.y)*raw.cols+p.x])continue;
       const unsigned hash=unsigned(p.x)*2654435761u+unsigned(p.y)*2246822519u;
       if((hash>>30)==0){hold[k].push_back(s);withheld.at<uint8_t>(p)=1;}
       else {points.push_back(s.point);train.push_back(s);}
@@ -154,11 +157,11 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
   const auto fit_depth=[&](int x,int y){
     return withheld.at<uint8_t>(y,x)?0.:depth(x,y);
   };
-  const StackUpperMaterial upper{cv::Mat(raw.size(),CV_8UC1,const_cast<uint8_t*>(layers[1].mask.data())),
-    layers[1].box.class_id};
-  const auto* upper_material=mixed?&upper:nullptr;
+  const StackUpperMaterial upper_layer_material{cv::Mat(raw.size(),CV_8UC1,const_cast<uint8_t*>(layers(1).mask.data())),
+    layers(1).box.class_id};
+  const auto* upper_material=mixed?&upper_layer_material:nullptr;
   auto volume=b130StackPreview(train,whole,up,mask,hsv,double(hsv.cols)/raw.cols,
-    double(hsv.rows)/raw.rows,K,D,cv::boundingRect(mask),layers[0].box.class_id,fit_depth,budget,3,upper_material);
+    double(hsv.rows)/raw.rows,K,D,cv::boundingRect(mask),layers(0).box.class_id,fit_depth,budget,3,upper_material);
   if(!budget())return "PAIR_BUDGET";
   if(volume.cells.size()!=2)return missing_fit?"PAIR_JOINT_FIT":refit?"PAIR_CONTACT":"PAIR_VOLUME";
   if(refit&&!physicalLayerContact(volume.cells[0],volume.cells[1],up))return "PAIR_REFIT_CONTACT";
@@ -171,13 +174,13 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
     }
     const auto& b=volume.boxes[k];
     PoseBox box;box.x1=b[0];box.y1=b[1];box.x2=b[2];box.y2=b[3];
-    if(!(bboxIoU(box,layers[k].box)>=.55))return "PAIR_PROJECTION";
+    if(!(bboxIoU(box,layers(k).box)>=.55))return "PAIR_PROJECTION";
     volume.evidence_samples.insert(volume.evidence_samples.end(),hold[k].begin(),hold[k].end());
   }
   if(refit)for(const auto& cell:volume.cells)a.single=std::max(a.single,single(cell));
   if(a.single+.15>=.5*(a.support[0]+a.support[1]))return "PAIR_SINGLE";
   volume.evidence_mask=mask;
-  const auto e=b130MeasureLayerEvidence(volume,raw,hsv,rgb,layers[0].box.class_id,K,D,depth,budget,band_step,upper_material);
+  const auto e=b130MeasureLayerEvidence(volume,raw,hsv,rgb,layers(0).box.class_id,K,D,depth,budget,band_step,upper_material);
   a.seam=e[0].extent.valid&&e[1].extent.valid&&e[0].face_axis==e[1].face_axis&&e[0].face_sign==e[1].face_sign;
   const Eigen::Vector3d delta=refit?volume.cells[1].center-volume.cells[0].center:
     cubes[1]->center-cubes[0]->center;
@@ -189,7 +192,7 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
   a.independent_fit_missing=missing_fit;
   if(verified){
     const auto& center=refit?volume.cells[1].center:cubes[1]->center;
-    *verified=VerifiedPair{{layers[0].box,layers[1].box},{center.x(),center.y(),center.z()}};
+    *verified=VerifiedPair{{layers(0).box,layers(1).box},{center.x(),center.y(),center.z()}};
   }
   return "SHADOW_PAIR_SUPPORTED";
 }

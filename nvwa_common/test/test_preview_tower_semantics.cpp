@@ -528,6 +528,14 @@ int main(){
     regular.id=103;regular.observed_slot_tracks={130,131,0};
     shown=tracker.update({regular,other},now+100000000LL,{},&raw,false);
     assert(shown.size()==2&&shown[0].value.id==id&&shown[0].value.current);
+    const auto other_id=shown[1].value.id;
+    const std::array<std::array<double,4>,2> other_masks{{{500,230,640,360},{500,100,640,230}}};
+    input.clear();
+    assert(appendCurrentRgbdPair(input,other_masks,{{0,1}},other.anchor));
+    assert(appendCurrentRgbdPair(input,masks,{{1,1}},regular.anchor));
+    assert(input[0].id!=input[1].id);
+    shown=tracker.update(input,now+133333333LL,{},&raw,false);
+    assert(shown.size()==2&&shown[0].value.id==other_id&&shown[1].value.id==id);
   }
  std::cout<<"PASS tower hysteresis, image-followed partial hold, ambiguity, history and wrong/partial separation\n";
 }

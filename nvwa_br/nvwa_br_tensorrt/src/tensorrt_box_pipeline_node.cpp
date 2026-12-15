@@ -153,7 +153,9 @@ class BoxPipeline final:public rclcpp::Node {
     std::vector<nvwa::PreviewMatchAudit> raw_matches,crop_matches;
     std::string proposal_reason="NOT_RUN";
     nvwa::b131::Target far_target;
-    nvwa::b131::PairSearch pair_search;
+    nvwa::b131::PairSearch pair_search,second_pair_search;
+    std::array<std::optional<nvwa::PoseBox>,2> second_pair_roi;
+    std::optional<nvwa::b131::VerifiedPair> second_verified_pair;
     std::optional<nvwa::b131::VerifiedPair> verified_pair;
     std::array<int,2> pair_crop_masks{{-1,-1}};
     // A fitted tall silhouette is not evidence of a seam or a tower.
@@ -170,6 +172,14 @@ class BoxPipeline final:public rclcpp::Node {
     std::array<const char*,2> local_roi_state{{"NOT_RUN","NOT_RUN"}};
     std::array<int,2> far_single{{-1,-1}};
     std::shared_ptr<const std::array<nvwa::SegInstance,2>> local_novel;
+    bool hasPairMasks()const{
+      return pair_search.valid()&&(local_layers||(zoom_mode==7&&
+        size_t(std::max(pair_search.lower,pair_search.upper))<seg_frame.instances.size()));
+    }
+    const nvwa::SegInstance& pairMask(int layer)const{
+      return local_layers?local_layers->at(layer):
+        seg_frame.instances.at(layer?pair_search.upper:pair_search.lower);
+    }
     bool targeted()const{return zoom_mode==6||zoom_mode==7;}
     std::vector<nvwa::PoseBox> zoom_pose;
     std::vector<nvwa::SegInstance> zoom_seg;
@@ -844,17 +854,17 @@ private:
               ++job->roi_processed;if(k.count>=4)++job->roi_valid;
             }
           }
-          const bool pair_shadow=job->pair_search.valid()&&bool(job->local_layers);
+          const bool pair_shadow=job->hasPairMasks();
           if(job->targeted()&&(pair_shadow||job->far_children.valid()||job->far_single[0]>=0)){
             const char* flag=std::getenv("B131_SEG_ROI");
             const char* pnp=std::getenv("B130_PNP_V6");
             const bool seg_roi=b123_order_defined_&&(!flag||std::string(flag)!="0")&&
               (!pnp||std::string(pnp)!="0");
             try{
-              std::array<nvwa_trt::R9Roi,2> transforms;
-              int count=0;std::array<int,2> layers{};
-              // Global matches are already processed. Keep a single local batch
-              // of at most two and preserve the layer index across skipped ROIs.
+              std::array<nvwa_trt::R9Roi,4> transforms;
+              int count=0;std::array<int,4> layers{};
+              // Use one bounded local batch and keep the original mask identity.
+              // A second disjoint tower can use its global Seg masks directly.
               const bool upper_first=job->far_pose[0]<0&&job->far_pose[1]>=0;
               for(int slot=0;slot<2;++slot){
                 const int k=upper_first?1-slot:slot;
@@ -867,10 +877,19 @@ private:
                 }
                 state="BUDGET";
                 if(!budget())continue;
-                const auto& mask=pair_shadow?job->local_layers->at(k):job->zoom_seg.at(index);
+                const auto& mask=pair_shadow?job->pairMask(k):job->zoom_seg.at(index);
                 const auto roi=nvwa_trt::prepareR9Roi(rgb,mask,roi_engine_->input(count));
                 if(!roi){state="CROP_REJECTED";continue;}
                 transforms[count]=*roi;layers[count++]=k;
+              }
+              if(pair_shadow&&job->second_pair_search.valid()){
+                for(int k=0;k<2&&budget();++k){
+                  const int index=k?job->second_pair_search.upper:job->second_pair_search.lower;
+                  const auto& mask=job->seg_frame.instances.at(index);
+                  const auto roi=nvwa_trt::prepareR9Roi(rgb,mask,roi_engine_->input(count));
+                  if(!roi)continue;
+                  transforms[count]=*roi;layers[count++]=2+k;
+                }
               }
               if(count&&budget()){
                 const float* output=roi_engine_->infer(count,2);
@@ -878,11 +897,20 @@ private:
                 for(int j=0;j<count&&budget();++j){
                   const auto local=nvwa_trt::decodeR9Roi(output+size_t(j)*nvwa_trt::r9_output_elements,
                     transforms[j],int(im.width),int(im.height));
-                  const int k=layers[j],pi=job->far_pose[k];
+                  const int k=layers[j];
+                  if(k>=2){
+                    if(local.count>=4){
+                      const int index=k==3?job->second_pair_search.upper:job->second_pair_search.lower;
+                      auto& observation=job->second_pair_roi[k-2].emplace(job->seg_frame.instances.at(index).box);
+                      observation.keypoints=local.points;
+                    }
+                    continue;
+                  }
+                  const int pi=job->far_pose[k];
                   job->far_corners[k]=local.count;
                   job->local_roi_decode[k]=local.audit_reason;
                   if(pair_shadow){
-                    auto& observation=job->seg_roi[k].emplace(job->local_layers->at(k).box);
+                    auto& observation=job->seg_roi[k].emplace(job->pairMask(k).box);
                     observation.keypoints=local.points;
                     job->local_roi_state[k]="PAIR_SEG_KPT8";
                   }else if(pi>=0){
@@ -897,7 +925,7 @@ private:
                 }
               }
             }catch(const std::exception&){
-              job->far_corners={{-1,-1}};job->seg_roi={};
+              job->far_corners={{-1,-1}};job->seg_roi={};job->second_pair_roi={};
               job->local_roi_state={{"ERROR","ERROR"}};
             }
           }
@@ -4099,10 +4127,9 @@ private:
       add(task.status[0],"b131_result",reason);
       add(task.status[0],"b131_ms",std::to_string(far_elapsed_ns*1e-6));
     };
-    // Charge the new preview against the existing material compute pool.
-    // Shadow runs last and cannot insert or remove display candidates.
+    // Verify at most two distinct pairs within the geometry deadline.
+    // Pair results reach the current tower preview without modifying the raw detections.
     if(job.targeted()&&job.pair_search.valid()){
-      // End the pair path here. No insertions into weighted, global Seg or pose.
       const auto started=steadyNs();
       const auto within=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&
         steadyNs()-started<4500000LL;};
@@ -4114,8 +4141,8 @@ private:
       };
       nvwa::b131::PairAudit audit;
       const auto evaluate_pair=[&]()->const char*{
-        if(!job.crop_pass)return "PAIR_NO_CROP";
-        if(!job.local_layers)return "PAIR_NO_INPUT";
+        if(job.zoom_mode!=7&&!job.crop_pass)return "PAIR_NO_CROP";
+        if(!job.hasPairMasks())return "PAIR_NO_INPUT";
         if(!stack_enabled)return "PAIR_STACK_DISABLED";
         if(!within()||started-work_start>=21000000LL)return "PAIR_BUDGET";
         std::array<nvwa::PoseBox,2> det;
@@ -4123,7 +4150,7 @@ private:
           if(!job.seg_roi[k]||job.far_corners[k]<4)return "PAIR_KPT_MISSING";
           det[k]=*job.seg_roi[k];
         }
-        return nvwa::b131::checkPair(*job.local_layers,det,color_raw,hsv,im.encoding=="rgb8",
+        return nvwa::b131::checkPair(job.pairMask(0),job.pairMask(1),det,color_raw,hsv,im.encoding=="rgb8",
           K,D,gravity_up,sample,pair_depth,within,job.far_band_step,audit,&job.verified_pair);
       };
       const char* verdict="PAIR_ERROR";
@@ -4149,6 +4176,26 @@ private:
       add(row,"b131_pair_independent_fit_missing",audit.independent_fit_missing?"true":"false");
       add(row,"b131_result",job.zoom_mode==7&&job.verified_pair?"CURRENT_RGBD_PAIR":verdict);
       add(row,"b131_ms",std::to_string((steadyNs()-started)*1e-6));
+      if(job.second_pair_search.valid()){
+        const auto& secondary=job.second_pair_search;
+        const auto& lower=job.seg_frame.instances.at(secondary.lower);
+        const auto& upper=job.seg_frame.instances.at(secondary.upper);
+        const char* result="PAIR_KPT_MISSING";
+        if(stack_enabled&&job.second_pair_roi[0]&&job.second_pair_roi[1]){
+          const auto second_started=steadyNs();
+          const auto second_budget=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&
+            steadyNs()-second_started<4500000LL;};
+          nvwa::b131::PairAudit second_audit;
+          try{
+            result=nvwa::b131::checkPair(lower,upper,{{*job.second_pair_roi[0],*job.second_pair_roi[1]}},
+              color_raw,hsv,im.encoding=="rgb8",K,D,gravity_up,sample,pair_depth,second_budget,
+              job.far_band_step,second_audit,&job.second_verified_pair);
+          }catch(const std::exception&){result="PAIR_ERROR";}
+          add(row,"b131_second_pair_ms",std::to_string((steadyNs()-second_started)*1e-6));
+        }
+        add(row,"b131_second_pair_indices",cv::format("%d,%d",secondary.lower,secondary.upper));
+        add(row,"b131_second_pair_result",result);
+      }
     }
     if(job.zoom_mode==7&&!job.pair_search.valid())remeasure();
     // A truncated parent must not veto a separately observed child. Test
@@ -7076,15 +7123,18 @@ private:
             }
           }
         }
-        bool pair_added=false;
-        if(r.job->zoom_mode==7&&r.job->verified_pair){
-          const auto& pair=*r.job->verified_pair;
+        const auto append_pair=[&](const std::optional<nvwa::b131::VerifiedPair>& verified){
+          if(r.job->zoom_mode!=7||!verified)return false;
+          const auto& pair=*verified;
           const auto& lower=pair.boxes[0];const auto& upper=pair.boxes[1];
-          pair_added=nvwa::appendCurrentRgbdPair(tower_display_input,
+          return nvwa::appendCurrentRgbdPair(tower_display_input,
             {{{lower.x1,lower.y1,lower.x2,lower.y2},{upper.x1,upper.y1,upper.x2,upper.y2}}},
             {{lower.class_id,upper.class_id}},pair.upper_center);
-        }
+        };
+        const bool pair_added=append_pair(r.job->verified_pair);
+        const bool second_pair_added=append_pair(r.job->second_verified_pair);
         add(task.status[0],"b131_pair_admitted",pair_added?"true":"false");
+        add(task.status[0],"b131_second_pair_admitted",second_pair_added?"true":"false");
         add(task.status[0],"tower_current_chain_count",std::to_string(tower_display_input.size()));
         const bool current_structure_contradiction=std::any_of(tower_display_input.begin(),tower_display_input.end(),[](const auto& s){
           return s.type.find(" WRONG")!=std::string::npos||s.missing_slot_state=="EMPTY_CANDIDATE"||
@@ -7762,7 +7812,8 @@ private:
             try{
               const auto& capture_masks=request->seg_frame.instances;
               const size_t saved_count=std::min<size_t>(capture_masks.size(),
-                std::max({12,target_index+1,request->pair_search.lower+1,request->pair_search.upper+1}));
+                std::max({12,target_index+1,request->pair_search.lower+1,request->pair_search.upper+1,
+                  request->second_pair_search.lower+1,request->second_pair_search.upper+1}));
               const auto path=std::filesystem::path(capture_dir)/("frame_"+std::to_string(request->sequence));
               std::filesystem::create_directories(path);
               const auto bytes_out=[&](const std::string& name,const auto& bytes){
@@ -8532,7 +8583,7 @@ private:
     auto target=nvwa::b131::select(job.seg_frame.instances,int(im.width),int(im.height),match.info->k[4],depth_at);
     if(job.targeted()){
       job.pair_search=nvwa::b131::selectPair(job.seg_frame.instances,int(im.width),int(im.height),
-        match.info->k[4],depth_at,nullptr,true);
+        match.info->k[4],depth_at,nullptr,true,job.zoom_mode==7?&job.second_pair_search:nullptr);
       if(job.pair_search.valid()){
         job.proposal_reason="RAW_SEG_PAIR";
         return job.pair_search.target;

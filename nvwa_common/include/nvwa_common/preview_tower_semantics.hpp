@@ -50,9 +50,12 @@ inline bool appendCurrentRgbdPair(std::vector<TowerDisplaySample>& current,
       if(x*y>=.50*area)return false; // a measured layer cannot belong to two towers
     }
   }
-  // One verified crop per acquisition. This source ID has no tracking meaning.
+  // Frame-local IDs keep independently verified pairs distinct during association.
+  uint64_t source_id=UINT64_MAX;
+  while(std::any_of(current.begin(),current.end(),[&](const auto& sample){return sample.id==source_id;}))
+    --source_id;
   TowerDisplaySample pair{
-    UINT64_MAX,
+    source_id,
     {std::min(boxes[0][0],boxes[1][0]),std::min(boxes[0][1],boxes[1][1]),
      std::max(boxes[0][2],boxes[1][2]),std::max(boxes[0][3],boxes[1][3])},
     std::string{colors[0]?'B':'R',colors[1]?'B':'R'}+" PARTIAL","NO_ACT",
