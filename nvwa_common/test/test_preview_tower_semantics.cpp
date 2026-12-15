@@ -498,5 +498,44 @@ int main(){
     const auto expired=tracker.update({},ts+=133333334LL);
     assert(expired.empty());
   }
+  {
+    TowerSemanticDisplay tracker;
+    const int64_t now=12000000000LL;
+    TowerDisplaySample regular{101,{100,100,240,360},"BB PARTIAL","NO_ACT",true};
+    regular.anchor_valid=true;regular.anchor={.0,-.2,1.8};
+    regular.observed_slot_tracks={110,111,0};
+    regular.missing_slot=2;regular.missing_slot_state="SIZE_UNKNOWN";
+    auto other=regular;
+    other.id=102;other.type="RB PARTIAL";other.box={500,100,640,360};
+    other.anchor={.7,-.2,1.8};other.observed_slot_tracks={120,121,0};
+    const std::vector<TowerImageLayer> raw;
+    auto shown=tracker.update({regular,other},now,{},&raw,false);
+    assert(shown.size()==2);
+    const auto id=shown[0].value.id;
+    const std::array<std::array<double,4>,2> masks{{{101,230,241,360},{101,100,241,230}}};
+    std::vector<TowerDisplaySample> input{other};
+    assert(appendCurrentRgbdPair(input,masks,{{1,1}},{{.009,-.2,1.8}}));
+    assert(!appendCurrentRgbdPair(input,masks,{{1,1}},{{.009,-.2,1.8}}));
+    shown=tracker.update(input,now+33333333LL,{},&raw,false);
+    assert(shown.size()==2);
+    auto current=std::find_if(shown.begin(),shown.end(),[&](const auto& r){return r.value.id==id;});
+    assert(current!=shown.end()&&current->value.current&&!current->held);
+    assert(current->current_source_id==UINT64_MAX&&!current->value.metric_full_observed);
+    for(auto slot:current->value.observed_slot_tracks)assert(slot==0);
+    assert(towerCurrentAdvisory(*current)=="UNKNOWN");
+    shown=tracker.update({other},now+66666666LL,{},&raw,false);
+    assert(std::none_of(shown.begin(),shown.end(),[](const auto& r){return r.held;}));
+    regular.id=103;regular.observed_slot_tracks={130,131,0};
+    shown=tracker.update({regular,other},now+100000000LL,{},&raw,false);
+    assert(shown.size()==2&&shown[0].value.id==id&&shown[0].value.current);
+    const auto other_id=shown[1].value.id;
+    const std::array<std::array<double,4>,2> other_masks{{{500,230,640,360},{500,100,640,230}}};
+    input.clear();
+    assert(appendCurrentRgbdPair(input,other_masks,{{0,1}},other.anchor));
+    assert(appendCurrentRgbdPair(input,masks,{{1,1}},regular.anchor));
+    assert(input[0].id!=input[1].id);
+    shown=tracker.update(input,now+133333333LL,{},&raw,false);
+    assert(shown.size()==2&&shown[0].value.id==other_id&&shown[1].value.id==id);
+  }
  std::cout<<"PASS tower hysteresis, image-followed partial hold, ambiguity, history and wrong/partial separation\n";
 }

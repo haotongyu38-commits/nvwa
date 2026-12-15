@@ -150,19 +150,55 @@ if [[ "$B53_MODE" == box && "$B53_TRANSPORT" == ipc ]]; then
     exit 1
   fi
   echo "[B53] Transport: intra-process, shared C++ container"
-  start composed ros2 launch nvwa_br_tensorrt b53_composed.launch.py \
+  camera_name=composed
+  camera_command=(ros2 launch nvwa_br_tensorrt b53_composed.launch.py \
     pose_engine_path:="$pose" seg_engine_path:="$seg" \
     enable_depth:="${B53_ENABLE_DEPTH:-0}" enable_imu:="${B56_ENABLE_IMU:-0}" old_geometry:="$old_geometry" preprocess_threads:="${B53_PREPROCESS_THREADS:-4}" render_preview:="$render_preview" preview_shm_path:="$preview_path" \
     color_profile:="${B53_COLOR_PROFILE:-1280x720x30}" depth_profile:="${B53_DEPTH_PROFILE:-848x480x30}" \
     pose_confidence:="${B53_POSE_CONFIDENCE:-0.5}" seg_confidence:="${B53_SEG_CONFIDENCE:-0.5}" \
-    max_frame_age_s:="${B53_MAX_FRAME_AGE:-0.25}" rgbd_sync_tolerance_ms:="${B53_SYNC_MS:-12.0}"
+    max_frame_age_s:="${B53_MAX_FRAME_AGE:-0.25}" rgbd_sync_tolerance_ms:="${B53_SYNC_MS:-12.0}")
 else
   echo "[B53] Transport: separate ROS processes"
   if [[ "${B56_ENABLE_IMU:-0}" == 1 ]]; then
     echo "B56 IMU gravity currently requires IPC composed launch; refusing silent optical fallback." >&2
     exit 2
   fi
-  start camera ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}"
+  camera_name=camera
+  camera_command=(ros2 launch realsense2_camera rs_launch.py "${camera_args[@]}")
+fi
+# A loaded component can still be waiting for the D455 or its first frame.
+start "$camera_name" "${camera_command[@]}"
+if [[ "${B131_MODE:-off}" == preview || "${B131_MODE:-off}" == shadow ]]; then
+  probe=(/usr/bin/python3 -u scripts/b53_wait_camera.py)
+  if [[ "${B53_ENABLE_DEPTH:-0}" == 1 ]]; then probe+=(--depth); fi
+  if ! timeout 20s "${probe[@]}" --seconds 15; then
+    p="${pids[0]}"
+    echo "[B53] No camera frames. Restarting the owned launch with RealSense initial_reset."
+    kill -INT -- "-$p" 2>/dev/null || true
+    for ((i=0;i<50;i++)); do
+      if ! kill -0 -- "-$p" 2>/dev/null; then break; fi
+      sleep .1
+    done
+    if kill -0 -- "-$p" 2>/dev/null; then
+      kill -TERM -- "-$p" 2>/dev/null || true
+      for ((i=0;i<30;i++)); do
+        if ! kill -0 -- "-$p" 2>/dev/null; then break; fi
+        sleep .1
+      done
+    fi
+    if kill -0 -- "-$p" 2>/dev/null; then
+      echo "[B53] Camera launch did not release its process group. Startup stopped." >&2
+      exit 1
+    fi
+    wait "$p" || true
+    pids=()
+    if [[ -n "$preview_path" ]]; then rm -f -- "$preview_path"; fi
+    start "$camera_name" "${camera_command[@]}" initial_reset:=true
+    if ! timeout 25s "${probe[@]}" --seconds 20; then
+      echo "[B53] Camera startup failed after one RealSense recovery attempt." >&2
+      exit 1
+    fi
+  fi
 fi
 # Keep automatic exposure, but request constant frame rate where supported.
 # This service call is bounded and does not change system configuration.

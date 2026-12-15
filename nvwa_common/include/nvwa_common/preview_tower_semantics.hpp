@@ -31,7 +31,42 @@ struct TowerDisplaySample {
  std::array<uint64_t,3> observed_slot_tracks{}; // current independent CADs only
  std::string raw_veto_sources;
  std::string measured_top_action="UNKNOWN"; // current independent top observation; never a whole-tower advisory
+ bool current_rgbd_pair=false; // two independently verified bases, without synthetic slot IDs
 };
+inline bool appendCurrentRgbdPair(std::vector<TowerDisplaySample>& current,
+    const std::array<std::array<double,4>,2>& boxes,const std::array<int,2>& colors,
+    const std::array<double,3>& upper_center){
+  if(current.size()>=32||!(upper_center[2]>0.)||
+     !std::all_of(upper_center.begin(),upper_center.end(),[](double x){return std::isfinite(x);}))return false;
+  for(size_t k=0;k<2;++k){
+    const auto& b=boxes[k];
+    if((colors[k]!=0&&colors[k]!=1)||!(b[2]>b[0]&&b[3]>b[1])||
+       !std::all_of(b.begin(),b.end(),[](double x){return std::isfinite(x);}))return false;
+    const double area=(b[2]-b[0])*(b[3]-b[1]);
+    for(const auto& existing:current){
+      const auto& a=existing.box;
+      const double x=std::max(0.,std::min(a[2],b[2])-std::max(a[0],b[0]));
+      const double y=std::max(0.,std::min(a[3],b[3])-std::max(a[1],b[1]));
+      if(x*y>=.50*area)return false; // a measured layer cannot belong to two towers
+    }
+  }
+  // Frame-local IDs keep independently verified pairs distinct during association.
+  uint64_t source_id=UINT64_MAX;
+  while(std::any_of(current.begin(),current.end(),[&](const auto& sample){return sample.id==source_id;}))
+    --source_id;
+  TowerDisplaySample pair{
+    source_id,
+    {std::min(boxes[0][0],boxes[1][0]),std::min(boxes[0][1],boxes[1][1]),
+     std::max(boxes[0][2],boxes[1][2]),std::max(boxes[0][3],boxes[1][3])},
+    std::string{colors[0]?'B':'R',colors[1]?'B':'R'}+" PARTIAL","NO_ACT",
+    true,upper_center,true,true};
+  pair.current_rgbd_pair=true;
+  pair.missing_slot=2;
+  pair.missing_slot_state="SIZE_UNKNOWN";
+  pair.raw_veto_sources="TWO_CURRENT_RGBD_BASES,TOP_EVIDENCE_MISSING";
+  current.push_back(std::move(pair));
+  return true;
+}
 // Current independently measured base; only a prior complete measurement
 // with the same slot identity may select this hypothesis.
 struct TowerSingleSlotCandidate {
@@ -118,7 +153,8 @@ class TowerSemanticDisplay {
  }
  static bool measuredPair(const TowerDisplaySample& s){
    const auto& ids=s.observed_slot_tracks;
-   return valid(s)&&s.anchor_valid&&ids[0]&&ids[1]&&ids[0]!=ids[1]&&!ids[2]&&
+   return valid(s)&&s.anchor_valid&&
+     (s.current_rgbd_pair||(ids[0]&&ids[1]&&ids[0]!=ids[1]))&&!ids[2]&&
      !s.metric_full_observed&&!s.projected_history&&!s.partial_supported&&
      (s.type=="BB PARTIAL"||s.type=="RR PARTIAL"||s.type=="BR PARTIAL"||s.type=="RB PARTIAL");
  }
@@ -257,7 +293,7 @@ public:
  }}
  std::vector<TowerDisplayResult> update(const std::vector<TowerDisplaySample>& input,int64_t now,
      const std::vector<TowerSingleSlotCandidate>& single_slots={},
-     const std::vector<TowerImageLayer>* image_layers=nullptr){
+     const std::vector<TowerImageLayer>* image_layers=nullptr,bool allow_display_hold=true){
    if(now<=0||input.size()>32){reset();return {};}
    if(now<=last_||now-last_>1000000000LL)reset();last_=now;
    std::vector<bool> used(tracks_.size(),false);
@@ -294,7 +330,9 @@ public:
      const bool base_pair=base_shared==2&&!base_conflicts;
      const bool top_remap=top_conflict&&!base_conflicts&&
        (base_pair||(base_shared==1&&same&&metric));
-     if(multi_scene){
+     const bool rgbd_bridge=(image_layers||s.current_rgbd_pair||t.current_rgbd_pair)&&
+       measuredPair(s)&&measuredPair(t)&&s.type==t.type&&metric&&iou>=.50;
+     if(multi_scene&&!rgbd_bridge){
        // Physical IDs, not appearance or a nominal layer-height translation,
        // distinguish adjacent full/partial towers. Do not inherit a different
        // observed stack's history even when the 2-D rectangles overlap.
@@ -303,6 +341,7 @@ public:
        }else if(!same||!metric)continue;
      }
      double distance=0.;
+     if((s.current_rgbd_pair||t.current_rgbd_pair)&&!rgbd_bridge)continue;
      if(metric){
        // Predict the track anchor to the current acquisition. While the
        // camera moves, the raw inter-frame displacement alone exceeds this
@@ -658,7 +697,7 @@ public:
      const bool image_supported=partial_pair&&!e.image_ambiguous&&e.image_stamp>e.seen&&
        now>=e.image_stamp&&now-e.image_stamp<=100000000LL;
      const int64_t hold_limit=image_supported?(top_clipped?450000000LL:650000000LL):120000000LL;
-     const bool short_top_pending=partial_pair&&now>=e.seen&&now-e.seen<=hold_limit;
+     const bool short_top_pending=allow_display_hold&&partial_pair&&now>=e.seen&&now-e.seen<=hold_limit;
      bool current_conflict=false;
      if(short_top_pending)for(const auto& s:input)if(valid(s)){
        bool shared=false;

@@ -24,38 +24,99 @@ inline double shell(V p,V c){V a=sub(p,c);return std::max({std::abs(a[0]),std::a
 inline double robust(double x){x=std::abs(x);return x<.012?x*x/.024:std::min(.10,x-.006);}
 struct Fit {bool valid=false;Ax axes{};std::array<V,2> c{};double height=0.,cost=INFINITY,contact=0.;const char* reason="NO_FIT";};
 inline double contact(const std::array<V,2>& c){return std::max(0.,e-std::abs(c[0][0]-c[1][0]))*std::max(0.,e-std::abs(c[0][1]-c[1][1]))/(e*e);}
-template<class Budget> Fit fit(const std::vector<V>& cloud,const Ax& axes,Budget budget){
-  Fit f;f.axes=axes;if(cloud.size()<150||cloud.size()>1600||!validAxes(axes)){f.reason="INVALID_INPUT";return f;}
-  std::vector<V> p;std::array<std::vector<double>,3> vals;std::vector<double> zz;
-  for(V v:cloud){if(!finite(v)||v[2]<=.25||v[2]>4.)continue;zz.push_back(v[2]);}
+// Labels are optional. A separately segmented pair can constrain the fit to
+// its measured layers. The material/merged-mask fit still partitions by height.
+template<class Budget> Fit fit(const std::vector<V>& cloud,const Ax& axes,Budget budget,
+    const std::vector<unsigned char>& labels={}){
+  Fit f;f.axes=axes;
+  if(cloud.size()<150||cloud.size()>1600||!validAxes(axes)||
+     (!labels.empty()&&labels.size()!=cloud.size())){f.reason="INVALID_INPUT";return f;}
+  struct Point {V position;V ray;double depth;unsigned char layer;};
+  std::vector<Point> points;
+  std::vector<double> zz,heights;
+  std::array<std::vector<double>,2> layer_heights;
+  for(V v:cloud)if(finite(v)&&v[2]>.25&&v[2]<=4.)zz.push_back(v[2]);
   if(zz.size()<150)return f;
   const double zmed=q(zz,.5);
-  for(V v:cloud){if(!finite(v)||v[2]<=.25||v[2]>4.||std::abs(v[2]-zmed)>.55)continue;V w=local(v,axes);p.push_back(w);for(int k=0;k<3;++k)vals[k].push_back(w[k]);}
-  if(p.size()<150)return f;
-  const double lo=q(vals[2],.015),hi=q(vals[2],.985);f.height=hi-lo;
+  for(size_t i=0;i<cloud.size();++i){
+    const V v=cloud[i];
+    if(!finite(v)||v[2]<=.25||v[2]>4.||std::abs(v[2]-zmed)>.55)continue;
+    const V w=local(v,axes);
+    const unsigned char layer=labels.empty()?2:labels[i];
+    points.push_back({w,mul(w,1./v[2]),v[2],layer});
+    heights.push_back(w[2]);
+    if(layer<2)layer_heights[layer].push_back(w[2]);
+  }
+  if(points.size()<150)return f;
+  const double lo=q(heights,.015),hi=q(heights,.985);f.height=hi-lo;
   if(f.height<.595||f.height>.805){f.reason="HEIGHT";return f;}
   double base=(lo+hi-2*e)*.5;
+  if(!labels.empty()){
+    if(layer_heights[0].size()<45||layer_heights[1].size()<45){f.reason="LAYER_SUPPORT";return f;}
+    // Use both observed layer extents as well as the ends of the stack.
+    // This keeps the proposed interface near both masks when viewed obliquely.
+    const double lower_top=q(layer_heights[0],.985);
+    const double upper_bottom=q(layer_heights[1],.015);
+    base=.5*(base+std::clamp(.5*(lower_top+upper_bottom)-e,base-.035,base+.035));
+  }
   for(int j=0;j<2;++j){
     if(!budget()){f.reason="BUDGET";return f;}
-    const double at=base+j*e;std::vector<V> part;std::array<std::vector<double>,2> xy;
-    for(V w:p)if(w[2]>at+.018&&w[2]<at+e-.018){part.push_back(w);for(int k=0;k<2;++k)xy[k].push_back(w[k]);}
+    const double at=base+j*e;
+    std::vector<const Point*> part;
+    std::array<std::vector<double>,2> xy;
+    for(const auto& p:points){
+      const auto& w=p.position;
+      if((p.layer<2&&p.layer!=j)||w[2]<=at+.018||w[2]>=at+e-.018)continue;
+      part.push_back(&p);
+      for(int k=0;k<2;++k)xy[k].push_back(w[k]);
+    }
     if(part.size()<45){f.reason="LAYER_SUPPORT";return f;}
-    std::array<std::array<double,3>,2> seeds{};for(int k=0;k<2;++k){double l=q(xy[k],.02),u=q(xy[k],.98);seeds[k]={l+h,u-h,(l+u)*.5};}
-    auto ray_cost=[&](V c){double s=0.;for(V w:part){double z=optical(w,axes)[2];double d=first(mul(w,1./z),c);s+=std::isfinite(d)?std::min(.10,std::abs(d-z)):.10;}return s/part.size();};
+    std::array<std::array<double,3>,2> seeds{};
+    for(int k=0;k<2;++k){const double l=q(xy[k],.02),u=q(xy[k],.98);seeds[k]={l+h,u-h,(l+u)*.5};}
+    const auto ray_cost=[&](V c){
+      double s=0.;
+      for(const auto* p:part){
+        const double d=first(p->ray,c);
+        s+=std::isfinite(d)?std::min(.10,std::abs(d-p->depth)):.10;
+      }
+      return s/part.size();
+    };
     double best=INFINITY;V c{};
-    for(double a:seeds[0])for(double b:seeds[1]){V cc{a,b,at+h};double s=ray_cost(cc);if(s<best){best=s;c=cc;}}
-    // Refine the supported surface from a camera-facing seed. Each step is
-    // bounded; never change layer size to fit a merged mask.
-    auto cost=[&](V cc){double s=0.;for(V w:part)s+=robust(shell(w,cc));return s/part.size();};
+    for(double a:seeds[0])for(double b:seeds[1]){
+      const V cc{a,b,at+h};const double s=ray_cost(cc);
+      if(s<best){best=s;c=cc;}
+    }
+    const auto cost=[&](V cc){
+      double s=0.;for(const auto* p:part)s+=robust(shell(p->position,cc));return s/part.size();
+    };
     best=cost(c);
-    for(double step:{.025,.0125,.00625,.003125})for(int k=0;k<2;++k){if(!budget()){f.reason="BUDGET";return f;}for(int sign:{-1,1}){V cc=c;cc[k]+=sign*step;double s=cost(cc);if(s<best){best=s;c=cc;}}}
+    for(double step:{.025,.0125,.00625,.003125})for(int k=0;k<2;++k){
+      if(!budget()){f.reason="BUDGET";return f;}
+      for(int sign:{-1,1}){V cc=c;cc[k]+=sign*step;const double s=cost(cc);if(s<best){best=s;c=cc;}}
+    }
     f.c[j]=c;
   }
-  auto cost=[&](const std::array<V,2>& c){double sum=0.;for(V w:p){sum+=robust(std::min(std::abs(shell(w,c[0])),std::abs(shell(w,c[1]))));}return sum/p.size();};
+  const auto cost=[&](const std::array<V,2>& c){
+    double sum=0.;
+    for(const auto& p:points){
+      const double lower=std::abs(shell(p.position,c[0])),upper=std::abs(shell(p.position,c[1]));
+      const double residual=p.layer==0?lower:p.layer==1?upper:std::min(lower,upper);
+      sum+=robust(residual);
+    }
+    return sum/points.size();
+  };
   double best=cost(f.c);
-  for(double step:{.0125,.00625,.003125})for(int k=0;k<5;++k){if(!budget()){f.reason="BUDGET";return f;}for(int sign:{-1,1}){auto c=f.c;if(k==4){c[0][2]+=sign*step;c[1][2]+=sign*step;}else c[k/2][k%2]+=sign*step;double s=cost(c);if(s<best){best=s;f.c=c;}}}
+  for(double step:{.0125,.00625,.003125})for(int k=0;k<5;++k){
+    if(!budget()){f.reason="BUDGET";return f;}
+    for(int sign:{-1,1}){
+      auto c=f.c;
+      if(k==4){c[0][2]+=sign*step;c[1][2]+=sign*step;}else c[k/2][k%2]+=sign*step;
+      const double s=cost(c);if(s<best){best=s;f.c=c;}
+    }
+  }
   f.cost=best;f.contact=contact(f.c);
-  if(f.contact<.55){f.reason="CONTACT";return f;}f.valid=true;f.reason="PROPOSED";return f;
+  if(f.contact<.55){f.reason="CONTACT";return f;}
+  f.valid=true;f.reason="PROPOSED";return f;
 }
 struct Ray{V direction;double z;bool mask,material;int x=0,y=0;};
 struct Evidence {bool valid=false;double iou=0.,support=0.,free=1.,score=-INFINITY;std::array<int,2> count{};std::array<std::array<int,4>,2> pixel_box{{{{999999,999999,-1,-1}},{{999999,999999,-1,-1}}}};const char* reason="REJECTED";};
@@ -92,11 +153,27 @@ inline std::vector<Ax> axesCandidates(const std::vector<V>& p,const std::vector<
  return out;
 }
 struct Solution{Fit fit;Evidence evidence;int tried=0;const char* reason="NO_AXES";};
-template<class Budget> Solution solveStack(const std::vector<V>& p,const std::vector<V>& normals,V up,const std::vector<Ray>& rays,Budget budget,int max_trials=8){
- Solution best;for(const Ax& a:axesCandidates(p,normals,up)){if(best.tried>=max_trials||!budget())break;++best.tried;auto f=fit(p,a,budget);if(!f.valid){best.reason=f.reason;continue;}if(!budget())break;auto ev=validate(f,rays);if(!budget())break;if(ev.valid&&(!best.evidence.valid||ev.score>best.evidence.score)){best.fit=f;best.evidence=ev;best.reason="CURRENT_TWO_LAYER";}else if(!best.evidence.valid)best.reason=ev.reason;
- // First physically validated candidate is enough for DISPLAY_ONLY. Further yaw
- // alternatives are not worth the real-time cost; no uniqueness claim.
- if(best.evidence.valid)break;}
- if(!budget()){best.fit.valid=false;best.evidence.valid=false;best.reason="BUDGET";}return best;
+// A measured consumer can reject an aggregate fit using its own observations.
+struct AcceptAnyFit {bool operator()(const Fit&,const Evidence&)const{return true;}};
+template<class Budget,class Accept=AcceptAnyFit>
+Solution solveStack(const std::vector<V>& p,const std::vector<V>& normals,V up,
+    const std::vector<Ray>& rays,Budget budget,int max_trials=8,Accept accept={},
+    const std::vector<unsigned char>& labels={}){
+  Solution best;
+  for(const Ax& a:axesCandidates(p,normals,up)){
+    if(best.tried>=max_trials||!budget())break;
+    ++best.tried;
+    auto f=fit(p,a,budget,labels);
+    if(!f.valid){best.reason=f.reason;continue;}
+    if(!budget())break;
+    auto evidence=validate(f,rays);
+    if(!budget())break;
+    if(!evidence.valid){best.reason=evidence.reason;continue;}
+    if(!accept(f,evidence)){best.reason="ADDITIONAL_EVIDENCE";continue;}
+    best.fit=f;best.evidence=evidence;best.reason="CURRENT_TWO_LAYER";
+    break;
+  }
+  if(!budget()){best.fit.valid=false;best.evidence.valid=false;best.reason="BUDGET";}
+  return best;
 }
 }} // namespace

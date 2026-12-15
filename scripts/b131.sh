@@ -6,6 +6,7 @@ cmd="${1:-help}"
 if (( $# )); then shift; fi
 export B128_METRIC_RECT="${B128_METRIC_RECT:-off}" B128_ZOOM=off
 export B130_STACK=1 B130_MATERIAL=1 B131_SEG_ROI="${B131_SEG_ROI:-1}"
+export B131_LOW_CONF_PROPOSALS="${B131_LOW_CONF_PROPOSALS:-1}"
 case "$cmd" in
   build|test) exec bash scripts/b123.sh "$cmd" ;;
   build-lowmem)

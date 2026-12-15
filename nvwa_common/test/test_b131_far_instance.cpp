@@ -1,5 +1,5 @@
 #include <nvwa_common/b131_stability.hpp>
-#include <nvwa_common/b131_far_instance.hpp>
+#include <nvwa_common/b131_pair_shadow.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <cassert>
 #include <atomic>
@@ -14,6 +14,54 @@ static SegInstance rect(int x,int y,int w,int h,int c=1){
   return s;
 }
 int main(){
+  {
+    const auto lo=rect(600,310,92,90),hi=rect(605,220,92,90);
+    auto depth=[](int,int){return 2.5;};
+    const auto request=b131::selectPair({hi,lo},W,H,635,depth);
+    assert(request.valid()&&request.lower==1&&request.upper==0);
+    assert(request.target.parent<0&&request.target.tile.w>=384);
+    assert(!b131::selectPair({lo},W,H,635,depth).valid());
+    auto weak_hi=hi;
+    weak_hi.box.score=.34f;
+    const std::vector<SegInstance> weak{weak_hi};
+    const auto weak_request=b131::selectPair({lo},W,H,635,depth,&weak);
+    assert(weak_request.valid()&&weak_request.lower==0&&weak_request.upper==1);
+    assert(!b131::selectPair({},W,H,635,depth,&weak).valid());
+    assert(!b131::selectPair({hi},W,H,635,depth,&weak).valid());
+    auto mixed_lo=lo;
+    mixed_lo.box.class_id=0;
+    assert(b131::selectPair({hi,mixed_lo},W,H,635,depth,nullptr,true).valid());
+
+    assert(!b131::selectPair({hi,rect(600,310,92,90,0)},W,H,635,depth).valid());
+    assert(!b131::selectPair({hi,rect(700,310,92,90)},W,H,635,depth).valid());
+    assert(!b131::selectPair({hi,lo},W,H,635,[](int,int y){return y<310?2.5:0.;}).valid());
+    assert(!b131::selectPair({hi,lo},W,H,635,[](int,int y){return y<310?2.5:2.9;}).valid());
+    b131::PairSearch second;
+    const auto other_hi=rect(900,220,92,90),other_lo=rect(900,310,92,90,0);
+    const auto first=b131::selectPair({hi,lo,other_hi,other_lo},W,H,635,depth,nullptr,true,&second);
+    assert(first.valid()&&second.valid());
+    assert((first.lower==1&&second.lower==3)||(first.lower==3&&second.lower==1));
+    b131::selectPair({hi,lo,hi,lo},W,H,635,depth,nullptr,true,&second);
+    assert(!second.valid());
+    const auto match=[&](std::vector<int> indices){
+      return b131::associatePair(request,{hi,lo},{lo,hi},{hi.box,lo.box},indices,W,H);
+    };
+    const auto pair=match({1,0});
+    assert(pair.lower==0&&pair.upper==1);
+    assert(!match({0,0}).valid()&&!match({1,-1}).valid());
+    // The crop detector can misclassify a correctly separated Seg layer.
+    auto wrong=hi.box;
+    wrong.class_id=2;
+    assert(!b131::associatePair(request,{hi,lo},{lo,hi},{wrong,lo.box},{1,0},W,H).valid());
+    const std::array<int,2> crop_both{{0,1}}, raw_lower{{-1,0}}, raw_both{{-1,-1}};
+    assert(b131::pairCropMasks(request,{hi,lo},{lo,hi},W,H)==crop_both);
+    assert(b131::pairCropMasks(request,{hi,lo},{hi,lo,lo},W,H)==raw_lower);
+    const auto merged=rect(600,220,97,180);
+    assert(b131::pairCropMasks(request,{hi,lo},{merged},W,H)==raw_both);
+
+    assert(!b131::associatePair(request,{hi,lo},{lo,hi,lo},
+      {lo.box,hi.box,lo.box},{0,1,2},W,H).valid());
+  }
   {
     // Two blue faces at 2.5 m. A plain wall, gradual gradient, small
     // accent or unsupported lower face must not be split at mid-height.

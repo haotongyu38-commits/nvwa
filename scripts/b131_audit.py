@@ -15,8 +15,10 @@ FRAME = ("session stamp_ns sequence detail geometry_ms geometry_age_ms depth_del
          "geometry_skipped geometry_expired geometry_errors pose_count seg_count seg_total roi_stage_ms "
          "tower_gravity_valid rgbd_sync geom_audit_candidates geom_audit_cad_available "
          "b56_upper_verified_count b56_upper_partial_count b56_upper_inferred_count "
-         "tower_display_count tower_display_complete tower_pose_valid_count execution_authorized "
+         "tower_display_count tower_current_cards tower_display_complete tower_pose_valid_count execution_authorized "
          "b131_mode b131_proposal b131_low_conf_crop b131_proposal_decode b131_proposal_count b131_proposal_decode_ms "
+         "b131_pair_indices b131_pair_admitted b131_pair_contact_refit b131_pair_independent_fit_missing b131_pair_masks_source b131_pair_roi b131_pair_train b131_pair_held b131_pair_corners b131_pair_support b131_pair_single b131_pair_top b131_pair_volume_trials b131_pair_volume_reason "
+         "b131_second_pair_indices b131_second_pair_result b131_second_pair_volume_trials b131_second_pair_volume_reason b131_second_pair_support b131_second_pair_corners b131_second_pair_ms b131_second_pair_admitted "
          "b131_parent b131_parent_z_m b131_parent_h_m b131_crop_pass "
          "b131_crop_detect b131_crop_seg b131_children b131_coverage b131_child_pose b131_kpts "
          "b131_lower_points b131_upper_points b131_child_cad b131_child_contact b131_volume "
@@ -96,6 +98,9 @@ def write_overview(path, stats, root):
         f"隐藏孤立色块 {c.get('b131_isolated_hidden', 0)} 个。同色层缝候选 {c.get('b131_seam_pairs', 0)} 对，其中新增待拟合掩膜 {c.get('b131_seam_masks', 0)} 个。候选不计为实测。",
         f"独立 RGB-D 扫描找到 {c.get('b131_scan_count', 0)} 个候选，新增搜索区 {c.get('b131_scan_rois', 0)} 个，最终补显 {c.get('b131_scan_drawn', 0)} 个。",
         f"高框目标 {c['target_frames']} 帧，局部重推调度 {c['crop_frames']} 帧，找到子掩膜对 {c['pair_frames']} 帧。",
+        f"双实例请求 {c.get('pair_shadow_requests', 0)} 帧，重推 {c.get('pair_shadow_crops', 0)} 帧，Detect 双匹配 {c.get('pair_shadow_matched', 0)} 帧，两层角点就绪 {c.get('pair_shadow_kpt_ready', 0)} 帧，独立验证通过 {c.get('pair_shadow_supported', 0)} 帧。低置信补层请求 {c.get('weak_pair_requests', 0)} 帧，通过 {c.get('weak_pair_verified', 0)} 帧。",
+        f"裁片独立找回双层 {c.get('crop_discovered_pairs', 0)} 帧，通过验证 {c.get('crop_discovered_verified', 0)} 帧。",
+        f"有当帧塔卡 {c.get('current_tower_frames', 0)} 帧，当前塔数变化 {c.get('current_count_transitions', 0)} 次。双层当帧补入 {c.get('pair_preview_admitted', 0)} 帧，联合拟合通过 {c.get('pair_contact_refit', 0)} 帧，其中补回某层独立拟合失败 {c.get('pair_independent_fit_recovered', 0)} 帧。",
         f"几何候选 {c['candidates']} 个，平面 {c['plane']} 个，CAD 可用 {c['cad']} 个，其中历史保持 {c['cad_coast']} 个。",
         f"画面中累计 L3 {c['b56_upper_verified_count']} 个，塔卡片 {c['tower_display_count']} 个，严格位姿 {c['tower_pose_valid_count']} 个。",
         f"抓帧队列累计丢弃的最大读数 {c.get('b131_capture_dropped_max', '未知')}。",
@@ -159,6 +164,7 @@ def audit(root, output=None, start=0, end=None):
     local_results, local_levels = Counter(), Counter()
     local_roi_results, local_outcomes = Counter(), Counter()
     previous_tower = {}
+    previous_current = {}
     bins, timings = defaultdict(Counter), defaultdict(list)
     failure_bins = defaultdict(Counter)
     proposal_results = Counter()
@@ -191,11 +197,37 @@ def audit(root, output=None, start=0, end=None):
                     if last and last[0]+1 == seq and last[1] != present:
                         counts["tower_transitions"] += 1
                     previous_tower[session] = seq, present
+                if "tower_display_count" in frame:
+                    current = sum(v == "true" for k, v in header.items() if k.startswith("tower_card_current_"))
+                    frame["tower_current_cards"] = current
+                    last = previous_current.get(session)
+                    if last and last[0]+1 == seq and last[1] != current:
+                        counts["current_count_transitions"] += 1
+                    previous_current[session] = seq, current
+                    counts["current_tower_frames"] += current > 0
+                counts["pair_preview_admitted"] += header.get("b131_pair_admitted") == "true"
+                counts["pair_independent_fit_recovered"] += header.get("b131_pair_independent_fit_missing") == "true"
+                counts["pair_contact_refit"] += header.get("b131_pair_contact_refit") == "true"
                 counts["no_pose_frames"] += geom.get("pose_count") == "0"
                 counts["no_input_seg_frames"] += header.get("seg_total") == "0"
                 counts["target_frames"] += int(header.get("b131_parent", -1)) >= 0
                 counts["crop_frames"] += header.get("b131_crop_pass") == "true"
-                counts["pair_frames"] += header.get("b131_children") == "CURRENT_LOCAL_MASK_PAIR"
+                counts["pair_frames"] += header.get("b131_children") in ("CURRENT_LOCAL_MASK_PAIR", "PAIR_DET_SEG")
+                if header.get("b131_proposal") in ("RAW_SEG_PAIR", "RAW_WEAK_SEG_PAIR", "CROP_SEG_PAIR"):
+                    counts["weak_pair_requests"] += header.get("b131_proposal") == "RAW_WEAK_SEG_PAIR"
+                    counts["weak_pair_verified"] += header.get("b131_proposal") == "RAW_WEAK_SEG_PAIR" and \
+                        header.get("b131_result") in ("SHADOW_PAIR_SUPPORTED", "CURRENT_RGBD_PAIR")
+                    if header.get("b131_proposal") == "CROP_SEG_PAIR":
+                        counts["crop_discovered_pairs"] += 1
+                        counts["crop_discovered_verified"] += header.get("b131_result") in (
+                            "SHADOW_PAIR_SUPPORTED", "CURRENT_RGBD_PAIR")
+                    counts["pair_shadow_requests"] += 1
+                    counts["pair_shadow_crops"] += header.get("b131_crop_pass") == "true"
+                    counts["pair_shadow_matched"] += header.get("b131_children") == "PAIR_DET_SEG"
+                    corners = header.get("b131_kpts", "").split(",")
+                    counts["pair_shadow_kpt_ready"] += len(corners) == 2 and all(
+                        part.isdigit() and int(part) >= 4 for part in corners)
+                    counts["pair_shadow_supported"] += header.get("b131_result") in ("SHADOW_PAIR_SUPPORTED", "CURRENT_RGBD_PAIR")
                 counts["authorized_frames"] += header.get("execution_authorized") == "true"
                 for k in ("b56_upper_verified_count", "tower_display_count", "tower_pose_valid_count"):
                     counts[k] += int(header.get(k, 0))

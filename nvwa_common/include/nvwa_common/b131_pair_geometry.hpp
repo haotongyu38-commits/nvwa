@@ -1,0 +1,233 @@
+#pragma once
+#include <nvwa_common/b131_pair_shadow.hpp>
+#include <nvwa_common/b130_stack_preview.hpp>
+#include <nvwa_common/b131_far_face.hpp>
+
+namespace nvwa::b131 {
+// The verified pair contains two current base layers and no TOP evidence.
+struct VerifiedPair {
+  std::array<PoseBox,2> boxes;
+  std::array<double,3> upper_center;
+};
+struct PairAudit {
+  std::array<int,2> train{},held{},corners{};
+  std::array<double,2> support{{-1.,-1.}};
+  double single=-1.,top=-1.;
+  int volume_trials=0;
+  const char* volume_reason="NOT_RUN";
+  bool contact=false,seam=false,contact_refit=false,independent_fit_missing=false;
+};
+
+inline double supportOn(const LocalCube& c,const std::vector<PhysicalSample>& held){
+  if(held.empty())return 0.;
+  const double tol=rangeSupportWidth(rangeDepthBand(c.center.z()),.018);
+  size_t hits=0;
+  for(const auto& s:held){
+    const auto d=(c.axes.transpose()*(s.point-c.center)).cwiseAbs().maxCoeff();
+    if(std::abs(d-.5*c.edge)<=tol)++hits;
+  }
+  return double(hits)/held.size();
+}
+
+// Ignore arbitrary cyclic corner numbering. Never reuse a projected vertex.
+inline int cornerSupport(const LocalCube& c,const PoseBox& det,const cv::Mat& K,const cv::Mat& D){
+  std::vector<cv::Point3d> xyz;
+  for(const auto& v:c.vertices()){
+    if(!v.allFinite()||v.z()<=.15)return 0;
+    xyz.emplace_back(v.x(),v.y(),v.z());
+  }
+  std::vector<cv::Point2d> uv;
+  cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
+  const double limit=std::clamp(.10*std::min(det.x2-det.x1,det.y2-det.y1),4.,16.);
+  // Maximum one-to-one matching within the original reprojection gate.
+  // With near-coincident projected vertices, nearest-only assignment can
+  // discard a second valid point and reject the whole measured layer.
+  std::array<int,8> vertex_owner;
+  vertex_owner.fill(-1);
+  auto assign=[&](const auto& self,int kp,std::array<bool,8>& visited)->bool{
+    const auto& p=det.keypoints[kp];
+    for(int i=0;i<8;++i){
+      if(visited[i]||!(std::hypot(p.x-uv[i].x,p.y-uv[i].y)<limit))continue;
+      visited[i]=true;
+      if(vertex_owner[i]<0||self(self,vertex_owner[i],visited)){
+        vertex_owner[i]=kp;
+        return true;
+      }
+    }
+    return false;
+  };
+  int count=0;
+  for(int kp=0;kp<8;++kp){
+    const auto confidence=det.keypoints[kp].confidence;
+    if(!(confidence>=.5f&&confidence<=1.f))continue;
+    std::array<bool,8> visited{};
+    if(assign(assign,kp,visited))++count;
+  }
+  return count;
+}
+
+// Refer to the original masks so a second pair needs no full-frame mask copies.
+template<class Sample,class Depth,class Budget>
+const char* checkPair(const SegInstance& lower,const SegInstance& upper,const std::array<PoseBox,2>& det,
+    const cv::Mat& raw,const cv::Mat& hsv,bool rgb,const cv::Mat& K,const cv::Mat& D,
+    const Eigen::Vector3d& up,Sample sample,Depth depth,Budget budget,bool band_step,PairAudit& a,
+    std::optional<VerifiedPair>* verified=nullptr){
+  if(verified)verified->reset();
+  if(!up.allFinite()||std::abs(up.norm()-1.)>1e-5)return "PAIR_GRAVITY";
+  if(raw.empty()||hsv.empty())return "PAIR_INPUT";
+  const SegInstance* const layer_refs[]{&lower,&upper};
+  const auto layers=[&](int k)->const SegInstance&{return *layer_refs[k];};
+  for(int k=0;k<2;++k)if(layers(k).box.class_id<0||layers(k).box.class_id>1)return "PAIR_INPUT";
+  const bool mixed=layers(0).box.class_id!=layers(1).box.class_id;
+  std::array<std::optional<LocalCube>,2> cubes;
+  std::array<std::vector<PhysicalSample>,2> hold;
+  std::vector<PhysicalSample> train;
+  cv::Mat mask=cv::Mat::zeros(raw.size(),CV_8U);
+  cv::Mat withheld=cv::Mat::zeros(raw.size(),CV_8U);
+
+  for(int k=0;k<2;++k){
+    if(!budget())return "PAIR_BUDGET";
+    const auto& m=layers(k);const auto& b=m.box;
+    if(m.mask.size()!=raw.total()||layers(1-k).mask.size()!=raw.total()||
+       !(b.x1>=1&&b.y1>=1&&b.x2<=raw.cols-1&&b.y2<=raw.rows-1&&b.x2>b.x1&&b.y2>b.y1))
+      return "PAIR_GRID";
+    const cv::Rect bounds(int(b.x1),int(b.y1),int(std::ceil(b.x2))-int(b.x1),
+                          int(std::ceil(b.y2))-int(b.y1));
+    for(int y=bounds.y;y<bounds.br().y;++y)for(int x=bounds.x;x<bounds.br().x;++x)
+      if(m.mask[size_t(y)*raw.cols+x])mask.at<uint8_t>(y,x)=255;
+    std::vector<Eigen::Vector3d> points;
+    // Spatial hash avoids a row/stride alias. Drop every shared mask pixel.
+    for(const auto& s:sample(m,0)){
+      const auto p=s.pixel;
+      if(!bounds.contains(p)||layers(1-k).mask[size_t(p.y)*raw.cols+p.x])continue;
+      const unsigned hash=unsigned(p.x)*2654435761u+unsigned(p.y)*2246822519u;
+      if((hash>>30)==0){hold[k].push_back(s);withheld.at<uint8_t>(p)=1;}
+      else {points.push_back(s.point);train.push_back(s);}
+    }
+    a.train[k]=int(points.size());a.held[k]=int(hold[k].size());
+    if(points.size()<80||hold[k].size()<40)return "PAIR_SPARSE";
+    if(mixed){
+      const int color=b.class_id;
+      const auto matches=std::count_if(hold[k].begin(),hold[k].end(),[&](const auto& sample){
+        const int x=sample.pixel.x*hsv.cols/raw.cols,y=sample.pixel.y*hsv.rows/raw.rows;
+        const auto v=hsv.at<cv::Vec3b>(y,x);
+        return v[1]>=85&&v[2]>=45&&(color==0?(v[0]<19||v[0]>164):(v[0]>=90&&v[0]<=140));
+      });
+      if(matches<.75*hold[k].size())return "PAIR_LAYER_MATERIAL";
+    }
+    const double z=medianDepth(points);
+    if(!(z>=1.5&&z<=4.))return "PAIR_RANGE";
+    const auto measured=measureVisibleEdges(points);
+    if(!budget())return "PAIR_BUDGET";
+    if(auto top=fitLocalCube(measured,points,.20,false,up)){
+      a.top=supportOn(*top,hold[k]);return "PAIR_COMPETING_200";
+    }
+    cubes[k]=fitLocalCube(measured,points,.35,false,up);
+    if(!cubes[k])cubes[k]=farFace(measured,points,up);
+    if(!cubes[k]||cubes[k]->inferred){
+      if(!verified)return k?"PAIR_UPPER_UNKNOWN":"PAIR_LOWER_UNKNOWN";
+      cubes[k].reset(); // joint fit must subsequently verify this layer's own measurements
+      continue;
+    }
+    a.support[k]=supportOn(*cubes[k],hold[k]);
+    a.corners[k]=cornerSupport(*cubes[k],det[k],K,D);
+    if(a.support[k]<.78||a.corners[k]<4){
+      if(!verified)return a.support[k]<.78?"PAIR_HOLDOUT":"PAIR_KPT_REPROJECTION";
+      cubes[k].reset();
+    }
+  }
+  if(!budget())return "PAIR_BUDGET";
+  const bool missing_fit=!cubes[0]||!cubes[1];
+  const auto single=[&](const LocalCube& q){
+    return .5*(supportOn(q,hold[0])+supportOn(q,hold[1]));
+  };
+  for(const auto& cube:cubes)if(cube)a.single=std::max(a.single,single(*cube));
+  if(train.size()>1600){
+    std::vector<PhysicalSample> sub;
+    for(size_t i=0;i<1600;++i)sub.push_back(train[i*train.size()/1600]);
+    train.swap(sub);
+  }
+  const auto cloud=physicalCloud(train);
+  const auto whole=measureVisibleEdges(cloud);
+  if(!budget())return "PAIR_BUDGET";
+  if(auto q=fitLocalCube(whole,cloud,.35,false,up))a.single=std::max(a.single,single(*q));
+  if(auto q=fitLocalCube(whole,cloud,.20,false,up))a.top=single(*q);
+  if(a.top>=.78)return "PAIR_COMPETING_200";
+  if(a.single>=.78||(!missing_fit&&a.single+.15>=.5*(a.support[0]+a.support[1])))return "PAIR_SINGLE";
+  a.contact=!missing_fit&&physicalLayerContact(*cubes[0],*cubes[1],up);
+  const bool refit=!a.contact;
+  if(refit&&!verified)return "PAIR_CONTACT";
+  if(!budget())return "PAIR_BUDGET";
+  const auto fit_depth=[&](int x,int y){
+    return withheld.at<uint8_t>(y,x)?0.:depth(x,y);
+  };
+  const StackUpperMaterial upper_layer_material{cv::Mat(raw.size(),CV_8UC1,const_cast<uint8_t*>(layers(1).mask.data())),
+    layers(1).box.class_id};
+  const auto* upper_material=mixed?&upper_layer_material:nullptr;
+  const cv::Mat lower_mask(raw.size(),CV_8UC1,const_cast<uint8_t*>(lower.mask.data()));
+  const char* rejected=nullptr;
+  const auto validate_layers=[&](const B130StackPreview& volume)->bool{
+    if(refit&&!physicalLayerContact(volume.cells[0],volume.cells[1],up)){
+      rejected="PAIR_REFIT_CONTACT";return false;
+    }
+    auto support=a.support;
+    auto corners=a.corners;
+    for(int k=0;k<2;++k){
+      if(cubes[k]&&(cubes[k]->center-volume.cells[k].center).norm()>.085){
+        rejected="PAIR_CENTER";return false;
+      }
+      if(refit){
+        support[k]=supportOn(volume.cells[k],hold[k]);
+        corners[k]=cornerSupport(volume.cells[k],det[k],K,D);
+        if(support[k]<.78||corners[k]<4){
+          rejected="PAIR_REFIT_HOLDOUT_OR_KPT";
+          a.support=support;a.corners=corners;
+          return false;
+        }
+      }
+      const auto& b=volume.boxes[k];
+      PoseBox box;box.x1=b[0];box.y1=b[1];box.x2=b[2];box.y2=b[3];
+      if(!(bboxIoU(box,layers(k).box)>=.55)){rejected="PAIR_PROJECTION";return false;}
+    }
+    double single_support=a.single;
+    if(refit)for(const auto& cell:volume.cells)single_support=std::max(single_support,single(cell));
+    if(single_support+.15>=.5*(support[0]+support[1])){rejected="PAIR_SINGLE";return false;}
+    B130StackPreview seam_input;
+    seam_input.cells=volume.cells;
+    for(const auto& layer:hold)
+      seam_input.evidence_samples.insert(seam_input.evidence_samples.end(),layer.begin(),layer.end());
+    seam_input.evidence_mask=mask;
+    const auto e=b130MeasureLayerEvidence(seam_input,raw,hsv,rgb,layers(0).box.class_id,
+      K,D,depth,budget,band_step,upper_material);
+    const bool seam=e[0].extent.valid&&e[1].extent.valid&&
+      e[0].face_axis==e[1].face_axis&&e[0].face_sign==e[1].face_sign;
+    if((refit||mixed)&&!seam){rejected="PAIR_NO_MEASURED_SEAM";return false;}
+    const Eigen::Vector3d delta=refit?volume.cells[1].center-volume.cells[0].center:
+      cubes[1]->center-cubes[0]->center;
+    if(!supportsLayers(seam,true,a.contact,(delta-up*delta.dot(up)).norm())){
+      rejected="PAIR_UNKNOWN_STRUCTURE";return false;
+    }
+    if(!budget())return false;
+    a.support=support;a.corners=corners;a.single=single_support;a.seam=seam;
+    return true;
+  };
+  const auto volume=b130StackPreview(train,whole,up,mask,hsv,double(hsv.cols)/raw.cols,
+    double(hsv.rows)/raw.rows,K,D,cv::boundingRect(mask),layers(0).box.class_id,
+    fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask);
+  a.volume_trials=volume.trials;
+  a.volume_reason=volume.reason;
+  if(!budget())return "PAIR_BUDGET";
+  if(volume.cells.size()!=2){
+    if(rejected)return rejected;
+    return missing_fit?"PAIR_JOINT_FIT":refit?"PAIR_CONTACT":"PAIR_VOLUME";
+  }
+  a.contact=true;
+  a.contact_refit=refit;
+  a.independent_fit_missing=missing_fit;
+  if(verified){
+    const auto& center=refit?volume.cells[1].center:cubes[1]->center;
+    *verified=VerifiedPair{{layers(0).box,layers(1).box},{center.x(),center.y(),center.z()}};
+  }
+  return "SHADOW_PAIR_SUPPORTED";
+}
+}
