@@ -1,7 +1,7 @@
-# B131 双实例 Shadow 实验
+# B131 双实例 RGB-D 复测
 
 运行 `bash scripts/b131.sh debug shadow`。在目标处按 M 标记，Q 退出后等待打包。
-常规 preview 和正式输出保持不变。每帧最多调度一个裁剪，完整高框优先。
+使用 `bash scripts/b131.sh debug preview` 时，验证通过的双层结果进入当前塔列表，标记为两层待查。每帧最多调度一个裁剪，完整高框优先。
 没有高框时，对同帧原始 YOLO Seg 的两块同类实例检查深度、投影高度、间距和水平对齐。
 候选多于一对时只选得分最高的一对，尚未实现多塔轮询。
 裁剪使用两框的外接区域加上下文。沿用 640 Detect、Seg 和 384 KPT8。
@@ -15,8 +15,8 @@
 - b131_crop_pass 表示已调度。用 b131_crop_detect、b131_crop_seg 判断重推是否完成。
 - b131_children 为 PAIR_DET_SEG 表示两个局部实例各自匹配到不同 Detect。b131_pair_masks_source 和 b131_pair_roi 按下、上的顺序记录掩膜来源与 ROI 阶段。b131_kpts 是每层解码角点数，b131_pair_corners 是与独立 CAD 投影一致的不同顶点数。
 - b131_pair_train、b131_pair_held、b131_pair_support 分别记录拟合点数、留出点数和留出点表面支持率。共享像素被剔除。b131_pair_single、b131_pair_top 是单块及 200 mm 竞争支持率，-1 表示没有可评分假设或尚未评估。
-- b131_result 给出首个拒绝原因或 SHADOW_PAIR_SUPPORTED。只有通过两层单独拟合、留出点、角点、接触、体积和层间证据检查才记录通过。短路后的计数和布尔值不代表后续阶段已运行。
-- 结果仅用于诊断。不得把 B130 推断体积或本实验结果直接当作实测位姿。
+- b131_result 给出首个拒绝原因或 SHADOW_PAIR_SUPPORTED。两层独立拟合失败或接触不成立时，允许从同帧点云联合拟合。联合结果必须通过逐层留出点、角点、接触、体积和两侧实测层缝跨度验证。短路后的计数和布尔值不代表后续阶段已运行。
+- Shadow 记录验证结果，Preview 可以生成当帧两层塔卡。用 b131_pair_admitted 确认结果进入列表，用 tower_current_cards 区分当帧塔数与含历史的卡片数。两层只能作为待查结构。
 
 ## 验证范围
 

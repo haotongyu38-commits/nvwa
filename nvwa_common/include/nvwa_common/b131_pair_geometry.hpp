@@ -4,12 +4,16 @@
 #include <nvwa_common/b131_far_face.hpp>
 
 namespace nvwa::b131 {
-// No CAD, material, tracking or action outputs cross this boundary.
+// The verified pair contains two current base layers and no TOP evidence.
+struct VerifiedPair {
+  std::array<PoseBox,2> boxes;
+  std::array<double,3> upper_center;
+};
 struct PairAudit {
   std::array<int,2> train{},held{},corners{};
   std::array<double,2> support{{-1.,-1.}};
   double single=-1.,top=-1.;
-  bool contact=false,seam=false;
+  bool contact=false,seam=false,contact_refit=false,independent_fit_missing=false;
 };
 
 inline double supportOn(const LocalCube& c,const std::vector<PhysicalSample>& held){
@@ -48,7 +52,9 @@ inline int cornerSupport(const LocalCube& c,const PoseBox& det,const cv::Mat& K,
 template<class Sample,class Depth,class Budget>
 const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<PoseBox,2>& det,
     const cv::Mat& raw,const cv::Mat& hsv,bool rgb,const cv::Mat& K,const cv::Mat& D,
-    const Eigen::Vector3d& up,Sample sample,Depth depth,Budget budget,bool band_step,PairAudit& a){
+    const Eigen::Vector3d& up,Sample sample,Depth depth,Budget budget,bool band_step,PairAudit& a,
+    std::optional<VerifiedPair>* verified=nullptr){
+  if(verified)verified->reset();
   if(!up.allFinite()||std::abs(up.norm()-1.)>1e-5)return "PAIR_GRAVITY";
   if(raw.empty()||hsv.empty()||layers[0].box.class_id!=layers[1].box.class_id)return "PAIR_INPUT";
   std::array<std::optional<LocalCube>,2> cubes;
@@ -87,18 +93,22 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
     }
     cubes[k]=fitLocalCube(measured,points,.35,false,up);
     if(!cubes[k])cubes[k]=farFace(measured,points,up);
-    if(!cubes[k]||cubes[k]->inferred)return k?"PAIR_UPPER_UNKNOWN":"PAIR_LOWER_UNKNOWN";
+    if(!cubes[k]||cubes[k]->inferred){
+      if(!verified)return k?"PAIR_UPPER_UNKNOWN":"PAIR_LOWER_UNKNOWN";
+      cubes[k].reset(); // joint fit must subsequently verify this layer's own measurements
+      continue;
+    }
     a.support[k]=supportOn(*cubes[k],hold[k]);
     a.corners[k]=cornerSupport(*cubes[k],det[k],K,D);
     if(a.support[k]<.78)return "PAIR_HOLDOUT";
     if(a.corners[k]<4)return "PAIR_KPT_REPROJECTION";
   }
   if(!budget())return "PAIR_BUDGET";
-  const auto& lo=*cubes[0];const auto& hi=*cubes[1];
+  const bool missing_fit=!cubes[0]||!cubes[1];
   const auto single=[&](const LocalCube& q){
     return .5*(supportOn(q,hold[0])+supportOn(q,hold[1]));
   };
-  a.single=std::max(single(lo),single(hi));
+  for(const auto& cube:cubes)if(cube)a.single=std::max(a.single,single(*cube));
   if(train.size()>1600){
     std::vector<PhysicalSample> sub;
     for(size_t i=0;i<1600;++i)sub.push_back(train[i*train.size()/1600]);
@@ -110,9 +120,10 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
   if(auto q=fitLocalCube(whole,cloud,.35,false,up))a.single=std::max(a.single,single(*q));
   if(auto q=fitLocalCube(whole,cloud,.20,false,up))a.top=single(*q);
   if(a.top>=.78)return "PAIR_COMPETING_200";
-  if(a.single>=.78||a.single+.15>=.5*(a.support[0]+a.support[1]))return "PAIR_SINGLE";
-  a.contact=physicalLayerContact(lo,hi,up);
-  if(!a.contact)return "PAIR_CONTACT";
+  if(a.single>=.78||(!missing_fit&&a.single+.15>=.5*(a.support[0]+a.support[1])))return "PAIR_SINGLE";
+  a.contact=!missing_fit&&physicalLayerContact(*cubes[0],*cubes[1],up);
+  const bool refit=!a.contact;
+  if(refit&&!verified)return "PAIR_CONTACT";
   if(!budget())return "PAIR_BUDGET";
   const auto fit_depth=[&](int x,int y){
     return withheld.at<uint8_t>(y,x)?0.:depth(x,y);
@@ -120,20 +131,37 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
   auto volume=b130StackPreview(train,whole,up,mask,hsv,double(hsv.cols)/raw.cols,
     double(hsv.rows)/raw.rows,K,D,cv::boundingRect(mask),layers[0].box.class_id,fit_depth,budget);
   if(!budget())return "PAIR_BUDGET";
-  if(volume.cells.size()!=2)return "PAIR_VOLUME";
+  if(volume.cells.size()!=2)return missing_fit?"PAIR_JOINT_FIT":refit?"PAIR_CONTACT":"PAIR_VOLUME";
+  if(refit&&!physicalLayerContact(volume.cells[0],volume.cells[1],up))return "PAIR_REFIT_CONTACT";
   for(int k=0;k<2;++k){
-    if((cubes[k]->center-volume.cells[k].center).norm()>.085)return "PAIR_CENTER";
+    if(cubes[k]&&(cubes[k]->center-volume.cells[k].center).norm()>.085)return "PAIR_CENTER";
+    if(refit){
+      a.support[k]=supportOn(volume.cells[k],hold[k]);
+      a.corners[k]=cornerSupport(volume.cells[k],det[k],K,D);
+      if(a.support[k]<.78||a.corners[k]<4)return "PAIR_REFIT_HOLDOUT_OR_KPT";
+    }
     const auto& b=volume.boxes[k];
     PoseBox box;box.x1=b[0];box.y1=b[1];box.x2=b[2];box.y2=b[3];
     if(!(bboxIoU(box,layers[k].box)>=.55))return "PAIR_PROJECTION";
     volume.evidence_samples.insert(volume.evidence_samples.end(),hold[k].begin(),hold[k].end());
   }
+  if(refit)for(const auto& cell:volume.cells)a.single=std::max(a.single,single(cell));
+  if(a.single+.15>=.5*(a.support[0]+a.support[1]))return "PAIR_SINGLE";
   volume.evidence_mask=mask;
   const auto e=b130MeasureLayerEvidence(volume,raw,hsv,rgb,layers[0].box.class_id,K,D,depth,budget,band_step);
   a.seam=e[0].extent.valid&&e[1].extent.valid&&e[0].face_axis==e[1].face_axis&&e[0].face_sign==e[1].face_sign;
-  const Eigen::Vector3d delta=hi.center-lo.center;
+  const Eigen::Vector3d delta=refit?volume.cells[1].center-volume.cells[0].center:
+    cubes[1]->center-cubes[0]->center;
   if(!budget())return "PAIR_BUDGET";
+  if(refit&&!a.seam)return "PAIR_REFIT_NO_MEASURED_SEAM";
   if(!supportsLayers(a.seam,true,a.contact,(delta-up*delta.dot(up)).norm()))return "PAIR_UNKNOWN_STRUCTURE";
+  a.contact=true;
+  a.contact_refit=refit;
+  a.independent_fit_missing=missing_fit;
+  if(verified){
+    const auto& center=refit?volume.cells[1].center:cubes[1]->center;
+    *verified=VerifiedPair{{layers[0].box,layers[1].box},{center.x(),center.y(),center.z()}};
+  }
   return "SHADOW_PAIR_SUPPORTED";
 }
 }
