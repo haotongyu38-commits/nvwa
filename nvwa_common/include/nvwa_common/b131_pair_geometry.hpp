@@ -14,6 +14,7 @@ struct PairAudit {
   std::array<double,2> support{{-1.,-1.}};
   double single=-1.,top=-1.;
   int volume_trials=0;
+  const char* volume_reason="NOT_RUN";
   bool contact=false,seam=false,contact_refit=false,independent_fit_missing=false;
 };
 
@@ -214,6 +215,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     double(hsv.rows)/raw.rows,K,D,cv::boundingRect(mask),layers(0).box.class_id,
     fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask);
   a.volume_trials=volume.trials;
+  a.volume_reason=volume.reason;
   if(!budget())return "PAIR_BUDGET";
   if(volume.cells.size()!=2){
     if(rejected)return rejected;

@@ -13,9 +13,30 @@ int main(){
   filter.begin(33333334);
   auto s=filter.update(1,11,r);
   assert((s[0]-r[0]).norm()>.005);
-  assert((s[0]+s[2]-r[0]-r[2]).norm()<1e-9);
+  assert((s[0]+s[2]-r[0]-r[2]).norm()<.024);
   assert(std::abs((s[1]-s[0]).dot(s[3]-s[0]))<1e-9);
   assert(filter.update(1,11,r)==r); // one-to-one
+  // A stationary face with noisy depth centers should move less, while a
+  // large current camera movement remains bounded relative to the observation.
+  b131::FacePreview still;
+  double raw_motion=0.,filtered_motion=0.;
+  V last_raw=V::Zero(),last_filtered=V::Zero();
+  for(int n=0;n<30;++n){
+    auto measured=q;
+    const double jitter=n%2?.004:-.004;
+    for(auto& p:measured)p.x()+=jitter;
+    still.begin(1+n*33333333LL);
+    const auto shown=still.update(1,20,measured);
+    const V raw_center=(measured[0]+measured[2])*.5;
+    const V shown_center=(shown[0]+shown[2])*.5;
+    if(n){raw_motion+=(raw_center-last_raw).norm();filtered_motion+=(shown_center-last_filtered).norm();}
+    last_raw=raw_center;last_filtered=shown_center;
+  }
+  assert(filtered_motion<.65*raw_motion);
+  auto moved=q;for(auto& p:moved)p.x()+=.08;
+  still.begin(1+30*33333333LL);
+  const auto shown=still.update(1,20,moved);
+  assert(((shown[0]+shown[2]-moved[0]-moved[2])*.5).norm()<.0121);
   filter.begin(66666667);
   assert(filter.update(1,12,q)==q);
   filter.begin(99999999);

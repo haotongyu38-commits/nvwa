@@ -4171,6 +4171,7 @@ private:
       add(row,"b131_pair_single",std::to_string(audit.single));
       add(row,"b131_pair_top",std::to_string(audit.top));
       add(row,"b131_pair_volume_trials",std::to_string(audit.volume_trials));
+      add(row,"b131_pair_volume_reason",audit.volume_reason);
       add(row,"b131_child_contact",audit.contact?"true":"false");
       add(row,"b131_seam_both",audit.seam?"true":"false");
       add(row,"b131_pair_contact_refit",audit.contact_refit?"true":"false");
@@ -4193,6 +4194,7 @@ private:
               job.far_band_step,second_audit,&job.second_verified_pair);
           }catch(const std::exception&){result="PAIR_ERROR";}
           add(row,"b131_second_pair_volume_trials",std::to_string(second_audit.volume_trials));
+          add(row,"b131_second_pair_volume_reason",second_audit.volume_reason);
           add(row,"b131_second_pair_support",cv::format("%.4f,%.4f",second_audit.support[0],second_audit.support[1]));
           add(row,"b131_second_pair_corners",cv::format("%d,%d",second_audit.corners[0],second_audit.corners[1]));
           add(row,"b131_second_pair_ms",std::to_string((steadyNs()-second_started)*1e-6));

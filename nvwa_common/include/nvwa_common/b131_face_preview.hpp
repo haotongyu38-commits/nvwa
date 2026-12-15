@@ -42,8 +42,19 @@ public:
       }
     }
     if(match!=previous_.end()){
-      // Follow translation immediately. Re-orthogonalize the two axes
-      // together so a noisy corner cannot shear a rectangle.
+      // Blend small center changes as one rigid translation. Large changes
+      // follow the new observation promptly, and a bounded correction keeps
+      // the overlay near the current face during camera movement.
+      const V delta=c-match->center;
+      const double noise=std::clamp(.035*side,.003,.012);
+      const double weight=std::clamp(delta.norm()/noise,.25,1.);
+      V center=match->center+weight*delta;
+      const V correction=center-c;
+      const double bound=std::clamp(.035*side,.003,.012);
+      if(correction.norm()>bound)center=c+correction*(bound/correction.norm());
+      fresh.center=center;
+      // Re-orthogonalize the two axes together so a noisy corner cannot
+      // shear a rectangle.
       const auto half=[&](int k)->V{
         const V now=(q[k]-q[0])*.5,old=(aligned[k]-aligned[0])*.5;
         return .30*now+.70*old;
@@ -51,7 +62,7 @@ public:
       const V u=half(1),v=half(3);
       const V w=(v-u*(u.dot(v)/u.squaredNorm())).normalized()*v.norm();
       fresh.offsets={-u-w,u-w,u+w,w-u};
-      for(int i=0;i<4;++i)q[i]=c+fresh.offsets[i];
+      for(int i=0;i<4;++i)q[i]=fresh.center+fresh.offsets[i];
       previous_.erase(match);
     }
     current_.push_back(fresh);
