@@ -1,0 +1,56 @@
+{
+ "format": "yolov11_seg",
+ "task": "segment",
+ "classes": [
+  "block350_red",
+  "block350_blue",
+  "top200"
+ ],
+ "imgsz": 640,
+ "batch": 1,
+ "input": {
+  "name": "images",
+  "shape": [
+   1,
+   3,
+   640,
+   640
+  ],
+  "dtype": "float32",
+  "layout": "NCHW",
+  "color": "RGB",
+  "norm": "1/255",
+  "letterbox_pad": 114
+ },
+ "outputs": {
+  "output0": [
+   1,
+   39,
+   8400
+  ],
+  "output1": [
+   1,
+   32,
+   160,
+   160
+  ]
+ },
+ "mask_coefficients": 32,
+ "tensorrt": "10.13.2.6",
+ "precision": "fp16",
+ "source_pt": "/data/workspace/nvwa/runs/yolo11_tower/seg/weights/best.pt",
+ "source_pt_sha256": "3d705e1755b26c898d691230afb622849101bf3a00bf927641e0b4ac770b38b8",
+ "source_pt_bytes": 20505572,
+ "engine_sha256": "a731bb7be966fe0be0d75453054bbf371b9a6ee0cbcb1e8528b58e1acb655d8d",
+ "engine_bytes": 27242836,
+ "training_dataset": "tower_v3/task_seg (13600 train / 2040 val / 1360 test frames)",
+ "training_metrics": {
+  "box_mAP50": 0.9879,
+  "box_mAP50_95": 0.9371,
+  "mask_mAP50": 0.9539,
+  "mask_mAP50_95": 0.756
+ },
+ "contract": "tensorrt_box_pipeline_node.cpp:233 requires images/output0/output1, 3 classes, 32 mask coefficients; trt_seg_runtime.hpp:32 isR9Layout requires 640/8400/39/160",
+ "replaces": "r9_box_instance_seg_fp16.engine.r9v17.bak (sha256 f8ca13aac68c0ebb...)",
+ "note": "seg_confidence in configs/bringup/b56_r9.yaml was tuned for the previous nano model; re-measure on B131 frames before trusting recall."
+}

@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# B132: B131 的独立分支，唯一差别是实例分割模型换成 tower_v3 训练的 yolo11s-seg。
+# 与 nvwa_b131 完全隔离：自己的 worktree、自己的 build/install、自己的 debug 目录前缀、
+# 自己的 ROS domain、自己的引擎摘要清单。
+#
+#   bash scripts/b132.sh engines      # 校验三个引擎的摘要与契约（不做别的）
+#   bash scripts/b132.sh build        # 编译（首次较慢）
+#   bash scripts/b132.sh check        # 编译并跑单元测试（不依赖 GPU/相机）
+#   bash scripts/b132.sh run          # 起车（preview 模式）
+#   bash scripts/b132.sh debug [preview|shadow]
+set -eo pipefail
+cd "$(dirname "$0")/.."
+root="$PWD"
+cmd="${1:-help}"
+if (( $# )); then shift; fi
+
+# ---- 与 131 隔离的运行期差异 ----
+export NVWA_TREE_ROOT="$root"
+export B132_DEBUG_PREFIX="${B132_DEBUG_PREFIX:-$HOME/nvwa_b132_debug_}"
+export B128_METRIC_RECT="${B128_METRIC_RECT:-off}" B128_ZOOM=off
+export B130_STACK=1 B130_MATERIAL=1 B131_SEG_ROI="${B131_SEG_ROI:-1}"
+export B131_LOW_CONF_PROPOSALS="${B131_LOW_CONF_PROPOSALS:-1}"
+
+# TensorRT 运行时库（trtexec / C++ 节点都要）
+TRT_ROOT="${TRT_ROOT:-/usr/local/TensorRT-10.13.2.6}"
+if [[ -d "$TRT_ROOT/lib" ]]; then
+  export TENSORRT_ROOT="$TRT_ROOT"
+  case ":${LD_LIBRARY_PATH:-}:" in *":$TRT_ROOT/lib:"*) ;; *) export LD_LIBRARY_PATH="$TRT_ROOT/lib:${LD_LIBRARY_PATH:-}" ;; esac
+fi
+
+# ---- 引擎摘要校验：同名文件被换掉必须被发现 ----
+# b123.sh 只钉了 ROI 引擎（~/.config/nvwa/b123_roi.sha256），B132 把三个引擎都钉住。
+verify_engines() {
+  local dir="$root/models/b56/r9" sums="$root/models/b56/r9/SHA256SUMS"
+  [[ -r "$sums" ]] || { echo "[B132] 缺少引擎清单 $sums" >&2; return 1; }
+  local rc=0
+  while read -r want file; do
+    [[ -z "$want" || "$want" == \#* ]] && continue
+    local path="$dir/${file#\*}"
+    [[ -f "$path" ]] || { echo "[B132] 缺少引擎 ${file#\*}" >&2; rc=1; continue; }
+    local got
+    got="$(sha256sum "$path" | cut -d' ' -f1)"
+    if [[ "$got" != "$want" ]]; then
+      echo "[B132] 引擎摘要不一致: ${file#\*}" >&2
+      echo "        清单 $want" >&2
+      echo "        实际 $got" >&2
+      rc=1
+    fi
+  done < "$sums"
+  (( rc == 0 )) && echo "[B132] 三个引擎摘要校验通过"
+  return $rc
+}
+
+case "$cmd" in
+  engines)
+    verify_engines
+    python3 "$root/scripts/b132_seg_export.py" \
+      --inspect "$root/models/b56/r9/r9_box_instance_seg_fp16.engine"
+    ;;
+  build)
+    verify_engines
+    exec bash scripts/b123.sh build ;;
+  build-lowmem)
+    verify_engines
+    export MAKEFLAGS=-j1 CMAKE_BUILD_PARALLEL_LEVEL=1
+    echo "[B132] Low-memory build: sequential packages, one compile job."
+    exec bash scripts/b123.sh build --low-memory ;;
+  check)
+    tmp="$(mktemp -d)"
+    trap 'rm -f "$tmp/check"; rmdir "$tmp"' EXIT
+    for t in preview_tower_semantics weighted_preview_fusion b131_far_instance b131_seg_proposal b130_stack b130_seam_core b130_display_policy; do
+      g++ -std=c++17 -O2 -pthread -Invwa_common/include "nvwa_common/test/test_$t.cpp" -o "$tmp/check"
+      "$tmp/check"
+    done
+    python3 scripts/b54_debug_capture.py --self-test
+    python3 -B scripts/test_b131_audit.py
+    ;;
+  baseline|shadow|run)
+    verify_engines
+    case "$cmd" in
+      baseline) export B131_MODE=off ;;
+      shadow) export B131_MODE=shadow ;;
+      run) export B131_MODE=preview ;;
+    esac
+    unset B130_CAPTURE_DIR B131_CAPTURE
+    exec bash scripts/b123.sh run three ;;
+  debug|capture)
+    verify_engines
+    export B131_MODE="${1:-preview}" B131_CAPTURE=events
+    case "$B131_MODE" in
+      preview) export B131_SHOW_UNVERIFIED="${B131_SHOW_UNVERIFIED:-0}" ;;
+      shadow) ;;
+      *) echo "Use debug [preview|shadow]" >&2; exit 2 ;;
+    esac
+    exec bash scripts/b130_capture.sh ;;
+  mark)
+    shopt -s nullglob
+    dirs=()
+    for f in "$HOME"/nvwa_b132_debug_*/active.pid; do
+      read -r pid < "$f" || continue
+      if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then dirs+=("${f%/*}"); fi
+    done
+    [[ ${#dirs[@]} == 1 ]] || { echo "Expected one active debug session. Found ${#dirs[@]}." >&2; exit 2; }
+    touch "${dirs[0]}/frames/TRIGGER"
+    echo "Manual capture requested in ${dirs[0]}" ;;
+  audit) exec python3 scripts/b131_audit.py "$@" ;;
+  replay) exec bash scripts/b128_replay.sh replay "$@" ;;
+  *) echo "Usage: bash scripts/b132.sh engines|build|build-lowmem|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR|replay ..."; exit 2 ;;
+esac

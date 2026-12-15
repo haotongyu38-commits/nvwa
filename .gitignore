@@ -7,3 +7,9 @@
 !/debug/.gitignore
 __pycache__/
 *.pyc
+
+# B132: model binaries stay local (25-40 MB each); manifests and digests are tracked
+models/b56/r9/*.engine
+models/b56/r9/*.engine.*.bak
+models/b56/r9/*.pt
+models/b56/r9/*.onnx

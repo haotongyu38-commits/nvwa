@@ -8,7 +8,7 @@ out="$HOME/nvwa_b130_capture_$stamp"
 label=B130
 if [[ "${B131_CAPTURE:-}" == events ]]; then
   label=B131
-  out="$HOME/nvwa_b131_debug_$stamp"
+  out="${B132_DEBUG_PREFIX:-$HOME/nvwa_b132_debug_}$stamp"
 fi
 mkdir -p "$out/frames"
 export B130_CAPTURE_DIR="$out/frames"
