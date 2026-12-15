@@ -1,0 +1,48 @@
+#include <nvwa_common/b131_pair_geometry.hpp>
+#include <cassert>
+#include <iostream>
+using namespace nvwa;
+int main(){
+  cv::Mat K=(cv::Mat_<double>(3,3)<<700,0,320,0,700,240,0,0,1);
+  cv::Mat raw(480,640,CV_8UC3,cv::Scalar(160,30,20)),hsv;
+  std::array<SegInstance,2> layers;
+  std::array<PoseBox,2> det;
+  for(int i=0;i<2;++i){
+    const int y=240-i*98;
+    auto& m=layers[i];
+    m.box={271,float(y),369,float(y+98),.96f,1};
+    m.mask.resize(raw.total());
+    for(int j=y;j<y+98;++j)std::fill_n(m.mask.begin()+640*j+271,98,255);
+    det[i]=m.box;
+    for(int k=0;k<4;++k)det[i].keypoints[k]={k%2?271.f:369.f,float(y+98*(k/2)),.8f};
+  }
+  auto depth=[](int x,int y){return x>=271&&x<369&&y>=142&&y<338?2.5:3.5;};
+  auto run=[&](bool allow,bool corrupt=false,bool small=false){
+    auto sample=[&](const SegInstance& m,int){
+      std::vector<PhysicalSample> s;
+      for(int y=int(m.box.y1);y<m.box.y2;y+=3)for(int x=271;x<369;x+=3){
+        double z=depth(x,y);
+        if(corrupt&&((unsigned(x)*2654435761u+unsigned(y)*2246822519u)>>30)==0)z+=.6;
+        const double focal=small?1225.:700.;
+        s.push_back({{x,y},{(x-320)*z/focal,(y-240)*z/focal,z}});
+      }
+      return s;
+    };
+    cv::cvtColor(raw,hsv,cv::COLOR_BGR2HSV);
+    b131::PairAudit audit;
+    auto intrinsics=K.clone();
+    if(small)intrinsics.at<double>(0,0)=intrinsics.at<double>(1,1)=1225.;
+    std::string result=b131::checkPair(layers,det,raw,hsv,false,intrinsics,{},Eigen::Vector3d(0,-1,0),
+      sample,depth,[&]{return allow;},true,audit);
+    std::cerr<<result<<"\n";
+    return result;
+  };
+  assert(run(false)=="PAIR_BUDGET");
+  assert(run(true)=="PAIR_UNKNOWN_STRUCTURE");
+  raw.rowRange(238,242).setTo(cv::Scalar(76,15,10));
+  assert(run(true)=="SHADOW_PAIR_SUPPORTED");
+  assert(run(true,false,true)=="PAIR_COMPETING_200");
+  assert(run(true,true)=="PAIR_HOLDOUT");
+  det[1].keypoints={};
+  assert(run(true)=="PAIR_KPT_REPROJECTION");
+}

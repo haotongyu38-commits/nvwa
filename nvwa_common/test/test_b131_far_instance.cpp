@@ -1,5 +1,5 @@
 #include <nvwa_common/b131_stability.hpp>
-#include <nvwa_common/b131_far_instance.hpp>
+#include <nvwa_common/b131_pair_shadow.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <cassert>
 #include <atomic>
@@ -14,6 +14,26 @@ static SegInstance rect(int x,int y,int w,int h,int c=1){
   return s;
 }
 int main(){
+  {
+    const auto lo=rect(600,310,92,90),hi=rect(605,220,92,90);
+    auto depth=[](int,int){return 2.5;};
+    const auto request=b131::selectPair({hi,lo},W,H,635,depth);
+    assert(request.valid()&&request.lower==1&&request.upper==0);
+    assert(request.target.parent<0&&request.target.tile.w>=384);
+    assert(!b131::selectPair({lo},W,H,635,depth).valid());
+    assert(!b131::selectPair({hi,rect(600,310,92,90,0)},W,H,635,depth).valid());
+    assert(!b131::selectPair({hi,rect(700,310,92,90)},W,H,635,depth).valid());
+    assert(!b131::selectPair({hi,lo},W,H,635,[](int,int y){return y<310?2.5:0.;}).valid());
+    assert(!b131::selectPair({hi,lo},W,H,635,[](int,int y){return y<310?2.5:2.9;}).valid());
+    const auto match=[&](std::vector<int> indices){
+      return b131::associatePair(request,{hi,lo},{lo,hi},{hi.box,lo.box},indices,W,H);
+    };
+    const auto pair=match({1,0});
+    assert(pair.lower==0&&pair.upper==1);
+    assert(!match({0,0}).valid()&&!match({1,-1}).valid());
+    assert(!b131::associatePair(request,{hi,lo},{lo,hi,lo},
+      {lo.box,hi.box,lo.box},{0,1,2},W,H).valid());
+  }
   {
     // Two blue faces at 2.5 m. A plain wall, gradual gradient, small
     // accent or unsupported lower face must not be split at mid-height.

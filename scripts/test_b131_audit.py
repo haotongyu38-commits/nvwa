@@ -28,6 +28,22 @@ class AuditTests(unittest.TestCase):
             self.assertIn("MATERIAL", lines[0])
             self.assertIn("frames=0", lines[1])
 
+    def test_pair_shadow(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = Log(root/"session_test.jsonl.gz", {"start_unix_ns": 1, "b131_events": True})
+            for seq, result in enumerate(("PAIR_NO_UNIQUE_MATCH", "PAIR_HOLDOUT", "SHADOW_PAIR_SUPPORTED"), 1):
+                values = dict(sequence=str(seq), b131_parent="-1", b131_proposal="RAW_SEG_PAIR",
+                              b131_crop_pass="true", b131_children="PAIR_DET_SEG" if seq>1 else "NO_PAIR",
+                              b131_result=result)
+                log.emit(dict(kind="diag", topic=TRACE, stamp_ns=seq*1000, rows=[
+                    dict(name="b53/frame", values=list(values.items()), message=""),
+                    dict(name=GEOM, values=[("sequence", str(seq))], message="")]))
+            log.close("test")
+            counts = audit(root, root/"report")["counts"]
+            self.assertEqual([counts["pair_shadow_"+key] for key in
+                              ("requests", "crops", "matched", "supported")], [3, 3, 2, 1])
+
     def test_pair_and_rotation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
