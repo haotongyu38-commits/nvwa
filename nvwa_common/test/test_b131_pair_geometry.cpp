@@ -43,6 +43,10 @@ int main(){
   assert(run(true)=="SHADOW_PAIR_SUPPORTED");
   assert(run(true,false,true)=="PAIR_COMPETING_200");
   assert(run(true,true)=="PAIR_HOLDOUT");
+  layers[1].box.class_id=0;
+  assert(run(true)=="PAIR_LAYER_MATERIAL");
+  raw.rowRange(142,240).setTo(cv::Scalar(10,10,215));
+  assert(run(true)=="SHADOW_PAIR_SUPPORTED");
   det[1].keypoints={};
   assert(run(true)=="PAIR_KPT_REPROJECTION");
 }

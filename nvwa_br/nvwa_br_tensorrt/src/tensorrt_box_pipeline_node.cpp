@@ -884,7 +884,7 @@ private:
                   if(pair_shadow){
                     auto& observation=job->seg_roi[k].emplace(job->local_layers->at(k).box);
                     observation.keypoints=local.points;
-                    job->local_roi_state[k]=job->pair_crop_masks[k]>=0?"PAIR_CROP_SEG":"PAIR_RAW_SEG";
+                    job->local_roi_state[k]="PAIR_SEG_KPT8";
                   }else if(pi>=0){
                     job->zoom_pose.at(size_t(pi)).keypoints=local.points;
                     job->local_roi_state[k]="DET_SEG";
@@ -4130,8 +4130,12 @@ private:
       try{verdict=evaluate_pair();}catch(const std::exception&){verdict="PAIR_ERROR";}
       auto& row=task.status[0];
       add(row,"b131_pair_indices",cv::format("%d,%d",job.pair_search.lower,job.pair_search.upper));
-      add(row,"b131_pair_masks_source",cv::format("%s,%s",
-        job.pair_crop_masks[0]>=0?"CROP_SEG":"RAW_SEG",job.pair_crop_masks[1]>=0?"CROP_SEG":"RAW_SEG"));
+      const auto mask_source=[&](int k){
+        if(job.pair_crop_masks[k]>=0)return "CROP_SEG";
+        const int index=k?job.pair_search.upper:job.pair_search.lower;
+        return size_t(index)<job.seg_frame.instances.size()?"RAW_SEG":"WEAK_SEG";
+      };
+      add(row,"b131_pair_masks_source",cv::format("%s,%s",mask_source(0),mask_source(1)));
       add(row,"b131_pair_roi",cv::format("%s,%s",job.local_roi_state[0],job.local_roi_state[1]));
       add(row,"b131_pair_train",cv::format("%d,%d",audit.train[0],audit.train[1]));
       add(row,"b131_pair_held",cv::format("%d,%d",audit.held[0],audit.held[1]));
@@ -8529,10 +8533,18 @@ private:
     if(target.parent>=0)return target;
     if(job.targeted()){
       job.pair_search=nvwa::b131::selectPair(job.seg_frame.instances,int(im.width),int(im.height),
-        match.info->k[4],depth_at);
+        match.info->k[4],depth_at,nullptr,true);
       if(job.pair_search.valid()){
         job.proposal_reason="RAW_SEG_PAIR";
         return job.pair_search.target;
+      }
+      if(!job.far_proposals.empty()){
+        job.pair_search=nvwa::b131::selectPair(job.seg_frame.instances,int(im.width),int(im.height),
+          match.info->k[4],depth_at,&job.far_proposals,true);
+        if(job.pair_search.valid()){
+          job.proposal_reason="RAW_WEAK_SEG_PAIR";
+          return job.pair_search.target;
+        }
       }
     }
     if(!job.far_proposals.empty()){
@@ -8787,7 +8799,7 @@ private:
             job.zoom_seg,job.zoom_pose,assoc.seg_to_pose,int(job.image->width),int(job.image->height));
           split.reason=job.far_children.reason;
           job.pair_crop_masks=nvwa::b131::pairCropMasks(job.pair_search,job.seg_frame.instances,
-            job.zoom_seg,int(job.image->width),int(job.image->height));
+            job.zoom_seg,int(job.image->width),int(job.image->height),&job.far_proposals);
           auto masks=std::make_shared<std::array<nvwa::SegInstance,2>>();
           for(int k=0;k<2;++k){
             const int crop_index=job.pair_crop_masks[k];
@@ -8796,7 +8808,9 @@ private:
               decisions[crop_index]="PAIR_CROP_SEG";
             }else{
               const int raw_index=k?job.pair_search.upper:job.pair_search.lower;
-              (*masks)[k]=job.seg_frame.instances.at(raw_index);
+              const size_t raw_count=job.seg_frame.instances.size();
+              (*masks)[k]=size_t(raw_index)<raw_count?job.seg_frame.instances.at(raw_index):
+                job.far_proposals.at(size_t(raw_index)-raw_count);
             }
           }
           job.local_layers=std::move(masks);
@@ -8986,7 +9000,7 @@ private:
         collect_geometry_inputs_?nvwa::SegDecodePolicy::Preview:nvwa::SegDecodePolicy::Strict);
       seg_decode_ms_=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-decode_begin).count();
-      // Explicitly opt-in: the retained archives lack raw logits for same-input A/B.
+      // Keep low-confidence hypotheses separate from published Seg.
       const char* proposal_flag=std::getenv("B131_LOW_CONF_PROPOSALS");
       if(job.targeted()&&proposal_flag&&std::string(proposal_flag)=="1"&&
          seg_conf_>.30&&fresh(job.stamp_ns)){

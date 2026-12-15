@@ -21,6 +21,17 @@ int main(){
     assert(request.valid()&&request.lower==1&&request.upper==0);
     assert(request.target.parent<0&&request.target.tile.w>=384);
     assert(!b131::selectPair({lo},W,H,635,depth).valid());
+    auto weak_hi=hi;
+    weak_hi.box.score=.34f;
+    const std::vector<SegInstance> weak{weak_hi};
+    const auto weak_request=b131::selectPair({lo},W,H,635,depth,&weak);
+    assert(weak_request.valid()&&weak_request.lower==0&&weak_request.upper==1);
+    assert(!b131::selectPair({},W,H,635,depth,&weak).valid());
+    assert(!b131::selectPair({hi},W,H,635,depth,&weak).valid());
+    auto mixed_lo=lo;
+    mixed_lo.box.class_id=0;
+    assert(b131::selectPair({hi,mixed_lo},W,H,635,depth,nullptr,true).valid());
+
     assert(!b131::selectPair({hi,rect(600,310,92,90,0)},W,H,635,depth).valid());
     assert(!b131::selectPair({hi,rect(700,310,92,90)},W,H,635,depth).valid());
     assert(!b131::selectPair({hi,lo},W,H,635,[](int,int y){return y<310?2.5:0.;}).valid());

@@ -9,12 +9,21 @@ struct PairSearch {
 
 // A crop request only. The two raw instance indices must survive unchanged.
 template<class Depth>
-PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double fy,Depth depth){
+PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double fy,Depth depth,
+                      const std::vector<SegInstance>* weak=nullptr,bool allow_mixed=false){
   PairSearch out;
   if(w<384||h<384||w>4096||h>4096||!(fy>0.)||!std::isfinite(fy)||masks.size()>32)return out;
-  std::vector<double> z(masks.size());
-  for(size_t i=0;i<masks.size();++i){
-    const auto& m=masks[i];const auto& b=m.box;
+  const size_t strong=masks.size();
+  const size_t count=strong+std::min(32-strong,weak?weak->size():size_t(0));
+  const auto maskAt=[&](size_t i)->const SegInstance&{
+    return i<strong?masks[i]:weak->at(i-strong);
+  };
+  std::vector<double> z(count);
+  for(size_t i=0;i<count;++i){
+    const auto& m=maskAt(i);const auto& b=m.box;
+    if(i>=strong&&std::any_of(masks.begin(),masks.end(),[&](const auto& accepted){
+      return accepted.box.class_id<2&&bboxIoU(accepted.box,b)>.45;
+    }))continue;
     if(m.mask.size()!=size_t(w)*h||b.class_id<0||b.class_id>1||!std::isfinite(b.score)||
        !(b.x1>=5&&b.y1>=5&&b.x2<=w-5&&b.y2<=h-5&&b.x2-b.x1>=12&&b.y2-b.y1>=12))continue;
     const int step=std::max(1,int(std::ceil(std::sqrt(zoom128::area(b)/320.))));
@@ -33,12 +42,13 @@ PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double f
     z[i]=d;
   }
   double best=-1.;
-  for(size_t i=0;i<masks.size();++i)for(size_t j=0;j<masks.size();++j){
+  for(size_t i=0;i<count;++i)for(size_t j=0;j<count;++j){
+    if((i>=strong)==(j>=strong)&&weak)continue; // second pass needs one accepted Seg
     if(!z[i]||!z[j]||std::abs(z[i]-z[j])>.18)continue;
-    const auto& a=masks[i].box;const auto& b=masks[j].box;
+    const auto& a=maskAt(i).box;const auto& b=maskAt(j).box;
     const double d=.5*(z[i]+z[j]),dy=.5*(a.y1+a.y2-b.y1-b.y2)*d/fy;
     const double width=std::min(a.x2-a.x1,b.x2-b.x1);
-    if(a.class_id!=b.class_id||dy<.24||dy>.46||
+    if((!allow_mixed&&a.class_id!=b.class_id)||dy<.24||dy>.46||
        std::abs(a.x1+a.x2-b.x1-b.x2)>.65*width||
        std::max(a.x2-a.x1,b.x2-b.x1)>1.6*width||
        zoom128::intersectionArea(a,b)>.22*std::min(zoom128::area(a),zoom128::area(b)))continue;
@@ -57,14 +67,18 @@ PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double f
 // Each raw instance provides its own layer anchor. Only take a unique
 // same-class local mask that agrees with this anchor and excludes its sibling.
 inline std::array<int,2> pairCropMasks(const PairSearch& pair,const std::vector<SegInstance>& raw,
-    const std::vector<SegInstance>& local,int w,int h){
+    const std::vector<SegInstance>& local,int w,int h,
+    const std::vector<SegInstance>* weak=nullptr){
   std::array<int,2> selected{{-1,-1}};
-  if(!pair.valid()||size_t(std::max(pair.lower,pair.upper))>=raw.size()||
+  if(!pair.valid()||size_t(std::max(pair.lower,pair.upper))>=raw.size()+(weak?weak->size():0)||
      local.size()>16||w<=0||h<=0)return selected;
+  const auto boxAt=[&](size_t i)->const PoseBox&{
+    return i<raw.size()?raw[i].box:weak->at(i-raw.size()).box;
+  };
   const int indices[]={pair.lower,pair.upper};
   for(int k=0;k<2;++k){
-    const auto& anchor=raw[indices[k]].box;
-    const auto& other=raw[indices[1-k]].box;
+    const auto& anchor=boxAt(indices[k]);
+    const auto& other=boxAt(indices[1-k]);
     for(size_t i=0;i<local.size();++i){
       const auto& mask=local[i];
       if(mask.mask.size()!=size_t(w)*h||mask.box.class_id!=anchor.class_id||

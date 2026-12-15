@@ -56,7 +56,9 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
     std::optional<VerifiedPair>* verified=nullptr){
   if(verified)verified->reset();
   if(!up.allFinite()||std::abs(up.norm()-1.)>1e-5)return "PAIR_GRAVITY";
-  if(raw.empty()||hsv.empty()||layers[0].box.class_id!=layers[1].box.class_id)return "PAIR_INPUT";
+  if(raw.empty()||hsv.empty())return "PAIR_INPUT";
+  for(const auto& layer:layers)if(layer.box.class_id<0||layer.box.class_id>1)return "PAIR_INPUT";
+  const bool mixed=layers[0].box.class_id!=layers[1].box.class_id;
   std::array<std::optional<LocalCube>,2> cubes;
   std::array<std::vector<PhysicalSample>,2> hold;
   std::vector<PhysicalSample> train;
@@ -84,6 +86,15 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
     }
     a.train[k]=int(points.size());a.held[k]=int(hold[k].size());
     if(points.size()<80||hold[k].size()<40)return "PAIR_SPARSE";
+    if(mixed){
+      const int color=b.class_id;
+      const auto matches=std::count_if(hold[k].begin(),hold[k].end(),[&](const auto& sample){
+        const int x=sample.pixel.x*hsv.cols/raw.cols,y=sample.pixel.y*hsv.rows/raw.rows;
+        const auto v=hsv.at<cv::Vec3b>(y,x);
+        return v[1]>=85&&v[2]>=45&&(color==0?(v[0]<19||v[0]>164):(v[0]>=90&&v[0]<=140));
+      });
+      if(matches<.75*hold[k].size())return "PAIR_LAYER_MATERIAL";
+    }
     const double z=medianDepth(points);
     if(!(z>=1.5&&z<=4.))return "PAIR_RANGE";
     const auto measured=measureVisibleEdges(points);
@@ -128,8 +139,11 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
   const auto fit_depth=[&](int x,int y){
     return withheld.at<uint8_t>(y,x)?0.:depth(x,y);
   };
+  const StackUpperMaterial upper{cv::Mat(raw.size(),CV_8UC1,const_cast<uint8_t*>(layers[1].mask.data())),
+    layers[1].box.class_id};
+  const auto* upper_material=mixed?&upper:nullptr;
   auto volume=b130StackPreview(train,whole,up,mask,hsv,double(hsv.cols)/raw.cols,
-    double(hsv.rows)/raw.rows,K,D,cv::boundingRect(mask),layers[0].box.class_id,fit_depth,budget);
+    double(hsv.rows)/raw.rows,K,D,cv::boundingRect(mask),layers[0].box.class_id,fit_depth,budget,3,upper_material);
   if(!budget())return "PAIR_BUDGET";
   if(volume.cells.size()!=2)return missing_fit?"PAIR_JOINT_FIT":refit?"PAIR_CONTACT":"PAIR_VOLUME";
   if(refit&&!physicalLayerContact(volume.cells[0],volume.cells[1],up))return "PAIR_REFIT_CONTACT";
@@ -148,12 +162,12 @@ const char* checkPair(const std::array<SegInstance,2>& layers,const std::array<P
   if(refit)for(const auto& cell:volume.cells)a.single=std::max(a.single,single(cell));
   if(a.single+.15>=.5*(a.support[0]+a.support[1]))return "PAIR_SINGLE";
   volume.evidence_mask=mask;
-  const auto e=b130MeasureLayerEvidence(volume,raw,hsv,rgb,layers[0].box.class_id,K,D,depth,budget,band_step);
+  const auto e=b130MeasureLayerEvidence(volume,raw,hsv,rgb,layers[0].box.class_id,K,D,depth,budget,band_step,upper_material);
   a.seam=e[0].extent.valid&&e[1].extent.valid&&e[0].face_axis==e[1].face_axis&&e[0].face_sign==e[1].face_sign;
   const Eigen::Vector3d delta=refit?volume.cells[1].center-volume.cells[0].center:
     cubes[1]->center-cubes[0]->center;
   if(!budget())return "PAIR_BUDGET";
-  if(refit&&!a.seam)return "PAIR_REFIT_NO_MEASURED_SEAM";
+  if((refit||mixed)&&!a.seam)return "PAIR_NO_MEASURED_SEAM";
   if(!supportsLayers(a.seam,true,a.contact,(delta-up*delta.dot(up)).norm()))return "PAIR_UNKNOWN_STRUCTURE";
   a.contact=true;
   a.contact_refit=refit;

@@ -9,6 +9,12 @@
 #include <optional>
 
 namespace nvwa {
+// Optional second material for two current, independently segmented layers.
+struct StackUpperMaterial {
+  cv::Mat mask;
+  int color;
+  int at(int x,int y,int lower_color)const{return mask.at<uint8_t>(y,x)?color:lower_color;}
+};
 struct B130StackPreview {
   std::vector<LocalCube> cells;
   std::array<std::array<double,4>,2> boxes{};
@@ -28,14 +34,18 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
     const MeasuredCuboid& measured,const Eigen::Vector3d& up,
     const cv::Mat& mask,const cv::Mat& hsv,double sx,double sy,
     const cv::Mat& K,const cv::Mat& D,const cv::Rect& box,int color,
-    Depth depth,Budget budget,int padding_divisor=3){
+    Depth depth,Budget budget,int padding_divisor=3,
+    const StackUpperMaterial* upper=nullptr){
   using namespace b130_stack;
   B130StackPreview out;
   if(samples.size()<150||samples.size()>1600||color<0||color>1||!up.allFinite()||
       std::abs(up.norm()-1.)>1e-5||mask.type()!=CV_8UC1||hsv.type()!=CV_8UC3||
       !(sx>0.&&sy>0.)||box.area()<=0){out.reason="INVALID_INPUT";return out;}
+  if(upper&&(upper->mask.type()!=CV_8UC1||upper->mask.size()!=mask.size()||
+      upper->color<0||upper->color>1)){out.reason="INVALID_UPPER_MATERIAL";return out;}
   auto pure=[&](int x,int y){const auto v=hsv.at<cv::Vec3b>(std::clamp(int(y*sy),0,hsv.rows-1),std::clamp(int(x*sx),0,hsv.cols-1));
-    return v[1]>=85&&v[2]>=45&&(color==0?(v[0]<19||v[0]>164):(v[0]>=90&&v[0]<=140));};
+    const int expected=upper?upper->at(x,y,color):color;
+    return v[1]>=85&&v[2]>=45&&(expected==0?(v[0]<19||v[0]>164):(v[0]>=90&&v[0]<=140));};
   std::vector<V> p,normals;std::vector<double> heights,zs;
   for(const auto& s:samples){if(s.pixel.x<0||s.pixel.y<0||s.pixel.x>=mask.cols||s.pixel.y>=mask.rows||!s.point.allFinite()||!pure(s.pixel.x,s.pixel.y))continue;
     p.push_back({s.point.x(),s.point.y(),s.point.z()});heights.push_back(s.point.dot(up));zs.push_back(s.point.z());}
@@ -151,17 +161,21 @@ struct B130LayerEvidence {
 template<class Depth,class Budget>
 inline std::array<B130LayerEvidence,2> b130MeasureLayerEvidence(
     const B130StackPreview& fit,const cv::Mat& raw,const cv::Mat& hsv,bool rgb,int color,
-    const cv::Mat& K,const cv::Mat& D,Depth depth,Budget budget,bool band_step=false){
+    const cv::Mat& K,const cv::Mat& D,Depth depth,Budget budget,bool band_step=false,
+    const StackUpperMaterial* upper=nullptr){
   std::array<B130LayerEvidence,2> out{};
   if(fit.cells.size()!=2||fit.evidence_samples.size()<150||raw.type()!=CV_8UC3||
       hsv.empty()||hsv.type()!=CV_8UC3||raw.size()!=fit.evidence_mask.size()||
       fit.evidence_mask.type()!=CV_8UC1||!budget())return out;
+  if(upper&&(upper->mask.type()!=CV_8UC1||upper->mask.size()!=raw.size()||
+      upper->color<0||upper->color>1))return out;
   const auto& low=fit.cells[0];const auto& high=fit.cells[1];
   if(!low.center.allFinite()||!high.center.allFinite()||!low.axes.allFinite()||!high.axes.allFinite())return out;
   const double sx=double(hsv.cols)/raw.cols,sy=double(hsv.rows)/raw.rows;
   const auto pure=[&](int x,int y){
     const auto v=hsv.at<cv::Vec3b>(std::clamp(int(y*sy),0,hsv.rows-1),std::clamp(int(x*sx),0,hsv.cols-1));
-    return v[1]>=85&&v[2]>=45&&(color==0?(v[0]<=18||v[0]>=165):(v[0]>=90&&v[0]<=140));
+    const int expected=upper?upper->at(x,y,color):color;
+    return v[1]>=85&&v[2]>=45&&(expected==0?(v[0]<=18||v[0]>=165):(v[0]>=90&&v[0]<=140));
   };
   const auto lum=[&](int x,int y){const auto a=raw.at<cv::Vec3b>(y,x);return .299*a[rgb?0:2]+.587*a[1]+.114*a[rgb?2:0];};
   const auto point=[](const Eigen::Vector3d& a){return cv::Point3d(a.x(),a.y(),a.z());};

@@ -97,7 +97,7 @@ def write_overview(path, stats, root):
         f"隐藏孤立色块 {c.get('b131_isolated_hidden', 0)} 个。同色层缝候选 {c.get('b131_seam_pairs', 0)} 对，其中新增待拟合掩膜 {c.get('b131_seam_masks', 0)} 个。候选不计为实测。",
         f"独立 RGB-D 扫描找到 {c.get('b131_scan_count', 0)} 个候选，新增搜索区 {c.get('b131_scan_rois', 0)} 个，最终补显 {c.get('b131_scan_drawn', 0)} 个。",
         f"高框目标 {c['target_frames']} 帧，局部重推调度 {c['crop_frames']} 帧，找到子掩膜对 {c['pair_frames']} 帧。",
-        f"双实例请求 {c.get('pair_shadow_requests', 0)} 帧，重推 {c.get('pair_shadow_crops', 0)} 帧，Detect 双匹配 {c.get('pair_shadow_matched', 0)} 帧，两层角点就绪 {c.get('pair_shadow_kpt_ready', 0)} 帧，独立验证通过 {c.get('pair_shadow_supported', 0)} 帧。",
+        f"双实例请求 {c.get('pair_shadow_requests', 0)} 帧，重推 {c.get('pair_shadow_crops', 0)} 帧，Detect 双匹配 {c.get('pair_shadow_matched', 0)} 帧，两层角点就绪 {c.get('pair_shadow_kpt_ready', 0)} 帧，独立验证通过 {c.get('pair_shadow_supported', 0)} 帧。低置信补层请求 {c.get('weak_pair_requests', 0)} 帧，通过 {c.get('weak_pair_verified', 0)} 帧。",
         f"有当帧塔卡 {c.get('current_tower_frames', 0)} 帧，当前塔数变化 {c.get('current_count_transitions', 0)} 次。双层当帧补入 {c.get('pair_preview_admitted', 0)} 帧，联合拟合通过 {c.get('pair_contact_refit', 0)} 帧，其中补回某层独立拟合失败 {c.get('pair_independent_fit_recovered', 0)} 帧。",
         f"几何候选 {c['candidates']} 个，平面 {c['plane']} 个，CAD 可用 {c['cad']} 个，其中历史保持 {c['cad_coast']} 个。",
         f"画面中累计 L3 {c['b56_upper_verified_count']} 个，塔卡片 {c['tower_display_count']} 个，严格位姿 {c['tower_pose_valid_count']} 个。",
@@ -211,7 +211,10 @@ def audit(root, output=None, start=0, end=None):
                 counts["target_frames"] += int(header.get("b131_parent", -1)) >= 0
                 counts["crop_frames"] += header.get("b131_crop_pass") == "true"
                 counts["pair_frames"] += header.get("b131_children") in ("CURRENT_LOCAL_MASK_PAIR", "PAIR_DET_SEG")
-                if header.get("b131_proposal") == "RAW_SEG_PAIR":
+                if header.get("b131_proposal") in ("RAW_SEG_PAIR", "RAW_WEAK_SEG_PAIR"):
+                    counts["weak_pair_requests"] += header.get("b131_proposal") == "RAW_WEAK_SEG_PAIR"
+                    counts["weak_pair_verified"] += header.get("b131_proposal") == "RAW_WEAK_SEG_PAIR" and \
+                        header.get("b131_result") in ("SHADOW_PAIR_SUPPORTED", "CURRENT_RGBD_PAIR")
                     counts["pair_shadow_requests"] += 1
                     counts["pair_shadow_crops"] += header.get("b131_crop_pass") == "true"
                     counts["pair_shadow_matched"] += header.get("b131_children") == "PAIR_DET_SEG"

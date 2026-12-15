@@ -18,6 +18,7 @@ def setup(context):
         namespace="/br",
         parameters=[{
             "enable_color": True,
+            "initial_reset": get("initial_reset") == "true",
             "rgb_camera.color_profile": get("color_profile"),
             "enable_depth": depth,
             "depth_module.depth_profile": get("depth_profile"),
@@ -70,6 +71,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("pose_engine_path"),
         DeclareLaunchArgument("seg_engine_path"),
+        DeclareLaunchArgument("initial_reset", default_value="false"),
         DeclareLaunchArgument("enable_depth", default_value="0"),
         DeclareLaunchArgument("enable_imu", default_value="0"),
         DeclareLaunchArgument("old_geometry", default_value="1"),
