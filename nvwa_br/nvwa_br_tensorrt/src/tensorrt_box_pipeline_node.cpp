@@ -8530,7 +8530,6 @@ private:
       float v;std::memcpy(&v,p,4);return v;
     };
     auto target=nvwa::b131::select(job.seg_frame.instances,int(im.width),int(im.height),match.info->k[4],depth_at);
-    if(target.parent>=0)return target;
     if(job.targeted()){
       job.pair_search=nvwa::b131::selectPair(job.seg_frame.instances,int(im.width),int(im.height),
         match.info->k[4],depth_at,nullptr,true);
@@ -8547,6 +8546,7 @@ private:
         }
       }
     }
+    if(target.parent>=0)return target;
     if(!job.far_proposals.empty()){
       auto local=nvwa::b131::select(job.far_proposals,int(im.width),int(im.height),match.info->k[4],depth_at);
       if(local.parent>=0){
@@ -8585,9 +8585,13 @@ private:
         job.far_target=currentFarTarget(job);
         job.zoom_tile=job.far_target.tile;
         if(job.far_target.parent>=0)job.proposal_reason="RAW_TALL";
-        else if(!job.pair_search.valid()&&!job.far_low_conf&&job.sequence%8==0){
+        else if(!job.pair_search.valid()&&!job.far_low_conf){
           job.zoom_tile=guidedZoomTile(job);
           if(job.zoom_tile.w)job.proposal_reason="MATERIAL_EXPLORATION";
+          else if(job.sequence%8==0){
+            job.zoom_tile=nvwa::zoom128::tileFor(int(image.width),int(image.height),unsigned((job.sequence/8)%6));
+            if(job.zoom_tile.w)job.proposal_reason="TILE_EXPLORATION";
+          }
         }
       }else job.zoom_tile=job.zoom_mode==5?guidedZoomTile(job):nvwa::zoom128::tileFor(int(image.width),int(image.height),unsigned(((job.sequence-1)/2)%6));
       const auto t=job.zoom_tile;
@@ -8759,6 +8763,26 @@ private:
     job.zoom_publish_pose_count=publish_count;job.zoom_split_applied=true;
     audit.reason="SPLIT_APPLIED";decisions[c.a]=decisions[c.b]="SPLIT_APPLIED";
   }
+  // SAHI-style second inference on a native crop can supply both masks
+  // when the full-frame network missed or merged them. Use this acquisition's
+  // aligned depth for pairing and the existing full RGB-D checks for admission.
+  nvwa::b131::PairSearch selectZoomPair(const Job& job){
+    if(job.zoom_seg.size()<2||!coherent(job.rgbd)||
+       job.rgbd.calibration_epoch!=calibration_epoch_->load())return {};
+    const auto& d=*job.rgbd.depth;
+    const auto& im=*job.image;
+    const int bytes=d.encoding=="16UC1"?2:d.encoding=="32FC1"?4:0;
+    if(!bytes||d.is_bigendian||d.width!=im.width||d.height!=im.height||
+       job.rgbd.info->width!=im.width||job.rgbd.info->height!=im.height||
+       d.step<size_t(d.width)*bytes||d.data.size()<size_t(d.step)*d.height)return {};
+    const auto read=[&](int x,int y)->double{
+      const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+      if(bytes==2){uint16_t z;std::memcpy(&z,ptr,2);return .001*z;}
+      float z;std::memcpy(&z,ptr,4);return z;
+    };
+    return nvwa::b131::selectPair(job.zoom_seg,int(im.width),int(im.height),
+      job.rgbd.info->k[4],read,nullptr,true);
+  }
   void finishZoom(Job& job){
     if(!job.zoom_mode)return;
     const auto start=steadyNs();
@@ -8774,7 +8798,21 @@ private:
         merge_reason="OK";
         const auto assoc=nvwa::fusePreviewInstances(job.zoom_pose,job.zoom_seg,{}, {},
           int(job.image->width),int(job.image->height),job.debug_far?&job.crop_matches:nullptr);
-        if(job.targeted()&&job.far_target.parent>=0&&size_t(job.far_target.parent)<global_seg){
+        const auto crop_pair=job.targeted()&&!job.pair_search.valid()&&fresh(job.stamp_ns)?
+          selectZoomPair(job):nvwa::b131::PairSearch{};
+        if(crop_pair.valid()){
+          auto masks=std::make_shared<std::array<nvwa::SegInstance,2>>();
+          const int indices[]={crop_pair.lower,crop_pair.upper};
+          for(int k=0;k<2;++k){
+            (*masks)[k]=job.zoom_seg.at(indices[k]);
+            decisions[indices[k]]="CROP_PAIR_SEG";
+          }
+          job.pair_search=crop_pair;
+          job.pair_crop_masks={{indices[0],indices[1]}};
+          job.local_layers=std::move(masks);
+          job.proposal_reason="CROP_SEG_PAIR";
+          split.reason="CROP_SEG_PAIR";
+        }else if(job.targeted()&&job.far_target.parent>=0&&size_t(job.far_target.parent)<global_seg){
           // Local detections are diagnostic. A unique mask pair can still
           // propose layers when the one-to-one detector association failed.
           split.parent=job.far_target.parent;

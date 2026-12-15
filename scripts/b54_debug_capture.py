@@ -84,7 +84,7 @@ class Log:
             info = dict(rows[0]["values"])
             self.last_frame = info
             self.window["frames"] += 1
-            self.window["target"] += (info.get("b131_parent", "-1") != "-1" or info.get("b131_proposal") in ("RAW_SEG_PAIR", "RAW_WEAK_SEG_PAIR"))
+            self.window["target"] += (info.get("b131_parent", "-1") != "-1" or info.get("b131_proposal") in ("RAW_SEG_PAIR", "RAW_WEAK_SEG_PAIR", "CROP_SEG_PAIR"))
             self.window["crop"] += info.get("b131_crop_pass") == "true"
             self.window["pair"] += info.get("b131_children") in ("CURRENT_LOCAL_MASK_PAIR", "PAIR_DET_SEG")
             self.window["queued"] += info.get("b131_result") == "PREVIEW_QUEUED"

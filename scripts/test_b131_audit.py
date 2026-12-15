@@ -33,7 +33,7 @@ class AuditTests(unittest.TestCase):
             root = Path(directory)
             log = Log(root/"session_test.jsonl.gz", {"start_unix_ns": 1, "b131_events": True})
             for seq, result in enumerate(("PAIR_NO_UNIQUE_MATCH", "PAIR_HOLDOUT", "SHADOW_PAIR_SUPPORTED"), 1):
-                values = dict(sequence=str(seq), b131_parent="-1", b131_proposal="RAW_SEG_PAIR",
+                values = dict(sequence=str(seq), b131_parent="-1", b131_proposal="CROP_SEG_PAIR" if seq==3 else "RAW_SEG_PAIR",
                               b131_crop_pass="true", b131_children="PAIR_DET_SEG" if seq>1 else "NO_PAIR",
                               b131_result=result)
                 log.emit(dict(kind="diag", topic=TRACE, stamp_ns=seq*1000, rows=[
@@ -43,6 +43,7 @@ class AuditTests(unittest.TestCase):
             counts = audit(root, root/"report")["counts"]
             self.assertEqual([counts["pair_shadow_"+key] for key in
                               ("requests", "crops", "matched", "supported")], [3, 3, 2, 1])
+            self.assertEqual((counts["crop_discovered_pairs"], counts["crop_discovered_verified"]), (1, 1))
 
     def test_pair_and_rotation(self):
         with tempfile.TemporaryDirectory() as directory:

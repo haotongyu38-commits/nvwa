@@ -37,14 +37,29 @@ inline int cornerSupport(const LocalCube& c,const PoseBox& det,const cv::Mat& K,
   std::vector<cv::Point2d> uv;
   cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,uv);
   const double limit=std::clamp(.10*std::min(det.x2-det.x1,det.y2-det.y1),4.,16.);
-  std::array<bool,8> seen{};int count=0;
-  for(const auto& p:det.keypoints)if(p.confidence>=.5f&&p.confidence<=1.f){
-    double best=limit;int index=-1;
+  // Maximum one-to-one matching within the original reprojection gate.
+  // With near-coincident projected vertices, nearest-only assignment can
+  // discard a second valid point and reject the whole measured layer.
+  std::array<int,8> vertex_owner;
+  vertex_owner.fill(-1);
+  auto assign=[&](const auto& self,int kp,std::array<bool,8>& visited)->bool{
+    const auto& p=det.keypoints[kp];
     for(int i=0;i<8;++i){
-      const double d=std::hypot(p.x-uv[i].x,p.y-uv[i].y);
-      if(d<best){best=d;index=i;}
+      if(visited[i]||!(std::hypot(p.x-uv[i].x,p.y-uv[i].y)<limit))continue;
+      visited[i]=true;
+      if(vertex_owner[i]<0||self(self,vertex_owner[i],visited)){
+        vertex_owner[i]=kp;
+        return true;
+      }
     }
-    if(index>=0&&!seen[index]){seen[index]=true;++count;}
+    return false;
+  };
+  int count=0;
+  for(int kp=0;kp<8;++kp){
+    const auto confidence=det.keypoints[kp].confidence;
+    if(!(confidence>=.5f&&confidence<=1.f))continue;
+    std::array<bool,8> visited{};
+    if(assign(assign,kp,visited))++count;
   }
   return count;
 }
