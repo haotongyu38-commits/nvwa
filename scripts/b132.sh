@@ -67,7 +67,24 @@ case "$cmd" in
     ;;
   build)
     verify_engines
-    exec bash scripts/b123.sh build ;;
+    # 本机 15 GB 内存：RelWithDebInfo 带 -g 时单个编译单元 RSS 实测 5.3~5.7 GB，
+    # make 默认 -j$(nproc)=16 会直接被 OOM killer 杀掉 cc1plus。默认改成
+    # Release（无 -g，单单元 ~1.1 GB）+ 4 路并行，可用环境变量覆盖。
+    export B132_BUILD_TYPE="${B132_BUILD_TYPE:-Release}"
+    case "$B132_BUILD_TYPE" in
+      *Debug*) default_jobs=2 ;;   # 带调试符号：只允许 2 路
+      *)       default_jobs=4 ;;
+    esac
+    jobs="${B132_JOBS:-$default_jobs}"
+    avail_mb=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+    need_mb=$(( jobs * ($( [[ "$B132_BUILD_TYPE" == *Debug* ]] && echo 6000 || echo 1500) ) ))
+    if (( avail_mb < need_mb )); then
+      echo "[B132] 可用内存 ${avail_mb}MB 不足 ${need_mb}MB，把并行度降到 1" >&2
+      jobs=1
+    fi
+    export MAKEFLAGS="-j${jobs}" CMAKE_BUILD_PARALLEL_LEVEL="${jobs}"
+    echo "[B132] build type=${B132_BUILD_TYPE} 并行=${jobs} 可用内存=${avail_mb}MB"
+    exec bash scripts/b123.sh build --low-memory ;;
   build-lowmem)
     verify_engines
     export MAKEFLAGS=-j1 CMAKE_BUILD_PARALLEL_LEVEL=1
