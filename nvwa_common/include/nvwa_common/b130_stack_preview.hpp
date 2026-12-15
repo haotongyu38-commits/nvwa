@@ -6,6 +6,7 @@
 #include <nvwa_common/physical_preview.hpp>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
+#include <functional>
 #include <optional>
 
 namespace nvwa {
@@ -35,7 +36,8 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
     const cv::Mat& mask,const cv::Mat& hsv,double sx,double sy,
     const cv::Mat& K,const cv::Mat& D,const cv::Rect& box,int color,
     Depth depth,Budget budget,int padding_divisor=3,
-    const StackUpperMaterial* upper=nullptr){
+    const StackUpperMaterial* upper=nullptr,
+    const std::function<bool(const B130StackPreview&)>& accept={}){
   using namespace b130_stack;
   B130StackPreview out;
   if(samples.size()<150||samples.size()>1600||color<0||color>1||!up.allFinite()||
@@ -70,18 +72,47 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
   cv::undistortPoints(uv,norm,K,D);
   std::vector<Ray> rays;rays.reserve(uv.size());
   for(size_t i=0;i<uv.size();++i){int x=int(uv[i].x),y=int(uv[i].y);rays.push_back({{norm[i].x,norm[i].y,1.},depth(x,y),mask.at<uint8_t>(y,x)!=0,pure(x,y),x,y});}
-  auto sol=solveStack(p,normals,{up.x(),up.y(),up.z()},rays,budget,6);out.evidence=sol.evidence;out.trials=sol.tried;out.reason=sol.reason;
+  const auto project=[&](const Fit& fit,const Evidence& evidence,B130StackPreview& candidate){
+    for(int j=0;j<2;++j){
+      LocalCube c;c.edge=.35;c.inferred=true;c.size_status=CadSizeStatus::NOT_MEASURED;c.coverage=evidence.support;
+      const auto v=optical(fit.c[j],fit.axes);c.center=Eigen::Vector3d(v[0],v[1],v[2]);
+      for(int k=0;k<3;++k){auto a=fit.axes[k];c.axes.col(k)=Eigen::Vector3d(a[0],a[1],a[2]);}
+      std::vector<cv::Point3d> xyz;
+      for(const auto& a:c.vertices()){
+        if(!a.allFinite()||a.z()<=.15)return "PROJECTION";
+        xyz.emplace_back(a.x(),a.y(),a.z());
+      }
+      std::vector<cv::Point2d> projected;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,projected);
+      for(const auto& a:projected)
+        if(!std::isfinite(a.x)||!std::isfinite(a.y)||a.x<roi.x+2||a.y<roi.y+2||
+            a.x>=roi.x+roi.width-2||a.y>=roi.y+roi.height-2)return "PROJECTION_CLIPPED";
+      const auto& b=evidence.pixel_box[j];
+      if(b[2]<=b[0]||b[3]<=b[1])return "SUPPORT_BOX";
+      candidate.boxes[j]={double(b[0]),double(b[1]),double(b[2]+1),double(b[3]+1)};
+      candidate.cells.push_back(c);
+    }
+    return static_cast<const char*>(nullptr);
+  };
+  B130StackPreview selected;
+  const auto sol=solveStack(p,normals,{up.x(),up.y(),up.z()},rays,budget,6,
+    [&](const Fit& fit,const Evidence& evidence){
+      if(!accept)return true;
+      B130StackPreview candidate;
+      candidate.evidence=evidence;
+      if(project(fit,evidence,candidate)||!budget()||!accept(candidate))return false;
+      selected=std::move(candidate);
+      return true;
+    });
+  out.evidence=sol.evidence;out.trials=sol.tried;out.reason=sol.reason;
   if(!sol.evidence.valid||!budget())return out;
-  for(int j=0;j<2;++j){LocalCube c;c.edge=.35;c.inferred=true;c.size_status=CadSizeStatus::NOT_MEASURED;c.coverage=sol.evidence.support;
-    auto v=optical(sol.fit.c[j],sol.fit.axes);c.center=Eigen::Vector3d(v[0],v[1],v[2]);
-    for(int k=0;k<3;++k){auto a=sol.fit.axes[k];c.axes.col(k)=Eigen::Vector3d(a[0],a[1],a[2]);}
-    std::vector<cv::Point3d> xyz;for(const auto& a:c.vertices()){if(!a.allFinite()||a.z()<=.15){out.cells.clear();out.reason="PROJECTION";return out;}xyz.emplace_back(a.x(),a.y(),a.z());}
-    std::vector<cv::Point2d> projected;cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,projected);
-    for(const auto& a:projected)if(!std::isfinite(a.x)||!std::isfinite(a.y)||a.x<roi.x+2||a.y<roi.y+2||a.x>=roi.x+roi.width-2||a.y>=roi.y+roi.height-2){out.cells.clear();out.reason="PROJECTION_CLIPPED";return out;}
-    const auto& b=sol.evidence.pixel_box[j];if(b[2]<=b[0]||b[3]<=b[1]){out.cells.clear();out.reason="SUPPORT_BOX";return out;}
-    out.boxes[j]={double(b[0]),double(b[1]),double(b[2]+1),double(b[3]+1)};out.cells.push_back(c);
+  if(accept){
+    out.cells=std::move(selected.cells);
+    out.boxes=selected.boxes;
+  }else if(const auto* reason=project(sol.fit,sol.evidence,out)){
+    out.cells.clear();out.reason=reason;
   }
-  if(!budget()){out.cells.clear();out.reason="BUDGET";}return out;
+  if(!budget()){out.cells.clear();out.reason="BUDGET";}
+  return out;
 }
 // A second input path: complete colour component, independent of YOLO mask
 // admission, old partial fit, or successful upper layer. The new mask is

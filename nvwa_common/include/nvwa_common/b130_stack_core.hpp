@@ -92,11 +92,26 @@ inline std::vector<Ax> axesCandidates(const std::vector<V>& p,const std::vector<
  return out;
 }
 struct Solution{Fit fit;Evidence evidence;int tried=0;const char* reason="NO_AXES";};
-template<class Budget> Solution solveStack(const std::vector<V>& p,const std::vector<V>& normals,V up,const std::vector<Ray>& rays,Budget budget,int max_trials=8){
- Solution best;for(const Ax& a:axesCandidates(p,normals,up)){if(best.tried>=max_trials||!budget())break;++best.tried;auto f=fit(p,a,budget);if(!f.valid){best.reason=f.reason;continue;}if(!budget())break;auto ev=validate(f,rays);if(!budget())break;if(ev.valid&&(!best.evidence.valid||ev.score>best.evidence.score)){best.fit=f;best.evidence=ev;best.reason="CURRENT_TWO_LAYER";}else if(!best.evidence.valid)best.reason=ev.reason;
- // First physically validated candidate is enough for DISPLAY_ONLY. Further yaw
- // alternatives are not worth the real-time cost; no uniqueness claim.
- if(best.evidence.valid)break;}
- if(!budget()){best.fit.valid=false;best.evidence.valid=false;best.reason="BUDGET";}return best;
+// A measured consumer can reject an aggregate fit using its own observations.
+struct AcceptAnyFit {bool operator()(const Fit&,const Evidence&)const{return true;}};
+template<class Budget,class Accept=AcceptAnyFit>
+Solution solveStack(const std::vector<V>& p,const std::vector<V>& normals,V up,
+    const std::vector<Ray>& rays,Budget budget,int max_trials=8,Accept accept={}){
+  Solution best;
+  for(const Ax& a:axesCandidates(p,normals,up)){
+    if(best.tried>=max_trials||!budget())break;
+    ++best.tried;
+    auto f=fit(p,a,budget);
+    if(!f.valid){best.reason=f.reason;continue;}
+    if(!budget())break;
+    auto evidence=validate(f,rays);
+    if(!budget())break;
+    if(!evidence.valid){best.reason=evidence.reason;continue;}
+    if(!accept(f,evidence)){best.reason="ADDITIONAL_EVIDENCE";continue;}
+    best.fit=f;best.evidence=evidence;best.reason="CURRENT_TWO_LAYER";
+    break;
+  }
+  if(!budget()){best.fit.valid=false;best.evidence.valid=false;best.reason="BUDGET";}
+  return best;
 }
 }} // namespace

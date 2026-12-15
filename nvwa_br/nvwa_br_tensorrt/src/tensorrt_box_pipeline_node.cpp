@@ -4170,6 +4170,7 @@ private:
       add(row,"b131_pair_support",cv::format("%.4f,%.4f",audit.support[0],audit.support[1]));
       add(row,"b131_pair_single",std::to_string(audit.single));
       add(row,"b131_pair_top",std::to_string(audit.top));
+      add(row,"b131_pair_volume_trials",std::to_string(audit.volume_trials));
       add(row,"b131_child_contact",audit.contact?"true":"false");
       add(row,"b131_seam_both",audit.seam?"true":"false");
       add(row,"b131_pair_contact_refit",audit.contact_refit?"true":"false");
@@ -4191,6 +4192,9 @@ private:
               color_raw,hsv,im.encoding=="rgb8",K,D,gravity_up,sample,pair_depth,second_budget,
               job.far_band_step,second_audit,&job.second_verified_pair);
           }catch(const std::exception&){result="PAIR_ERROR";}
+          add(row,"b131_second_pair_volume_trials",std::to_string(second_audit.volume_trials));
+          add(row,"b131_second_pair_support",cv::format("%.4f,%.4f",second_audit.support[0],second_audit.support[1]));
+          add(row,"b131_second_pair_corners",cv::format("%d,%d",second_audit.corners[0],second_audit.corners[1]));
           add(row,"b131_second_pair_ms",std::to_string((steadyNs()-second_started)*1e-6));
         }
         add(row,"b131_second_pair_indices",cv::format("%d,%d",secondary.lower,secondary.upper));
@@ -7870,6 +7874,9 @@ private:
                 dump("global",request->pose_boxes);dump("crop",request->zoom_pose);
                 for(int k=0;k<2;++k)if(request->seg_roi[k])
                   dump(k?"seg_roi_upper":"seg_roi_lower",std::array<nvwa::PoseBox,1>{{*request->seg_roi[k]}});
+                for(int k=0;k<2;++k)if(request->second_pair_roi[k])
+                  dump(k?"seg_roi_second_upper":"seg_roi_second_lower",
+                    std::array<nvwa::PoseBox,1>{{*request->second_pair_roi[k]}});
                 poses.close();
               }
               std::ofstream decisions(path/"decisions.txt");
