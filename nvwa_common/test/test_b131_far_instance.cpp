@@ -28,6 +28,15 @@ int main(){
     assert(weak_request.valid()&&weak_request.lower==0&&weak_request.upper==1);
     assert(!b131::selectPair({},W,H,635,depth,&weak).valid());
     assert(!b131::selectPair({hi},W,H,635,depth,&weak).valid());
+    // A full-frame lower layer and an independently inferred crop upper
+    // layer use the same native grid and can trigger the verified path.
+    const std::vector<SegInstance> crop{hi};
+    const auto global_crop=b131::selectPair({lo},W,H,635,depth,&crop,true);
+    assert(global_crop.valid()&&global_crop.lower==0&&global_crop.upper==1);
+    const std::vector<SegInstance> crop_duplicate{lo};
+    assert(!b131::selectPair({lo},W,H,635,depth,&crop_duplicate,true).valid());
+    assert(!b131::selectPair({lo},W,H,635,
+      [](int,int y){return y<310?2.1:2.5;},&crop,true).valid());
     auto mixed_lo=lo;
     mixed_lo.box.class_id=0;
     assert(b131::selectPair({hi,mixed_lo},W,H,635,depth,nullptr,true).valid());

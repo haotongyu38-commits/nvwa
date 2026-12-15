@@ -8826,8 +8826,8 @@ private:
   // SAHI-style second inference on a native crop can supply both masks
   // when the full-frame network missed or merged them. Use this acquisition's
   // aligned depth for pairing and the existing full RGB-D checks for admission.
-  nvwa::b131::PairSearch selectZoomPair(const Job& job){
-    if(job.zoom_seg.size()<2||!coherent(job.rgbd)||
+  nvwa::b131::PairSearch selectZoomPair(const Job& job,bool mixed=false){
+    if(job.zoom_seg.size()<(mixed?1u:2u)||!coherent(job.rgbd)||
        job.rgbd.calibration_epoch!=calibration_epoch_->load())return {};
     const auto& d=*job.rgbd.depth;
     const auto& im=*job.image;
@@ -8840,6 +8840,8 @@ private:
       if(bytes==2){uint16_t z;std::memcpy(&z,ptr,2);return .001*z;}
       float z;std::memcpy(&z,ptr,4);return z;
     };
+    if(mixed)return nvwa::b131::selectPair(job.seg_frame.instances,int(im.width),int(im.height),
+      job.rgbd.info->k[4],read,&job.zoom_seg,true);
     return nvwa::b131::selectPair(job.zoom_seg,int(im.width),int(im.height),
       job.rgbd.info->k[4],read,nullptr,true);
   }
@@ -8872,6 +8874,28 @@ private:
           job.local_layers=std::move(masks);
           job.proposal_reason="CROP_SEG_PAIR";
           split.reason="CROP_SEG_PAIR";
+        }else if(job.targeted()&&!job.pair_search.valid()&&job.far_target.parent<0&&
+                 !job.zoom_seg.empty()&&fresh(job.stamp_ns)&&
+                 (job.pair_search=selectZoomPair(job,true)).valid()){
+          // Join one current full-frame Seg with one independent crop Seg.
+          // Keep the original detections intact and pass both real masks to
+          // the same per-layer ROI and RGB-D validation as a normal pair.
+          auto masks=std::make_shared<std::array<nvwa::SegInstance,2>>();
+          const int indices[]={job.pair_search.lower,job.pair_search.upper};
+          for(int k=0;k<2;++k){
+            const auto index=size_t(indices[k]);
+            if(index<global_seg){
+              (*masks)[k]=job.seg_frame.instances.at(index);
+            }else{
+              const auto local=index-global_seg;
+              (*masks)[k]=job.zoom_seg.at(local);
+              job.pair_crop_masks[k]=int(local);
+              decisions[local]="GLOBAL_CROP_PAIR_SEG";
+            }
+          }
+          job.local_layers=std::move(masks);
+          job.proposal_reason="GLOBAL_CROP_SEG_PAIR";
+          split.reason="GLOBAL_CROP_SEG_PAIR";
         }else if(job.targeted()&&job.far_target.parent>=0&&size_t(job.far_target.parent)<global_seg){
           // Local detections are diagnostic. A unique mask pair can still
           // propose layers when the one-to-one detector association failed.

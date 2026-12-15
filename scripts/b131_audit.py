@@ -213,7 +213,7 @@ def audit(root, output=None, start=0, end=None):
                 counts["target_frames"] += int(header.get("b131_parent", -1)) >= 0
                 counts["crop_frames"] += header.get("b131_crop_pass") == "true"
                 counts["pair_frames"] += header.get("b131_children") in ("CURRENT_LOCAL_MASK_PAIR", "PAIR_DET_SEG")
-                if header.get("b131_proposal") in ("RAW_SEG_PAIR", "RAW_WEAK_SEG_PAIR", "CROP_SEG_PAIR"):
+                if header.get("b131_proposal") in ("RAW_SEG_PAIR", "RAW_WEAK_SEG_PAIR", "CROP_SEG_PAIR", "GLOBAL_CROP_SEG_PAIR"):
                     counts["weak_pair_requests"] += header.get("b131_proposal") == "RAW_WEAK_SEG_PAIR"
                     counts["weak_pair_verified"] += header.get("b131_proposal") == "RAW_WEAK_SEG_PAIR" and \
                         header.get("b131_result") in ("SHADOW_PAIR_SUPPORTED", "CURRENT_RGBD_PAIR")
