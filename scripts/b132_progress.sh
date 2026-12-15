@@ -14,11 +14,11 @@ GUARD_LOG=/tmp/b132_memguard.log
 FLAG=/tmp/b132_done.flag
 
 pkg_total=3
-pkgs_done=$(grep -c "Finished <<<" "$BUILD_LOG" 2>/dev/null || echo 0)
-pkgs_failed=$(grep -c "Failed   <<<" "$BUILD_LOG" 2>/dev/null || echo 0)
+pkgs_done=$(grep -c "Finished <<<" "$BUILD_LOG" 2>/dev/null); pkgs_done=${pkgs_done:-0}
+pkgs_failed=$(grep -c "Failed   <<<" "$BUILD_LOG" 2>/dev/null); pkgs_failed=${pkgs_failed:-0}
 current=$(grep "Starting >>>" "$BUILD_LOG" 2>/dev/null | tail -1 | sed 's/Starting >>> //')
-obj=$(find "$root/build" -name '*.o' -newermt '-6 hours' 2>/dev/null | wc -l)
-compiling=$(pgrep -x cc1plus 2>/dev/null | wc -l)
+obj=$(find "$root/build" -name '*.o' -newermt '-6 hours' 2>/dev/null | wc -l); obj=${obj:-0}
+compiling=$(pgrep -x cc1plus 2>/dev/null | wc -l); compiling=${compiling:-0}
 paused=$(ps -eo stat,comm 2>/dev/null | awk '$2=="cc1plus" && $1 ~ /T/{c++} END{print c+0}' | head -1)
 paused=${paused:-0}
 maxrss=$(ps -eo rss,comm --sort=-rss 2>/dev/null | awk '$2=="cc1plus"{printf "%.1f", $1/1048576; exit}')
