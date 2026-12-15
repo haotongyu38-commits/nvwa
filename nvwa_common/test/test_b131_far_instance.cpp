@@ -31,6 +31,16 @@ int main(){
     const auto pair=match({1,0});
     assert(pair.lower==0&&pair.upper==1);
     assert(!match({0,0}).valid()&&!match({1,-1}).valid());
+    // The crop detector can misclassify a correctly separated Seg layer.
+    auto wrong=hi.box;
+    wrong.class_id=2;
+    assert(!b131::associatePair(request,{hi,lo},{lo,hi},{wrong,lo.box},{1,0},W,H).valid());
+    const std::array<int,2> crop_both{{0,1}}, raw_lower{{-1,0}}, raw_both{{-1,-1}};
+    assert(b131::pairCropMasks(request,{hi,lo},{lo,hi},W,H)==crop_both);
+    assert(b131::pairCropMasks(request,{hi,lo},{hi,lo,lo},W,H)==raw_lower);
+    const auto merged=rect(600,220,97,180);
+    assert(b131::pairCropMasks(request,{hi,lo},{merged},W,H)==raw_both);
+
     assert(!b131::associatePair(request,{hi,lo},{lo,hi,lo},
       {lo.box,hi.box,lo.box},{0,1,2},W,H).valid());
   }

@@ -5,7 +5,7 @@
 没有高框时，对同帧原始 YOLO Seg 的两块同类实例检查深度、投影高度、间距和水平对齐。
 候选多于一对时只选得分最高的一对，尚未实现多塔轮询。
 裁剪使用两框的外接区域加上下文。沿用 640 Detect、Seg 和 384 KPT8。
-不向全局结果写回局部框或关键点。没有独立匹配或未通过几何验证时不补画。
+局部 Seg 与各自的全图掩膜一对一匹配。某层的局部掩膜缺失或对应关系不唯一时，该层从本帧全图 Seg 裁出 384 KPT8 输入。局部 Detect 双匹配仍记录在报告中。每层需要至少四个角点和独立几何证据。
 
 ## 读报告
 
@@ -13,7 +13,7 @@
 
 - b131_proposal 为 RAW_SEG_PAIR 时，b131_pair_indices 给出下、上两个全局 Seg 下标。
 - b131_crop_pass 表示已调度。用 b131_crop_detect、b131_crop_seg 判断重推是否完成。
-- b131_children 为 PAIR_DET_SEG 表示两个局部实例各自匹配到不同 Detect。b131_kpts 是每层解码角点数，b131_pair_corners 是与独立 CAD 投影一致的不同顶点数。
+- b131_children 为 PAIR_DET_SEG 表示两个局部实例各自匹配到不同 Detect。b131_pair_masks_source 和 b131_pair_roi 按下、上的顺序记录掩膜来源与 ROI 阶段。b131_kpts 是每层解码角点数，b131_pair_corners 是与独立 CAD 投影一致的不同顶点数。
 - b131_pair_train、b131_pair_held、b131_pair_support 分别记录拟合点数、留出点数和留出点表面支持率。共享像素被剔除。b131_pair_single、b131_pair_top 是单块及 200 mm 竞争支持率，-1 表示没有可评分假设或尚未评估。
 - b131_result 给出首个拒绝原因或 SHADOW_PAIR_SUPPORTED。只有通过两层单独拟合、留出点、角点、接触、体积和层间证据检查才记录通过。短路后的计数和布尔值不代表后续阶段已运行。
 - 结果仅用于诊断。不得把 B130 推断体积或本实验结果直接当作实测位姿。

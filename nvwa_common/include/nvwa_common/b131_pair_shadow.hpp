@@ -54,6 +54,28 @@ PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double f
   return out;
 }
 
+// Each raw instance provides its own layer anchor. Only take a unique
+// same-class local mask that agrees with this anchor and excludes its sibling.
+inline std::array<int,2> pairCropMasks(const PairSearch& pair,const std::vector<SegInstance>& raw,
+    const std::vector<SegInstance>& local,int w,int h){
+  std::array<int,2> selected{{-1,-1}};
+  if(!pair.valid()||size_t(std::max(pair.lower,pair.upper))>=raw.size()||
+     local.size()>16||w<=0||h<=0)return selected;
+  const int indices[]={pair.lower,pair.upper};
+  for(int k=0;k<2;++k){
+    const auto& anchor=raw[indices[k]].box;
+    const auto& other=raw[indices[1-k]].box;
+    for(size_t i=0;i<local.size();++i){
+      const auto& mask=local[i];
+      if(mask.mask.size()!=size_t(w)*h||mask.box.class_id!=anchor.class_id||
+         !(bboxIoU(mask.box,anchor)>=.60)||!(bboxIoU(mask.box,other)<=.20))continue;
+      if(selected[k]>=0){selected[k]=-1;break;}
+      selected[k]=int(i);
+    }
+  }
+  return selected;
+}
+
 inline Children associatePair(const PairSearch& pair,const std::vector<SegInstance>& raw,
     const std::vector<SegInstance>& local,const std::vector<PoseBox>& det,
     const std::vector<int>& matches,int w,int h){

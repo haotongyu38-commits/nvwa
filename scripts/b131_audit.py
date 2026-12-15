@@ -17,7 +17,7 @@ FRAME = ("session stamp_ns sequence detail geometry_ms geometry_age_ms depth_del
          "b56_upper_verified_count b56_upper_partial_count b56_upper_inferred_count "
          "tower_display_count tower_display_complete tower_pose_valid_count execution_authorized "
          "b131_mode b131_proposal b131_low_conf_crop b131_proposal_decode b131_proposal_count b131_proposal_decode_ms "
-         "b131_pair_indices b131_pair_train b131_pair_held b131_pair_corners b131_pair_support b131_pair_single b131_pair_top "
+         "b131_pair_indices b131_pair_masks_source b131_pair_roi b131_pair_train b131_pair_held b131_pair_corners b131_pair_support b131_pair_single b131_pair_top "
          "b131_parent b131_parent_z_m b131_parent_h_m b131_crop_pass "
          "b131_crop_detect b131_crop_seg b131_children b131_coverage b131_child_pose b131_kpts "
          "b131_lower_points b131_upper_points b131_child_cad b131_child_contact b131_volume "
@@ -97,7 +97,7 @@ def write_overview(path, stats, root):
         f"隐藏孤立色块 {c.get('b131_isolated_hidden', 0)} 个。同色层缝候选 {c.get('b131_seam_pairs', 0)} 对，其中新增待拟合掩膜 {c.get('b131_seam_masks', 0)} 个。候选不计为实测。",
         f"独立 RGB-D 扫描找到 {c.get('b131_scan_count', 0)} 个候选，新增搜索区 {c.get('b131_scan_rois', 0)} 个，最终补显 {c.get('b131_scan_drawn', 0)} 个。",
         f"高框目标 {c['target_frames']} 帧，局部重推调度 {c['crop_frames']} 帧，找到子掩膜对 {c['pair_frames']} 帧。",
-        f"双实例 Shadow 请求 {c.get('pair_shadow_requests', 0)} 帧，重推 {c.get('pair_shadow_crops', 0)} 帧，双匹配 {c.get('pair_shadow_matched', 0)} 帧，独立验证通过 {c.get('pair_shadow_supported', 0)} 帧。",
+        f"双实例 Shadow 请求 {c.get('pair_shadow_requests', 0)} 帧，重推 {c.get('pair_shadow_crops', 0)} 帧，Detect 双匹配 {c.get('pair_shadow_matched', 0)} 帧，两层角点就绪 {c.get('pair_shadow_kpt_ready', 0)} 帧，独立验证通过 {c.get('pair_shadow_supported', 0)} 帧。",
         f"几何候选 {c['candidates']} 个，平面 {c['plane']} 个，CAD 可用 {c['cad']} 个，其中历史保持 {c['cad_coast']} 个。",
         f"画面中累计 L3 {c['b56_upper_verified_count']} 个，塔卡片 {c['tower_display_count']} 个，严格位姿 {c['tower_pose_valid_count']} 个。",
         f"抓帧队列累计丢弃的最大读数 {c.get('b131_capture_dropped_max', '未知')}。",
@@ -202,6 +202,9 @@ def audit(root, output=None, start=0, end=None):
                     counts["pair_shadow_requests"] += 1
                     counts["pair_shadow_crops"] += header.get("b131_crop_pass") == "true"
                     counts["pair_shadow_matched"] += header.get("b131_children") == "PAIR_DET_SEG"
+                    corners = header.get("b131_kpts", "").split(",")
+                    counts["pair_shadow_kpt_ready"] += len(corners) == 2 and all(
+                        part.isdigit() and int(part) >= 4 for part in corners)
                     counts["pair_shadow_supported"] += header.get("b131_result") == "SHADOW_PAIR_SUPPORTED"
                 counts["authorized_frames"] += header.get("execution_authorized") == "true"
                 for k in ("b56_upper_verified_count", "tower_display_count", "tower_pose_valid_count"):

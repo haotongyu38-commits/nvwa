@@ -154,6 +154,7 @@ class BoxPipeline final:public rclcpp::Node {
     std::string proposal_reason="NOT_RUN";
     nvwa::b131::Target far_target;
     nvwa::b131::PairSearch pair_search;
+    std::array<int,2> pair_crop_masks{{-1,-1}};
     // A fitted tall silhouette is not evidence of a seam or a tower.
     std::vector<nvwa::b131::SingleHint> single_hints;
     std::vector<nvwa::PoseBox> partial_top_hints;
@@ -842,7 +843,8 @@ private:
               ++job->roi_processed;if(k.count>=4)++job->roi_valid;
             }
           }
-          if(job->targeted()&&(job->far_children.valid()||job->far_single[0]>=0)){
+          const bool pair_shadow=job->pair_search.valid()&&bool(job->local_layers);
+          if(job->targeted()&&(pair_shadow||job->far_children.valid()||job->far_single[0]>=0)){
             const char* flag=std::getenv("B131_SEG_ROI");
             const char* pnp=std::getenv("B130_PNP_V6");
             const bool seg_roi=b123_order_defined_&&(!flag||std::string(flag)!="0")&&
@@ -857,14 +859,15 @@ private:
                 const int k=upper_first?1-slot:slot;
                 const int pi=job->far_pose[k];
                 const int index=job->far_children.valid()?(k?job->far_children.upper:job->far_children.lower):job->far_single[k];
-                if(index<0)continue;
+                if(!pair_shadow&&index<0)continue;
                 auto& state=job->local_roi_state[k];
-                if(pi<0&&!nvwa::b131::allowSegRoi(seg_roi,job->far_children,job->zoom_seg,k,pi)){
+                if(!pair_shadow&&pi<0&&!nvwa::b131::allowSegRoi(seg_roi,job->far_children,job->zoom_seg,k,pi)){
                   state="NO_MATCH";continue;
                 }
                 state="BUDGET";
                 if(!budget())continue;
-                const auto roi=nvwa_trt::prepareR9Roi(rgb,job->zoom_seg.at(index),roi_engine_->input(count));
+                const auto& mask=pair_shadow?job->local_layers->at(k):job->zoom_seg.at(index);
+                const auto roi=nvwa_trt::prepareR9Roi(rgb,mask,roi_engine_->input(count));
                 if(!roi){state="CROP_REJECTED";continue;}
                 transforms[count]=*roi;layers[count++]=k;
               }
@@ -877,7 +880,11 @@ private:
                   const int k=layers[j],pi=job->far_pose[k];
                   job->far_corners[k]=local.count;
                   job->local_roi_decode[k]=local.audit_reason;
-                  if(pi>=0){
+                  if(pair_shadow){
+                    auto& observation=job->seg_roi[k].emplace(job->local_layers->at(k).box);
+                    observation.keypoints=local.points;
+                    job->local_roi_state[k]=job->pair_crop_masks[k]>=0?"PAIR_CROP_SEG":"PAIR_RAW_SEG";
+                  }else if(pi>=0){
                     job->zoom_pose.at(size_t(pi)).keypoints=local.points;
                     job->local_roi_state[k]="DET_SEG";
                   }else{
@@ -908,7 +915,7 @@ private:
       roi_matched_+=job->roi_matched;roi_processed_+=job->roi_processed;roi_valid_+=job->roi_valid;roi_batches_+=job->roi_batches;
       if(!fresh(job->stamp_ns)){++roi_expired_;continue;}
       if(job->targeted()){
-        if(job->far_children.valid()){
+        if(job->far_children.valid()&&!job->pair_search.valid()){
           auto masks=std::make_shared<std::array<nvwa::SegInstance,2>>();
           for(int i=0;i<2;++i){
             auto& child=job->zoom_seg[i?job->far_children.upper:job->far_children.lower];
@@ -4448,13 +4455,13 @@ private:
       nvwa::b131::PairAudit audit;
       const auto evaluate_pair=[&]()->const char*{
         if(!job.crop_pass)return "PAIR_NO_CROP";
-        if(!job.local_layers||!job.far_children.valid())return "PAIR_NO_UNIQUE_MATCH";
+        if(!job.local_layers)return "PAIR_NO_INPUT";
         if(!stack_enabled)return "PAIR_STACK_DISABLED";
         if(!within()||started-work_start>=21000000LL)return "PAIR_BUDGET";
         std::array<nvwa::PoseBox,2> det;
         for(int k=0;k<2;++k){
-          if(job.far_pose[k]<0||job.far_corners[k]<4)return "PAIR_KPT_MISSING";
-          det[k]=job.zoom_pose.at(job.far_pose[k]);
+          if(!job.seg_roi[k]||job.far_corners[k]<4)return "PAIR_KPT_MISSING";
+          det[k]=*job.seg_roi[k];
         }
         return nvwa::b131::checkPair(*job.local_layers,det,color_raw,hsv,im.encoding=="rgb8",
           K,D,gravity_up,sample,pair_depth,within,job.far_band_step,audit);
@@ -4463,6 +4470,9 @@ private:
       try{verdict=evaluate_pair();}catch(const std::exception&){verdict="PAIR_ERROR";}
       auto& row=task.status[0];
       add(row,"b131_pair_indices",cv::format("%d,%d",job.pair_search.lower,job.pair_search.upper));
+      add(row,"b131_pair_masks_source",cv::format("%s,%s",
+        job.pair_crop_masks[0]>=0?"CROP_SEG":"RAW_SEG",job.pair_crop_masks[1]>=0?"CROP_SEG":"RAW_SEG"));
+      add(row,"b131_pair_roi",cv::format("%s,%s",job.local_roi_state[0],job.local_roi_state[1]));
       add(row,"b131_pair_train",cv::format("%d,%d",audit.train[0],audit.train[1]));
       add(row,"b131_pair_held",cv::format("%d,%d",audit.held[0],audit.held[1]));
       add(row,"b131_pair_corners",cv::format("%d,%d",audit.corners[0],audit.corners[1]));
@@ -8763,14 +8773,20 @@ private:
           job.far_children=nvwa::b131::associatePair(job.pair_search,job.seg_frame.instances,
             job.zoom_seg,job.zoom_pose,assoc.seg_to_pose,int(job.image->width),int(job.image->height));
           split.reason=job.far_children.reason;
-          if(job.far_children.valid()){
-            for(int k=0;k<2;++k){
-              const int j=k?job.far_children.upper:job.far_children.lower;
-              job.far_pose[k]=assoc.seg_to_pose.at(j);
-              job.zoom_pose.at(job.far_pose[k]).keypoints={};
-              decisions[j]="SHADOW_PAIR_DET_SEG";
+          job.pair_crop_masks=nvwa::b131::pairCropMasks(job.pair_search,job.seg_frame.instances,
+            job.zoom_seg,int(job.image->width),int(job.image->height));
+          auto masks=std::make_shared<std::array<nvwa::SegInstance,2>>();
+          for(int k=0;k<2;++k){
+            const int crop_index=job.pair_crop_masks[k];
+            if(crop_index>=0){
+              (*masks)[k]=job.zoom_seg.at(crop_index);
+              decisions[crop_index]="PAIR_CROP_SEG";
+            }else{
+              const int raw_index=k?job.pair_search.upper:job.pair_search.lower;
+              (*masks)[k]=job.seg_frame.instances.at(raw_index);
             }
           }
+          job.local_layers=std::move(masks);
         }else if(job.targeted()&&job.far_target.parent<0){
           // Material-guided exploration used to end at diagnostics. Preserve up
           // to two unique local Det+Seg matches for independent geometry only.
