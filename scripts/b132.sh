@@ -54,7 +54,15 @@ verify_engines() {
 case "$cmd" in
   engines)
     verify_engines
-    python3 "$root/scripts/b132_seg_export.py" \
+    # 引擎反序列化检查需要 tensorrt python 模块：本机只有 conda yolo12 环境有
+    py="${B132_PY:-}"
+    if [[ -z "$py" ]]; then
+      for c in "$HOME/miniconda3/envs/yolo12/bin/python" python3; do
+        if command -v "$c" >/dev/null 2>&1 && "$c" -c "import tensorrt" >/dev/null 2>&1; then py="$c"; break; fi
+      done
+    fi
+    [[ -n "$py" ]] || { echo "[B132] 找不到带 tensorrt 的 python（可设 B132_PY=...）" >&2; exit 2; }
+    "$py" "$root/scripts/b132_seg_export.py" \
       --inspect "$root/models/b56/r9/r9_box_instance_seg_fp16.engine"
     ;;
   build)

@@ -104,3 +104,25 @@ mv r9_box_instance_seg_fp16.engine.r9v17.bak r9_box_instance_seg_fp16.engine
    两者都是 16:9，350 mm 方块占画面宽度都在 ~12%，尺度接近；风险主要在光照与纹理。
 5. `.engine` 不入库（`.gitignore` 已加），只提交 `SHA256SUMS` 与
    `r9_box_instance_seg_fp16.json` 来源清单，换机器需按文档重新导出。
+
+## 7. 本机验证结果（2026-12-15 23:20）
+
+| 步骤 | 结果 |
+|---|---|
+| 引擎摘要校验（三个） | PASS |
+| 新 seg 引擎契约自检 | PASS：`images [1,3,640,640]` → `output0 [1,39,8400]`、`output1 [1,32,160,160]` |
+| GPU 直接执行（TensorRT python，4 帧真实 dump） | 输出全有限，最高 conf 0.725，proto 形状正确 |
+| `bash scripts/b132.sh check` | rc=0：7 个 C++ 单元测试 + `b54_debug_capture.py --self-test` + `test_b131_audit.py` 全 PASS |
+| ROS 节点加载引擎（`br_tensorrt_seg check_model_only`） | `SEG_BINDING_SMOKE_PASS`，GPU 加载增量 58 MB，`gpu_stream_last_ms=3.042` |
+| colcon 编译 | `Summary: 3 packages finished [3min 18s]`（Release + 4 路并行） |
+
+编译用的是 `B132_BUILD_TYPE=Release`：本机 15 GB 内存下 RelWithDebInfo 的单个编译单元实测
+RSS 5.3~5.7 GB（`tensorrt_box_pipeline_node.cpp` 这种大文件），2 路并行就会把可用内存压到
+1 GB 以下并触发 OOM；Release 去掉 `-g` 后单单元只有 ~1.1 GB，可以安全开 4 路并行。
+
+如需带调试符号的版本：
+
+```bash
+B132_BUILD_TYPE=RelWithDebInfo MAKEFLAGS=-j1 CMAKE_BUILD_PARALLEL_LEVEL=1 \
+  bash scripts/b123.sh build --low-memory
+```
