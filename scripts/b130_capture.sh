@@ -21,14 +21,14 @@ export PYTHONNOUSERSITE=1
   git status --short --untracked-files=no
   printf 'B130_STACK=%s\nB130_MATERIAL=%s\n' "$B130_STACK" "$B130_MATERIAL"
   if [[ "$label" == B131 ]]; then
-    env | LC_ALL=C grep -E '^B(123|128|129|130|131)_[A-Z0-9_]+=' | sort || true
+    env | LC_ALL=C grep -E '^B(123|128|129|130|131|132)_[A-Z0-9_]+=' | sort || true
     nvidia-smi --query-gpu=name,driver_version --format=csv 2>/dev/null || true
     df -h "$out"
   fi
   uname -a
 } > "$out/session.txt"
 cp configs/bringup/b56_r9.yaml "$out/config.yaml"
-sha256sum models/b56/r9/*.engine > "$out/engines.sha256" 2>/dev/null || true
+sha256sum "${B132_MODEL_DIR:-models/b56/r9}"/r9_{box_detect_cls,box_instance_seg,cube_kpt8_roi}_fp16.engine > "$out/engines.sha256" 2>/dev/null || true
 finish(){
   local rc=$?
   trap - EXIT INT TERM

@@ -823,6 +823,8 @@ private:
               return std::min(p.score,s.score);
             };return score(a)>score(b);
           });
+          // Reuse only a completed prediction on the exact global mask in this job.
+          std::vector<std::optional<nvwa_trt::R9Keypoints>> raw_roi(job->seg_frame.instances.size());
           job->roi_matched=int(matched.size());
           // A bounded current-frame worker; no waiting for previous jobs.
           // If an overloaded frame runs out of budget, keep its real detections
@@ -849,6 +851,7 @@ private:
             for(int j=0;j<n;++j){
               const auto k=nvwa_trt::decodeR9Roi(output+size_t(j)*nvwa_trt::r9_output_elements,
                 transforms[j],int(im.width),int(im.height));
+              raw_roi.at(assoc.pose_to_seg.at(indices[j]))=k;
               job->pose_boxes[indices[j]].keypoints=k.points;
               if(b123_shadow_){job->b123_roi_stage[indices[j]]="DECODE_COMPLETE";job->b123_roi_audit[indices[j]]=k;}
               ++job->roi_processed;if(k.count>=4)++job->roi_valid;
@@ -876,6 +879,19 @@ private:
                   state="NO_MATCH";continue;
                 }
                 state="BUDGET";
+                if(pair_shadow&&job->pair_crop_masks[k]<0){
+                  const int source=k?job->pair_search.upper:job->pair_search.lower;
+                  if(source>=0&&size_t(source)<raw_roi.size()&&raw_roi[source]&&
+                     (!job->local_layers||job->pairMask(k).mask==job->seg_frame.instances[source].mask)){
+                    const auto& measured=*raw_roi[source];
+                    auto& observation=job->seg_roi[k].emplace(job->pairMask(k).box);
+                    observation.keypoints=measured.points;
+                    job->far_corners[k]=measured.count;
+                    job->local_roi_decode[k]=measured.audit_reason;
+                    state="PAIR_GLOBAL_MASK_KPT8";
+                    continue;
+                  }
+                }
                 if(!budget())continue;
                 const auto& mask=pair_shadow?job->pairMask(k):job->zoom_seg.at(index);
                 const auto roi=nvwa_trt::prepareR9Roi(rgb,mask,roi_engine_->input(count));
@@ -883,8 +899,16 @@ private:
                 transforms[count]=*roi;layers[count++]=k;
               }
               if(pair_shadow&&job->second_pair_search.valid()){
-                for(int k=0;k<2&&budget();++k){
+                for(int k=0;k<2;++k){
                   const int index=k?job->second_pair_search.upper:job->second_pair_search.lower;
+                  if(const auto& measured=raw_roi.at(index)){
+                    if(measured->count>=4){
+                      auto& observation=job->second_pair_roi[k].emplace(job->seg_frame.instances.at(index).box);
+                      observation.keypoints=measured->points;
+                    }
+                    continue;
+                  }
+                  if(!budget())continue;
                   const auto& mask=job->seg_frame.instances.at(index);
                   const auto roi=nvwa_trt::prepareR9Roi(rgb,mask,roi_engine_->input(count));
                   if(!roi)continue;
@@ -894,7 +918,9 @@ private:
               if(count&&budget()){
                 const float* output=roi_engine_->infer(count,2);
                 ++job->roi_batches;job->roi_infer_ms+=roi_engine_->wall_ms;job->roi_wait_ms+=roi_engine_->wait_ms;
-                for(int j=0;j<count&&budget();++j){
+                // Admission is bounded above. Decode both layers of an admitted
+                // batch even when inference consumed the remaining ROI budget.
+                for(int j=0;j<count;++j){
                   const auto local=nvwa_trt::decodeR9Roi(output+size_t(j)*nvwa_trt::r9_output_elements,
                     transforms[j],int(im.width),int(im.height));
                   const int k=layers[j];
@@ -924,9 +950,35 @@ private:
                   }
                 }
               }
+              // Reinspect just the incomplete layer of a current pair. Scale
+              // around the observed mask; the other layer keeps its own result.
+              if(pair_shadow&&budget()){
+                const int k=job->far_corners[0]<4?0:1;
+                const bool partial=job->seg_roi[k]&&job->far_corners[k]>=2&&
+                  job->far_corners[k]<4&&job->far_corners[1-k]>=4;
+                if(partial){
+                  const auto crop=nvwa_trt::prepareR9Roi(rgb,job->pairMask(k),roi_engine_->input(0),1.12);
+                  if(crop&&budget()){
+                    job->local_roi_state[k]="PAIR_SCALE_RETRY";
+                    const auto* raw_output=roi_engine_->infer(1,1);
+                    ++job->roi_batches;
+                    job->roi_infer_ms+=roi_engine_->wall_ms;
+                    job->roi_wait_ms+=roi_engine_->wait_ms;
+                    const auto retry=nvwa_trt::decodeR9Roi(raw_output,*crop,int(im.width),int(im.height));
+                    if(nvwa_trt::agreesWithPartial(*job->seg_roi[k],retry)){
+                      job->seg_roi[k]->keypoints=retry.points;
+                      job->far_corners[k]=retry.count;
+                      job->local_roi_decode[k]=retry.audit_reason;
+                      job->local_roi_state[k]="PAIR_SCALE_RECOVERED";
+                    }
+                  }
+                }
+              }
             }catch(const std::exception&){
-              job->far_corners={{-1,-1}};job->seg_roi={};job->second_pair_roi={};
-              job->local_roi_state={{"ERROR","ERROR"}};
+              for(int k=0;k<2;++k)if(!job->seg_roi[k]){
+                job->local_roi_state[k]="ERROR";
+                job->far_corners[k]=-1;
+              }
             }
           }
           job->roi_reason=job->roi_matched==0?"NO_MATCH":

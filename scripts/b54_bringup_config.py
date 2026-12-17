@@ -1,5 +1,6 @@
 """Startup configuration adapter ONLY; no image processing or runtime node."""
 import math
+import os
 import sys
 import yaml
 from pathlib import Path
@@ -53,6 +54,10 @@ def read(path):
     observation_mode=choice(m.get("observation_mode","legacy"),["legacy","r9_det_seg","r9_three_models"])
     roi_engine=""
     if observation_mode=="r9_three_models":
+        if os.environ.get("B132_MODEL_DIR"):
+            from b132_bundle import FILES
+            directory = Path(os.environ["B132_MODEL_DIR"]).resolve()
+            m = {**m, **{key: str(directory / name) for key, name in FILES.items()}}
         roi_engine=str((ROOT / string(m.get("roi_pose_engine",""))).resolve())
         if not Path(roi_engine).is_file(): raise ValueError("missing ROI TensorRT engine: "+roi_engine)
     elif "roi_pose_engine" in m:

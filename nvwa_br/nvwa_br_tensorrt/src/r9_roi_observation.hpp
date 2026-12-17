@@ -21,13 +21,13 @@ struct R9Roi {
 // Restrict isolation to mask bbox + dilation halo (identical constant
 // background outside), instead of allocating a full RGB image per ROI.
 inline std::optional<R9Roi> prepareR9Roi(const cv::Mat& rgb,
-    const nvwa::SegInstance& seg,float* chw){
-  if(!chw||rgb.empty()||rgb.type()!=CV_8UC3||
+    const nvwa::SegInstance& seg,float* chw,double padding=1.30){
+  if(!std::isfinite(padding)||padding<1.||!chw||rgb.empty()||rgb.type()!=CV_8UC3||
      seg.mask.size()!=size_t(rgb.rows)*rgb.cols)return {};
   const cv::Mat mask(rgb.rows,rgb.cols,CV_8UC1,const_cast<uint8_t*>(seg.mask.data()));
   const cv::Rect box=cv::boundingRect(mask);
   if(box.width<4||box.height<4)return {};
-  const double side=1.30*std::max(box.width,box.height);
+  const double side=padding*std::max(box.width,box.height);
   R9Roi roi;roi.scale=r9_size/side;
   roi.tx=r9_size*.5-roi.scale*(box.x+box.width*.5);
   roi.ty=r9_size*.5-roi.scale*(box.y+box.height*.5);
@@ -81,36 +81,85 @@ inline R9Keypoints decodeR9Roi(const float* raw,const R9Roi& roi,int width,int h
     if(q>merit){merit=q;best=a;best_box=b;}
   }
   if(best<0){result.audit_reason="NO_ROI_ANCHOR";return result;}
-  // Two distinct, similarly strong ROI objects: don't assign arbitrary points.
+  auto decode=[&](int anchor){
+    R9Keypoints result;
+    result.score=at(anchor,4);
+    result.raw_count=8;result.audit_reason="DECODED";
+    for(int k=0;k<8;++k){
+      const float x=at(anchor,5+3*k),y=at(anchor,6+3*k),c=at(anchor,7+3*k);
+      if(std::isfinite(c)&&c>=.50f&&c<=1.f)++result.after_conf;
+      if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(c)||c<.50f||c>1.f||
+         x<0||y<0||x>=r9_size||y>=r9_size)continue;
+      const auto p=roi.back(x,y);
+      if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<0||p.y<0||p.x>=width||p.y>=height)continue;
+      result.points[k]={float(p.x),float(p.y),c};
+    }
+    // Don't fabricate or relabel coincident corners. They cannot both be used
+    // as independent PnP correspondences. Conservative confidence invalidation.
+    for(int i=0;i<8;++i)for(int j=i+1;j<8;++j){
+      auto& a=result.points[i];auto& b=result.points[j];
+      if(a.confidence<=0||b.confidence<=0)continue;
+      if(std::hypot(a.x-b.x,a.y-b.y)*roi.scale<2.){
+        if(a.confidence>=b.confidence)b={};else a={};
+      }
+    }
+    for(const auto& p:result.points)if(p.confidence>=.5f)++result.count;
+    if(!result.count)result.audit_reason=result.after_conf==0?"LOW_CONF":"INVALID_OR_DUPLICATE_COORDS";
+    return result;
+  };
+  result=decode(best);
+  // Only retry another complete prediction for the same instance. Never
+  // combine corner indices from independently oriented cube predictions.
+  float recovered_merit=0.f;
+  R9Keypoints recovered;
   for(int a=0;a<r9_anchors;++a){
     if(a==best)continue;
-    nvwa::PoseBox b;
-    if(candidate(a,b)&&b.score*nvwa::bboxIoU(b,roi.expected)>=.90f*merit&&
-       nvwa::bboxIoU(b,best_box)<.50f){result.audit_reason="ROI_AMBIGUOUS";return result;}
-  }
-  result.score=best_box.score;
-  result.raw_count=8;result.audit_reason="DECODED";
-  for(int k=0;k<8;++k){
-    const float x=at(best,5+3*k),y=at(best,6+3*k),c=at(best,7+3*k);
-    if(std::isfinite(c)&&c>=.50f&&c<=1.f)++result.after_conf;
-    if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(c)||c<.50f||c>1.f||
-       x<0||y<0||x>=r9_size||y>=r9_size)continue;
-    const auto p=roi.back(x,y);
-    if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<0||p.y<0||p.x>=width||p.y>=height)continue;
-    result.points[k]={float(p.x),float(p.y),c};
-  }
-  // Don't fabricate or relabel coincident corners. They cannot both be used
-  // as independent PnP correspondences. Conservative confidence invalidation.
-  for(int i=0;i<8;++i)for(int j=i+1;j<8;++j){
-    auto& a=result.points[i];auto& b=result.points[j];
-    if(a.confidence<=0||b.confidence<=0)continue;
-    if(std::hypot(a.x-b.x,a.y-b.y)*roi.scale<2.){
-      if(a.confidence>=b.confidence)b={};else a={};
+    nvwa::PoseBox box;
+    if(!candidate(a,box))continue;
+    const float quality=box.score*nvwa::bboxIoU(box,roi.expected);
+    if(quality<.90f*merit)continue;
+    const float overlap=nvwa::bboxIoU(box,best_box);
+    if(overlap<.50f){
+      R9Keypoints ambiguous;
+      ambiguous.audit_reason="ROI_AMBIGUOUS";
+      return ambiguous;
     }
+    if(result.count>=4||overlap<.80f||quality<=recovered_merit)continue;
+    const auto alternative=decode(a);
+    if(alternative.count<4)continue;
+    // A line of confident corners cannot constrain a projected cube face.
+    std::vector<cv::Point2f> points,hull;
+    for(const auto& p:alternative.points)
+      if(p.confidence>=.5f)points.emplace_back(p.x,p.y);
+    cv::convexHull(points,hull);
+    const double area=cv::contourArea(hull)*roi.scale*roi.scale;
+    if(area<.03*(box.x2-box.x1)*(box.y2-box.y1))continue;
+    recovered=alternative;
+    recovered_merit=quality;
   }
-  for(const auto& p:result.points)if(p.confidence>=.5f)++result.count;
-  if(!result.count)result.audit_reason=result.after_conf==0?"LOW_CONF":"INVALID_OR_DUPLICATE_COORDS";
+  if(recovered_merit>0.f){
+    recovered.audit_reason="SAME_INSTANCE_ANCHOR";
+    return recovered;
+  }
   return result;
+}
+// Two ROI scales can rotate the corner labels by a quarter turn. Require
+// the previously supported corners to coincide under a single cyclic shift.
+inline bool agreesWithPartial(const nvwa::PoseBox& partial,const R9Keypoints& retry){
+  if(retry.count<4)return false;
+  const double tolerance=.10*std::min(partial.x2-partial.x1,partial.y2-partial.y1);
+  for(int shift=0;shift<4;++shift){
+    int shared=0,observed=0;
+    for(int i=0;i<8;++i){
+      const auto& a=partial.keypoints[i];
+      if(!(a.confidence>=.5f))continue;
+      ++observed;
+      const auto& b=retry.points[(i/4)*4+(i+shift)%4];
+      if(b.confidence>=.5f&&std::hypot(a.x-b.x,a.y-b.y)<=tolerance)++shared;
+    }
+    if(shared>=2&&shared==observed)return true;
+  }
+  return false;
 }
 inline int r9ValidCorners(const nvwa::PoseBox& b){
   return int(std::count_if(b.keypoints.begin(),b.keypoints.end(),[](const auto& p){

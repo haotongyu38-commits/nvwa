@@ -355,6 +355,13 @@ int main(){
    }
    auto moved=b;moved.box={730,224,866,474};moved.anchor={.51,-.262,2.137};
    assert(tracker.update({moved},1200000000LL,{},&masks).at(0).value.id==prior);
+   // A second blue stack at the same image height must not poison the
+   // first stack's identity while its two measured layers are reacquired.
+   const auto beside=start();
+   masks={{1,{875,224,1011,349}},{1,{350,224,486,349}}};
+   assert(tracker.update({},1067000000LL,{},&masks).empty());
+   masks.clear();
+   assert(tracker.update({b},1133000000LL,{},&masks).at(0).value.id==beside);
    const auto expired=start();
    assert(tracker.update({b},1850000000LL,{},&masks).at(0).value.id!=expired);
    const auto changed=start();auto other=b;other.anchor[2]+=.40;

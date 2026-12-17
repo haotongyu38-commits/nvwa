@@ -83,7 +83,8 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   std::array<std::vector<PhysicalSample>,2> hold;
   std::vector<PhysicalSample> train;
   cv::Mat mask=cv::Mat::zeros(raw.size(),CV_8U);
-  cv::Mat withheld=cv::Mat::zeros(raw.size(),CV_8U);
+  std::array<cv::Rect,2> support_bounds;
+  std::array<cv::Mat,2> withheld;
 
   for(int k=0;k<2;++k){
     if(!budget())return "PAIR_BUDGET";
@@ -93,15 +94,18 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
       return "PAIR_GRID";
     const cv::Rect bounds(int(b.x1),int(b.y1),int(std::ceil(b.x2))-int(b.x1),
                           int(std::ceil(b.y2))-int(b.y1));
-    for(int y=bounds.y;y<bounds.br().y;++y)for(int x=bounds.x;x<bounds.br().x;++x)
-      if(m.mask[size_t(y)*raw.cols+x])mask.at<uint8_t>(y,x)=255;
+    cv::Mat source(raw.size(),CV_8UC1,const_cast<uint8_t*>(m.mask.data()));
+    auto combined=mask(bounds);
+    combined.setTo(255,source(bounds));
+    support_bounds[k]=bounds;
+    withheld[k]=cv::Mat::zeros(bounds.size(),CV_8U);
     std::vector<Eigen::Vector3d> points;
     // Spatial hash avoids a row/stride alias. Drop every shared mask pixel.
     for(const auto& s:sample(m,0)){
       const auto p=s.pixel;
       if(!bounds.contains(p)||layers(1-k).mask[size_t(p.y)*raw.cols+p.x])continue;
       const unsigned hash=unsigned(p.x)*2654435761u+unsigned(p.y)*2246822519u;
-      if((hash>>30)==0){hold[k].push_back(s);withheld.at<uint8_t>(p)=1;}
+      if((hash>>30)==0){hold[k].push_back(s);withheld[k].at<uint8_t>(p-bounds.tl())=1;}
       else {points.push_back(s.point);train.push_back(s);}
     }
     a.train[k]=int(points.size());a.held[k]=int(hold[k].size());
@@ -159,7 +163,10 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   if(refit&&!verified)return "PAIR_CONTACT";
   if(!budget())return "PAIR_BUDGET";
   const auto fit_depth=[&](int x,int y){
-    return withheld.at<uint8_t>(y,x)?0.:depth(x,y);
+    const cv::Point p(x,y);
+    for(int k=0;k<2;++k)
+      if(support_bounds[k].contains(p)&&withheld[k].at<uint8_t>(p-support_bounds[k].tl()))return 0.;
+    return depth(x,y);
   };
   const StackUpperMaterial upper_layer_material{cv::Mat(raw.size(),CV_8UC1,const_cast<uint8_t*>(layers(1).mask.data())),
     layers(1).box.class_id};
@@ -211,8 +218,11 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     a.support=support;a.corners=corners;a.single=single_support;a.seam=seam;
     return true;
   };
+  const auto extent=support_bounds[0]|support_bounds[1];
+  auto occupied=cv::boundingRect(mask(extent));
+  occupied+=extent.tl();
   const auto volume=b130StackPreview(train,whole,up,mask,hsv,double(hsv.cols)/raw.cols,
-    double(hsv.rows)/raw.rows,K,D,cv::boundingRect(mask),layers(0).box.class_id,
+    double(hsv.rows)/raw.rows,K,D,occupied,layers(0).box.class_id,
     fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask);
   a.volume_trials=volume.trials;
   a.volume_reason=volume.reason;

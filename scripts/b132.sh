@@ -30,25 +30,9 @@ fi
 
 # ---- 引擎摘要校验：同名文件被换掉必须被发现 ----
 # b123.sh 只钉了 ROI 引擎（~/.config/nvwa/b123_roi.sha256），B132 把三个引擎都钉住。
+export B132_MODEL_DIR="$(realpath -m -- "${B132_MODEL_DIR:-$root/models/b56/r9}")"
 verify_engines() {
-  local dir="$root/models/b56/r9" sums="$root/models/b56/r9/SHA256SUMS"
-  [[ -r "$sums" ]] || { echo "[B132] 缺少引擎清单 $sums" >&2; return 1; }
-  local rc=0
-  while read -r want file; do
-    [[ -z "$want" || "$want" == \#* ]] && continue
-    local path="$dir/${file#\*}"
-    [[ -f "$path" ]] || { echo "[B132] 缺少引擎 ${file#\*}" >&2; rc=1; continue; }
-    local got
-    got="$(sha256sum "$path" | cut -d' ' -f1)"
-    if [[ "$got" != "$want" ]]; then
-      echo "[B132] 引擎摘要不一致: ${file#\*}" >&2
-      echo "        清单 $want" >&2
-      echo "        实际 $got" >&2
-      rc=1
-    fi
-  done < "$sums"
-  (( rc == 0 )) && echo "[B132] 三个引擎摘要校验通过"
-  return $rc
+  python3 "$root/scripts/b132_bundle.py" "$B132_MODEL_DIR"
 }
 
 case "$cmd" in
@@ -62,8 +46,7 @@ case "$cmd" in
       done
     fi
     [[ -n "$py" ]] || { echo "[B132] 找不到带 tensorrt 的 python（可设 B132_PY=...）" >&2; exit 2; }
-    "$py" "$root/scripts/b132_seg_export.py" \
-      --inspect "$root/models/b56/r9/r9_box_instance_seg_fp16.engine"
+    "$py" "$root/scripts/b132_bundle.py" --inspect "$B132_MODEL_DIR"
     ;;
   build)
     verify_engines

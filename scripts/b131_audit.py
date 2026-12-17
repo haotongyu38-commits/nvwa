@@ -208,6 +208,14 @@ def audit(root, output=None, start=0, end=None):
                 counts["pair_preview_admitted"] += header.get("b131_pair_admitted") == "true"
                 counts["pair_independent_fit_recovered"] += header.get("b131_pair_independent_fit_missing") == "true"
                 counts["pair_contact_refit"] += header.get("b131_pair_contact_refit") == "true"
+                pair_states = header.get("b131_pair_roi", "").split(",")
+                counts["pair_scale_retry_layers"] += sum(
+                    state in ("PAIR_SCALE_RETRY", "PAIR_SCALE_RECOVERED") for state in pair_states)
+                counts["pair_scale_recovered_layers"] += pair_states.count("PAIR_SCALE_RECOVERED")
+                counts["pair_scale_recovered_and_verified_frames"] += (
+                    "PAIR_SCALE_RECOVERED" in pair_states and
+                    header.get("b131_result") in ("CURRENT_RGBD_PAIR", "SHADOW_PAIR_SUPPORTED"))
+                counts["pair_reused_roi_layers"] += pair_states.count("PAIR_GLOBAL_MASK_KPT8")
                 counts["no_pose_frames"] += geom.get("pose_count") == "0"
                 counts["no_input_seg_frames"] += header.get("seg_total") == "0"
                 counts["target_frames"] += int(header.get("b131_parent", -1)) >= 0

@@ -198,7 +198,7 @@ class TowerSemanticDisplay {
          const double x=(b[0]+b[2]-old[0]-old[2])*.5;
          const double y=(b[1]+b[3]-old[1]-old[3])*.5;
          const std::array<double,4> moved{old[0]+x,old[1]+y,old[2]+x,old[3]+y};
-         if(inSearch(e,moved,now)||(containment(moved,b)>.72&&overlap(moved,b)>.20)){
+         if(inSearch(e,moved,now)||(containment(old,b)>.72&&overlap(old,b)>.20)){
            if(count&&(std::abs(x-dx/count)>.24*std::max(w,width)||
                       std::abs(y-dy/count)>.14*h)){
              e.image_ambiguous=true;return;
@@ -223,8 +223,10 @@ class TowerSemanticDisplay {
      const double x=(b[0]+b[2]-old[0]-old[2])*.5;
      const std::array<double,4> moved{old[0]+x,old[1]+y,old[2]+x,old[3]+y};
      // After a longer detector dropout, a layer still contained by the
-     // translated prior extent is sufficient for image-only following.
-     if(!inSearch(e,moved,now)&&containment(moved,b)<.65)continue;
+     // prior extent is sufficient for image-only following. Comparing the
+     // box after shifting it to this mask makes a distant same-color tower
+     // match itself and marks both identities as ambiguous.
+     if(!inSearch(e,moved,now)&&containment(old,b)<.65)continue;
      if(count&&(std::abs(x-dx/count)>.24*std::max(w,width)||std::abs(y-dy/count)>.14*h)){
        e.image_ambiguous=true;return;
      }

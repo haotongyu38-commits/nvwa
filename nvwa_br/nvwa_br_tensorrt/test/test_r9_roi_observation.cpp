@@ -35,6 +35,28 @@ int main(){
   for(int k=0;k<8;++k)set(7+3*k,.1f);
   const auto low=decodeR9Roi(raw.data(),*roi,160,100);
   assert(low.count==0&&low.raw_count==8&&low.after_conf==0&&std::string(low.audit_reason)=="LOW_CONF");
+  auto alt=[&](int ch,float value){raw[size_t(ch)*r9_anchors+1]=value;};
+  for(int c=0;c<5;++c)alt(c,raw[size_t(c)*r9_anchors]);
+  alt(4,.85f);
+  for(int i=0;i<4;++i){
+    alt(5+3*i,100+120*(i%2));alt(6+3*i,100+120*(i/2));alt(7+3*i,.8f);
+  }
+  auto recovered=decodeR9Roi(raw.data(),*roi,160,100);
+  assert(recovered.count==4&&std::string(recovered.audit_reason)=="SAME_INSTANCE_ANCHOR");
+  auto partial=roi->expected;
+  partial.x2=partial.y2=60;partial.x1=partial.y1=0;
+  partial.keypoints[0]=recovered.points[1];
+  partial.keypoints[1]=recovered.points[2];
+  assert(agreesWithPartial(partial,recovered));  // common cyclic permutation
+  partial.keypoints[1]=recovered.points[3];
+  assert(!agreesWithPartial(partial,recovered)); // independent slot reassignment
+  auto zoom=prepareR9Roi(rgb,s,in.data(),1.12);
+  assert(zoom&&zoom->scale>roi->scale&&cv::norm(zoom->back(192,192)-p)<1e-8);
+  alt(4,.5f);assert(decodeR9Roi(raw.data(),*roi,160,100).count==0);
+  alt(4,.85f);
+  for(int i=0;i<4;++i){alt(5+3*i,100+20*i);alt(6+3*i,100);}
+  assert(decodeR9Roi(raw.data(),*roi,160,100).count==0);
+  alt(4,0.f);
   set(0,0);set(1,0);
   const auto miss=decodeR9Roi(raw.data(),*roi,160,100);
   assert(miss.count==0&&miss.raw_count==0&&std::string(miss.audit_reason)=="NO_ROI_ANCHOR");
