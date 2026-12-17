@@ -4183,8 +4183,10 @@ private:
     // Pair results reach the current tower preview without modifying the raw detections.
     if(job.targeted()&&job.pair_search.valid()){
       const auto started=steadyNs();
-      const auto within=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&
-        steadyNs()-started<4500000LL;};
+      // Share the remaining frame deadline with the measured pair. An
+      // independent per-pair cutoff can discard a valid fit while the
+      // acquisition still has geometry time available.
+      const auto within=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL;};
       const auto pair_depth=[&](int x,int y)->double{
         if(x<0||y<0||x>=int(d.width)||y>=int(d.height))return 0.;
         const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
@@ -4196,7 +4198,7 @@ private:
         if(job.zoom_mode!=7&&!job.crop_pass)return "PAIR_NO_CROP";
         if(!job.hasPairMasks())return "PAIR_NO_INPUT";
         if(!stack_enabled)return "PAIR_STACK_DISABLED";
-        if(!within()||started-work_start>=21000000LL)return "PAIR_BUDGET";
+        if(!within())return "PAIR_BUDGET";
         std::array<nvwa::PoseBox,2> det;
         for(int k=0;k<2;++k){
           if(!job.seg_roi[k]||job.far_corners[k]<4)return "PAIR_KPT_MISSING";
@@ -4237,8 +4239,7 @@ private:
         const char* result="PAIR_KPT_MISSING";
         if(stack_enabled&&job.second_pair_roi[0]&&job.second_pair_roi[1]){
           const auto second_started=steadyNs();
-          const auto second_budget=[&](){return fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL&&
-            steadyNs()-second_started<4500000LL;};
+          const auto second_budget=within;
           nvwa::b131::PairAudit second_audit;
           try{
             result=nvwa::b131::checkPair(lower,upper,{{*job.second_pair_roi[0],*job.second_pair_roi[1]}},
