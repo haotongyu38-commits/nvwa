@@ -80,6 +80,7 @@ struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=f
  std::string semantic_action="UNKNOWN",semantic_state="UNKNOWN",veto_sources;
  int64_t semantic_age_ns=-1;
  uint64_t current_source_id=0; // current input namespace, not display ID
+ const char* identity_recovery="NONE";
  std::string top_action_raw="UNKNOWN",top_action_visual="UNKNOWN",top_action_pending="UNKNOWN";
  int top_action_streak=0;bool top_action_current=false,base_identity_reused=false;
  bool image_supported=false; // current image-only support for a held outline; never physical evidence
@@ -123,6 +124,14 @@ class TowerSemanticDisplay {
    int top_streak=0,action_streak=0;
    int64_t top_seen=0;
  };
+ struct IdentityMemory {
+   uint64_t id;
+   std::array<double,4> box;
+   std::array<double,3> anchor;
+   std::string type;
+   int64_t stamp;
+ };
+ std::vector<IdentityMemory> identities_;
  std::vector<Entry> tracks_;int64_t last_=0;uint64_t serial_=0;
  static bool valid(const TowerDisplaySample& s){
    return s.id&&s.current&&std::all_of(s.box.begin(),s.box.end(),[](double x){return std::isfinite(x);})&&s.box[2]>s.box[0]&&s.box[3]>s.box[1];
@@ -282,9 +291,9 @@ class TowerSemanticDisplay {
    e.box_seen=now;
  }
 public:
- void reset(){tracks_.clear();last_=0;}
+ void reset(){tracks_.clear();identities_.clear();last_=0;}
  // Loss of reference revokes physical evidence without resetting identity.
- void invalidateGravityEvidence(){for(auto& e:tracks_){
+ void invalidateGravityEvidence(){identities_.clear();for(auto& e:tracks_){
    e.direction=PreviewCategoricalFilter<3>{};e.structure=PreviewCategoricalFilter<2>{};
    e.top_visual=e.top_pending=e.action_pending="UNKNOWN";
    e.top_streak=e.action_streak=0;e.top_seen=0;
@@ -297,7 +306,13 @@ public:
      const std::vector<TowerSingleSlotCandidate>& single_slots={},
      const std::vector<TowerImageLayer>* image_layers=nullptr,bool allow_display_hold=true){
    if(now<=0||input.size()>32){reset();return {};}
-   if(now<=last_||now-last_>1000000000LL)reset();last_=now;
+   if(now<=last_)reset();
+   // Physical evidence expires on the original schedule. Keep only a bounded
+   // identity record through a processing or detection gap.
+   if(now-last_>1000000000LL)tracks_.clear();
+   identities_.erase(std::remove_if(identities_.begin(),identities_.end(),
+     [&](const auto& x){return now-x.stamp>5000000000LL;}),identities_.end());
+   last_=now;
    std::vector<bool> used(tracks_.size(),false);
    const bool multi_scene=input.size()>1||tracks_.size()>1;
    const auto slotCount=[](const auto& ids){
@@ -450,6 +465,30 @@ public:
        for(size_t j=0;j<tracks_.size();++j)if(reconnects[i][j]&&column_count[j]==1){
          recovered_ids[i]=tracks_[j].stable.id;used[j]=true;break;
        }
+     }
+   }
+   std::vector<std::vector<bool>> memory_matches(input.size(),
+     std::vector<bool>(identities_.size(),false));
+   std::vector<int> memory_rows(input.size()),memory_columns(identities_.size());
+   std::vector<bool> dormant_recovered(input.size(),false);
+   for(size_t i=0;i<input.size();++i)if(image_layers&&eligible[i]&&assoc[i]<0&&!recovered_ids[i]&&measuredPair(input[i])){
+     for(size_t j=0;j<identities_.size();++j){
+       const auto& memory=identities_[j];
+       bool claimed=std::find(recovered_ids.begin(),recovered_ids.end(),memory.id)!=recovered_ids.end();
+       for(size_t k=0;k<used.size();++k)if((used[k]||tracks_[k].image_ambiguous)&&tracks_[k].stable.id==memory.id)claimed=true;
+       const auto& a=input[i].anchor;const auto& b=memory.anchor;
+       const double distance=std::hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]);
+       const double radial=std::abs(std::hypot(a[0],a[1],a[2])-std::hypot(b[0],b[1],b[2]));
+       if(claimed||input[i].type!=memory.type||
+          overlap(input[i].box,memory.box)<.60||
+          !std::isfinite(distance)||distance>.18||radial>.065)continue;
+       memory_matches[i][j]=true;++memory_rows[i];++memory_columns[j];
+     }
+   }
+   for(size_t i=0;i<input.size();++i)if(memory_rows[i]==1){
+     for(size_t j=0;j<identities_.size();++j)if(memory_matches[i][j]&&memory_columns[j]==1){
+       recovered_ids[i]=identities_[j].id;dormant_recovered[i]=true;
+       for(size_t k=0;k<used.size();++k)if(tracks_[k].stable.id==recovered_ids[i])used[k]=true;
      }
    }
    std::vector<Entry> next;std::vector<TowerDisplayResult> out;
@@ -623,6 +662,8 @@ public:
      out.push_back({shown,false,confirming||limited,action_held&&!limited,
        new_kind!=3||action_held||limited||!s.metric_full_observed,hue,e.direction.p,e.structure.p});
      auto& result=out.back();result.current_source_id=s.id;
+     result.identity_recovery=dormant_recovered[i]?"DORMANT_RGBD_ID":
+       recovered_ids[i]?"IMAGE_RECONNECT":!fresh?"ASSOCIATED":"NEW";
      result.base_identity_reused=base_reused;
      result.top_action_raw=top_raw;result.top_action_visual=e.top_visual;
      result.top_action_pending=e.top_pending;result.top_action_streak=e.top_streak;
@@ -684,6 +725,18 @@ public:
      e.image_reconnectable=image_layers!=nullptr;e.image_ambiguous=false;
      e.image_box=s.box;e.image_stamp=now;e.vx=e.vy=0.;
      e.raw=s;e.seen=now;next.push_back(std::move(e));
+   }
+   for(const auto& entry:next)if(image_layers&&measuredPair(entry.raw)){
+     auto remembered=std::find_if(identities_.begin(),identities_.end(),
+       [&](const auto& x){return x.id==entry.stable.id;});
+     IdentityMemory memory{entry.stable.id,entry.raw.box,entry.raw.anchor,entry.raw.type,now};
+     if(remembered!=identities_.end())*remembered=std::move(memory);
+     else identities_.push_back(std::move(memory));
+   }
+   if(identities_.size()>64){
+     std::stable_sort(identities_.begin(),identities_.end(),
+       [](const auto& a,const auto& b){return a.stamp>b.stamp;});
+     identities_.resize(64);
    }
    for(size_t j=0;j<tracks_.size();++j){
      auto e=tracks_[j];if(used[j]||now-e.seen>1000000000LL||next.size()>=32)continue;
@@ -820,3 +873,4 @@ inline std::string towerDisplayAction(bool full,int direction,bool pure_red_fron
  return towerDisplayActionFromFront(full,direction,pure_red_front?0:-1,red_team);
 }
 }
+

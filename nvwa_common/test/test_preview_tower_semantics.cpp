@@ -544,5 +544,37 @@ int main(){
     shown=tracker.update(input,now+133333333LL,{},&raw,false);
     assert(shown.size()==2&&shown[0].value.id==other_id&&shown[1].value.id==id);
   }
+ // Current two-base measurements may recover an ID after geometry expires.
+ {
+   TowerSemanticDisplay tracker;
+   const std::vector<TowerImageLayer> masks;
+   TowerDisplaySample a{101,{100,100,240,360},"BB PARTIAL","NO_ACT",true};
+   a.anchor_valid=true;a.anchor={0.,0.,2.5};a.observed_slot_tracks={1,2,0};
+   const int64_t start=10000000000LL;
+   auto seed=[&](){tracker.reset();return tracker.update({a},start,{},&masks,false).at(0).value.id;};
+   const auto id=seed();
+   assert(tracker.update({},start+1200000000LL,{},&masks,false).empty());
+   auto b=a;b.id=202;b.observed_slot_tracks={3,4,0};b.anchor[0]=.10;
+   auto found=tracker.update({b},start+1300000000LL,{},&masks,false).at(0);
+   assert(found.value.id==id&&found.value.current&&!found.held);
+   assert(std::string(found.identity_recovery)=="DORMANT_RGBD_ID");
+   assert(found.value.observed_slot_tracks==b.observed_slot_tracks);
+   assert(found.semantic_state=="UNKNOWN"&&found.semantic_action=="UNKNOWN");
+   assert(!found.value.remembered_full&&!found.value.projected_history);
+   const auto old=seed();
+   auto deep=b;deep.anchor[2]+=.2;
+   assert(tracker.update({deep},start+1300000000LL,{},&masks,false).at(0).value.id!=old);
+   const auto expired=seed();
+   assert(tracker.update({b},start+5100000000LL,{},&masks,false).at(0).value.id!=expired);
+   const auto ambiguous=seed();
+   auto second=b;second.id=303;second.observed_slot_tracks={5,6,0};
+   second.box={104,100,244,360};second.anchor[0]=.11;
+   auto candidates=tracker.update({b,second},start+1300000000LL,{},&masks,false);
+   assert(candidates.size()==2&&candidates[0].value.id!=ambiguous&&candidates[1].value.id!=ambiguous);
+   const auto partial=seed();
+   b.observed_slot_tracks={3,0,0};
+   assert(tracker.update({b},start+1300000000LL,{},&masks,false).at(0).value.id!=partial);
+ }
  std::cout<<"PASS tower hysteresis, image-followed partial hold, ambiguity, history and wrong/partial separation\n";
 }
+

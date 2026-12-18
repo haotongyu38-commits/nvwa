@@ -8149,6 +8149,7 @@ private:
               add(row,"id",std::to_string(s.id));add(row,"type",s.type);add(row,"action",s.action);
               add(row,"category",t.visual_category);add(row,"veto",t.current_veto?"true":"false");
                add(row,"current_source_id",std::to_string(t.current_source_id));
+              add(row,"identity_recovery",t.identity_recovery);
                add(row,"observed_slot_tracks",b121_slot_string(s.observed_slot_tracks));
                add(row,"held",t.held?"true":"false");
               add(row,"veto_sources",t.veto_sources);add(row,"semantic_action",t.semantic_action);
@@ -9461,3 +9462,4 @@ int main(int argc,char** argv) {
   rclcpp::shutdown();return 0;
 }
 #endif
+
