@@ -2,6 +2,7 @@
 #include <nvwa_common/b131_pair_shadow.hpp>
 #include <nvwa_common/b130_stack_preview.hpp>
 #include <nvwa_common/b131_far_face.hpp>
+#include <nvwa_common/b132_plane_consensus.hpp>
 
 namespace nvwa::b131 {
 // The verified pair contains two current base layers and no TOP evidence.
@@ -71,7 +72,7 @@ template<class Sample,class Depth,class Budget>
 const char* checkPair(const SegInstance& lower,const SegInstance& upper,const std::array<PoseBox,2>& det,
     const cv::Mat& raw,const cv::Mat& hsv,bool rgb,const cv::Mat& K,const cv::Mat& D,
     const Eigen::Vector3d& up,Sample sample,Depth depth,Budget budget,bool band_step,PairAudit& a,
-    std::optional<VerifiedPair>* verified=nullptr,bool optical_level_assumed=false){
+    std::optional<VerifiedPair>* verified=nullptr,bool optical_level_assumed=false,bool current_recovery=false){
   if(verified)verified->reset();
   if(!up.allFinite()||std::abs(up.norm()-1.)>1e-5)return "PAIR_GRAVITY";
   if(raw.empty()||hsv.empty())return "PAIR_INPUT";
@@ -120,7 +121,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
       if(matches<.75*hold[k].size())return "PAIR_LAYER_MATERIAL";
     }
     const double z=medianDepth(points);
-    if(!(z>=1.5&&z<=4.))return "PAIR_RANGE";
+    if(!(z>=(current_recovery?1.:1.5)&&z<=4.))return "PAIR_RANGE";
     const auto measured=measureVisibleEdges(points);
     if(!budget())return "PAIR_BUDGET";
     if(auto top=fitLocalCube(measured,points,.20,false,up)){
@@ -128,6 +129,12 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     }
     cubes[k]=fitLocalCube(measured,points,.35,false,up);
     if(!cubes[k])cubes[k]=farFace(measured,points,up);
+    if(current_recovery&&(!cubes[k]||cubes[k]->inferred||
+        supportOn(*cubes[k],hold[k])<.78||cornerSupport(*cubes[k],det[k],K,D)<4)){
+      const auto refined=recoverRawBaseConsensus(points,up);
+      if(refined&&supportOn(refined->cube,hold[k])>=.78&&
+         cornerSupport(refined->cube,det[k],K,D)>=4)cubes[k]=refined->cube;
+    }
     if(!cubes[k]||cubes[k]->inferred){
       if(!verified)return k?"PAIR_UPPER_UNKNOWN":"PAIR_LOWER_UNKNOWN";
       cubes[k].reset(); // joint fit must subsequently verify this layer's own measurements

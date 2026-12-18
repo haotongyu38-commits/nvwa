@@ -11,7 +11,7 @@ struct PairSearch {
 template<class Depth>
 PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double fy,Depth depth,
                       const std::vector<SegInstance>* weak=nullptr,bool allow_mixed=false,
-                      PairSearch* second=nullptr,PairSearch* third=nullptr){
+                      PairSearch* second=nullptr,PairSearch* third=nullptr,bool include_near=false){
   PairSearch out;
   if(second)*second={};
   if(third)*third={};
@@ -40,7 +40,7 @@ PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double f
     auto mid=samples.begin()+samples.size()/2;
     std::nth_element(samples.begin(),mid,samples.end());
     const double d=*mid,height=(b.y2-b.y1)*d/fy;
-    if(d<1.5||d>4.||height<.23||height>.52)continue;
+    if(d<(include_near?1.:1.5)||d>4.||height<.23||height>.52)continue;
     if(std::count_if(samples.begin(),samples.end(),[d](double v){return std::abs(v-d)<.28;})<.75*samples.size())continue;
     z[i]=d;
   }

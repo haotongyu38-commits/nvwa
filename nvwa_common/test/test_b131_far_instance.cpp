@@ -67,6 +67,15 @@ int main(){
     assert(second.valid()&&!third.valid());
     b131::selectPair({hi,lo},W,H,635,depth,nullptr,true,&second,&third);
     assert(!second.valid()&&!third.valid());
+    // A valid 1.25 m pair gets the same verification opportunity as distant
+    // pairs. The legacy selector still keeps its original range policy.
+    const auto near_hi=rect(600,80,176,176),near_lo=rect(600,256,176,176);
+    auto near_depth=[](int,int){return 1.25;};
+    assert(!b131::selectPair({near_hi,near_lo},W,H,635,near_depth).valid());
+    assert(b131::selectPair({near_hi,near_lo},W,H,635,near_depth,
+      nullptr,true,nullptr,nullptr,true).valid());
+    assert(!b131::selectPair({near_hi,near_lo},W,H,635,[](int,int){return .7;},
+      nullptr,true,nullptr,nullptr,true).valid());
     const auto match=[&](std::vector<int> indices){
       return b131::associatePair(request,{hi,lo},{lo,hi},{hi.box,lo.box},indices,W,H);
     };

@@ -1,4 +1,5 @@
 #include <nvwa_common/b131_pair_geometry.hpp>
+#include <nvwa_common/b131_measured_stack.hpp>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -10,13 +11,15 @@ using namespace nvwa;
 // Standalone replay of saved native RGB-D/masks/keypoints. No model inference.
 // Usage: nvwa_b132_pair_replay frame_*/
 int main(int argc,char**argv){try{
- if(argc<2)throw std::runtime_error("Pass captured frame directories");
- int evaluated=0,accepted=0,three_proposals=0;
+ const bool raw_cad=argc>1&&std::string(argv[1])=="--raw-cad";
+ const int first=raw_cad?2:1;
+ if(argc<=first)throw std::runtime_error("Pass captured frame directories");
+ int evaluated=0,accepted=0,three_proposals=0,raw_before=0,raw_after=0,contacts_before=0,contacts_after=0;
  const auto bytes=[](const std::string& file,void* destination,size_t size){
    std::ifstream in(file,std::ios::binary);
    if(!in.read(static_cast<char*>(destination),size))throw std::runtime_error("Missing/truncated input: "+file);
  };
- for(int f=1;f<argc;++f){
+ for(int f=first;f<argc;++f){
   std::string path=std::string(argv[f])+"/",line;
   int width=0,height=0,rgb_step=0,depth_width=0,depth_height=0,depth_step=0;
   std::string rgb_encoding,depth_encoding;
@@ -58,7 +61,7 @@ int main(int argc,char**argv){try{
   const auto value=[&](int x,int y){uint16_t v;std::memcpy(&v,depth_bytes.data()+size_t(y)*depth_step+2*x,2);return v;};
   auto depth=[&](int x,int y){return .001*value(x,y);};
   b131::PairSearch second_proposal,third_proposal;
-  const auto primary_proposal=b131::selectPair(masks,width,height,K.at<double>(1,1),depth,nullptr,true,&second_proposal,&third_proposal);
+  const auto primary_proposal=b131::selectPair(masks,width,height,K.at<double>(1,1),depth,nullptr,true,&second_proposal,&third_proposal,true);
   three_proposals+=third_proposal.valid();
   std::cout<<"PROPOSALS "<<path<<" "<<primary_proposal.valid()+second_proposal.valid()
     <<" "<<primary_proposal.valid()+second_proposal.valid()+third_proposal.valid()<<"\n";
@@ -121,6 +124,32 @@ int main(int argc,char**argv){try{
    for(size_t i=0;i<pixels.size();++i)out.push_back({{int(pixels[i].x),int(pixels[i].y)},{normal[i].x*zs[i],normal[i].y*zs[i],zs[i]}});
    return out;
   };
+  if(raw_cad){
+    std::array<std::vector<LocalCube>,2> candidates;
+    for(size_t i=0;i<masks.size();++i){
+      const auto& m=masks[i];const auto& b=m.box;
+      if(b.class_id<0||b.class_id>1||b.x1<5||b.y1<5||b.x2>width-5||b.y2>height-5)continue;
+      const auto cloud=physicalCloud(sample(m,0));if(cloud.size()<80)continue;
+      const auto old=fitLocalCube(measureVisibleEdges(cloud),cloud,.35,false,gravity);
+      auto current=old;
+      if(!current)if(auto retry=recoverRawBaseConsensus(cloud,gravity))current=retry->cube;
+      if(old){++raw_before;candidates[0].push_back(*old);}
+      if(current){++raw_after;candidates[1].push_back(*current);}
+      std::cout<<"CAD "<<path<<" "<<i<<" "<<bool(old)<<" "<<bool(current)<<"\n";
+    }
+    std::array<int,2> count{};
+    for(size_t k=0;k<2;++k){
+      const auto& cubes=candidates[k];
+      for(size_t i=0;i<cubes.size();++i)for(size_t j=0;j<cubes.size();++j){
+        if(i==j||cubes[i].center.y()<=cubes[j].center.y())continue;
+        // This diagnostic follows the optical-level preview's local-axis policy.
+        const auto local=assumed?b131::stackUp(cubes[i],cubes[j]):std::optional<Eigen::Vector3d>{};
+        if(measurePreviewLayerContact(cubes[i],cubes[j],local?*local:gravity).within_limits)++count[k];
+      }
+    }
+    contacts_before+=count[0];contacts_after+=count[1];
+    std::cout<<"CONTACTS "<<path<<" "<<count[0]<<" "<<count[1]<<"\n";
+  }
   for(int k=0;k<3;++k){
    auto pair=pairs[k];if(!pair.valid())continue;
    if(std::any_of(observations[k].begin(),observations[k].end(),[](const auto& b){return std::count_if(b.keypoints.begin(),b.keypoints.end(),[](auto p){return p.confidence>=.5;})<4;}))continue;
@@ -130,7 +159,7 @@ int main(int argc,char**argv){try{
    const auto begin=std::chrono::steady_clock::now();
    auto result=b131::checkPair(lower,upper,observations[k],rgb,hsv,is_rgb,K,D,gravity,sample,depth,[]{return true;},true,audit,&verified
 #ifndef NVWA_B132_REPLAY_BASELINE
-     ,assumed
+     ,assumed,true
 #endif
    );
    const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
@@ -138,7 +167,8 @@ int main(int argc,char**argv){try{
    std::cout<<"PAIR "<<path<<" "<<k<<" "<<result<<" "<<audit.support[0]<<","<<audit.support[1]<<" "<<audit.corners[0]<<","<<audit.corners[1]<<" "<<audit.volume_trials<<" "<<ms<<"\n";
   }
  }
- std::cout<<"SUMMARY frames="<<argc-1<<" evaluated="<<evaluated<<" accepted="<<accepted
+ std::cout<<"SUMMARY frames="<<argc-first<<" evaluated="<<evaluated<<" accepted="<<accepted
    <<" three_proposals="<<three_proposals<<"\n";
+ if(raw_cad)std::cout<<"RAW_SUMMARY cad="<<raw_before<<"->"<<raw_after<<" contacts="<<contacts_before<<"->"<<contacts_after<<"\n";
  return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

@@ -124,7 +124,11 @@ case "$cmd" in
     echo "Manual capture requested in ${dirs[0]}" ;;
   audit) exec python3 scripts/b131_audit.py "$@" ;;
   replay-pairs)
-    [[ $# -eq 1 && -d "$1" ]] || { echo "用法: bash scripts/b132.sh replay-pairs 调试包解压后的frames目录" >&2; exit 2; }
+    [[ ( $# -eq 1 || ( $# -eq 2 && "$2" == --raw-cad ) ) && -d "$1" ]] || {
+      echo "用法: bash scripts/b132.sh replay-pairs 调试包解压后的frames目录 [--raw-cad]" >&2; exit 2;
+    }
+    replay_flags=()
+    if [[ "${2:-}" == --raw-cad ]]; then replay_flags+=(--raw-cad); fi
     frames="$(realpath -- "$1")"
     mapfile -d '' -t captures < <(find "$frames" -mindepth 1 -maxdepth 1 -type d -name 'frame_*' -print0 | sort -z)
     (( ${#captures[@]} )) || { echo "没有 frame_* 原始帧目录" >&2; exit 2; }
@@ -132,7 +136,7 @@ case "$cmd" in
     mkdir -p build/b132_pair_replay
     g++ -std=c++17 -O2 -I/usr/include/eigen3 -Invwa_common/include \
       nvwa_common/test/b132_pair_replay.cpp "${cvflags[@]}" -o build/b132_pair_replay/replay
-    exec build/b132_pair_replay/replay "${captures[@]}"
+    exec build/b132_pair_replay/replay "${replay_flags[@]}" "${captures[@]}"
     ;;
   replay) exec bash scripts/b128_replay.sh replay "$@" ;;
   *) echo "Usage: bash scripts/b132.sh engines|build|build-lowmem|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR|replay-pairs FRAMES|replay ..."; exit 2 ;;

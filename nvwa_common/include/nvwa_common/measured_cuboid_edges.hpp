@@ -152,7 +152,7 @@ inline std::optional<FaceOutline> fitVisibleOutline(
 // Bounded RANSAC; two perpendicular, independently supported faces are enough
 // for a measured edge. No class-dependent CAD dimensions enter the fit.
 inline MeasuredCuboid measureVisibleEdges(const std::vector<Eigen::Vector3d>& points,
-    double noise_band=-1.){
+    double noise_band=-1.,bool polish=false){
   MeasuredCuboid out;
   if(points.size()<80||points.size()>1600)return out;
   // Only the depth noise tolerances follow the measured range. The plane
@@ -161,7 +161,7 @@ inline MeasuredCuboid measureVisibleEdges(const std::vector<Eigen::Vector3d>& po
   if(!(noise_band>0.))noise_band=rangeDepthBand(medianDepth(points));
   const double rms_limit=rangePlaneRmsFromBand(noise_band);
   const double seam_support=rangeSupportWidth(noise_band,.035);
-  const auto planes=extractPlanes(points,3,noise_band,40,120);
+  const auto planes=extractPlanes(points,3,noise_band,40,120,polish);
   out.plane_count=planes.size();
   out.planes=planes;
   // A small residual RANSAC patch is not an additional object face.

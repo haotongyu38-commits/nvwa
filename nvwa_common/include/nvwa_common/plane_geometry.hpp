@@ -71,9 +71,41 @@ inline std::optional<PlaneFit> ransacPlane(
   result.inliers=std::move(best);
   return result;
 }
+// Reclassify the original cloud after least-squares plane refinement. A
+// RANSAC hypothesis's inlier list becomes stale when its normal changes.
+// Reusing it fragments one noisy face into several residual planes.
+inline PlaneFit polishPlaneConsensus(const std::vector<Eigen::Vector3d>& points,
+    PlaneFit plane,double threshold,size_t minimum){
+  const auto original=plane;
+  for(int iteration=0;iteration<3;++iteration){
+    std::vector<size_t> selected;
+    Eigen::Vector3d center=Eigen::Vector3d::Zero();
+    for(size_t i=0;i<points.size();++i)if(points[i].allFinite()&&
+        std::abs(signedDistance(plane,points[i]))<=threshold){
+      selected.push_back(i);center+=points[i];
+    }
+    if(selected.size()<std::max<size_t>(3,minimum))break;
+    center/=double(selected.size());Eigen::Matrix3d covariance=Eigen::Matrix3d::Zero();
+    for(size_t i:selected){const Eigen::Vector3d delta=points[i]-center;covariance.noalias()+=delta*delta.transpose();}
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(covariance);
+    if(eigen.info()!=Eigen::Success||eigen.eigenvalues()[1]<1e-10)break;
+    Eigen::Vector3d normal=eigen.eigenvectors().col(0);
+    if(normal.dot(plane.normal)<0.)normal=-normal;
+    plane.normal=normal;plane.offset=-normal.dot(center);
+  }
+  std::vector<size_t> selected;double sum=0.;
+  for(size_t i=0;i<points.size();++i)if(points[i].allFinite()){
+    const double distance=signedDistance(plane,points[i]);
+    if(std::abs(distance)<=threshold){selected.push_back(i);sum+=distance*distance;}
+  }
+  if(selected.size()>=std::max<size_t>(3,minimum)){
+    plane.inliers=std::move(selected);plane.rmse=std::sqrt(sum/plane.inliers.size());
+  }else return original;
+  return plane;
+}
 inline std::vector<PlaneFit> extractPlanes(
     const std::vector<Eigen::Vector3d>& points,size_t max_planes=3,
-    double threshold_m=0.005,size_t min_inliers=60,int iterations=300) {
+    double threshold_m=0.005,size_t min_inliers=60,int iterations=300,bool polish=false) {
   std::vector<PlaneFit> planes;
   std::vector<Eigen::Vector3d> remaining=points;
   std::vector<size_t> indices(points.size());
@@ -81,6 +113,7 @@ inline std::vector<PlaneFit> extractPlanes(
   for(size_t k=0;k<max_planes && remaining.size()>=min_inliers;++k) {
     auto fit=ransacPlane(remaining,threshold_m,min_inliers,iterations,42+unsigned(k));
     if(!fit)break;
+    if(polish)*fit=polishPlaneConsensus(remaining,*fit,threshold_m,min_inliers);
     std::vector<bool> accepted(remaining.size(),false);
     for(const auto idx:fit->inliers)accepted[idx]=true;
     for(auto& idx:fit->inliers)idx=indices[idx];

@@ -1698,6 +1698,7 @@ private:
     const char* far_mask_env=std::getenv("B123_FAR_MASK");
     const bool far_mask_enabled=!far_mask_env||std::string(far_mask_env)!="0";
     size_t dual_attempts=0,dual_recovered=0,material_mask_attempts=0;
+    size_t plane_consensus_attempts=0,plane_consensus_recovered=0;
     const char* dual_scale_env=std::getenv("B129_DUAL_SCALE");
     const bool dual_scale_enabled=metric_rect_enabled&&dual_scale_env&&std::string(dual_scale_env)=="1";
     const char* dual_joint_env=std::getenv("B129_DUAL_JOINT");
@@ -1997,7 +1998,7 @@ private:
       if(!recoveryBudget()){report("result","TIME_BUDGET");++top_rejected_budget;continue;}
       const auto cloud=nvwa::physicalCloud(samples);
       auto measured=nvwa::measureVisibleEdges(cloud);
-      const auto size=nvwa::previewSizeEvidence(measured);
+      auto size=nvwa::previewSizeEvidence(measured);
       const auto& up=gravity_up;
       report("outline_mm",cv::format("%.3f",1000.*size.outline_m));
       report("supported_span_mm",cv::format("%.3f",1000.*size.supported_span_m));
@@ -2632,7 +2633,7 @@ private:
       }
       measured_ok[si]=true;
       triples+=measured.orthogonal_triples;
-      const auto size=nvwa::previewSizeEvidence(measured);
+      auto size=nvwa::previewSizeEvidence(measured);
       const int pi=fused.seg_to_pose[si];
       const int pose_class=pi>=0&&job.pose_ok?job.pose_boxes[size_t(pi)].class_id:-1;
       const bool recovery=hints[si].source=="POSE_RGBD_RECOVERY"||hints[si].source=="RGBD_RECOVERY"||hints[si].source=="POSE_TOP_RGBD_RECOVERY";
@@ -2642,14 +2643,35 @@ private:
       const bool partial=gravity_valid&&b.y2>=im.height-10&&b.y1>5;
       auto base_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::base_edge,partial,up);
       auto top_cube=nvwa::fitLocalCube(measured,points,nvwa::v3_material::top_edge,false,up);
-      // Strictly the pre-keypoint, pre-recovery raw-mask depth seed.
+      // Retry only a failed raw Seg depth fit. RANSAC's inliers must agree
+      // with the refined plane, otherwise a real face is split into fragments.
+      // Original successful CADs and every size/coverage gate retain precedence.
+      bool plane_consensus_recovery=false;
+      if(job.zoom_mode==7&&!base_cube&&!top_cube&&hint.source=="RAW_MASK"&&!hint.inferred&&
+         b.class_id>=0&&b.class_id<=1&&b.x1>=5&&b.y1>=5&&b.x2<=im.width-5&&b.y2<=im.height-5&&
+         plane_consensus_attempts<3&&budget()){
+        ++plane_consensus_attempts;
+        auto refined=nvwa::recoverRawBaseConsensus(points,up);
+        if(refined&&budget()){
+          base_cube=std::move(refined->cube);measured=std::move(refined->measured);
+          size=nvwa::previewSizeEvidence(measured);plane_consensus_recovery=true;
+          ++plane_consensus_recovered;
+          auto& audit=b123_sampling[si];audit.plane_max_hits=0;audit.plane_total_hits=0;
+          for(const auto& plane:measured.planes){
+            audit.plane_max_hits=std::max(audit.plane_max_hits,plane.inliers.size());
+            audit.plane_total_hits+=plane.inliers.size();
+          }
+        }
+      }
+      // Current raw-mask depth seed before keypoint refinement; the source
+      // distinguishes an independent plane-consensus retry.
       if(si<b123_legacy.size()&&hint.source=="RAW_MASK"&&!hint.inferred&&bool(base_cube)!=bool(top_cube)){
         const auto& seed=base_cube?*base_cube:*top_cube;
         if(!seed.inferred&&seed.center.allFinite()){
           auto& a=b123_legacy[si];
           a.depth_seed_mm=cv::Vec3d(seed.center.x()*1000.,seed.center.y()*1000.,seed.center.z()*1000.);
           a.seed_edge_mm=seed.edge<.25?200.:350.;a.seed_points=int(points.size());
-          a.seed_source="RAW_MASK_DEPTH_FIT";
+          a.seed_source=plane_consensus_recovery?"RAW_MASK_DEPTH_CONSENSUS":"RAW_MASK_DEPTH_FIT";
         }
       }
       const auto recovered_cad=pose_recovered_cad.find(si);
@@ -2821,7 +2843,7 @@ private:
       // the cloud and results until this phase is finalized in original order.
       auto finalize=[&,w,si,sampling,pi,pose_class,recovery,original_material,
           front_recovery,front_mask_recovery,front_rgb_recovery,dual_recovery,
-          dual350,dual200,dual_admission,dual_audit350,dual_audit200,dual_scale_candidate,
+          dual350,dual200,dual_admission,dual_audit350,dual_audit200,dual_scale_candidate,plane_consensus_recovery,
           face350,face200,mask_quad,mask350,mask200,rgb350,rgb200,rgb_quad,
           face_gate,mask_gate](){
       const auto& inst=job.seg_frame.instances[si];
@@ -3335,7 +3357,8 @@ private:
         if(stable_wire)if(auto length=nvwa::b131::boundaryLength(measured,measured.edges[j]))
           add(evidence,"b131_boundary_estimate_mm_"+std::to_string(j),cv::format("%.3f",1000.*(*length)));
       }
-      add(evidence,"physical_source",far_face?"B131_FAR_FACE":dual_scale_preview?"B129_DUAL_SCALE_PREVIEW":metric_rect_preview?"B128_METRIC_RECT_PREVIEW":far_mask_recovery?"FAR_MASK_DEPTH":dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
+      add(evidence,"b132_plane_consensus_recovered",plane_consensus_recovery?"true":"false");
+      add(evidence,"physical_source",plane_consensus_recovery?"RAW_MASK_DEPTH_CONSENSUS":far_face?"B131_FAR_FACE":dual_scale_preview?"B129_DUAL_SCALE_PREVIEW":metric_rect_preview?"B128_METRIC_RECT_PREVIEW":far_mask_recovery?"FAR_MASK_DEPTH":dual_recovery?"DUAL_FACE_DEPTH":front_mask_recovery?"FRONT_MASK_DEPTH":front_recovery?"FRONT_RGBD_FACE":hints[si].source);
       add(evidence,"far_mask_recovery",far_mask_recovery?"true":"false");
       add(evidence,"b128_metric_rect_mode",metric_rect_mode);
       add(evidence,"b128_metric_rect_reason",metric_rect.reason);
@@ -4218,7 +4241,7 @@ private:
         }
         return nvwa::b131::checkPair(job.pairMask(0),job.pairMask(1),det,color_raw,hsv,im.encoding=="rgb8",
           K,D,gravity_up,sample,pair_depth,within,job.far_band_step,audit,&job.verified_pair,
-          job.zoom_mode==7&&!use_imu_gravity_&&gravity_frame_.empty()&&level_assumed_);
+          job.zoom_mode==7&&!use_imu_gravity_&&gravity_frame_.empty()&&level_assumed_,job.zoom_mode==7);
       };
       const char* verdict="PAIR_ERROR";
       try{verdict=evaluate_pair();}catch(const std::exception&){verdict="PAIR_ERROR";}
@@ -4266,7 +4289,7 @@ private:
             result=nvwa::b131::checkPair(lower,upper,{{*observations[0],*observations[1]}},
               color_raw,hsv,im.encoding=="rgb8",K,D,gravity_up,sample,pair_depth,second_budget,
               job.far_band_step,second_audit,&verified,
-              job.zoom_mode==7&&!use_imu_gravity_&&gravity_frame_.empty()&&level_assumed_);
+              job.zoom_mode==7&&!use_imu_gravity_&&gravity_frame_.empty()&&level_assumed_,job.zoom_mode==7);
           }catch(const std::exception&){result="PAIR_ERROR";}
           add(row,prefix+"volume_trials",std::to_string(second_audit.volume_trials));
           add(row,prefix+"pose_hypotheses",std::to_string(second_audit.pose_hypotheses));
@@ -4693,6 +4716,8 @@ private:
     add(task.status[0],"geometry_budget_skipped",std::to_string(budget_skipped));
     add(task.status[0],"geometry_expired_skipped",std::to_string(expired_skipped));
     add(task.status[0],"geometry_invalid_candidate",std::to_string(invalid_candidate));
+    add(task.status[0],"b132_plane_consensus_attempts",std::to_string(plane_consensus_attempts));
+    add(task.status[0],"b132_plane_consensus_recovered",std::to_string(plane_consensus_recovered));
     add(task.status[0],"geometry_depth_insufficient",std::to_string(depth_insufficient));
     add(task.status[0],"geometry_no_plane",std::to_string(no_plane));
     add(task.status[0],"geometry_merged_skipped",std::to_string(merged_skipped));
@@ -8677,7 +8702,7 @@ private:
     if(job.targeted()){
       job.pair_search=nvwa::b131::selectPair(job.seg_frame.instances,int(im.width),int(im.height),
         match.info->k[4],depth_at,nullptr,true,job.zoom_mode==7?&job.second_pair_search:nullptr,
-        job.zoom_mode==7?&job.third_pair_search:nullptr);
+        job.zoom_mode==7?&job.third_pair_search:nullptr,job.zoom_mode==7);
       if(job.pair_search.valid()){
         job.proposal_reason="RAW_SEG_PAIR";
         return job.pair_search.target;

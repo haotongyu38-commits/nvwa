@@ -34,7 +34,7 @@ int main(){
     if(small)intrinsics.at<double>(0,0)=intrinsics.at<double>(1,1)=1225.;
     std::optional<b131::VerifiedPair> verified;
     std::string result=b131::checkPair(layers[0],layers[1],det,raw,hsv,false,intrinsics,{},Eigen::Vector3d(0,-1,0),
-      sample,depth,[&]{return allow;},true,audit,joint?&verified:nullptr,joint);
+      sample,depth,[&]{return allow;},true,audit,joint?&verified:nullptr,joint,joint);
     if(joint)assert(bool(verified)==(result=="SHADOW_PAIR_SUPPORTED"));
     std::cerr<<result<<"\n";
     return result;
