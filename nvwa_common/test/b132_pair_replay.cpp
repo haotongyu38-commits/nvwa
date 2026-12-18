@@ -1,0 +1,144 @@
+#include <nvwa_common/b131_pair_geometry.hpp>
+#include <fstream>
+#include <sstream>
+#include <iomanip>
+#include <iostream>
+#include <chrono>
+#include <cstring>
+#include <stdexcept>
+using namespace nvwa;
+// Standalone replay of saved native RGB-D/masks/keypoints. No model inference.
+// Usage: nvwa_b132_pair_replay frame_*/
+int main(int argc,char**argv){try{
+ if(argc<2)throw std::runtime_error("Pass captured frame directories");
+ int evaluated=0,accepted=0,three_proposals=0;
+ const auto bytes=[](const std::string& file,void* destination,size_t size){
+   std::ifstream in(file,std::ios::binary);
+   if(!in.read(static_cast<char*>(destination),size))throw std::runtime_error("Missing/truncated input: "+file);
+ };
+ for(int f=1;f<argc;++f){
+  std::string path=std::string(argv[f])+"/",line;
+  int width=0,height=0,rgb_step=0,depth_width=0,depth_height=0,depth_step=0;
+  std::string rgb_encoding,depth_encoding;
+  cv::Mat K=cv::Mat::zeros(3,3,CV_64F),D=cv::Mat::zeros(1,5,CV_64F);
+  bool calibrated=false;
+  Eigen::Vector3d gravity(0,-1,0);int gravity_valid=0;
+  bool assumed=false;
+  std::vector<SegInstance> masks;
+  std::array<SegInstance,2> children;
+  std::ifstream meta(path+"meta.txt");
+  while(std::getline(meta,line)){
+   std::istringstream in(line);std::string name;in>>name;
+   if(name=="rgb"){
+     in>>width>>height>>rgb_step>>std::quoted(rgb_encoding);
+     if(width<=0||height<=0||width>4096||height>4096||rgb_step<3*width||rgb_step>4*width||
+        (rgb_encoding!="rgb8"&&rgb_encoding!="bgr8"))throw std::runtime_error("Unsupported RGB grid/encoding");
+   }
+   if(name=="depth")in>>depth_width>>depth_height>>depth_step>>std::quoted(depth_encoding);
+   if(name=="gravity")in>>gravity_valid>>gravity.x()>>gravity.y()>>gravity.z();
+   if(name=="K"){for(auto& x:cv::Mat_<double>(K))in>>x;calibrated=bool(in);}
+   if(name=="D")for(auto& x:cv::Mat_<double>(D))in>>x;
+   if(name=="mask"||name=="child"){
+    int id;SegInstance s;auto& b=s.box;
+    in>>id>>b.class_id>>b.score>>b.x1>>b.y1>>b.x2>>b.y2;
+    if(id<0||id>=32||(name=="child"&&id>=2))throw std::runtime_error("Invalid mask index");
+    s.mask.resize(width*height);
+    bytes(path+name+"_"+std::to_string(id)+".bin",s.mask.data(),s.mask.size());
+    if(name=="mask"){if(masks.size()<=size_t(id))masks.resize(id+1);masks[id]=std::move(s);}
+    else children.at(id)=std::move(s);
+   }
+  }
+  if(!calibrated||!cv::checkRange(K)||K.at<double>(0,0)<=0||K.at<double>(1,1)<=0)throw std::runtime_error("Missing valid intrinsics");
+  if(!gravity_valid||!gravity.allFinite()||std::abs(gravity.norm()-1.)>1e-5)throw std::runtime_error("Missing valid gravity");
+  if(width<=0||height<=0||depth_width!=width||depth_height!=height||
+     depth_encoding!="16UC1"||depth_step<width*2||depth_step>width*4)
+    throw std::runtime_error("Replay requires aligned 16UC1 native depth: "+path);
+  std::vector<uint8_t> depth_bytes(size_t(depth_step)*height);
+  bytes(path+"depth.bin",depth_bytes.data(),depth_bytes.size());
+  const auto value=[&](int x,int y){uint16_t v;std::memcpy(&v,depth_bytes.data()+size_t(y)*depth_step+2*x,2);return v;};
+  auto depth=[&](int x,int y){return .001*value(x,y);};
+  b131::PairSearch second_proposal,third_proposal;
+  const auto primary_proposal=b131::selectPair(masks,width,height,K.at<double>(1,1),depth,nullptr,true,&second_proposal,&third_proposal);
+  three_proposals+=third_proposal.valid();
+  std::cout<<"PROPOSALS "<<path<<" "<<primary_proposal.valid()+second_proposal.valid()
+    <<" "<<primary_proposal.valid()+second_proposal.valid()+third_proposal.valid()<<"\n";
+  std::array<std::array<PoseBox,2>,3> observations{};
+  std::ifstream poses(path+"poses.txt");
+  if(!poses)throw std::runtime_error("Missing saved keypoints: "+path);
+  while(std::getline(poses,line)){
+   std::istringstream in(line);std::string name;PoseBox b;
+   in>>name>>b.class_id>>b.score>>b.x1>>b.y1>>b.x2>>b.y2;
+   for(auto& k:b.keypoints)in>>k.x>>k.y>>k.confidence;
+   if(name=="seg_roi_lower")observations[0][0]=b;
+   if(name=="seg_roi_upper")observations[0][1]=b;
+   if(name=="seg_roi_second_lower")observations[1][0]=b;
+   if(name=="seg_roi_second_upper")observations[1][1]=b;
+   if(name=="seg_roi_third_lower")observations[2][0]=b;
+   if(name=="seg_roi_third_upper")observations[2][1]=b;
+  }
+  std::array<b131::PairSearch,3> pairs;
+  std::ifstream decisions(path+"decisions.txt");
+  if(!decisions)throw std::runtime_error("Missing saved decisions: "+path);
+  while(std::getline(decisions,line)){
+   if(line.find("\"tower_gravity_source\" \"OPTICAL_LEVEL_ASSUMPTION\"")!=std::string::npos)assumed=true;
+   sscanf(line.c_str(),"\"b131_pair_indices\" \"%d,%d",&pairs[0].lower,&pairs[0].upper);
+   sscanf(line.c_str(),"\"b131_second_pair_indices\" \"%d,%d",&pairs[1].lower,&pairs[1].upper);
+   sscanf(line.c_str(),"\"b131_third_pair_indices\" \"%d,%d",&pairs[2].lower,&pairs[2].upper);
+  }
+  std::vector<uint8_t> rgb_bytes(size_t(rgb_step)*height);
+  bytes(path+"rgb.bin",rgb_bytes.data(),rgb_bytes.size());
+  cv::Mat rgb(height,width,CV_8UC3,rgb_bytes.data(),rgb_step),hsv;
+  const bool is_rgb=rgb_encoding=="rgb8";
+  cv::cvtColor(rgb,hsv,is_rgb?cv::COLOR_RGB2HSV:cv::COLOR_BGR2HSV);
+  auto sample=[&](const SegInstance& mask,int){
+   const auto& b=mask.box;
+   int x0=std::max(1,int(std::ceil(b.x1))),y0=std::max(1,int(std::ceil(b.y1)));
+   int x1=std::min(width-1,int(std::ceil(b.x2))),y1=std::min(height-1,int(std::ceil(b.y2)));
+   double area=double(x1-x0)*(y1-y0);
+   int stride=area<=1600?1:std::max(2,int(std::ceil(std::sqrt(area/1000.))));
+   std::vector<cv::Point2d> pixels,normal;
+   std::vector<double> zs;
+   auto collect=[&](int step){
+    pixels.clear();zs.clear();
+    for(int y=y0;y<y1;y+=step)for(int x=x0;x<x1;x+=step){
+     int q=y*width+x;float z=value(x,y)*.001f;
+     if(mask.mask[q]&&mask.mask[q-1]&&mask.mask[q+1]&&mask.mask[q-width]&&mask.mask[q+width]&&z>=.15f&&z<=4.f){pixels.emplace_back(x,y);zs.push_back(z);}
+    }
+   };
+   collect(stride);
+   if(stride>1&&pixels.size()<450){
+    int floor=std::max(1,int(std::ceil(std::sqrt(area/24000.))));
+    int next=std::max(floor,std::min(stride-1,int(std::floor(stride*std::sqrt(std::max(1.,double(pixels.size()))/650.)))));
+    if(next<stride)collect(next);
+   }
+   if(pixels.size()>1600){
+    std::vector<cv::Point2d> reduced;std::vector<double> reduced_z;
+    for(size_t i=0;i<1600;++i){size_t j=i*pixels.size()/1600;reduced.push_back(pixels[j]);reduced_z.push_back(zs[j]);}
+    pixels.swap(reduced);zs.swap(reduced_z);
+   }
+   std::vector<PhysicalSample> out;if(pixels.empty())return out;
+   cv::undistortPoints(pixels,normal,K,D);
+   for(size_t i=0;i<pixels.size();++i)out.push_back({{int(pixels[i].x),int(pixels[i].y)},{normal[i].x*zs[i],normal[i].y*zs[i],zs[i]}});
+   return out;
+  };
+  for(int k=0;k<3;++k){
+   auto pair=pairs[k];if(!pair.valid())continue;
+   if(std::any_of(observations[k].begin(),observations[k].end(),[](const auto& b){return std::count_if(b.keypoints.begin(),b.keypoints.end(),[](auto p){return p.confidence>=.5;})<4;}))continue;
+   auto lower=k==0&&!children[0].mask.empty()?children[0]:masks.at(pair.lower);
+   auto upper=k==0&&!children[1].mask.empty()?children[1]:masks.at(pair.upper);
+   b131::PairAudit audit;std::optional<b131::VerifiedPair> verified;
+   const auto begin=std::chrono::steady_clock::now();
+   auto result=b131::checkPair(lower,upper,observations[k],rgb,hsv,is_rgb,K,D,gravity,sample,depth,[]{return true;},true,audit,&verified
+#ifndef NVWA_B132_REPLAY_BASELINE
+     ,assumed
+#endif
+   );
+   const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+   ++evaluated;accepted+=std::string(result)=="SHADOW_PAIR_SUPPORTED";
+   std::cout<<"PAIR "<<path<<" "<<k<<" "<<result<<" "<<audit.support[0]<<","<<audit.support[1]<<" "<<audit.corners[0]<<","<<audit.corners[1]<<" "<<audit.volume_trials<<" "<<ms<<"\n";
+  }
+ }
+ std::cout<<"SUMMARY frames="<<argc-1<<" evaluated="<<evaluated<<" accepted="<<accepted
+   <<" three_proposals="<<three_proposals<<"\n";
+ return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

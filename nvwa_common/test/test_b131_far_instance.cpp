@@ -52,6 +52,21 @@ int main(){
     assert((first.lower==1&&second.lower==3)||(first.lower==3&&second.lower==1));
     b131::selectPair({hi,lo,hi,lo},W,H,635,depth,nullptr,true,&second);
     assert(!second.valid());
+    // Three physical stacks must all receive disjoint ROI requests. Adding
+    // duplicate masks cannot manufacture a fourth (or a third from two).
+    b131::PairSearch third;
+    const auto left_hi=rect(300,220,92,90,0),left_lo=rect(300,310,92,90);
+    const std::vector<SegInstance> six{hi,lo,other_hi,other_lo,left_hi,left_lo};
+    const auto primary=b131::selectPair(six,W,H,635,depth,nullptr,true,&second,&third);
+    assert(primary.valid()&&second.valid()&&third.valid());
+    std::array<bool,6> seen{};
+    for(const auto& p:{primary,second,third})for(int i:{p.lower,p.upper}){
+      assert(i>=0&&i<6&&!seen[i]);seen[i]=true;
+    }
+    b131::selectPair({hi,lo,other_hi,other_lo,hi,lo},W,H,635,depth,nullptr,true,&second,&third);
+    assert(second.valid()&&!third.valid());
+    b131::selectPair({hi,lo},W,H,635,depth,nullptr,true,&second,&third);
+    assert(!second.valid()&&!third.valid());
     const auto match=[&](std::vector<int> indices){
       return b131::associatePair(request,{hi,lo},{lo,hi},{hi.box,lo.box},indices,W,H);
     };

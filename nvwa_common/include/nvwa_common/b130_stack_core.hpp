@@ -158,10 +158,20 @@ struct AcceptAnyFit {bool operator()(const Fit&,const Evidence&)const{return tru
 template<class Budget,class Accept=AcceptAnyFit>
 Solution solveStack(const std::vector<V>& p,const std::vector<V>& normals,V up,
     const std::vector<Ray>& rays,Budget budget,int max_trials=8,Accept accept={},
-    const std::vector<unsigned char>& labels={}){
+    const std::vector<unsigned char>& labels={},const std::vector<Ax>& observations={}){
   Solution best;
-  for(const Ax& a:axesCandidates(p,normals,up)){
-    if(best.tried>=max_trials||!budget())break;
+  auto candidates=axesCandidates(p,normals,up);
+  if(candidates.size()>size_t(std::max(0,max_trials)))candidates.resize(std::max(0,max_trials));
+  // Try the first depth orientation first, then at most two current ROI
+  // orientations, before spending time on the remaining coarse depth angles.
+  // Every candidate uses the same fit and independent acceptance checks.
+  std::vector<Ax> pose_candidates;
+  for(size_t i=0;max_trials>0&&i<std::min<size_t>(2,observations.size());++i)
+    if(validAxes(observations[i]))pose_candidates.push_back(observations[i]);
+  candidates.insert(candidates.begin()+std::min<size_t>(1,candidates.size()),
+    pose_candidates.begin(),pose_candidates.end());
+  for(const Ax& a:candidates){
+    if(!budget())break;
     ++best.tried;
     auto f=fit(p,a,budget,labels);
     if(!f.valid){best.reason=f.reason;continue;}

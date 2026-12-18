@@ -11,9 +11,10 @@ struct PairSearch {
 template<class Depth>
 PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double fy,Depth depth,
                       const std::vector<SegInstance>* weak=nullptr,bool allow_mixed=false,
-                      PairSearch* second=nullptr){
+                      PairSearch* second=nullptr,PairSearch* third=nullptr){
   PairSearch out;
   if(second)*second={};
+  if(third)*third={};
   if(w<384||h<384||w>4096||h>4096||!(fy>0.)||!std::isfinite(fy)||masks.size()>32)return out;
   const size_t strong=masks.size();
   const size_t count=strong+std::min(32-strong,weak?weak->size():size_t(0));
@@ -64,22 +65,34 @@ PairSearch selectPair(const std::vector<SegInstance>& masks,int w,int h,double f
     const double score=a.score+b.score-std::abs(dy-.35)-std::abs(z[i]-z[j]);
     const PairSearch candidate{int(i),int(j),{-1,d,height*d/fy,{x,y,side,side}}};
     if(score>best){out=candidate;best=score;}
-    if(second&&i<strong&&j<strong)alternatives.emplace_back(score,candidate);
+    if((second||third)&&i<strong&&j<strong)alternatives.emplace_back(score,candidate);
   }
-  if(second&&out.valid()){
+  if((second||third)&&out.valid()){
     const auto distinct=[&](int a,int b){
       if(a==b)return false;
       const auto& x=maskAt(a).box;
       const auto& y=maskAt(b).box;
       return zoom128::intersectionArea(x,y)<.25*std::min(zoom128::area(x),zoom128::area(y));
     };
+    PairSearch runner;
     double second_score=-1.;
     for(const auto& [score,pair]:alternatives)
       if(score>second_score&&distinct(pair.lower,out.lower)&&distinct(pair.lower,out.upper)&&
          distinct(pair.upper,out.lower)&&distinct(pair.upper,out.upper)){
-        *second=pair;
+        runner=pair;
         second_score=score;
       }
+    if(second)*second=runner;
+    if(third&&runner.valid()){
+      double score_best=-1.;
+      for(const auto& [score,pair]:alternatives)
+        if(score>score_best&&distinct(pair.lower,out.lower)&&distinct(pair.lower,out.upper)&&
+           distinct(pair.upper,out.lower)&&distinct(pair.upper,out.upper)&&
+           distinct(pair.lower,runner.lower)&&distinct(pair.lower,runner.upper)&&
+           distinct(pair.upper,runner.lower)&&distinct(pair.upper,runner.upper)){
+          *third=pair;score_best=score;
+        }
+    }
   }
   return out;
 }

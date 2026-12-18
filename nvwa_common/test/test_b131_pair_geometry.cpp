@@ -17,7 +17,7 @@ int main(){
     for(int k=0;k<4;++k)det[i].keypoints[k]={k%2?271.f:369.f,float(y+98*(k/2)),.8f};
   }
   auto depth=[](int x,int y){return x>=271&&x<369&&y>=142&&y<338?2.5:3.5;};
-  auto run=[&](bool allow,bool corrupt=false,bool small=false){
+  auto run=[&](bool allow,bool corrupt=false,bool small=false,bool joint=false){
     auto sample=[&](const SegInstance& m,int){
       std::vector<PhysicalSample> s;
       for(int y=int(m.box.y1);y<m.box.y2;y+=3)for(int x=271;x<369;x+=3){
@@ -32,21 +32,31 @@ int main(){
     b131::PairAudit audit;
     auto intrinsics=K.clone();
     if(small)intrinsics.at<double>(0,0)=intrinsics.at<double>(1,1)=1225.;
+    std::optional<b131::VerifiedPair> verified;
     std::string result=b131::checkPair(layers[0],layers[1],det,raw,hsv,false,intrinsics,{},Eigen::Vector3d(0,-1,0),
-      sample,depth,[&]{return allow;},true,audit);
+      sample,depth,[&]{return allow;},true,audit,joint?&verified:nullptr,joint);
+    if(joint)assert(bool(verified)==(result=="SHADOW_PAIR_SUPPORTED"));
     std::cerr<<result<<"\n";
     return result;
   };
   assert(run(false)=="PAIR_BUDGET");
+  assert(run(false,false,false,true)=="PAIR_BUDGET");
   assert(run(true)=="PAIR_UNKNOWN_STRUCTURE");
+  assert(run(true,false,false,true)!="SHADOW_PAIR_SUPPORTED");
   raw.rowRange(238,242).setTo(cv::Scalar(76,15,10));
   assert(run(true)=="SHADOW_PAIR_SUPPORTED");
+  assert(run(true,false,false,true)=="SHADOW_PAIR_SUPPORTED");
   assert(run(true,false,true)=="PAIR_COMPETING_200");
+  assert(run(true,false,true,true)!="SHADOW_PAIR_SUPPORTED");
   assert(run(true,true)=="PAIR_HOLDOUT");
+  assert(run(true,true,false,true)!="SHADOW_PAIR_SUPPORTED");
   layers[1].box.class_id=0;
   assert(run(true)=="PAIR_LAYER_MATERIAL");
+  assert(run(true,false,false,true)!="SHADOW_PAIR_SUPPORTED");
   raw.rowRange(142,240).setTo(cv::Scalar(10,10,215));
   assert(run(true)=="SHADOW_PAIR_SUPPORTED");
+  assert(run(true,false,false,true)=="SHADOW_PAIR_SUPPORTED");
   det[1].keypoints={};
   assert(run(true)=="PAIR_KPT_REPROJECTION");
+  assert(run(true,false,false,true)!="SHADOW_PAIR_SUPPORTED");
 }

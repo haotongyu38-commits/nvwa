@@ -56,6 +56,12 @@ int main(int argc,char**argv){try{
  const auto all_rejected=solveStack(s.cloud,s.normals,{0,-1,0},s.rays,[]{return true;},6,
    [](const Fit&,const Evidence&){return false;});
  require(!all_rejected.evidence.valid,"rejected candidates must not escape the gate");
+ // Pose proposals must still pass both the ray validation and consumer gate.
+ const auto extra=axesCandidates(s.cloud,s.normals,{0,-1,0});
+ require(solveStack(s.cloud,s.normals,{0,-1,0},s.rays,[]{return true;},0,AcceptAnyFit{},{},extra).tried==0,"zero trial limit");
+ require(!solveStack(s.cloud,s.normals,{0,-1,0},s.rays,[]{return true;},6,
+   [](const Fit&,const Evidence&){return false;},{},extra).evidence.valid,
+   "pose candidates bypassed the independent validator");
  std::cout<<"PASS offset stacks, negative/budget cases and candidate retry\n";
  if(argc==2){std::ifstream in(argv[1]);require(bool(in),"fixture missing");int ncase=0;in>>ncase;require(ncase==12,"fixture count");for(int i=0;i<ncase;++i){std::string name;size_t n,nn,nr;in>>name>>n>>nn>>nr;require(n<=1600&&nn<=3&&nr<=5000,"fixture limits");Scene f;f.cloud.resize(n);f.normals.resize(nn);f.rays.resize(nr);for(auto& p:f.cloud)in>>p[0]>>p[1]>>p[2];for(auto& p:f.normals)in>>p[0]>>p[1]>>p[2];for(auto& r:f.rays)in>>r.direction[0]>>r.direction[1]>>r.direction[2]>>r.z>>r.mask>>r.material>>r.x>>r.y;require(bool(in),"fixture malformed");const auto begin=Clock::now();auto q=run(f);double ms=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();std::cout<<name<<" "<<q.reason<<" iou="<<q.evidence.iou<<" support="<<q.evidence.support<<" free="<<q.evidence.free<<" trials="<<q.tried<<" core_ms="<<ms<<"\n";require(q.evidence.valid,name+" fixture failed");}std::cout<<"PASS 12/12 real RGB-D candidate fixtures\n";}
  return 0;}catch(const std::exception&e){std::cerr<<e.what()<<"\n";return 1;}}

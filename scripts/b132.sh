@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# B132: B131 的独立分支，唯一差别是实例分割模型换成 tower_v3 训练的 yolo11s-seg。
+# B132: 独立 seg 模型与当前 RGB-D 多塔恢复，保留 B131 主线隔离。
 # 与 nvwa_b131 完全隔离：自己的 worktree、自己的 build/install、自己的 debug 目录前缀、
 # 自己的 ROS domain、自己的引擎摘要清单。
 #
@@ -123,6 +123,17 @@ case "$cmd" in
     touch "${dirs[0]}/frames/TRIGGER"
     echo "Manual capture requested in ${dirs[0]}" ;;
   audit) exec python3 scripts/b131_audit.py "$@" ;;
+  replay-pairs)
+    [[ $# -eq 1 && -d "$1" ]] || { echo "用法: bash scripts/b132.sh replay-pairs 调试包解压后的frames目录" >&2; exit 2; }
+    frames="$(realpath -- "$1")"
+    mapfile -d '' -t captures < <(find "$frames" -mindepth 1 -maxdepth 1 -type d -name 'frame_*' -print0 | sort -z)
+    (( ${#captures[@]} )) || { echo "没有 frame_* 原始帧目录" >&2; exit 2; }
+    read -r -a cvflags <<< "$(pkg-config --cflags --libs opencv4)"
+    mkdir -p build/b132_pair_replay
+    g++ -std=c++17 -O2 -I/usr/include/eigen3 -Invwa_common/include \
+      nvwa_common/test/b132_pair_replay.cpp "${cvflags[@]}" -o build/b132_pair_replay/replay
+    exec build/b132_pair_replay/replay "${captures[@]}"
+    ;;
   replay) exec bash scripts/b128_replay.sh replay "$@" ;;
-  *) echo "Usage: bash scripts/b132.sh engines|build|build-lowmem|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR|replay ..."; exit 2 ;;
+  *) echo "Usage: bash scripts/b132.sh engines|build|build-lowmem|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR|replay-pairs FRAMES|replay ..."; exit 2 ;;
 esac

@@ -38,7 +38,7 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
     Depth depth,Budget budget,int padding_divisor=3,
     const StackUpperMaterial* upper=nullptr,
     const std::function<bool(const B130StackPreview&)>& accept={},
-    const cv::Mat& lower_mask={}){
+    const cv::Mat& lower_mask={},const std::vector<b130_stack::Ax>& observations={}){
   using namespace b130_stack;
   B130StackPreview out;
   if(samples.size()<150||samples.size()>1600||color<0||color>1||!up.allFinite()||
@@ -109,7 +109,7 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
       if(project(fit,evidence,candidate)||!budget()||!accept(candidate))return false;
       selected=std::move(candidate);
       return true;
-    },labels);
+    },labels,observations);
   out.evidence=sol.evidence;out.trials=sol.tried;out.reason=sol.reason;
   if(!sol.evidence.valid||!budget())return out;
   if(accept){

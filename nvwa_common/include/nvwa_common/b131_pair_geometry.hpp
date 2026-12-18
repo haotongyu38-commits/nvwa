@@ -13,9 +13,9 @@ struct PairAudit {
   std::array<int,2> train{},held{},corners{};
   std::array<double,2> support{{-1.,-1.}};
   double single=-1.,top=-1.;
-  int volume_trials=0;
+  int volume_trials=0,pose_hypotheses=0;
   const char* volume_reason="NOT_RUN";
-  bool contact=false,seam=false,contact_refit=false,independent_fit_missing=false;
+  bool contact=false,seam=false,contact_refit=false,independent_fit_missing=false,local_contact_axis=false;
 };
 
 inline double supportOn(const LocalCube& c,const std::vector<PhysicalSample>& held){
@@ -71,7 +71,7 @@ template<class Sample,class Depth,class Budget>
 const char* checkPair(const SegInstance& lower,const SegInstance& upper,const std::array<PoseBox,2>& det,
     const cv::Mat& raw,const cv::Mat& hsv,bool rgb,const cv::Mat& K,const cv::Mat& D,
     const Eigen::Vector3d& up,Sample sample,Depth depth,Budget budget,bool band_step,PairAudit& a,
-    std::optional<VerifiedPair>* verified=nullptr){
+    std::optional<VerifiedPair>* verified=nullptr,bool optical_level_assumed=false){
   if(verified)verified->reset();
   if(!up.allFinite()||std::abs(up.norm()-1.)>1e-5)return "PAIR_GRAVITY";
   if(raw.empty()||hsv.empty())return "PAIR_INPUT";
@@ -174,7 +174,15 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   const cv::Mat lower_mask(raw.size(),CV_8UC1,const_cast<uint8_t*>(lower.mask.data()));
   const char* rejected=nullptr;
   const auto validate_layers=[&](const B130StackPreview& volume)->bool{
-    if(refit&&!physicalLayerContact(volume.cells[0],volume.cells[1],up)){
+    // An optical-level assumption is not a measured gravity direction.
+    // A current labelled joint fit may supply its own local contact frame;
+    // calibrated gravity/IMU callers always retain their reference.
+    Eigen::Vector3d contact_up=up;
+    if(optical_level_assumed&&volume.cells.size()==2){
+      const Eigen::Vector3d axis=volume.cells[0].axes.col(2);
+      if(axis.dot(up)>=.90)contact_up=axis;
+    }
+    if(refit&&!physicalLayerContact(volume.cells[0],volume.cells[1],contact_up)){
       rejected="PAIR_REFIT_CONTACT";return false;
     }
     auto support=a.support;
@@ -211,19 +219,50 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     if((refit||mixed)&&!seam){rejected="PAIR_NO_MEASURED_SEAM";return false;}
     const Eigen::Vector3d delta=refit?volume.cells[1].center-volume.cells[0].center:
       cubes[1]->center-cubes[0]->center;
-    if(!supportsLayers(seam,true,a.contact,(delta-up*delta.dot(up)).norm())){
+    if(!supportsLayers(seam,true,a.contact,(delta-contact_up*delta.dot(contact_up)).norm())){
       rejected="PAIR_UNKNOWN_STRUCTURE";return false;
     }
     if(!budget())return false;
     a.support=support;a.corners=corners;a.single=single_support;a.seam=seam;
+    a.local_contact_axis=!contact_up.isApprox(up,1e-5);
     return true;
   };
   const auto extent=support_bounds[0]|support_bounds[1];
   auto occupied=cv::boundingRect(mask(extent));
   occupied+=extent.tl();
+  // ROI keypoints propose rigid orientations only. Depth fitting and all
+  // original independent validation still decide whether they describe a pair.
+  std::vector<b130_stack::Ax> orientations;
+  for(const auto& pose:det){
+    if(!budget())break;
+    std::vector<cv::Point3d> object;std::vector<cv::Point2d> pixels;
+    const auto model=cuboidCorners(.35);
+    for(int i=0;i<8;++i){
+      const auto& k=pose.keypoints[i];
+      if(!(k.confidence>=.5&&k.confidence<=1.)||!std::isfinite(k.x)||!std::isfinite(k.y)||
+         k.x<0||k.y<0||k.x>=raw.cols||k.y>=raw.rows)continue;
+      const auto p=model[i];object.emplace_back(p.x(),p.y(),p.z()-.175);pixels.emplace_back(k.x,k.y);
+    }
+    if(object.size()<4)continue;
+    try{
+      cv::Mat rv,tv,R;
+      if(!cv::solvePnP(object,pixels,K,D,rv,tv,false,cv::SOLVEPNP_EPNP))continue;
+      if(!cv::checkRange(rv)||!cv::checkRange(tv))continue;
+      cv::solvePnPRefineLM(object,pixels,K,D,rv,tv,cv::TermCriteria(cv::TermCriteria::COUNT+cv::TermCriteria::EPS,4,1e-6));
+      cv::Rodrigues(rv,R);
+      Eigen::Matrix3d axes;for(int i=0;i<3;++i)for(int j=0;j<3;++j)axes(i,j)=R.at<double>(i,j);
+      if(!axes.allFinite())continue;
+      int vertical=0;for(int j=1;j<3;++j)if(std::abs(axes.col(j).dot(up))>std::abs(axes.col(vertical).dot(up)))vertical=j;
+      Eigen::Vector3d z=axes.col(vertical);if(z.dot(up)<0.)z=-z;
+      if(z.dot(up)<.90)continue;
+      const Eigen::Vector3d x=axes.col((vertical+1)%3),y=z.cross(x);
+      orientations.push_back({{{x.x(),x.y(),x.z()},{y.x(),y.y(),y.z()},{z.x(),z.y(),z.z()}}});
+    }catch(const cv::Exception&){continue;}
+  }
+  a.pose_hypotheses=int(orientations.size());
   const auto volume=b130StackPreview(train,whole,up,mask,hsv,double(hsv.cols)/raw.cols,
     double(hsv.rows)/raw.rows,K,D,occupied,layers(0).box.class_id,
-    fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask);
+    fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask,orientations);
   a.volume_trials=volume.trials;
   a.volume_reason=volume.reason;
   if(!budget())return "PAIR_BUDGET";
