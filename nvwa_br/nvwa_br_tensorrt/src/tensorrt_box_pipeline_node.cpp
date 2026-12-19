@@ -8,6 +8,7 @@
 #include <nvwa_common/b131_far_face.hpp>
 #include <nvwa_common/b131_far_instance.hpp>
 #include <nvwa_common/b131_pair_geometry.hpp>
+#include <nvwa_common/b132_observed_preview.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
 #include <nvwa_common/b129_surface_audit.hpp>
@@ -153,6 +154,8 @@ class BoxPipeline final:public rclcpp::Node {
     std::vector<nvwa::PreviewMatchAudit> raw_matches,crop_matches;
     std::string proposal_reason="NOT_RUN";
     nvwa::b131::Target far_target;
+    std::vector<nvwa::b132::PairObservation> observed_pairs;
+    nvwa::b132::ObservationAudit observed_audit;
     nvwa::b131::PairSearch pair_search,second_pair_search,third_pair_search;
     std::array<std::optional<nvwa::PoseBox>,2> second_pair_roi,third_pair_roi;
     std::optional<nvwa::b131::VerifiedPair> second_verified_pair,third_verified_pair;
@@ -1663,6 +1666,34 @@ private:
     cv::Mat K(3,3,CV_64F,const_cast<double*>(k.data()));
     cv::Mat D=info->d.empty()?cv::Mat():cv::Mat(info->d,true);
     if(!job.seg_ok){job.seg_frame.instances.clear();merged_seg.clear();}
+
+    // Detection grouping consumes only this acquisition's YOLO masks and
+    // aligned native depth. Its outputs are unmeasured candidates, never CAD.
+    const char* observed_env=std::getenv("B132_OBSERVED_TOWERS");
+    if(job.zoom_mode==7&&observed_env&&std::string(observed_env)!="0"&&job.seg_ok&&fresh(job.stamp_ns)){
+      std::vector<nvwa::b132::ObservedLayer> observations;
+      const auto z_at=[&](int x,int y)->double{
+        const auto* p=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+        if(bytes==2){uint16_t z;std::memcpy(&z,p,2);return .001*z;}
+        float z;std::memcpy(&z,p,4);return z;
+      };
+      const auto collect=[&](const auto& masks,int source){
+        for(size_t i=0;i<masks.size()&&observations.size()<64;++i)
+          if(auto layer=nvwa::b132::observeLayer(masks[i],int(i),source,im.width,im.height,k[4],z_at,job.observed_audit))
+            observations.push_back(*layer);
+      };
+      collect(job.seg_frame.instances,0);collect(job.zoom_seg,2);collect(job.far_proposals,1);
+      job.observed_pairs=nvwa::b132::associateLayers(std::move(observations),k[4],job.observed_audit);
+      add(summary,"b132_observed_pair_count",std::to_string(job.observed_pairs.size()));
+      add(summary,"b132_observed_depth_rejected",std::to_string(job.observed_audit.depth_rejected));
+      add(summary,"b132_observed_size_rejected",std::to_string(job.observed_audit.size_rejected));
+      add(summary,"b132_observed_ambiguous",std::to_string(job.observed_audit.ambiguous));
+      for(size_t i=0;i<job.observed_pairs.size();++i){
+        const auto& p=job.observed_pairs[i];
+        add(summary,"b132_observed_pair_"+std::to_string(i),cv::format("lo=%d:%d hi=%d:%d code=%s score=%.3f depth=%.3f",
+          p.layer[0].source,p.layer[0].index,p.layer[1].source,p.layer[1].index,p.code.c_str(),p.score,p.depth));
+      }
+    }
 
     const cv::Scalar white(255,255,255),black(15,15,15);
     cv::Mat color_raw(int(im.height),int(im.width),CV_8UC3,
@@ -5245,6 +5276,7 @@ private:
     nvwa::TowerPoseDisplayFilter tower_pose_display;
     nvwa::PreviewFaceModeFilter tower_face_mode;
     nvwa::TowerSemanticDisplay tower_semantic;
+    nvwa::b132::ObservationTracker observed_tower_tracker;
     int64_t display_rearm=0;uint64_t display_reset_count=0,cert_reset_count=0;
     size_t multi_tower_rotation=0;
     // The cropped-base probe votes on a 45-point RGB-D grid under the current
@@ -5258,7 +5290,7 @@ private:
     const auto reset_consensus=[&](bool reset_display=true){
       ++cert_reset_count;
       multi_tower_rotation=0;b121_tracker_.reset();
-      if(reset_display){face_preview_={};upper_filter_={};++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();cropped_base_verdict={};weighted_tracker_.reset();}
+      if(reset_display){face_preview_={};upper_filter_={};++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();observed_tower_tracker.reset();cropped_base_verdict={};weighted_tracker_.reset();}
       // Expired RGB-D work is not evidence that an object disappeared. Keep material
       // track IDs across reset_consensus(false); clear them only on a full reset.
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
@@ -7251,8 +7283,16 @@ private:
             s.missing_slot_state=="CONFIRMED_EMPTY";
         });
         add(task.status[0],"tower_current_structure_contradiction",current_structure_contradiction?"true":"false");
-        const auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns,single_slots,
+        auto shown_towers=tower_semantic.update(tower_display_input,r.job->stamp_ns,single_slots,
           r.job->zoom_mode==7?&image_layers:nullptr,r.job->zoom_mode!=7);
+        const auto geometric_card_count=shown_towers.size();
+        const char* observed_mode=std::getenv("B132_OBSERVED_TOWERS");
+        if(r.job->zoom_mode==7&&observed_mode&&std::string(observed_mode)!="0")
+          shown_towers=nvwa::b132::observedTowerPreview(shown_towers,tower_display_input,
+            r.job->observed_pairs,observed_tower_tracker,r.job->stamp_ns);
+        add(task.status[0],"b132_geometric_card_count",std::to_string(geometric_card_count));
+        add(task.status[0],"b132_observed_only_count",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
+          [](const auto& t){return t.value.observed_pair_only;})));
         // Pose smoothing follows the persistent semantic tower identity.
         // The bottom CAD track may be recreated as layers enter/leave the view.
         uint64_t best_pose_display_id=0;
@@ -7442,11 +7482,11 @@ private:
           add(task.status[0],"tower_debug_slots_"+team_id,b121_slot_string(v.observed_slot_tracks));
           const std::string row_prefix="ID"+team_id+" "+debug_state.code+" ";
           const bool reference_only=debug_state.source=="HISTORY"||debug_state.source=="CURRENT_WITH_HISTORY";
-          const auto row_suffix=team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
+          const auto row_suffix=v.observed_pair_only?"检测两层·几何待量测":team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
             short_top_hold?"两层·顶层待查·显示保持":
             nvwa::towerDebugStructure(debug_state.structure,true)+(reference_only?"·历史参考":
               debug_state.structure=="FULL"?"·方向待查":"");
-          const auto row_suffix_en=team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
+          const auto row_suffix_en=v.observed_pair_only?"DETECTED PAIR / GEOMETRY UNVERIFIED":team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
             short_top_hold?"2 LAYERS / TOP UNVERIFIED / DISPLAY HOLD":
             nvwa::towerDebugStructure(debug_state.structure,false)+(reference_only?" / HISTORY":
               debug_state.structure=="FULL"?" / DIR UNKNOWN":"");
@@ -7458,6 +7498,7 @@ private:
           const auto card_key=std::to_string(debug_tower_row);
           add(task.status[0],"tower_card_id_"+card_key,team_id);
           add(task.status[0],"tower_card_current_"+team_id,card_current?"true":"false");
+          add(task.status[0],"tower_card_observed_only_"+team_id,v.observed_pair_only?"true":"false");
           add(task.status[0],"tower_card_measured_"+team_id,
             b121_slot_string(card_current?raw->observed_slot_tracks:v.observed_slot_tracks));
           add(task.status[0],"tower_card_reference_"+team_id,debug_state.reference);
@@ -7498,7 +7539,7 @@ private:
           const std::string pending_en=short_top_hold?"TOP UNVERIFIED / DISPLAY HOLD":
             unknown_layer==2?"TOP UNVERIFIED":
             unknown_layer==0?"BASE UNVERIFIED":unknown_layer==1?"MIDDLE UNVERIFIED":"";
-          const std::string action=!pending_zh.empty()?pending_zh:
+          const std::string action=v.observed_pair_only?"检测两层·几何待量测":!pending_zh.empty()?pending_zh:
             v.projected_unconfirmed?"缺槽外形假设·未确认":v.single_slot_history?"单层锚定·待复核":t.held?"历史复核":v.projected_history?"缺测槽位·待复核":v.remembered_full?"底层出画·待复核":
             v.partial_supported?"底层局部·待复核":current_action=="NO_ACT"?"暂无翻转建议":
             current_action=="QUARTER_TURN"?"翻转90°":current_action=="HALF_TURN"?"翻转180°":
@@ -8219,6 +8260,7 @@ private:
                add(row,"missing_slot",std::to_string(s.missing_slot));
                add(row,"missing_slot_state",s.missing_slot_state);
               add(row,"metric_full_current",s.metric_full_observed?"true":"false");
+              add(row,"observed_pair_only",s.observed_pair_only?"true":"false");
               add(row,"box",cv::format("%.2f,%.2f,%.2f,%.2f",s.box[0],s.box[1],s.box[2],s.box[3]));
               add(row,"structure_p",cv::format("%.6f,%.6f",t.structure_p[0],t.structure_p[1]));
               add(row,"direction_p",cv::format("%.6f,%.6f,%.6f",t.direction_p[0],t.direction_p[1],t.direction_p[2]));
@@ -8703,6 +8745,17 @@ private:
       job.pair_search=nvwa::b131::selectPair(job.seg_frame.instances,int(im.width),int(im.height),
         match.info->k[4],depth_at,nullptr,true,job.zoom_mode==7?&job.second_pair_search:nullptr,
         job.zoom_mode==7?&job.third_pair_search:nullptr,job.zoom_mode==7);
+      const char* observed_zoom=std::getenv("B132_OBSERVED_TOWERS");
+      if(job.zoom_mode==7&&observed_zoom&&std::string(observed_zoom)!="0"){
+        std::vector<int> paired;
+        for(const auto& pair:{job.pair_search,job.second_pair_search,job.third_pair_search})
+          if(pair.valid()){paired.push_back(pair.lower);paired.push_back(pair.upper);}
+        if(auto roi=nvwa::b132::unpairedRoi(job.seg_frame.instances,paired,im.width,im.height,
+            match.info->k[4],depth_at)){
+          job.proposal_reason="UNPAIRED_SEG_ROI";
+          return {roi->parent,roi->depth,roi->height,{roi->x,roi->y,roi->side,roi->side}};
+        }
+      }
       if(job.pair_search.valid()){
         job.proposal_reason="RAW_SEG_PAIR";
         return job.pair_search.target;
@@ -8754,7 +8807,7 @@ private:
            (image.encoding!="rgb8"&&image.encoding!="bgr8"))return;
         job.far_target=currentFarTarget(job);
         job.zoom_tile=job.far_target.tile;
-        if(job.far_target.parent>=0)job.proposal_reason="RAW_TALL";
+        if(job.far_target.parent>=0&&job.proposal_reason!="UNPAIRED_SEG_ROI")job.proposal_reason="RAW_TALL";
         else if(!job.pair_search.valid()&&!job.far_low_conf){
           job.zoom_tile=guidedZoomTile(job);
           if(job.zoom_tile.w)job.proposal_reason="MATERIAL_EXPLORATION";

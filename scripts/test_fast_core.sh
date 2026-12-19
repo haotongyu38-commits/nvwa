@@ -23,6 +23,7 @@ tests=(
   test_logo_decode
   test_yolo_led_decode
   test_pose_seg
+  test_b132_observed_tower
   test_seg_mask_wire
   test_acquisition_cache
   test_depth_wait_budget

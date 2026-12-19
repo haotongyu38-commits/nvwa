@@ -32,6 +32,7 @@ struct TowerDisplaySample {
  std::string raw_veto_sources;
  std::string measured_top_action="UNKNOWN"; // current independent top observation; never a whole-tower advisory
  bool current_rgbd_pair=false; // two independently verified bases, without synthetic slot IDs
+ bool observed_pair_only=false; // current YOLO+depth group, geometry is UNKNOWN
 };
 inline bool appendCurrentRgbdPair(std::vector<TowerDisplaySample>& current,
     const std::array<std::array<double,4>,2>& boxes,const std::array<int,2>& colors,

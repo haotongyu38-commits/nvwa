@@ -19,6 +19,7 @@ export NVWA_TREE_ROOT="$root"
 export B132_DEBUG_PREFIX="${B132_DEBUG_PREFIX:-$HOME/nvwa_b132_debug_}"
 export B128_METRIC_RECT="${B128_METRIC_RECT:-off}" B128_ZOOM=off
 export B130_STACK=1 B130_MATERIAL=1 B131_SEG_ROI="${B131_SEG_ROI:-1}"
+export B132_OBSERVED_TOWERS="${B132_OBSERVED_TOWERS:-1}"
 export B131_LOW_CONF_PROPOSALS="${B131_LOW_CONF_PROPOSALS:-1}"
 
 # TensorRT 运行时库（trtexec / C++ 节点都要）
@@ -76,7 +77,7 @@ case "$cmd" in
   check)
     tmp="$(mktemp -d)"
     trap 'rm -f "$tmp/check"; rmdir "$tmp"' EXIT
-    for t in preview_tower_semantics weighted_preview_fusion b131_far_instance b131_seg_proposal b130_stack b130_seam_core b130_display_policy; do
+    for t in b132_observed_tower preview_tower_semantics weighted_preview_fusion b131_far_instance b131_seg_proposal b130_stack b130_seam_core b130_display_policy; do
       g++ -std=c++17 -O2 -pthread -Invwa_common/include "nvwa_common/test/test_$t.cpp" -o "$tmp/check"
       "$tmp/check"
     done
