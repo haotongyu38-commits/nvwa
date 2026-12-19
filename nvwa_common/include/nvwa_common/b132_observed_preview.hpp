@@ -37,8 +37,13 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
  }
  for(size_t j=0;j<pairs.size();++j)if(!consumed[j]){
    bool blocked=false;
-   for(const auto& g:geometry)if(!g.held&&g.value.current&&
-       intersection(g.value.box,pairs[j].box)>.40*std::min(area(g.value.box),area(pairs[j].box))){blocked=true;break;}
+   for(const auto& g:geometry)if(!g.held&&g.value.current&&baseCode(g.value.type)==pairs[j].code){
+     const double overlap=iou(g.value.box,pairs[j].box);
+     const double cover=intersection(g.value.box,pairs[j].box)/
+       std::max(1.,std::min(area(g.value.box),area(pairs[j].box)));
+     // Partial overlap alone must not suppress a neighboring tower.
+     if(overlap>=.30&&cover>=.85){blocked=true;break;}
+   }
    if(blocked)continue;
    const auto& p=pairs[j];obs.push_back({p.box,p.code,p.score,p.depth,false});geometric.push_back(-1);pair_index.push_back(int(j));
  }
@@ -49,7 +54,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
      g.identity_recovery=t.weak?"CURRENT_WEAK_OBSERVATION":"CURRENT_OBSERVATION";
      out.push_back(std::move(g));continue;
    }
-   if(frame_input.size()>=32)continue;
+   if(frame_input.size()>=kMaxObservedGroups)continue;
    const auto& p=pairs[pair_index[t.observation]];
    TowerDisplaySample s;s.id=UINT64_MAX/2-t.id;s.box=p.box;s.type=p.code+" PARTIAL";
    s.action="NO_ACT";s.current=true;s.observed_pair_only=true;

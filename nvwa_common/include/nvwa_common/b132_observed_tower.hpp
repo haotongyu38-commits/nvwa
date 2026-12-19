@@ -11,6 +11,10 @@
 #include <string>
 #include <vector>
 namespace nvwa::b132 {
+// Resource ceilings are far above the competition field's eight fixed tower
+// sites. They bound association work; they are not a three-tower assumption.
+inline constexpr size_t kMaxObservedLayers=128;
+inline constexpr size_t kMaxObservedGroups=64;
 using Box=std::array<double,4>;
 inline double area(const Box& b){return std::max(0.,b[2]-b[0])*std::max(0.,b[3]-b[1]);}
 inline double intersection(const Box& a,const Box& b){return std::max(0.,std::min(a[2],b[2])-std::max(a[0],b[0]))*std::max(0.,std::min(a[3],b[3])-std::max(a[1],b[1]));}
@@ -25,7 +29,10 @@ struct PairObservation {
  std::array<ObservedLayer,2> layer; // lower, upper; real current instances
  Box box{};std::string code;double score=0.,depth=0.;
 };
-struct ObservationAudit {int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0;};
+struct ObservationAudit {
+ int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0;
+ int max_component_size=0,non_bipartite=0,capacity_rejected=0;
+};
 template<class Depth>
 std::optional<ObservedLayer> observeLayer(const SegInstance& m,int index,int source,int w,int h,double fy,Depth depth,ObservationAudit& audit){
  ++audit.masks;const auto& b=m.box;
@@ -54,18 +61,23 @@ std::optional<ObservedLayer> observeLayer(const SegInstance& m,int index,int sou
  return ObservedLayer{index,b.class_id,source,{b.x1,b.y1,b.x2,b.y2},b.score,median,
    double(z.size())/std::max(1,probes),double(coherent)/z.size(),int(z.size()),vc};
 }
-// Pair only current independent YOLO instances. Resolve each small connected
-// component jointly; no instance can belong to two towers. Ties are UNKNOWN.
+// Pair only current independent YOLO instances. Resolve every connected
+// component with polynomial-time bipartite assignment. The old subset-DP
+// rejected an entire component above ten nodes, which silently made dense
+// multi-tower scenes disappear. Ambiguous endpoints are removed locally;
+// independent, well-supported pairs in the same component remain available.
 inline std::vector<PairObservation> associateLayers(std::vector<ObservedLayer> layers,double fy,ObservationAudit& audit){
- std::vector<PairObservation> out;if(layers.size()>64||!(fy>0.))return out;
+ std::vector<PairObservation> out;if(!(fy>0.)||!std::isfinite(fy))return out;
  std::stable_sort(layers.begin(),layers.end(),[](const auto& a,const auto& b){return a.score>b.score;});
- std::vector<ObservedLayer> kept;
+ std::vector<ObservedLayer> kept;kept.reserve(std::min(layers.size(),kMaxObservedLayers));
  for(const auto& l:layers){
    bool duplicate=false;
    for(const auto& k:kept)if(iou(l.box,k.box)>.60||
        (intersection(l.box,k.box)>.85*std::min(area(l.box),area(k.box))&&
         std::min(l.box[3]-l.box[1],k.box[3]-k.box[1])>.65*std::max(l.box[3]-l.box[1],k.box[3]-k.box[1]))){duplicate=true;break;}
-   if(duplicate)++audit.duplicates;else if(kept.size()<32)kept.push_back(l);
+   if(duplicate){++audit.duplicates;continue;}
+   if(kept.size()<kMaxObservedLayers)kept.push_back(l);
+   else ++audit.capacity_rejected;
  }
  const int n=int(kept.size());
  std::vector<std::vector<double>> weight(n,std::vector<double>(n,-1.));
@@ -73,6 +85,7 @@ inline std::vector<PairObservation> associateLayers(std::vector<ObservedLayer> l
    const auto& a=kept[i];const auto& b=kept[j];
    const auto& lo=a.box[1]>b.box[1]?a:b;const auto& hi=a.box[1]>b.box[1]?b:a;
    const double width=std::min(lo.box[2]-lo.box[0],hi.box[2]-hi.box[0]);
+   if(!(width>0.))continue;
    const double horizontal=std::max(0.,std::min(lo.box[2],hi.box[2])-std::max(lo.box[0],hi.box[0]))/width;
    const double z=.5*(lo.depth+hi.depth),gap=(lo.box[1]-hi.box[3])*z/fy;
    const double span=(lo.box[3]-hi.box[1])*z/fy;
@@ -82,50 +95,88 @@ inline std::vector<PairObservation> associateLayers(std::vector<ObservedLayer> l
    const double score=2.+std::min(lo.score,hi.score)+.35*horizontal-2.*std::abs(gap)-std::abs(lo.depth-hi.depth);
    weight[i][j]=weight[j][i]=score;++audit.edges;
  }
- std::vector<bool> visited(n);
- for(int root=0;root<n;++root)if(!visited[root]){
-   std::vector<int> c{root};visited[root]=true;
-   for(size_t k=0;k<c.size();++k)for(int j=0;j<n;++j)
-     if(!visited[j]&&weight[c[k]][j]>0){visited[j]=true;c.push_back(j);}
-   if(c.size()<2)continue;
-   if(c.size()>10){++audit.ambiguous;continue;} // bounded CPU, no greedy overflow
-   const int count=1<<c.size();
-   auto solve=[&](int ban_a,int ban_b,std::vector<int>* choice){
-     std::vector<double> dp(count,-1.);std::vector<int> pick(count,-1);dp[0]=0.;
-     std::function<double(int)> best=[&](int mask){
-       if(dp[mask]>=0)return dp[mask];
-       int a=0;while(!(mask&(1<<a)))++a;
-       double score=best(mask^(1<<a));
-       for(int b=a+1;b<int(c.size());++b)if((mask&(1<<b))&&weight[c[a]][c[b]]>0&&
-           !((a==ban_a&&b==ban_b)||(b==ban_a&&a==ban_b))){
-         const double value=weight[c[a]][c[b]]+best(mask^(1<<a)^(1<<b));
-         if(value>score){score=value;pick[mask]=b;}
-       }
-       return dp[mask]=score;
-     };
-     const double value=best(count-1);if(choice)*choice=std::move(pick);return value;
+ std::vector<int> color(n,-1);
+ for(int root=0;root<n;++root)if(color[root]<0){
+   std::vector<int> component{root};color[root]=0;bool bipartite=true;
+   for(size_t k=0;k<component.size();++k){
+     const int a=component[k];
+     for(int b=0;b<n;++b)if(weight[a][b]>0.){
+       if(color[b]<0){color[b]=1-color[a];component.push_back(b);}
+       else if(color[b]==color[a])bipartite=false;
+     }
+   }
+   audit.max_component_size=std::max(audit.max_component_size,int(component.size()));
+   if(component.size()<2)continue;
+   if(!bipartite){++audit.non_bipartite;++audit.ambiguous;continue;}
+   std::vector<int> left,right;
+   for(const int i:component)(color[i]==0?left:right).push_back(i);
+   const auto solve=[&](const std::vector<int>& lhs,const std::vector<int>& rhs,
+                        int ban_a,int ban_b,std::vector<std::array<int,2>>* selected){
+     std::vector<std::vector<double>> cost(lhs.size(),std::vector<double>(rhs.size(),1e6));
+     for(size_t i=0;i<lhs.size();++i)for(size_t j=0;j<rhs.size();++j){
+       const int a=lhs[i],b=rhs[j];
+       if(weight[a][b]>0.&&!((a==ban_a&&b==ban_b)||(a==ban_b&&b==ban_a)))
+         cost[i][j]=-weight[a][b];
+     }
+     const auto assignment=previewAssignment(cost,1.0);
+     double total=0.;
+     if(selected)selected->clear();
+     for(size_t i=0;i<assignment.size();++i)if(assignment[i]>=0){
+       const int a=lhs[i],b=rhs[size_t(assignment[i])];
+       total+=weight[a][b];
+       if(selected)selected->push_back({a,b});
+     }
+     return total;
    };
-   std::vector<int> pick;const double best=solve(-1,-1,&pick);
-   std::vector<std::array<int,2>> selected;
-   for(int mask=count-1;mask;){int a=0;while(!(mask&(1<<a)))++a;int b=pick[mask];mask^=1<<a;if(b>=0){mask^=1<<b;selected.push_back({a,b});}}
-   bool ambiguous=false;
-   for(const auto& p:selected)if(best-solve(p[0],p[1],nullptr)<.15){ambiguous=true;break;}
-   if(ambiguous){++audit.ambiguous;continue;}
-   for(const auto& p:selected){auto a=kept[c[p[0]]],b=kept[c[p[1]]];if(a.box[1]<b.box[1])std::swap(a,b);
-     out.push_back({{a,b},joined(a.box,b.box),std::string{a.color?'B':'R',b.color?'B':'R'},std::min(a.score,b.score),.5*(a.depth+b.depth)});
+   std::vector<bool> excluded(n,false);bool ambiguity_recorded=false;
+   for(;;){
+     std::vector<int> active_left,active_right;
+     for(const int i:left)if(!excluded[i])active_left.push_back(i);
+     for(const int i:right)if(!excluded[i])active_right.push_back(i);
+     if(active_left.empty()||active_right.empty())break;
+     std::vector<std::array<int,2>> selected;
+     const double best=solve(active_left,active_right,-1,-1,&selected);
+     if(selected.empty())break;
+     std::vector<int> ambiguous_nodes;
+     for(const auto& edge:selected){
+       const double alternative=solve(active_left,active_right,edge[0],edge[1],nullptr);
+       if(best-alternative<.15){
+         ambiguous_nodes.push_back(edge[0]);ambiguous_nodes.push_back(edge[1]);
+       }
+     }
+     if(!ambiguous_nodes.empty()){
+       std::sort(ambiguous_nodes.begin(),ambiguous_nodes.end());
+       ambiguous_nodes.erase(std::unique(ambiguous_nodes.begin(),ambiguous_nodes.end()),ambiguous_nodes.end());
+       for(const int i:ambiguous_nodes)excluded[i]=true;
+       if(!ambiguity_recorded){++audit.ambiguous;ambiguity_recorded=true;}
+       continue;
+     }
+     for(const auto& edge:selected){
+       auto a=kept[edge[0]],b=kept[edge[1]];
+       if(a.box[1]<b.box[1])std::swap(a,b);
+       out.push_back({{a,b},joined(a.box,b.box),std::string{a.color?'B':'R',b.color?'B':'R'},
+         std::min(a.score,b.score),.5*(a.depth+b.depth)});
+     }
+     break;
    }
  }
- std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.box[0]<b.box[0];});
+ std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){
+   if(a.box[0]!=b.box[0])return a.box[0]<b.box[0];
+   return a.box[1]<b.box[1];
+ });
  return out;
 }
-struct UnpairedRoi {int parent=-1,x=0,y=0,side=0;double depth=0.,height=0.;};
-// An unpaired real instance must not be starved by already separated neighbors.
-// This is a real crop inference request, never a synthetic split detection.
+struct UnpairedRoi {
+ int parent=-1,x=0,y=0,side=0;double depth=0.,height=0.,priority=0.;
+ int eligible_count=0,schedule_rank=0;
+};
+// One real crop is scheduled per frame. Rotate across all eligible unpaired
+// instances so a repeatedly high-scoring orphan cannot starve the others.
 template<class Depth>
 std::optional<UnpairedRoi> unpairedRoi(const std::vector<SegInstance>& masks,
-    const std::vector<int>& paired,int w,int h,double fy,Depth depth){
- if(w<384||h<384||w>4096||h>4096||masks.size()>32||!(fy>0.)||!std::isfinite(fy))return {};
- std::optional<UnpairedRoi> result;double best=-1.;
+    const std::vector<int>& paired,int w,int h,double fy,Depth depth,uint64_t sequence=0){
+ if(w<384||h<384||w>4096||h>4096||!(fy>0.)||!std::isfinite(fy))return {};
+ std::vector<UnpairedRoi> candidates;
  for(size_t i=0;i<masks.size();++i){
    const auto& m=masks[i];const auto& b=m.box;
    if(std::find(paired.begin(),paired.end(),int(i))!=paired.end()||
@@ -138,19 +189,25 @@ std::optional<UnpairedRoi> unpairedRoi(const std::vector<SegInstance>& masks,
      ++count;const double value=depth(x,y);
      if(std::isfinite(value)&&value>=.30&&value<=4.)z.push_back(value);
    }
-   // This only requests inference. Sparse depth is NOT admitted as a tower.
    if(z.size()<32||z.size()<.25*count)continue;
    std::sort(z.begin(),z.end());const double median=z[z.size()/2],height=(b.y2-b.y1)*median/fy;
    if(height<.20||height>.95||std::count_if(z.begin(),z.end(),[&](double v){return std::abs(v-median)<.28;})<.8*z.size())continue;
-   const double score=b.score-std::min(std::abs(height-.35),std::abs(height-.70));
-   if(score<=best)continue;
+   const double priority=b.score-std::min(std::abs(height-.35),std::abs(height-.70));
    const double partner=height<.48?.40*fy/median:0.;
    const int side=std::min({w,h,std::max(384,int(std::ceil(1.2*std::max(double(b.x2-b.x1),b.y2-b.y1+partner))))});
    const int x=std::clamp(int((b.x1+b.x2-side)*.5),0,w-side),y=std::clamp(int((b.y1+b.y2-side)*.5),0,h-side);
    if(b.x1<x||b.x2>x+side||b.y1<y||b.y2>y+side)continue;
-   result=UnpairedRoi{int(i),x,y,side,median,height};best=score;
+   candidates.push_back({int(i),x,y,side,median,height,priority,0,0});
  }
- return result;
+ if(candidates.empty())return {};
+ std::stable_sort(candidates.begin(),candidates.end(),[](const auto& a,const auto& b){
+   if(a.priority!=b.priority)return a.priority>b.priority;
+   return a.parent<b.parent;
+ });
+ const size_t slot=sequence?size_t((sequence-1)%candidates.size()):0;
+ auto selected=candidates[slot];
+ selected.eligible_count=int(candidates.size());selected.schedule_rank=int(slot);
+ return selected;
 }
 struct ViewObservation {Box box{};std::string code;double score=0.,depth=0.;bool geometric=false;uint64_t geometric_identity=0;};
 struct ViewTrack {size_t observation=0;uint64_t id=0;bool weak=false;};
@@ -167,7 +224,7 @@ class ObservationTracker {
  void reset(){entries_.clear();last_=0;}
  std::vector<ViewTrack> update(const std::vector<ViewObservation>& observations,int64_t now){
    std::vector<ViewTrack> out;
-   if(now<=0||observations.size()>32)return out;
+   if(now<=0||observations.size()>kMaxObservedGroups)return out;
    if(last_&&now<=last_){reset();return out;}last_=now;
    entries_.erase(std::remove_if(entries_.begin(),entries_.end(),[&](const auto& e){return now-e.seen>1500000000LL;}),entries_.end());
    std::vector<bool> used(entries_.size()),assigned(observations.size());

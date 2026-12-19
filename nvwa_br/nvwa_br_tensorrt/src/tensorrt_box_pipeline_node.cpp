@@ -154,6 +154,8 @@ class BoxPipeline final:public rclcpp::Node {
     std::vector<nvwa::PreviewMatchAudit> raw_matches,crop_matches;
     std::string proposal_reason="NOT_RUN";
     nvwa::b131::Target far_target;
+    int b132_roi_candidate_count=0,b132_roi_selected_rank=-1;
+    uint64_t b132_roi_schedule_sequence=0;
     std::vector<nvwa::b132::PairObservation> observed_pairs;
     nvwa::b132::ObservationAudit observed_audit;
     nvwa::b131::PairSearch pair_search,second_pair_search,third_pair_search;
@@ -1678,13 +1680,19 @@ private:
         float z;std::memcpy(&z,p,4);return z;
       };
       const auto collect=[&](const auto& masks,int source){
-        for(size_t i=0;i<masks.size()&&observations.size()<64;++i)
+        for(size_t i=0;i<masks.size();++i)
           if(auto layer=nvwa::b132::observeLayer(masks[i],int(i),source,im.width,im.height,k[4],z_at,job.observed_audit))
             observations.push_back(*layer);
       };
       collect(job.seg_frame.instances,0);collect(job.zoom_seg,2);collect(job.far_proposals,1);
       job.observed_pairs=nvwa::b132::associateLayers(std::move(observations),k[4],job.observed_audit);
       add(summary,"b132_observed_pair_count",std::to_string(job.observed_pairs.size()));
+      add(summary,"b132_observed_masks",std::to_string(job.observed_audit.masks));
+      add(summary,"b132_observed_duplicates",std::to_string(job.observed_audit.duplicates));
+      add(summary,"b132_observed_edges",std::to_string(job.observed_audit.edges));
+      add(summary,"b132_observed_max_component",std::to_string(job.observed_audit.max_component_size));
+      add(summary,"b132_observed_non_bipartite",std::to_string(job.observed_audit.non_bipartite));
+      add(summary,"b132_observed_capacity_rejected",std::to_string(job.observed_audit.capacity_rejected));
       add(summary,"b132_observed_depth_rejected",std::to_string(job.observed_audit.depth_rejected));
       add(summary,"b132_observed_size_rejected",std::to_string(job.observed_audit.size_rejected));
       add(summary,"b132_observed_ambiguous",std::to_string(job.observed_audit.ambiguous));
@@ -2469,6 +2477,9 @@ private:
       add(task.status[0],"b131_parent_h_m",std::to_string(job.far_target.height));
       add(task.status[0],"b131_crop_pass",job.crop_pass?"true":"false");
       add(task.status[0],"b131_proposal",job.proposal_reason);
+      add(task.status[0],"b132_roi_candidate_count",std::to_string(job.b132_roi_candidate_count));
+      add(task.status[0],"b132_roi_selected_rank",std::to_string(job.b132_roi_selected_rank));
+      add(task.status[0],"b132_roi_schedule_sequence",std::to_string(job.b132_roi_schedule_sequence));
       add(task.status[0],"b131_low_conf_crop",job.far_low_conf?"true":"false");
       add(task.status[0],"b131_proposal_decode",job.far_proposal_decode);
       add(task.status[0],"b131_proposal_count",std::to_string(job.far_proposals.size()));
@@ -8723,6 +8734,9 @@ private:
     return {std::clamp(cx-side/2,0,w-side),std::clamp(cy-side/2,0,h-side),side,side};
   }
   nvwa::b131::Target currentFarTarget(Job& job){
+    job.b132_roi_candidate_count=0;
+    job.b132_roi_selected_rank=-1;
+    job.b132_roi_schedule_sequence=job.sequence;
     job.proposal_reason="NO_SYNC_OR_EPOCH";
     auto match=job.rgbd;
     if(!coherent(match))improveRgbd(match,captureRgbd(*job.image,job.stamp_ns,"B131_CROP"));
@@ -8750,8 +8764,25 @@ private:
         std::vector<int> paired;
         for(const auto& pair:{job.pair_search,job.second_pair_search,job.third_pair_search})
           if(pair.valid()){paired.push_back(pair.lower);paired.push_back(pair.upper);}
+        // Exclude all raw Seg instances paired by B132, not only the three
+        // legacy B131 slots, so extra towers do not waste the crop budget.
+        std::vector<nvwa::b132::ObservedLayer> current_layers;
+        nvwa::b132::ObservationAudit current_audit;
+        for(size_t i=0;i<job.seg_frame.instances.size();++i){
+          if(auto layer=nvwa::b132::observeLayer(job.seg_frame.instances[i],int(i),0,
+              int(im.width),int(im.height),match.info->k[4],depth_at,current_audit))
+            current_layers.push_back(*layer);
+        }
+        const auto current_pairs=nvwa::b132::associateLayers(
+          std::move(current_layers),match.info->k[4],current_audit);
+        for(const auto& pair:current_pairs)for(const auto& layer:pair.layer)
+          if(layer.source==0)paired.push_back(layer.index);
+        std::sort(paired.begin(),paired.end());
+        paired.erase(std::unique(paired.begin(),paired.end()),paired.end());
         if(auto roi=nvwa::b132::unpairedRoi(job.seg_frame.instances,paired,im.width,im.height,
-            match.info->k[4],depth_at)){
+            match.info->k[4],depth_at,job.sequence)){
+          job.b132_roi_candidate_count=roi->eligible_count;
+          job.b132_roi_selected_rank=roi->schedule_rank;
           job.proposal_reason="UNPAIRED_SEG_ROI";
           return {roi->parent,roi->depth,roi->height,{roi->x,roi->y,roi->side,roi->side}};
         }

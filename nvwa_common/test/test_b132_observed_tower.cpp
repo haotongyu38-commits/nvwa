@@ -16,6 +16,22 @@ int main(){
  // Counts follow observations, not a configured target of three.
  auto eight=six;eight.push_back(layer(6,700,210));eight.push_back(layer(7,700,300));
  ObservationAudit four_audit;assert(associateLayers(eight,640,four_audit).size()==4);
+ // A long connected component used to be rejected wholesale above ten nodes.
+ // An 80-layer vertical chain must still produce forty independent groups.
+ std::vector<ObservedLayer> many_layers;
+ for(int i=0;i<80;++i)many_layers.push_back(layer(i,100,30+90*i));
+ ObservationAudit many_audit;
+ const auto many_pairs=associateLayers(many_layers,640,many_audit);
+ assert(many_pairs.size()==40&&many_audit.max_component_size==80&&many_audit.ambiguous==0);
+ ObservationTracker many_tracker;std::vector<ViewObservation> many_view;
+ for(const auto& p:many_pairs)many_view.push_back({p.box,p.code,p.score,p.depth,false});
+ assert(many_tracker.update(many_view,2000000000LL).empty());
+ assert(many_tracker.update(many_view,2030000000LL).size()==40);
+ ObservationTracker many_fusion;std::vector<TowerDisplaySample> many_input;
+ assert(observedTowerPreview({},many_input,many_pairs,many_fusion,3000000000LL).empty());
+ many_input.clear();
+ const auto many_display=observedTowerPreview({},many_input,many_pairs,many_fusion,3030000000LL);
+ assert(many_display.size()==40&&many_input.size()==40);
  // Duplicate detections cannot turn three physical towers into more towers.
  six.push_back(six.front());six.push_back(six[1]);
  audit={};assert(associateLayers(six,640,audit).size()==3);
@@ -57,6 +73,23 @@ int main(){
  input.clear();const auto downgrade=observedTowerPreview({},input,pairs,fusion,1120000000);assert(downgrade.size()==3);
  bool same=false;for(const auto& x:downgrade)if(x.value.box==g.value.box)same=x.value.id==id;
  assert(same);
+ // A partially overlapping neighbor is not a duplicate of a geometric card.
+ // The second real pair must remain visible even when it overlaps the first
+ // pair's bounding box by more than the old 40% suppression threshold.
+ ObservationAudit close_audit;
+ const auto close_pairs=associateLayers({layer(0,100,210),layer(1,100,120),
+   layer(2,150,210),layer(3,150,120)},640,close_audit);
+ assert(close_pairs.size()==2);
+ TowerDisplayResult close_geometry;close_geometry.value.id=77;close_geometry.current_source_id=77;
+ close_geometry.value.type="BB PARTIAL";close_geometry.value.current=true;
+ close_geometry.value.box=close_pairs[0].box;close_geometry.value.anchor={0,0,2.5};
+ close_geometry.value.anchor_valid=true;
+ ObservationTracker close_tracker;std::vector<TowerDisplaySample> close_input{close_geometry.value};
+ assert(observedTowerPreview({close_geometry},close_input,close_pairs,close_tracker,4000000000LL).size()==1);
+ close_input={close_geometry.value};
+ const auto close_output=observedTowerPreview({close_geometry},close_input,close_pairs,close_tracker,4030000000LL);
+ assert(close_output.size()==2);
+ assert(std::count_if(close_output.begin(),close_output.end(),[](const auto& x){return x.value.observed_pair_only;})==1);
  // A stationary camera sequence with shuffled detections and actual short
  // dropouts must keep identity, while reporting only that frame's observations.
  ObservationTracker static_tracker;auto steady=view;
@@ -93,6 +126,23 @@ int main(){
  auto sparse=[](int x,int){return x%3==0?2.3:0.;};
  assert(unpairedRoi(std::vector<SegInstance>{orphan},{},640,480,640,sparse));
  audit={};assert(!observeLayer(orphan,0,0,640,480,640,sparse,audit));
+ // Multiple eligible orphans rotate fairly instead of selecting the same
+ // highest-score parent on every frame.
+ std::vector<SegInstance> orphans;
+ for(int i=0;i<4;++i){
+   SegInstance m;m.box={double(10+150*i),100,double(110+150*i),300,.9,0};
+   m.mask.assign(640*480,0);
+   for(int y=100;y<300;++y)for(int x=10+150*i;x<110+150*i;++x)m.mask[size_t(y)*640+x]=1;
+   orphans.push_back(m);
+ }
+ std::array<bool,4> roi_seen{};
+ for(uint64_t sequence=1;sequence<=4;++sequence){
+   const auto selected=unpairedRoi(orphans,{},640,480,640,[](int,int){return 2.3;},sequence);
+   assert(selected&&selected->eligible_count==4&&selected->schedule_rank==int(sequence-1));
+   assert(selected->parent>=0&&selected->parent<4&&!roi_seen[size_t(selected->parent)]);
+   roi_seen[size_t(selected->parent)]=true;
+ }
+ assert(std::all_of(roi_seen.begin(),roi_seen.end(),[](bool seen){return seen;}));
  // Top certification updates preserve the independently established identity.
  ObservationTracker top_tracker;
  ViewObservation top{{100,100,200,300},"BB",1.,2.3,true,99};
@@ -101,5 +151,5 @@ int main(){
  const auto top_next=top_tracker.update({top},1030000000);assert(top_next.size()==1&&top_next[0].id==top_first[0].id);
  top.depth=std::numeric_limits<double>::quiet_NaN();
  assert(top_tracker.update({top},1060000000).empty());
- std::cout<<"PASS three independent groups, ambiguity, weak recovery, no hold, identity and certification separation\n";
+ std::cout<<"PASS N-target matching, ROI fairness, neighbor visibility, identity and certification separation\n";
 }
