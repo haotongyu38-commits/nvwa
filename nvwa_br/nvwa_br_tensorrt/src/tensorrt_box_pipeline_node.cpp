@@ -156,6 +156,7 @@ class BoxPipeline final:public rclcpp::Node {
     nvwa::b131::Target far_target;
     int b132_roi_candidate_count=0,b132_roi_selected_rank=-1;
     uint64_t b132_roi_schedule_sequence=0;
+    std::string b132_roi_decision="NOT_APPLICABLE";
     std::vector<nvwa::b132::PairObservation> observed_pairs;
     nvwa::b132::ObservationAudit observed_audit;
     nvwa::b131::PairSearch pair_search,second_pair_search,third_pair_search;
@@ -2479,6 +2480,7 @@ private:
       add(task.status[0],"b131_proposal",job.proposal_reason);
       add(task.status[0],"b132_roi_candidate_count",std::to_string(job.b132_roi_candidate_count));
       add(task.status[0],"b132_roi_selected_rank",std::to_string(job.b132_roi_selected_rank));
+      add(task.status[0],"b132_roi_decision",job.b132_roi_decision);
       add(task.status[0],"b132_roi_schedule_sequence",std::to_string(job.b132_roi_schedule_sequence));
       add(task.status[0],"b131_low_conf_crop",job.far_low_conf?"true":"false");
       add(task.status[0],"b131_proposal_decode",job.far_proposal_decode);
@@ -8737,6 +8739,7 @@ private:
     job.b132_roi_candidate_count=0;
     job.b132_roi_selected_rank=-1;
     job.b132_roi_schedule_sequence=job.sequence;
+    job.b132_roi_decision="NOT_APPLICABLE";
     job.proposal_reason="NO_SYNC_OR_EPOCH";
     auto match=job.rgbd;
     if(!coherent(match))improveRgbd(match,captureRgbd(*job.image,job.stamp_ns,"B131_CROP"));
@@ -8759,7 +8762,25 @@ private:
       job.pair_search=nvwa::b131::selectPair(job.seg_frame.instances,int(im.width),int(im.height),
         match.info->k[4],depth_at,nullptr,true,job.zoom_mode==7?&job.second_pair_search:nullptr,
         job.zoom_mode==7?&job.third_pair_search:nullptr,job.zoom_mode==7);
+      if(job.pair_search.valid()){
+        // A valid two-layer target owns this frame's full-image crop. An
+        // unrelated unpaired mask must never steal the ROI budget from it.
+        job.b132_roi_decision="DEFERRED_RAW_PAIR";
+        job.proposal_reason="RAW_SEG_PAIR";
+        return job.pair_search.target;
+      }
+      if(!job.far_proposals.empty()){
+        job.pair_search=nvwa::b131::selectPair(job.seg_frame.instances,int(im.width),int(im.height),
+          match.info->k[4],depth_at,&job.far_proposals,true);
+        if(job.pair_search.valid()){
+          job.b132_roi_decision="DEFERRED_WEAK_PAIR";
+          job.proposal_reason="RAW_WEAK_SEG_PAIR";
+          return job.pair_search.target;
+        }
+      }
+
       const char* observed_zoom=std::getenv("B132_OBSERVED_TOWERS");
+      job.b132_roi_decision=observed_zoom&&std::string(observed_zoom)!="0"?"EVALUATING_ORPHANS":"DISABLED";
       if(job.zoom_mode==7&&observed_zoom&&std::string(observed_zoom)!="0"){
         std::vector<int> paired;
         for(const auto& pair:{job.pair_search,job.second_pair_search,job.third_pair_search})
@@ -8773,6 +8794,7 @@ private:
               int(im.width),int(im.height),match.info->k[4],depth_at,current_audit))
             current_layers.push_back(*layer);
         }
+      if(job.b132_roi_decision=="EVALUATING_ORPHANS")job.b132_roi_decision="NO_ELIGIBLE_ORPHAN";
         const auto current_pairs=nvwa::b132::associateLayers(
           std::move(current_layers),match.info->k[4],current_audit);
         for(const auto& pair:current_pairs)for(const auto& layer:pair.layer)
@@ -8782,21 +8804,10 @@ private:
         if(auto roi=nvwa::b132::unpairedRoi(job.seg_frame.instances,paired,im.width,im.height,
             match.info->k[4],depth_at,job.sequence)){
           job.b132_roi_candidate_count=roi->eligible_count;
+          job.b132_roi_decision="SCHEDULED";
           job.b132_roi_selected_rank=roi->schedule_rank;
           job.proposal_reason="UNPAIRED_SEG_ROI";
           return {roi->parent,roi->depth,roi->height,{roi->x,roi->y,roi->side,roi->side}};
-        }
-      }
-      if(job.pair_search.valid()){
-        job.proposal_reason="RAW_SEG_PAIR";
-        return job.pair_search.target;
-      }
-      if(!job.far_proposals.empty()){
-        job.pair_search=nvwa::b131::selectPair(job.seg_frame.instances,int(im.width),int(im.height),
-          match.info->k[4],depth_at,&job.far_proposals,true);
-        if(job.pair_search.valid()){
-          job.proposal_reason="RAW_WEAK_SEG_PAIR";
-          return job.pair_search.target;
         }
       }
     }

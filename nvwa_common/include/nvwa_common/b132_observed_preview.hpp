@@ -12,6 +12,23 @@ inline std::string baseCode(const std::string& type){
  if(code.size()>=2&&code[0]!='T'&&code[1]!='T')return code.substr(0,2);
  return code;
 }
+// A geometry card can describe RR while the same current pair is labelled
+// RRT/RT after top-marker evidence changes. Spatial/depth agreement decides
+// whether they are the same tower; code compatibility only rejects conflicts.
+inline bool sameTowerCandidate(const TowerDisplaySample& g,const PairObservation& p){
+ const auto code=baseCode(g.type);
+ if(!compatibleTowerCode(code,p.code))return false;
+ const double ag=area(g.box),ap=area(p.box);
+ if(!(ag>0.)||!(ap>0.))return false;
+ const double cover=intersection(g.box,p.box)/std::max(1.,std::min(ag,ap));
+ const double overlap=iou(g.box,p.box);
+ const double wg=g.box[2]-g.box[0],wp=p.box[2]-p.box[0];
+ const double center_dx=std::abs(.5*(g.box[0]+g.box[2]-p.box[0]-p.box[2]))/
+   std::max(1.,std::max(wg,wp));
+ if(center_dx>.45||overlap<.18||cover<.35)return false;
+ if(g.anchor_valid&&std::abs(g.anchor[2]-p.depth)>.35)return false;
+ return true;
+}
 // Fuse current detector groups with existing geometric results, without sending
 // detection-only groups through the geometric/ownership/task evidence pipeline.
 inline std::vector<TowerDisplayResult> observedTowerPreview(
@@ -21,10 +38,15 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
  std::vector<bool> consumed(pairs.size());
  std::vector<std::vector<double>> cost(geometry.size(),std::vector<double>(pairs.size(),1e6));
  for(size_t i=0;i<geometry.size();++i)for(size_t j=0;j<pairs.size();++j){
-   if(geometry[i].held||!geometry[i].value.current||baseCode(geometry[i].value.type)!=pairs[j].code)continue;
-   const auto& b=geometry[i].value.box;const double overlap=iou(b,pairs[j].box);
-   const double cover=intersection(b,pairs[j].box)/std::max(1.,std::min(area(b),area(pairs[j].box)));
-   if(overlap>=.30&&cover>=.55)cost[i][j]=1.-overlap;
+   if(geometry[i].held||!geometry[i].value.current||
+      !sameTowerCandidate(geometry[i].value,pairs[j]))continue;
+   const auto& b=geometry[i].value.box;
+   const double overlap=iou(b,pairs[j].box);
+   const double center_dx=std::abs(.5*(b[0]+b[2]-pairs[j].box[0]-pairs[j].box[2]))/
+     std::max(1.,std::max(b[2]-b[0],pairs[j].box[2]-pairs[j].box[0]));
+   const double depth_delta=geometry[i].value.anchor_valid?
+     std::abs(geometry[i].value.anchor[2]-pairs[j].depth):0.;
+   cost[i][j]=1.-overlap+.20*center_dx+.30*depth_delta;
  }
  const auto matched=previewAssignment(cost,1.0);
  for(size_t i=0;i<geometry.size();++i){
@@ -37,13 +59,8 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
  }
  for(size_t j=0;j<pairs.size();++j)if(!consumed[j]){
    bool blocked=false;
-   for(const auto& g:geometry)if(!g.held&&g.value.current&&baseCode(g.value.type)==pairs[j].code){
-     const double overlap=iou(g.value.box,pairs[j].box);
-     const double cover=intersection(g.value.box,pairs[j].box)/
-       std::max(1.,std::min(area(g.value.box),area(pairs[j].box)));
-     // Partial overlap alone must not suppress a neighboring tower.
-     if(overlap>=.30&&cover>=.85){blocked=true;break;}
-   }
+   for(const auto& g:geometry)if(!g.held&&g.value.current&&
+       sameTowerCandidate(g.value,pairs[j])){blocked=true;break;}
    if(blocked)continue;
    const auto& p=pairs[j];obs.push_back({p.box,p.code,p.score,p.depth,false});geometric.push_back(-1);pair_index.push_back(int(j));
  }

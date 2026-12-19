@@ -29,6 +29,13 @@ struct PairObservation {
  std::array<ObservedLayer,2> layer; // lower, upper; real current instances
  Box box{};std::string code;double score=0.,depth=0.;
 };
+// Geometry cards may temporarily include/exclude a top marker. Treat T as an
+// unknown slot, but never merge contradictory measured R/B layer colors.
+inline bool compatibleTowerCode(const std::string& a,const std::string& b){
+ if(a.empty()||b.empty()||a[0]!=b[0])return false;
+ if(a.size()>1&&b.size()>1&&a[1]!='T'&&b[1]!='T'&&a[1]!=b[1])return false;
+ return true;
+}
 struct ObservationAudit {
  int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0;
  int max_component_size=0,non_bipartite=0,capacity_rejected=0;
@@ -239,7 +246,8 @@ class ObservationTracker {
        const auto& o=observations[indices[i]];const auto& e=entries_[j];
        const bool same_geometry=o.geometric&&e.observation.geometric&&o.geometric_identity&&
          o.geometric_identity==e.observation.geometric_identity;
-       if((o.code!=e.observation.code&&!same_geometry)||std::abs(o.depth-e.observation.depth)>.40||(phase&&!e.confirmed))continue;
+       if((!compatibleTowerCode(o.code,e.observation.code)&&!same_geometry)||
+          std::abs(o.depth-e.observation.depth)>.40||(phase&&!e.confirmed))continue;
        Box predicted=e.observation.box;const double dt=std::min(.15,(now-e.seen)*1e-9);
        for(int k=0;k<4;++k)predicted[k]+=std::clamp(k%2?e.vy*dt:e.vx*dt,-80.,80.);
        const double overlap=std::max(iou(o.box,predicted),iou(o.box,e.observation.box));

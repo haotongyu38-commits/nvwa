@@ -90,6 +90,36 @@ int main(){
  const auto close_output=observedTowerPreview({close_geometry},close_input,close_pairs,close_tracker,4030000000LL);
  assert(close_output.size()==2);
  assert(std::count_if(close_output.begin(),close_output.end(),[](const auto& x){return x.value.observed_pair_only;})==1);
+ // Geometry and an observed pair may describe the same tower while
+ // their semantic code differs only because the top-marker slot appeared.
+ // They must merge into one card, not count as two towers.
+ ObservationAudit same_audit;
+ const auto same_pairs=associateLayers({layer(0,100,210),layer(1,100,300)},640,same_audit);
+ assert(same_pairs.size()==1);
+ TowerDisplayResult same_geometry;
+ same_geometry.value.id=88;same_geometry.current_source_id=88;
+ same_geometry.value.type="RRT PARTIAL";same_geometry.value.current=true;
+ same_geometry.value.box=same_pairs[0].box;
+ same_geometry.value.anchor={0,0,2.5};same_geometry.value.anchor_valid=true;
+ same_geometry.visual_category="PENDING";
+ ObservationTracker same_tracker;std::vector<TowerDisplaySample> same_input{same_geometry.value};
+ const auto same_output=observedTowerPreview({same_geometry},same_input,same_pairs,same_tracker,3500000000LL);
+ assert(same_output.size()==1&&same_input.size()==1);
+ assert(!same_output.front().value.observed_pair_only);
+ // A contradictory second measured color is not merged merely because boxes overlap.
+ TowerDisplayResult conflict_geometry=same_geometry;
+ conflict_geometry.value.type="RBT PARTIAL";
+ ObservationTracker conflict_tracker;std::vector<TowerDisplaySample> conflict_input{conflict_geometry.value};
+ assert(observedTowerPreview({conflict_geometry},conflict_input,same_pairs,conflict_tracker,3600000000LL).size()==1);
+ assert(conflict_input.size()==1);
+ // The same physical tower retains identity when its code gains a T marker.
+ ObservationTracker code_tracker;
+ ViewObservation rr{{100,100,190,300},"RR",.9,2.5,false};
+ code_tracker.update({rr},3700000000LL);
+ const auto rr_confirmed=code_tracker.update({rr},3730000000LL);assert(rr_confirmed.size()==1);
+ ViewObservation rrt{{100,100,190,300},"RRT",1.,2.5,true,123};
+ const auto rrt_confirmed=code_tracker.update({rrt},3760000000LL);
+ assert(rrt_confirmed.size()==1&&rrt_confirmed[0].id==rr_confirmed[0].id);
  // A stationary camera sequence with shuffled detections and actual short
  // dropouts must keep identity, while reporting only that frame's observations.
  ObservationTracker static_tracker;auto steady=view;
