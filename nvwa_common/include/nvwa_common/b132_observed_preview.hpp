@@ -17,7 +17,7 @@ inline std::string baseCode(const std::string& type){
 // whether they are the same tower; code compatibility only rejects conflicts.
 inline bool sameTowerCandidate(const TowerDisplaySample& g,const PairObservation& p){
  const auto code=baseCode(g.type);
- if(!compatibleTowerCode(code,p.code))return false;
+ if(!compatibleTowerCode(code,p.code)||!g.anchor_valid||!(g.anchor[2]>.15))return false;
  const double ag=area(g.box),ap=area(p.box);
  if(!(ag>0.)||!(ap>0.))return false;
  const double cover=intersection(g.box,p.box)/std::max(1.,std::min(ag,ap));

@@ -73,6 +73,9 @@ int main(){
  input.clear();const auto downgrade=observedTowerPreview({},input,pairs,fusion,1120000000);assert(downgrade.size()==3);
  bool same=false;for(const auto& x:downgrade)if(x.value.box==g.value.box)same=x.value.id==id;
  assert(same);
+ assert(!unpairedRoiMayRun(true,false));
+ assert(!unpairedRoiMayRun(false,true));
+ assert(unpairedRoiMayRun(false,false));
  // A partially overlapping neighbor is not a duplicate of a geometric card.
  // The second real pair must remain visible even when it overlaps the first
  // pair's bounding box by more than the old 40% suppression threshold.
@@ -112,6 +115,8 @@ int main(){
  ObservationTracker conflict_tracker;std::vector<TowerDisplaySample> conflict_input{conflict_geometry.value};
  assert(observedTowerPreview({conflict_geometry},conflict_input,same_pairs,conflict_tracker,3600000000LL).size()==1);
  assert(conflict_input.size()==1);
+ const auto conflict_next=observedTowerPreview({conflict_geometry},conflict_input,same_pairs,conflict_tracker,3630000000LL);
+ assert(conflict_next.size()==2&&conflict_input.size()==2);
  // The same physical tower retains identity when its code gains a T marker.
  ObservationTracker code_tracker;
  ViewObservation rr{{100,100,190,300},"RR",.9,2.5,false};

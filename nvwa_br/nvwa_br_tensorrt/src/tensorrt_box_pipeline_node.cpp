@@ -8780,8 +8780,10 @@ private:
       }
 
       const char* observed_zoom=std::getenv("B132_OBSERVED_TOWERS");
-      job.b132_roi_decision=observed_zoom&&std::string(observed_zoom)!="0"?"EVALUATING_ORPHANS":"DISABLED";
-      if(job.zoom_mode==7&&observed_zoom&&std::string(observed_zoom)!="0"){
+      job.b132_roi_decision=job.zoom_mode==7&&observed_zoom&&std::string(observed_zoom)!="0"?
+        "EVALUATING_ORPHANS":"DISABLED";
+      if(job.zoom_mode==7&&observed_zoom&&std::string(observed_zoom)!="0"&&
+         nvwa::b132::unpairedRoiMayRun(job.pair_search.valid(),false)){
         std::vector<int> paired;
         for(const auto& pair:{job.pair_search,job.second_pair_search,job.third_pair_search})
           if(pair.valid()){paired.push_back(pair.lower);paired.push_back(pair.upper);}
@@ -8794,7 +8796,6 @@ private:
               int(im.width),int(im.height),match.info->k[4],depth_at,current_audit))
             current_layers.push_back(*layer);
         }
-      if(job.b132_roi_decision=="EVALUATING_ORPHANS")job.b132_roi_decision="NO_ELIGIBLE_ORPHAN";
         const auto current_pairs=nvwa::b132::associateLayers(
           std::move(current_layers),match.info->k[4],current_audit);
         for(const auto& pair:current_pairs)for(const auto& layer:pair.layer)
@@ -8809,6 +8810,8 @@ private:
           job.proposal_reason="UNPAIRED_SEG_ROI";
           return {roi->parent,roi->depth,roi->height,{roi->x,roi->y,roi->side,roi->side}};
         }
+        if(job.b132_roi_decision=="EVALUATING_ORPHANS")
+          job.b132_roi_decision="NO_ELIGIBLE_ORPHAN";
       }
     }
     if(target.parent>=0)return target;

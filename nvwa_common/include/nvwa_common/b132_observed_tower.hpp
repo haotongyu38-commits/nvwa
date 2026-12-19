@@ -173,6 +173,11 @@ inline std::vector<PairObservation> associateLayers(std::vector<ObservedLayer> l
  });
  return out;
 }
+// A local orphan crop is strictly lower priority than either a raw or weak
+// two-layer pair crop. Keep this policy testable outside the ROS node.
+inline bool unpairedRoiMayRun(bool raw_pair_valid,bool weak_pair_valid){
+ return !raw_pair_valid&&!weak_pair_valid;
+}
 struct UnpairedRoi {
  int parent=-1,x=0,y=0,side=0;double depth=0.,height=0.,priority=0.;
  int eligible_count=0,schedule_rank=0;
