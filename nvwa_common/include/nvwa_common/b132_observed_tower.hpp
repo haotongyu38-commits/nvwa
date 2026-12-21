@@ -26,7 +26,7 @@ struct ObservedLayer {
 };
 struct PairObservation {
  std::array<ObservedLayer,2> layer; // lower, upper; real current instances
- Box box{};std::string code;double score=0.,depth=0.;
+ Box box{};std::string code;double score=0.,depth=0.;bool bottom_occluded=false;
 };
 struct ObservationAudit {int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0,recovery_layers=0;};
 template<class Depth>
@@ -186,7 +186,7 @@ std::optional<UnpairedRoi> unpairedRoi(const std::vector<SegInstance>& masks,
  }
  return result;
 }
-struct ViewObservation {Box box{};std::string code;double score=0.,depth=0.;bool geometric=false;uint64_t geometric_identity=0;};
+struct ViewObservation {Box box{};std::string code;double score=0.,depth=0.;bool geometric=false;uint64_t geometric_identity=0;std::optional<PairObservation> pair;};
 struct ViewTrack {size_t observation=0;uint64_t id=0;bool weak=false;};
 // ByteTrack-style two-stage association. Only a current observation is output.
 // Predicted positions and unmatched tracks are association memory, never boxes.
@@ -198,6 +198,59 @@ class ObservationTracker {
    !o.code.empty()&&o.code.size()<=3&&std::all_of(o.code.begin(),o.code.end(),[&](char c){return c=='R'||c=='B'||(o.geometric&&c=='T');})&&
    std::isfinite(o.depth)&&o.depth>.0&&std::isfinite(o.score)&&o.score>=.30&&o.score<=1.;}
  public:
+ template<class Depth>
+ std::vector<PairObservation> recoverBottom(const std::vector<PairObservation>& current,
+     const std::vector<ObservedLayer>& layers,int w,int h,Depth depth,int64_t now)const{
+   std::vector<PairObservation> recovered;
+   if(w<32||h<32||layers.size()>64||now<=last_)return recovered;
+   struct Candidate {size_t layer;PairObservation pair;};
+   std::vector<Candidate> candidates;
+   for(const auto& e:entries_){
+     if(!e.confirmed||!e.observation.pair||now-e.seen>1500000000LL)continue;
+     const auto& previous=*e.observation.pair;
+     bool paired=false;
+     for(const auto& p:current)if(iou(p.box,e.observation.box)>.30){paired=true;break;}
+     if(paired)continue;
+     std::optional<Candidate> candidate;
+     bool ambiguous=false;
+     for(size_t i=0;i<layers.size();++i){
+       const auto& upper=layers[i];const auto& old=previous.layer[1];
+       if(upper.color!=old.color||upper.score<.50||std::abs(upper.depth-old.depth)>.20||
+          iou(upper.box,old.box)<.45)continue;
+       bool used=false;
+       for(const auto& p:current)for(const auto& l:p.layer)
+         if(iou(l.box,upper.box)>.60)used=true;
+       if(used)continue;
+       const double scale=(upper.box[2]-upper.box[0])/(old.box[2]-old.box[0]);
+       const double height_scale=(upper.box[3]-upper.box[1])/(old.box[3]-old.box[1]);
+       if(scale<.75||scale>1.33||height_scale<.75||height_scale>1.33)continue;
+       auto lower=previous.layer[0];
+       for(int k=0;k<4;++k)
+         lower.box[k]=upper.box[k%2]+scale*(lower.box[k]-old.box[k%2]);
+       int probes=0,near=0;
+       const auto& b=lower.box;
+       for(int gy=0;gy<8;++gy)for(int gx=0;gx<8;++gx){
+         const int x=int(b[0]+(.15+.70*(gx+.5)/8)*(b[2]-b[0]));
+         const int y=int(b[1]+(.15+.70*(gy+.5)/8)*(b[3]-b[1]));
+         if(x<0||y<0||x>=w||y>=h)continue;
+         ++probes;const double z=depth(x,y);
+         if(std::isfinite(z)&&z>.15&&z<upper.depth-.15)++near;
+       }
+       if(probes<24||near<.55*probes)continue;
+       lower.index=-1;lower.source=3;lower.points=0;lower.column_span.clear();
+       PairObservation p{{lower,upper},joined(lower.box,upper.box),previous.code,.49,upper.depth,true};
+       if(candidate)ambiguous=true;
+       else candidate=Candidate{i,std::move(p)};
+     }
+     if(candidate&&!ambiguous)candidates.push_back(std::move(*candidate));
+   }
+   for(size_t i=0;i<candidates.size();++i){
+     bool shared=false;
+     for(size_t j=0;j<candidates.size();++j)if(i!=j&&candidates[i].layer==candidates[j].layer)shared=true;
+     if(!shared)recovered.push_back(std::move(candidates[i].pair));
+   }
+   return recovered;
+ }
  void reset(){entries_.clear();last_=0;}
  std::vector<ViewTrack> update(const std::vector<ViewObservation>& observations,int64_t now){
    std::vector<ViewTrack> out;

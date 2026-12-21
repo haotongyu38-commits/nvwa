@@ -160,6 +160,7 @@ class BoxPipeline final:public rclcpp::Node {
     std::string proposal_reason="NOT_RUN";
     nvwa::b131::Target far_target;
     std::vector<nvwa::b132::PairObservation> observed_pairs;
+    std::vector<nvwa::b132::ObservedLayer> observed_layers;
     nvwa::b132::ObservationAudit observed_audit;
     nvwa::b131::PairSearch pair_search,second_pair_search,third_pair_search;
     std::array<std::optional<nvwa::PoseBox>,2> second_pair_roi,third_pair_roi;
@@ -1707,7 +1708,8 @@ private:
       add(summary,"b132_crop_depth_layers",std::to_string(std::count_if(observations.begin(),observations.end(),
         [](const auto& layer){return layer.source==2;})));
       collect(job.far_proposals,1);
-      job.observed_pairs=nvwa::b132::associateLayers(std::move(observations),k[4],job.observed_audit);
+      job.observed_layers=std::move(observations);
+      job.observed_pairs=nvwa::b132::associateLayers(job.observed_layers,k[4],job.observed_audit);
       add(summary,"b132_observed_pair_count",std::to_string(job.observed_pairs.size()));
       add(summary,"b132_observed_recovery_layers",std::to_string(job.observed_audit.recovery_layers));
       add(summary,"b132_observed_depth_rejected",std::to_string(job.observed_audit.depth_rejected));
@@ -7322,9 +7324,30 @@ private:
           r.job->zoom_mode==7?&image_layers:nullptr,r.job->zoom_mode!=7);
         const auto geometric_card_count=shown_towers.size();
         const char* observed_mode=std::getenv("B132_OBSERVED_TOWERS");
-        if(r.job->zoom_mode==7&&observed_mode&&std::string(observed_mode)!="0")
+        if(r.job->zoom_mode==7&&observed_mode&&std::string(observed_mode)!="0"){
+          std::function<double(int,int)> occlusion_depth;
+          const char* recovery=std::getenv("B132_OCCLUDED_TOWER_RECOVERY");
+          const auto& depth=r.job->rgbd.depth;
+          const int width=int(r.job->image->width),height=int(r.job->image->height);
+          if(recovery&&std::string(recovery)!="0"&&depth&&!depth->is_bigendian&&
+             depth->width==r.job->image->width&&depth->height==r.job->image->height&&
+             (depth->encoding=="16UC1"||depth->encoding=="32FC1")){
+            occlusion_depth=[depth](int x,int y)->double{
+              const int bytes=depth->encoding=="16UC1"?2:4;
+              const auto offset=size_t(y)*depth->step+size_t(x)*bytes;
+              if(offset+bytes>depth->data.size())return 0.;
+              if(bytes==2){uint16_t z;std::memcpy(&z,depth->data.data()+offset,2);return .001*z;}
+              float z;std::memcpy(&z,depth->data.data()+offset,4);return z;
+            };
+          }
           shown_towers=nvwa::b132::observedTowerPreview(shown_towers,tower_display_input,
-            r.job->observed_pairs,observed_tower_tracker,r.job->stamp_ns);
+            r.job->observed_pairs,observed_tower_tracker,r.job->stamp_ns,
+            r.job->observed_layers,width,height,occlusion_depth);
+        }
+        add(task.status[0],"b132_bottom_occluded_cards",std::to_string(std::count_if(
+          shown_towers.begin(),shown_towers.end(),[](const auto& t){
+            return t.value.observed_pair_only&&t.value.missing_slot==0&&t.value.missing_slot_state=="OCCLUDED";
+          })));
         add(task.status[0],"b132_geometric_card_count",std::to_string(geometric_card_count));
         add(task.status[0],"b132_observed_only_count",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
           [](const auto& t){return t.value.observed_pair_only;})));
@@ -7517,11 +7540,11 @@ private:
           add(task.status[0],"tower_debug_slots_"+team_id,b121_slot_string(v.observed_slot_tracks));
           const std::string row_prefix="ID"+team_id+" "+debug_state.code+" ";
           const bool reference_only=debug_state.source=="HISTORY"||debug_state.source=="CURRENT_WITH_HISTORY";
-          const auto row_suffix=v.observed_pair_only?"检测两层·几何待量测":team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
+          const auto row_suffix=v.observed_pair_only?(v.missing_slot==0?"塔体续接·底层遮挡":"检测两层·几何待量测"):team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
             short_top_hold?"两层·顶层待查·显示保持":
             nvwa::towerDebugStructure(debug_state.structure,true)+(reference_only?"·历史参考":
               debug_state.structure=="FULL"?"·方向待查":"");
-          const auto row_suffix_en=v.observed_pair_only?"DETECTED PAIR / GEOMETRY UNVERIFIED":team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
+          const auto row_suffix_en=v.observed_pair_only?(v.missing_slot==0?"CURRENT UPPER / BOTTOM OCCLUDED":"DETECTED PAIR / GEOMETRY UNVERIFIED"):team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
             short_top_hold?"2 LAYERS / TOP UNVERIFIED / DISPLAY HOLD":
             nvwa::towerDebugStructure(debug_state.structure,false)+(reference_only?" / HISTORY":
               debug_state.structure=="FULL"?" / DIR UNKNOWN":"");
@@ -7534,6 +7557,8 @@ private:
           add(task.status[0],"tower_card_id_"+card_key,team_id);
           add(task.status[0],"tower_card_current_"+team_id,card_current?"true":"false");
           add(task.status[0],"tower_card_observed_only_"+team_id,v.observed_pair_only?"true":"false");
+          add(task.status[0],"tower_card_bottom_occluded_"+team_id,
+            v.observed_pair_only&&v.missing_slot==0?"true":"false");
           add(task.status[0],"tower_card_measured_"+team_id,
             b121_slot_string(card_current?raw->observed_slot_tracks:v.observed_slot_tracks));
           add(task.status[0],"tower_card_reference_"+team_id,debug_state.reference);
@@ -7574,7 +7599,7 @@ private:
           const std::string pending_en=short_top_hold?"TOP UNVERIFIED / DISPLAY HOLD":
             unknown_layer==2?"TOP UNVERIFIED":
             unknown_layer==0?"BASE UNVERIFIED":unknown_layer==1?"MIDDLE UNVERIFIED":"";
-          const std::string action=v.observed_pair_only?"检测两层·几何待量测":!pending_zh.empty()?pending_zh:
+          const std::string action=v.observed_pair_only?(v.missing_slot==0?"塔体续接·底层遮挡":"检测两层·几何待量测"):!pending_zh.empty()?pending_zh:
             v.projected_unconfirmed?"缺槽外形假设·未确认":v.single_slot_history?"单层锚定·待复核":t.held?"历史复核":v.projected_history?"缺测槽位·待复核":v.remembered_full?"底层出画·待复核":
             v.partial_supported?"底层局部·待复核":current_action=="NO_ACT"?"暂无翻转建议":
             current_action=="QUARTER_TURN"?"翻转90°":current_action=="HALF_TURN"?"翻转180°":

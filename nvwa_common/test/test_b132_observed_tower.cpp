@@ -189,6 +189,46 @@ int main(){
  assert(!observeLayer(short_mask,0,0,640,480,640,[](int,int){return 2.3;},audit));
  const auto partial_layer=observeLayer(short_mask,0,0,640,480,640,[](int,int){return 2.3;},audit,true);
  assert(partial_layer&&partial_layer->score<.50);
+ // Current visible upper layer plus a nearer blocker can continue an
+ // established full pair. Without either current evidence, output is empty.
+ ObservationTracker occlusion_tracker;
+ auto known=pairs.front();
+ std::vector<TowerDisplaySample> occ_input;
+ observedTowerPreview({},occ_input,{known},occlusion_tracker,1000000000);
+ occ_input.clear();
+ const auto known_view=observedTowerPreview({},occ_input,{known},occlusion_tracker,1030000000);
+ assert(known_view.size()==1);
+ const auto known_id=known_view[0].value.id;
+ const auto blocker=[](int,int){return 1.0;};
+ assert(occlusion_tracker.recoverBottom({}, {known.layer[1]},1280,720,
+   [](int,int){return 0.;},1060000000).empty());
+ assert(occlusion_tracker.recoverBottom({}, {known.layer[1]},1280,720,
+   [](int,int){return 3.0;},1060000000).empty());
+ auto wrong_upper=known.layer[1];wrong_upper.color=1-wrong_upper.color;
+ assert(occlusion_tracker.recoverBottom({}, {wrong_upper},1280,720,blocker,1060000000).empty());
+ assert(occlusion_tracker.recoverBottom({}, {known.layer[1],known.layer[1]},1280,720,blocker,1060000000).empty());
+ assert(occlusion_tracker.recoverBottom({}, {known.layer[1]},1280,720,blocker,3030000000LL).empty());
+ assert(occlusion_tracker.recoverBottom({}, {},1280,720,blocker,1060000000).empty());
+ assert(occlusion_tracker.recoverBottom({known}, {known.layer[1]},1280,720,blocker,1060000000).empty());
+ ObservationTracker unseen;
+ assert(unseen.recoverBottom({}, {known.layer[1]},1280,720,blocker,1060000000).empty());
+ for(int frame=2;frame<75;++frame){
+   auto visible=known.layer[1];visible.box[0]+=frame;visible.box[2]+=frame;
+   occ_input.clear();
+   const auto active=observedTowerPreview({},occ_input,{},occlusion_tracker,
+     1000000000LL+30000000LL*frame,{visible},1280,720,blocker);
+   assert(active.size()==1&&active[0].value.id==known_id);
+   assert(active[0].value.missing_slot==0&&active[0].value.missing_slot_state=="OCCLUDED");
+   assert(active[0].value.observed_pair_only&&!active[0].value.anchor_valid&&!active[0].held);
+ }
+ occ_input.clear();
+ assert(observedTowerPreview({},occ_input,{},occlusion_tracker,3250000000LL,
+   {},1280,720,blocker).empty());
+ occ_input.clear();
+ known.box[0]+=74;known.box[2]+=74;
+ for(auto& l:known.layer){l.box[0]+=74;l.box[2]+=74;}
+ const auto uncovered=observedTowerPreview({},occ_input,{known},occlusion_tracker,3280000000LL);
+ assert(uncovered.size()==1&&uncovered[0].value.id==known_id&&uncovered[0].value.missing_slot==2);
  // Top certification updates preserve the independently established identity.
  ObservationTracker top_tracker;
  ViewObservation top{{100,100,200,300},"BB",1.,2.3,true,99};

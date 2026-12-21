@@ -238,7 +238,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   const auto put=[&](const std::string& s,int x,int y,int size,cv::Scalar c){
     text.put(panel,s,s,{x,y},size,c);
   };
-  struct Card {std::string id,code,structure,source,up,relation,flip;bool current=false,top_current=false,observed_only=false;
+  struct Card {std::string id,code,structure,source,up,relation,flip;bool current=false,top_current=false,observed_only=false,bottom_occluded=false;
     std::array<bool,3> measured{};};
   std::vector<Card> cards;
   for(int i=0;i<32;++i){
@@ -253,6 +253,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
     c.flip=field(evidence,"tower_team_flip_"+id);
     c.current=field(evidence,"tower_card_current_"+id)=="true";
     c.observed_only=field(evidence,"tower_card_observed_only_"+id)=="true";
+    c.bottom_occluded=field(evidence,"tower_card_bottom_occluded_"+id)=="true";
     std::stringstream ss(field(evidence,"tower_card_measured_"+id,"0,0,0"));
     std::string v;for(int k=0;k<3&&std::getline(ss,v,',');++k)c.measured[k]=!v.empty()&&v!="0";
     cards.push_back(std::move(c));
@@ -335,7 +336,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
           bottom-=hh+2;
         }
       }
-      std::string status=c.observed_only?"已检出 / 待量测":!c.current?"历史参考":c.structure=="WRONG"?"结构异常":
+      std::string status=c.bottom_occluded?"底层遮挡 / 已续接":c.observed_only?"已检出 / 待量测":!c.current?"历史参考":c.structure=="WRONG"?"结构异常":
         complete?(c.flip=="KEEP"?"本队 / 保持":c.flip=="HALF_TURN"?"对方 / 翻180":c.flip=="QUARTER_TURN"?"翻90":"完整 / 待定"):
         c.code.size()==2?"两层 / 待查":"待确认";
       put(status,x+5,y+h-5,12,accent);

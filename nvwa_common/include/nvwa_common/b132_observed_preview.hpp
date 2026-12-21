@@ -16,7 +16,17 @@ inline std::string baseCode(const std::string& type){
 // detection-only groups through the geometric/ownership/task evidence pipeline.
 inline std::vector<TowerDisplayResult> observedTowerPreview(
     const std::vector<TowerDisplayResult>& geometry,std::vector<TowerDisplaySample>& frame_input,
-    const std::vector<PairObservation>& pairs,ObservationTracker& tracker,int64_t now){
+    const std::vector<PairObservation>& current_pairs,ObservationTracker& tracker,int64_t now,
+    const std::vector<ObservedLayer>& layers={},int width=0,int height=0,
+    std::function<double(int,int)> depth={}){
+ auto pairs=current_pairs;
+ if(depth){
+   auto recovered=tracker.recoverBottom(current_pairs,layers,width,height,depth,now);
+   for(auto& pair:recovered){
+     if(pairs.size()>=32)break;
+     pairs.push_back(std::move(pair));
+   }
+ }
  std::vector<ViewObservation> obs;std::vector<int> geometric,pair_index;
  std::vector<bool> consumed(pairs.size());
  std::vector<bool> incomplete_geometry(geometry.size());
@@ -27,7 +37,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
    for(const auto& p:pairs){
      const double cover=intersection(g.value.box,p.box)/
        std::max(1.,std::min(area(g.value.box),area(p.box)));
-     if(p.score>=.50&&iou(g.value.box,p.box)>=.30&&cover>=.55){
+     if((p.score>=.50||p.bottom_occluded)&&iou(g.value.box,p.box)>=.30&&cover>=.55){
        incomplete_geometry[i]=true;break;
      }
    }
@@ -46,7 +56,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
    if(pair>=0){consumed[pair]=true;z=pairs[pair].depth;}
    const auto code=baseCode(g.value.type);
    if(code.empty()||!(z>0.))continue;
-   obs.push_back({g.value.box,code,1.,z,true,g.value.id});geometric.push_back(int(i));pair_index.push_back(pair);
+   obs.push_back({g.value.box,code,1.,z,true,g.value.id,pair>=0?std::optional<PairObservation>(pairs[pair]):std::nullopt});geometric.push_back(int(i));pair_index.push_back(pair);
  }
  for(size_t j=0;j<pairs.size();++j)if(!consumed[j]){
    bool blocked=false;
@@ -56,7 +66,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
         intersection(g.value.box,pairs[j].box)>.40*std::min(area(g.value.box),area(pairs[j].box))){blocked=true;break;}
    }
    if(blocked)continue;
-   const auto& p=pairs[j];obs.push_back({p.box,p.code,p.score,p.depth,false});geometric.push_back(-1);pair_index.push_back(int(j));
+   const auto& p=pairs[j];obs.push_back({p.box,p.code,p.score,p.depth,false,0,p});geometric.push_back(-1);pair_index.push_back(int(j));
  }
  const auto active=tracker.update(obs,now);std::vector<TowerDisplayResult> out;
  for(const auto& t:active){
@@ -69,8 +79,10 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
    const auto& p=pairs[pair_index[t.observation]];
    TowerDisplaySample s;s.id=UINT64_MAX/2-t.id;s.box=p.box;s.type=p.code+" PARTIAL";
    s.action="NO_ACT";s.current=true;s.observed_pair_only=true;
-   s.missing_slot=2;s.missing_slot_state="GEOMETRY_UNVERIFIED";
-   s.raw_veto_sources="CURRENT_SEG_DEPTH_PAIR,GEOMETRY_UNVERIFIED,TOP_EVIDENCE_MISSING";
+   s.missing_slot=p.bottom_occluded?0:2;s.missing_slot_state=p.bottom_occluded?"OCCLUDED":"GEOMETRY_UNVERIFIED";
+   s.raw_veto_sources=p.bottom_occluded?
+     "CURRENT_UPPER_SEG_DEPTH,BOTTOM_OCCLUDED,REFERENCE_BOTTOM,GEOMETRY_UNVERIFIED":
+     "CURRENT_SEG_DEPTH_PAIR,GEOMETRY_UNVERIFIED,TOP_EVIDENCE_MISSING";
    frame_input.push_back(s);
    TowerDisplayResult result;result.current_source_id=s.id;result.value=s;result.value.id=t.id;
    result.visual_category="PENDING";result.current_veto=true;
