@@ -1032,7 +1032,7 @@ private:
           job->local_novel=std::move(masks);
         }
         job->zoom_input.reset();
-        for(auto& s:job->zoom_seg)std::vector<uint8_t>().swap(s.mask);
+        if(job->zoom_mode!=7)for(auto& s:job->zoom_seg)std::vector<uint8_t>().swap(s.mask);
       }
       // Keep wire format and acquisition header. Don't publish detector-only
       // boxes as keypoint observations. Sparse points remain confidence zero.
@@ -1687,7 +1687,23 @@ private:
           if(auto layer=nvwa::b132::observeLayer(masks[i],int(i),source,im.width,im.height,k[4],z_at,job.observed_audit))
             observations.push_back(*layer);
       };
-      collect(job.seg_frame.instances,0);collect(job.zoom_seg,2);collect(job.far_proposals,1);
+      collect(job.seg_frame.instances,0);
+      for(size_t i=0;i<job.zoom_seg.size()&&observations.size()<64;++i){
+        const nvwa::SegInstance* mask=&job.zoom_seg[i];
+        // The ROI worker transfers selected masks into the local geometry slots.
+        if(mask->mask.empty()){
+          for(int j=0;j<2;++j){
+            if(job.local_layers&&!job.pair_search.valid()&&job.far_children.valid()&&
+               int(i)==(j?job.far_children.upper:job.far_children.lower))mask=&job.local_layers->at(j);
+            else if(job.local_novel&&int(i)==job.far_single[j])mask=&job.local_novel->at(j);
+          }
+        }
+        if(auto layer=nvwa::b132::observeLayer(*mask,int(i),2,im.width,im.height,k[4],z_at,job.observed_audit))
+          observations.push_back(std::move(*layer));
+      }
+      add(summary,"b132_crop_depth_layers",std::to_string(std::count_if(observations.begin(),observations.end(),
+        [](const auto& layer){return layer.source==2;})));
+      collect(job.far_proposals,1);
       job.observed_pairs=nvwa::b132::associateLayers(std::move(observations),k[4],job.observed_audit);
       add(summary,"b132_observed_pair_count",std::to_string(job.observed_pairs.size()));
       add(summary,"b132_observed_depth_rejected",std::to_string(job.observed_audit.depth_rejected));
@@ -1699,6 +1715,8 @@ private:
           p.layer[0].source,p.layer[0].index,p.layer[1].source,p.layer[1].index,p.code.c_str(),p.score,p.depth));
       }
     }
+
+    if(job.zoom_mode==7)for(auto& seg:job.zoom_seg)std::vector<uint8_t>().swap(seg.mask);
 
     const cv::Scalar white(255,255,255),black(15,15,15);
     cv::Mat color_raw(int(im.height),int(im.width),CV_8UC3,

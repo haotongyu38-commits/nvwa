@@ -20,6 +20,9 @@ struct ObservedLayer {
  int index=-1,color=-1,source=0; // 0 raw Seg, 1 weak Seg, 2 crop Seg
  Box box{};double score=0.,depth=0.,valid_fraction=0.,coherent_fraction=0.;
  int points=0;bool vertical_clipped=false;
+ // Native-image columns shared across all masks. Each entry spans foreground only.
+ int first_column=0;
+ std::vector<std::array<int,2>> column_span{};
 };
 struct PairObservation {
  std::array<ObservedLayer,2> layer; // lower, upper; real current instances
@@ -51,8 +54,35 @@ std::optional<ObservedLayer> observeLayer(const SegInstance& m,int index,int sou
  const bool vc=b.y1<3||b.y2>h-3,hc=b.x1<3||b.x2>w-3;
  const double mh=(b.y2-b.y1)*median/fy,mw=(b.x2-b.x1)*median/fy;
  if(mh<(vc?.10:.23)||mh>.56||mw<(hc?.035:.13)||mw>.64){++audit.size_rejected;return {};}
- return ObservedLayer{index,b.class_id,source,{b.x1,b.y1,b.x2,b.y2},b.score,median,
+ ObservedLayer layer{index,b.class_id,source,{b.x1,b.y1,b.x2,b.y2},b.score,median,
    double(z.size())/std::max(1,probes),double(coherent)/z.size(),int(z.size()),vc};
+ constexpr int stride=8;
+ layer.first_column=(x0+stride-1)/stride;
+ for(int column=layer.first_column;column*stride<x1;++column){
+   const int x=column*stride;
+   int top=y0,bottom=y1-1;
+   while(top<y1&&!m.mask[size_t(top)*w+x])++top;
+   while(bottom>top&&!m.mask[size_t(bottom)*w+x])--bottom;
+   layer.column_span.push_back({top,bottom});
+ }
+ return layer;
+}
+// Oblique cube edges can overlap in bounding-box coordinates even when
+// adjacent masks meet cleanly at the same x. Require distributed support.
+inline bool maskContact(const ObservedLayer& lo,const ObservedLayer& hi,double metres_per_pixel){
+ const int begin=std::max(lo.first_column,hi.first_column);
+ const int end=std::min(lo.first_column+int(lo.column_span.size()),
+                        hi.first_column+int(hi.column_span.size()));
+ int supported=0;
+ for(int c=begin;c<end;++c){
+   const auto& lower=lo.column_span[c-lo.first_column];
+   const auto& upper=hi.column_span[c-hi.first_column];
+   if((lower[1]-lower[0])*metres_per_pixel<.10||
+      (upper[1]-upper[0])*metres_per_pixel<.10)continue;
+   const double gap=(lower[0]-upper[1]-1)*metres_per_pixel;
+   if(gap>=-.035&&gap<=.055)++supported;
+ }
+ return supported>=4&&supported*3>=2*(end-begin);
 }
 // Pair only current independent YOLO instances. Resolve each small connected
 // component jointly; no instance can belong to two towers. Ties are UNKNOWN.
@@ -76,9 +106,10 @@ inline std::vector<PairObservation> associateLayers(std::vector<ObservedLayer> l
    const double horizontal=std::max(0.,std::min(lo.box[2],hi.box[2])-std::max(lo.box[0],hi.box[0]))/width;
    const double z=.5*(lo.depth+hi.depth),gap=(lo.box[1]-hi.box[3])*z/fy;
    const double span=(lo.box[3]-hi.box[1])*z/fy;
-   if(horizontal<.55||std::abs(lo.depth-hi.depth)>.28||gap<-.09||gap>.10||
-      span<((lo.vertical_clipped||hi.vertical_clipped)?.28:.48)||span>.90||
-      intersection(lo.box,hi.box)>.22*std::min(area(lo.box),area(hi.box)))continue;
+   if(horizontal<.55||std::abs(lo.depth-hi.depth)>.28||gap>.10||
+      span<((lo.vertical_clipped||hi.vertical_clipped)?.28:.48)||span>.90)continue;
+   if((gap<-.09||intersection(lo.box,hi.box)>.22*std::min(area(lo.box),area(hi.box)))&&
+      !maskContact(lo,hi,z/fy))continue;
    const double score=2.+std::min(lo.score,hi.score)+.35*horizontal-2.*std::abs(gap)-std::abs(lo.depth-hi.depth);
    weight[i][j]=weight[j][i]=score;++audit.edges;
  }

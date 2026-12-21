@@ -48,6 +48,24 @@ static void testNativeCrop(){
 
 int main(){
  testNativeCrop();
+ // Sloping seam: 25% bounding-box overlap, but the two masks touch in every column.
+ {
+   SegInstance hi,lo;
+   hi.box={40,20,200,180,.96,0};lo.box={40,140,200,300,.96,0};
+   hi.mask.resize(240*320);lo.mask.resize(240*320);
+   for(int x=40;x<200;++x){
+     int seam=140+(x-40)/4;
+     for(int y=seam-120;y<seam;++y)hi.mask[y*240+x]=1;
+     for(int y=seam;y<seam+120;++y)lo.mask[y*240+x]=1;
+   }
+   ObservationAudit audit;
+   auto sample=[](int,int){return 1.2;};
+   auto a=observeLayer(hi,0,0,240,320,480,sample,audit);
+   auto b=observeLayer(lo,1,0,240,320,480,sample,audit);
+   assert(a&&b&&associateLayers({*a,*b},480,audit).size()==1);
+   for(auto& col:b->column_span)col[0]-=32;
+   assert(associateLayers({*a,*b},480,audit).empty());
+ }
  ObservationAudit audit;
  std::vector<ObservedLayer> six;
  for(int t=0;t<3;++t){six.push_back(layer(2*t,100+200*t,210));six.push_back(layer(2*t+1,100+200*t,300,t==1?0:1));}
