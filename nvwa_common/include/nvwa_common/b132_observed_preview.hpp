@@ -19,16 +19,29 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
     const std::vector<PairObservation>& pairs,ObservationTracker& tracker,int64_t now){
  std::vector<ViewObservation> obs;std::vector<int> geometric,pair_index;
  std::vector<bool> consumed(pairs.size());
+ std::vector<bool> incomplete_geometry(geometry.size());
+ // A partial base+top hypothesis must not hide two independently observed bases.
+ for(size_t i=0;i<geometry.size();++i){
+   const auto& g=geometry[i];const auto code=baseCode(g.value.type);
+   if(g.held||!g.value.current||code.size()!=2||code[1]!='T')continue;
+   for(const auto& p:pairs){
+     const double cover=intersection(g.value.box,p.box)/
+       std::max(1.,std::min(area(g.value.box),area(p.box)));
+     if(p.score>=.50&&iou(g.value.box,p.box)>=.30&&cover>=.55){
+       incomplete_geometry[i]=true;break;
+     }
+   }
+ }
  std::vector<std::vector<double>> cost(geometry.size(),std::vector<double>(pairs.size(),1e6));
  for(size_t i=0;i<geometry.size();++i)for(size_t j=0;j<pairs.size();++j){
-   if(geometry[i].held||!geometry[i].value.current||baseCode(geometry[i].value.type)!=pairs[j].code)continue;
+   if(incomplete_geometry[i]||geometry[i].held||!geometry[i].value.current||baseCode(geometry[i].value.type)!=pairs[j].code)continue;
    const auto& b=geometry[i].value.box;const double overlap=iou(b,pairs[j].box);
    const double cover=intersection(b,pairs[j].box)/std::max(1.,std::min(area(b),area(pairs[j].box)));
    if(overlap>=.30&&cover>=.55)cost[i][j]=1.-overlap;
  }
  const auto matched=previewAssignment(cost,1.0);
  for(size_t i=0;i<geometry.size();++i){
-   const auto& g=geometry[i];if(g.held||!g.value.current)continue;
+   const auto& g=geometry[i];if(incomplete_geometry[i]||g.held||!g.value.current)continue;
    const int pair=matched[i];double z=g.value.anchor_valid?g.value.anchor[2]:0.;
    if(pair>=0){consumed[pair]=true;z=pairs[pair].depth;}
    const auto code=baseCode(g.value.type);
@@ -37,8 +50,11 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
  }
  for(size_t j=0;j<pairs.size();++j)if(!consumed[j]){
    bool blocked=false;
-   for(const auto& g:geometry)if(!g.held&&g.value.current&&
-       intersection(g.value.box,pairs[j].box)>.40*std::min(area(g.value.box),area(pairs[j].box))){blocked=true;break;}
+   for(size_t i=0;i<geometry.size();++i){
+     const auto& g=geometry[i];
+     if(!incomplete_geometry[i]&&!g.held&&g.value.current&&
+        intersection(g.value.box,pairs[j].box)>.40*std::min(area(g.value.box),area(pairs[j].box))){blocked=true;break;}
+   }
    if(blocked)continue;
    const auto& p=pairs[j];obs.push_back({p.box,p.code,p.score,p.depth,false});geometric.push_back(-1);pair_index.push_back(int(j));
  }

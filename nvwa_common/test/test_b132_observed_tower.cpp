@@ -115,6 +115,21 @@ int main(){
  input.clear();const auto downgrade=observedTowerPreview({},input,pairs,fusion,1120000000);assert(downgrade.size()==3);
  bool same=false;for(const auto& x:downgrade)if(x.value.box==g.value.box)same=x.value.id==id;
  assert(same);
+ // Frame 800: an RT partial geometric hypothesis overlaps a real RR pair.
+ // Its next-frame disappearance must not reset the established pair identity.
+ TowerDisplayResult partial=g;
+ partial.value.type="RT PARTIAL";
+ partial.value.box=pairs[0].box;
+ input={partial.value};
+ const auto partial_frame=observedTowerPreview({partial},input,pairs,fusion,1150000000);
+ assert(partial_frame.size()==3);
+ for(const auto& x:partial_frame)if(x.value.box==partial.value.box){
+   assert(x.value.observed_pair_only&&x.value.id==id);
+ }
+ input.clear();
+ const auto after_partial=observedTowerPreview({},input,pairs,fusion,1180000000);
+ assert(after_partial.size()==3);
+ for(const auto& x:after_partial)if(x.value.box==partial.value.box)assert(x.value.id==id);
  // A stationary camera sequence with shuffled detections and actual short
  // dropouts must keep identity, while reporting only that frame's observations.
  ObservationTracker static_tracker;auto steady=view;
