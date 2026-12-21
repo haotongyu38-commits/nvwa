@@ -9,6 +9,7 @@
 #include <nvwa_common/b131_far_instance.hpp>
 #include <nvwa_common/b131_pair_geometry.hpp>
 #include <nvwa_common/b132_observed_preview.hpp>
+#include <nvwa_common/b132_native_crop.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
 #include <nvwa_common/b129_surface_audit.hpp>
@@ -29,6 +30,7 @@
 #include <fstream>
 #include <filesystem>
 #include <iomanip>
+#include <string_view>
 #include <nvwa_common/preview_ordered_corners.hpp>
 #include <nvwa_common/measured_cuboid_edges.hpp>
 #include <nvwa_common/merged_top_filter.hpp>
@@ -148,6 +150,9 @@ class BoxPipeline final:public rclcpp::Node {
     // B128: same acquisition, separate worker-owned results. The existing
     // pair mutex joins both workers before ROI observes these fields.
     nvwa::zoom128::Tile zoom_tile;
+    int zoom_original_side=0;
+    bool tight_native_crop=false;
+    int crop_depth_fallbacks=0;
     std::shared_ptr<Letterboxed> zoom_input;
     int zoom_mode=0;
     bool crop_pass=false,debug_far=false;
@@ -2475,6 +2480,14 @@ private:
       add(task.status[0],"b131_proposal_decode_ms",cv::format("%.3f",job.far_proposal_decode_ms));
       add(task.status[0],"b131_crop_detect",job.zoom_pose_reason);
       add(task.status[0],"b131_crop_seg",job.zoom_seg_reason);
+      if(job.zoom_mode==7){
+        const auto tile=job.zoom_tile;
+        add(task.status[0],"b132_native_crop",cv::format("%d,%d,%d,%d",tile.x,tile.y,tile.w,tile.h));
+        add(task.status[0],"b132_native_crop_original_side",std::to_string(job.zoom_original_side));
+        add(task.status[0],"b132_native_crop_tight",job.tight_native_crop?"true":"false");
+        add(task.status[0],"b132_native_crop_depth_fallbacks",std::to_string(job.crop_depth_fallbacks));
+        add(task.status[0],"b132_native_crop_seg_lifted",std::to_string(job.zoom_seg.size()));
+      }
       add(task.status[0],"b131_children",job.far_children.reason);
       add(task.status[0],"b131_coverage",std::to_string(job.far_children.evidence.parent_coverage));
       add(task.status[0],"b131_child_pose",cv::format("%d,%d",job.far_pose[0],job.far_pose[1]));
@@ -8781,6 +8794,30 @@ private:
     }
     return target;
   }
+  void tightenNativeZoom(Job& job){
+    const auto& image=*job.image;
+    const int parent=job.far_target.parent;
+    const auto& raw=job.seg_frame.instances;
+    const auto box_at=[&](int index)->const nvwa::PoseBox&{
+      return size_t(index)<raw.size()?raw.at(index).box:
+        job.far_proposals.at(size_t(index)-raw.size()).box;
+    };
+    std::optional<nvwa::zoom128::Tile> tile;
+    if(parent>=0&&size_t(parent)<raw.size()){
+      // For an orphan, search on both sides of the current layer.
+      const auto& box=raw[parent].box;
+      const double partner=job.proposal_reason=="UNPAIRED_SEG_ROI"&&job.far_target.height<.48
+        ? (box.y2-box.y1)*.40/job.far_target.height : 0.;
+      tile=nvwa::b132::tightNativeCrop(box,nullptr,partner,image.width,image.height,job.zoom_tile);
+    }else if(job.pair_search.valid()){
+      tile=nvwa::b132::tightNativeCrop(box_at(job.pair_search.lower),
+        &box_at(job.pair_search.upper),0.,image.width,image.height,job.zoom_tile);
+    }
+    if(tile){
+      job.zoom_tile=*tile;
+      job.tight_native_crop=true;
+    }
+  }
   void prepareZoom(Job& job,bool after_seg=false){
     if(!after_seg){
       const char* env=std::getenv("B128_ZOOM");
@@ -8807,8 +8844,11 @@ private:
            (image.encoding!="rgb8"&&image.encoding!="bgr8"))return;
         job.far_target=currentFarTarget(job);
         job.zoom_tile=job.far_target.tile;
-        if(job.far_target.parent>=0&&job.proposal_reason!="UNPAIRED_SEG_ROI")job.proposal_reason="RAW_TALL";
-        else if(!job.pair_search.valid()&&!job.far_low_conf){
+        const char* tight_mode=std::getenv("B132_TIGHT_NATIVE_ROI");
+        const bool adaptive_roi=job.zoom_mode==7&&tight_mode&&std::string_view(tight_mode)=="1";
+        if(job.far_target.parent>=0&&(job.proposal_reason!="UNPAIRED_SEG_ROI"||adaptive_roi)){
+          if(job.proposal_reason!="UNPAIRED_SEG_ROI")job.proposal_reason="RAW_TALL";
+        }else if(!job.pair_search.valid()&&!job.far_low_conf){
           job.zoom_tile=guidedZoomTile(job);
           if(job.zoom_tile.w)job.proposal_reason="MATERIAL_EXPLORATION";
           else if(job.sequence%8==0){
@@ -8816,6 +8856,8 @@ private:
             if(job.zoom_tile.w)job.proposal_reason="TILE_EXPLORATION";
           }
         }
+        job.zoom_original_side=job.zoom_tile.w;
+        if(adaptive_roi)tightenNativeZoom(job);
       }else job.zoom_tile=job.zoom_mode==5?guidedZoomTile(job):nvwa::zoom128::tileFor(int(image.width),int(image.height),unsigned(((job.sequence-1)/2)%6));
       const auto t=job.zoom_tile;
       if(!t.w||!fresh(job.stamp_ns)){
@@ -9008,6 +9050,23 @@ private:
     return nvwa::b131::selectPair(job.zoom_seg,int(im.width),int(im.height),
       job.rgbd.info->k[4],read,nullptr,true);
   }
+  bool tightCropDepthAgrees(const Job& job,const nvwa::SegInstance& raw,const nvwa::SegInstance& crop){
+    if(!coherent(job.rgbd)||job.rgbd.calibration_epoch!=calibration_epoch_->load())return false;
+    const auto& depth=*job.rgbd.depth;
+    const auto& info=*job.rgbd.info;
+    const auto& image=*job.image;
+    const int bytes=depth.encoding=="16UC1"?2:depth.encoding=="32FC1"?4:0;
+    if(!bytes||depth.is_bigendian||depth.width!=image.width||depth.height!=image.height||
+       info.width!=image.width||info.height!=image.height||
+       depth.step<size_t(depth.width)*bytes||depth.data.size()<size_t(depth.step)*depth.height)
+      return false;
+    const auto sample=[&](int x,int y)->double{
+      const auto* ptr=depth.data.data()+size_t(y)*depth.step+size_t(x)*bytes;
+      if(bytes==2){uint16_t z;std::memcpy(&z,ptr,2);return .001*z;}
+      float z;std::memcpy(&z,ptr,4);return z;
+    };
+    return nvwa::b132::cropDepthAgrees(raw,crop,image.width,image.height,info.k[4],sample);
+  }
   void finishZoom(Job& job){
     if(!job.zoom_mode)return;
     const auto start=steadyNs();
@@ -9087,16 +9146,20 @@ private:
             job.zoom_seg,int(job.image->width),int(job.image->height),&job.far_proposals);
           auto masks=std::make_shared<std::array<nvwa::SegInstance,2>>();
           for(int k=0;k<2;++k){
-            const int crop_index=job.pair_crop_masks[k];
+            int& crop_index=job.pair_crop_masks[k];
+            const int raw_index=k?job.pair_search.upper:job.pair_search.lower;
+            const auto& raw=size_t(raw_index)<global_seg?job.seg_frame.instances.at(raw_index):
+              job.far_proposals.at(size_t(raw_index)-global_seg);
+            if(crop_index>=0&&job.tight_native_crop&&
+               !tightCropDepthAgrees(job,raw,job.zoom_seg.at(crop_index))){
+              decisions[crop_index]="PAIR_CROP_DEPTH_FALLBACK";
+              crop_index=-1;
+              ++job.crop_depth_fallbacks;
+            }
             if(crop_index>=0){
               (*masks)[k]=job.zoom_seg.at(crop_index);
               decisions[crop_index]="PAIR_CROP_SEG";
-            }else{
-              const int raw_index=k?job.pair_search.upper:job.pair_search.lower;
-              const size_t raw_count=job.seg_frame.instances.size();
-              (*masks)[k]=size_t(raw_index)<raw_count?job.seg_frame.instances.at(raw_index):
-                job.far_proposals.at(size_t(raw_index)-raw_count);
-            }
+            }else (*masks)[k]=raw;
           }
           job.local_layers=std::move(masks);
         }else if(job.targeted()&&job.far_target.parent<0){

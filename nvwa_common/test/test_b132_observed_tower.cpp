@@ -1,4 +1,5 @@
 #include <nvwa_common/b132_observed_preview.hpp>
+#include <nvwa_common/b132_native_crop.hpp>
 #include <cassert>
 #include <iostream>
 #include <limits>
@@ -7,7 +8,46 @@ using namespace nvwa::b132;
 static ObservedLayer layer(int index,double x,double y,int color=1,double score=.9){
  return {index,color,0,{x,y,x+90,y+90},score,2.5,.95,.99,250,false};
 }
+static void testNativeCrop(){
+ constexpr int width=1280,height=720;
+ // Native Seg bounds from frame 614 of the 2026-12-19 13:31 session.
+ const PoseBox upper{529.26f,340.24f,651.07f,434.64f,.96f,0};
+ const PoseBox lower{528.93f,426.09f,649.63f,528.13f,.95f,0};
+ const zoom128::Tile baseline{398,242,384,384};
+ const auto tile=tightNativeCrop(upper,&lower,0.,width,height,baseline);
+ assert(tile&&tile->w==tile->h&&tile->w<baseline.w);
+ assert(upper.y1>=tile->y+5&&lower.y2<=tile->y+tile->h-5);
+ assert(lower.x1>=tile->x+5&&upper.x2<=tile->x+tile->w-5);
+ const auto orphan=tightNativeCrop(lower,nullptr,100.,width,height,baseline);
+ assert(orphan&&orphan->y<=lower.y1-100&&orphan->y+orphan->h>=lower.y2+100);
+ auto edge=upper;edge.x1=0.;edge.x2=120.;
+ assert(!tightNativeCrop(edge,nullptr,0.,width,height,baseline));
+ assert(!tightNativeCrop(upper,&lower,0.,width,height,*tile));
+
+ SegInstance local;
+ local.box=lower;
+ local.box.x1-=tile->x;local.box.x2-=tile->x;
+ local.box.y1-=tile->y;local.box.y2-=tile->y;
+ local.mask.resize(size_t(tile->w)*tile->h);
+ for(int y=433;y<518;++y)for(int x=535;x<641;++x)
+   local.mask[size_t(y-tile->y)*tile->w+(x-tile->x)]=1;
+ assert(zoom128::liftMask(local,*tile,width,height));
+ assert(std::abs(local.box.x1-lower.x1)<.01&&std::abs(local.box.y2-lower.y2)<.01);
+ assert(local.mask[size_t(455)*width+560]==1&&local.mask[size_t(432)*width+560]==0);
+ auto other_surface=local;
+ std::fill(other_surface.mask.begin(),other_surface.mask.end(),0);
+ for(int y=433;y<518;++y)for(int x=598;x<641;++x)
+   other_surface.mask[size_t(y)*width+x]=1;
+ auto sample=[](int x,int){return x<598?2.50:2.70;};
+ assert(cropDepthAgrees(local,local,width,height,632.,sample));
+ assert(!cropDepthAgrees(local,other_surface,width,height,632.,sample));
+ assert(!cropDepthAgrees(local,local,width,height,632.,[](int,int){return 0.;}));
+ std::cout<<"PASS native crop A/B (frame 614 bounds): "<<baseline.w<<" -> "<<tile->w
+   <<" px, native mask round trip and aligned depth checks\n";
+}
+
 int main(){
+ testNativeCrop();
  ObservationAudit audit;
  std::vector<ObservedLayer> six;
  for(int t=0;t<3;++t){six.push_back(layer(2*t,100+200*t,210));six.push_back(layer(2*t+1,100+200*t,300,t==1?0:1));}
