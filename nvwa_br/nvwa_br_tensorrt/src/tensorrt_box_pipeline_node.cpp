@@ -1676,6 +1676,9 @@ private:
     // aligned native depth. Its outputs are unmeasured candidates, never CAD.
     const char* observed_env=std::getenv("B132_OBSERVED_TOWERS");
     if(job.zoom_mode==7&&observed_env&&std::string(observed_env)!="0"&&job.seg_ok&&fresh(job.stamp_ns)){
+      const char* recovery_env=std::getenv("B132_WEAK_DEPTH_RECOVERY");
+      const bool allow_recovery=recovery_env&&std::string(recovery_env)!="0";
+      add(summary,"b132_observed_recovery_enabled",allow_recovery?"true":"false");
       std::vector<nvwa::b132::ObservedLayer> observations;
       const auto z_at=[&](int x,int y)->double{
         const auto* p=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
@@ -1684,7 +1687,7 @@ private:
       };
       const auto collect=[&](const auto& masks,int source){
         for(size_t i=0;i<masks.size()&&observations.size()<64;++i)
-          if(auto layer=nvwa::b132::observeLayer(masks[i],int(i),source,im.width,im.height,k[4],z_at,job.observed_audit))
+          if(auto layer=nvwa::b132::observeLayer(masks[i],int(i),source,im.width,im.height,k[4],z_at,job.observed_audit,allow_recovery))
             observations.push_back(*layer);
       };
       collect(job.seg_frame.instances,0);
@@ -1698,7 +1701,7 @@ private:
             else if(job.local_novel&&int(i)==job.far_single[j])mask=&job.local_novel->at(j);
           }
         }
-        if(auto layer=nvwa::b132::observeLayer(*mask,int(i),2,im.width,im.height,k[4],z_at,job.observed_audit))
+        if(auto layer=nvwa::b132::observeLayer(*mask,int(i),2,im.width,im.height,k[4],z_at,job.observed_audit,allow_recovery))
           observations.push_back(std::move(*layer));
       }
       add(summary,"b132_crop_depth_layers",std::to_string(std::count_if(observations.begin(),observations.end(),
@@ -1706,6 +1709,7 @@ private:
       collect(job.far_proposals,1);
       job.observed_pairs=nvwa::b132::associateLayers(std::move(observations),k[4],job.observed_audit);
       add(summary,"b132_observed_pair_count",std::to_string(job.observed_pairs.size()));
+      add(summary,"b132_observed_recovery_layers",std::to_string(job.observed_audit.recovery_layers));
       add(summary,"b132_observed_depth_rejected",std::to_string(job.observed_audit.depth_rejected));
       add(summary,"b132_observed_size_rejected",std::to_string(job.observed_audit.size_rejected));
       add(summary,"b132_observed_ambiguous",std::to_string(job.observed_audit.ambiguous));

@@ -166,6 +166,29 @@ int main(){
  auto sparse=[](int x,int){return x%3==0?2.3:0.;};
  assert(unpairedRoi(std::vector<SegInstance>{orphan},{},640,480,640,sparse));
  audit={};assert(!observeLayer(orphan,0,0,640,480,640,sparse,audit));
+ // Sparse current depth may recover a known ID, but cannot start a track.
+ audit={};
+ const auto recovered_layer=observeLayer(orphan,0,0,640,480,640,sparse,audit,true);
+ assert(recovered_layer&&recovered_layer->score<.50&&audit.recovery_layers==1);
+ assert(!observeLayer(orphan,0,0,640,480,640,[](int,int){return 0.;},audit,true));
+ ObservationTracker recovery_tracker;
+ ViewObservation strong{{100,100,200,300},"RR",.9,2.3,false};
+ recovery_tracker.update({strong},1000000000);
+ const auto established=recovery_tracker.update({strong},1030000000);
+ assert(established.size()==1);
+ auto weak_depth=strong;weak_depth.score=recovered_layer->score;
+ assert(recovery_tracker.update({},1060000000).empty());
+ const auto resumed=recovery_tracker.update({weak_depth},1090000000);
+ assert(resumed.size()==1&&resumed[0].id==established[0].id&&resumed[0].weak);
+ ObservationTracker weak_start;
+ assert(weak_start.update({weak_depth},1000000000).empty());
+ assert(weak_start.update({weak_depth},1030000000).empty());
+ // Partial projection close to the .23m cutoff remains a weak observation.
+ SegInstance short_mask=orphan;short_mask.box={100,150,200,210,.9,0};
+ audit={};
+ assert(!observeLayer(short_mask,0,0,640,480,640,[](int,int){return 2.3;},audit));
+ const auto partial_layer=observeLayer(short_mask,0,0,640,480,640,[](int,int){return 2.3;},audit,true);
+ assert(partial_layer&&partial_layer->score<.50);
  // Top certification updates preserve the independently established identity.
  ObservationTracker top_tracker;
  ViewObservation top{{100,100,200,300},"BB",1.,2.3,true,99};

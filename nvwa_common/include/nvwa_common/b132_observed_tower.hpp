@@ -28,9 +28,9 @@ struct PairObservation {
  std::array<ObservedLayer,2> layer; // lower, upper; real current instances
  Box box{};std::string code;double score=0.,depth=0.;
 };
-struct ObservationAudit {int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0;};
+struct ObservationAudit {int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0,recovery_layers=0;};
 template<class Depth>
-std::optional<ObservedLayer> observeLayer(const SegInstance& m,int index,int source,int w,int h,double fy,Depth depth,ObservationAudit& audit){
+std::optional<ObservedLayer> observeLayer(const SegInstance& m,int index,int source,int w,int h,double fy,Depth depth,ObservationAudit& audit,bool allow_recovery=false){
  ++audit.masks;const auto& b=m.box;
  if(w<32||h<32||w>4096||h>4096||!(fy>0.)||!std::isfinite(fy)||
     m.mask.size()!=size_t(w)*h||b.class_id<0||b.class_id>1||
@@ -47,14 +47,17 @@ std::optional<ObservedLayer> observeLayer(const SegInstance& m,int index,int sou
    ++probes;const double value=depth(x,y);
    if(std::isfinite(value)&&value>=.30&&value<=4.)z.push_back(value);
  }
- if(z.size()<24||z.size()<.60*probes){++audit.depth_rejected;return {};}
+ if(z.size()<24||z.size()<(allow_recovery?.25:.60)*probes){++audit.depth_rejected;return {};}
+ bool recovery=z.size()<.60*probes;
  std::sort(z.begin(),z.end());const double median=z[z.size()/2];
  const auto coherent=std::count_if(z.begin(),z.end(),[&](double v){return std::abs(v-median)<=.25;});
  if(coherent<.80*z.size()){++audit.depth_rejected;return {};}
  const bool vc=b.y1<3||b.y2>h-3,hc=b.x1<3||b.x2>w-3;
  const double mh=(b.y2-b.y1)*median/fy,mw=(b.x2-b.x1)*median/fy;
- if(mh<(vc?.10:.23)||mh>.56||mw<(hc?.035:.13)||mw>.64){++audit.size_rejected;return {};}
- ObservedLayer layer{index,b.class_id,source,{b.x1,b.y1,b.x2,b.y2},b.score,median,
+ if(mh<(vc?.10:(allow_recovery?.18:.23))||mh>.56||mw<(hc?.035:.13)||mw>.64){++audit.size_rejected;return {};}
+ recovery=recovery||(!vc&&mh<.23);
+ if(recovery)++audit.recovery_layers;
+ ObservedLayer layer{index,b.class_id,source,{b.x1,b.y1,b.x2,b.y2},recovery?std::min(double(b.score),.49):double(b.score),median,
    double(z.size())/std::max(1,probes),double(coherent)/z.size(),int(z.size()),vc};
  constexpr int stride=8;
  layer.first_column=(x0+stride-1)/stride;
