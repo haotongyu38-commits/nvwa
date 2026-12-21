@@ -271,12 +271,26 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   }
   const auto current=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current;});
   const auto full=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current&&c.structure=="FULL";});
+  // The tower count on this panel is the DISPLAYED card count. A card kept on
+  // screen through a short evidence gap by the display hysteresis is shown in
+  // grey and counted in "历史", never as current: the panel must not flicker
+  // while still reporting exactly how much of it is fresh this frame.
+  const auto displayed=int(cards.size());
   const auto far_view=field(evidence,"b131_view","");
   const bool far_pair=far_view=="PAIR_SPANS"||far_view=="PAIR_INFERRED";
   const auto reds=field(evidence,"b131_red_pairs","0"),blues=field(evidence,"b131_blue_pairs","0");
   const bool components=cards.size()<=6&&(reds!="0"||blues!="0");
   const bool far_hint=components||far_pair||far_view=="UNSPLIT";
-  put("当前 "+std::to_string(current)+" 座塔",16,34,26,white);
+  // All three counts are ALWAYS printed. The first line used to grow and lose a
+  // whole "(当前 X)" suffix whenever a card was held, so the line changed shape
+  // at exactly the moments the evidence was already shaking (2026-12-22
+  // sessions: 15 and 6 hold starts; 36 and 15 first-line text changes). Only
+  // the digits move now, and the hold count is labelled on the line that
+  // reports the grey card, so a held card is explained rather than hidden.
+  // Nothing is smoothed: "当前" stays the honest per-frame fresh count.
+  const auto held_count=size_t(displayed)-size_t(current);
+  put("显示 "+std::to_string(displayed)+" 座塔（当前 "+std::to_string(current)+
+      " · 保持 "+std::to_string(held_count)+"）",16,34,24,white);
   put("完整 "+std::to_string(full)+"   待确认 "+std::to_string(current-full)+
       "   历史 "+std::to_string(cards.size()-size_t(current)),16,66,19,muted);
   put(target=="RED_UP"?"红队":target=="BLUE_UP"?"蓝队":"队伍未设",16,95,18,

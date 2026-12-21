@@ -85,6 +85,12 @@ struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=f
  std::string top_action_raw="UNKNOWN",top_action_visual="UNKNOWN",top_action_pending="UNKNOWN";
  int top_action_streak=0;bool top_action_current=false,base_identity_reused=false;
  bool image_supported=false; // current image-only support for a held outline; never physical evidence
+ // B132 display-state hysteresis evidence. Diagnostic only: never a measurement,
+ // never a promotion. CURRENT means this frame carried the evidence; HELD means
+ // the card is a bounded, labelled hold with no current evidence at all.
+ std::string card_hysteresis;
+ int card_hold_age_ms=-1; // ms since the last fresh observation; 0 when CURRENT, -1 when not audited
+ int card_votes_fresh=0,card_votes_missing=0;
 };
 // Semantic state belongs to the associated object, not the current rectangle.
  // Evidence timestamps describe freshness; they never erase an associated model.

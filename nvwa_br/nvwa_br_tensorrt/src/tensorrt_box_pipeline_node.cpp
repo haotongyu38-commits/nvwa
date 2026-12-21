@@ -10,6 +10,7 @@
 #include <nvwa_common/b131_pair_geometry.hpp>
 #include <nvwa_common/b132_observed_preview.hpp>
 #include <nvwa_common/b132_native_crop.hpp>
+#include <nvwa_common/b132_top_roi.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
 #include <nvwa_common/b129_surface_audit.hpp>
@@ -22,6 +23,7 @@
 #include "b54_chinese_text.hpp"
 #include "b54_hatch.hpp"
 #include <nvwa_common/preview_tower_semantics.hpp>
+#include <nvwa_common/b132_card_stability.hpp>
 #include <nvwa_common/preview_tower_model.hpp>
 #include <nvwa_common/b121_tower_tracker.hpp>
 #include <nvwa_common/preview_occluded_base.hpp>
@@ -153,6 +155,7 @@ class BoxPipeline final:public rclcpp::Node {
     int zoom_original_side=0;
     bool tight_native_crop=false;
     int crop_depth_fallbacks=0;
+    int crop_top_added=0;bool crop_top_search=false;
     std::shared_ptr<Letterboxed> zoom_input;
     int zoom_mode=0;
     bool crop_pass=false,debug_far=false;
@@ -2473,6 +2476,7 @@ private:
     // PnP candidates retain their frame-local inputs across both geometry phases.
     struct RecoveryWork {
       size_t si=0,plane_hits=0;
+      int class_id=-1;
       double z=0.;
       nvwa::PreviewSizeEvidence size;
       std::vector<nvwa::PhysicalSample> samples;
@@ -2564,6 +2568,44 @@ private:
     // evidence construction. All retained input belongs to this acquisition;
     // there is no refit, historical cloud or change to instance association.
     std::vector<std::shared_ptr<RecoveryWork>> recovery_work;
+    // Option 2 reference: the verified 0.35 base cubes of this acquisition. A
+    // 0.20 layer whose own face fit failed only because the rays graze it is
+    // derived from one of these instead, and never from an unverified cube.
+    // Copies, not pointers: a work item does not outlive its own iteration.
+    std::vector<nvwa::LocalCube> verified_bases;
+    const auto remember_base=[&](const std::optional<nvwa::LocalCube>& base){
+      if(!base||base->inferred||std::abs(base->edge-.35)>.001)return;
+      if(!base->center.allFinite()||!base->axes.allFinite()||!(base->coverage>=.78))return;
+      if(verified_bases.size()>=8)return;
+      verified_bases.push_back(*base);
+    };
+    // The token rests on that plane inside one block height above it. This only
+    // proposes a base; previewFarMaskCube's own CAD gates decide.
+    const auto verified_base_for=[&](const RecoveryWork& w)->const nvwa::LocalCube*{
+      const nvwa::LocalCube* best=nullptr;double best_gap=1e9;
+      if(w.points.empty())return nullptr;
+      for(const auto& base:verified_bases){
+        // Which face of the base cube is its TOP face is chosen by gravity
+        // alignment (baseTopPlane). Assuming axes.col(2) is up was only ever
+        // right for the near producer: the far-mask base cube's col(2) is the
+        // measured FRONT-face normal (the depth axis), which put this "top
+        // plane" on the block's BACK face and its window at -0.33..-0.39 m from
+        // every far 0.20 layer. A base that is not upright, or whose columns
+        // are ambiguous against gravity, is skipped rather than resolved.
+        const auto top_plane=nvwa::baseTopPlane(base);
+        if(!top_plane.ok)continue;
+        const Eigen::Vector3d up=top_plane.up;
+        const Eigen::Vector3d plane=top_plane.point;
+        std::vector<double> heights;heights.reserve(w.points.size());
+        for(const auto& p:w.points)if(p.allFinite())heights.push_back(up.dot(p-plane));
+        if(heights.size()<80)continue;
+        std::nth_element(heights.begin(),heights.begin()+heights.size()/2,heights.end());
+        const double gap=heights[heights.size()/2];
+        if(gap<-.06||gap>.40)continue;
+        if(std::abs(gap)<best_gap){best_gap=std::abs(gap);best=&base;}
+      }
+      return best;
+    };
     std::vector<std::function<void()>> finalize_work;
     std::vector<nvwa::B129RecoveryRank> recovery_ranks;
     const auto recovery_budget=[&](const RecoveryWork& w,bool metric)->std::string{
@@ -2601,9 +2643,24 @@ private:
       }
       ++far_mask_attempts;record_attempt(w,"FAR_MASK");
       try{
-        w.far_mask=nvwa::previewFarMaskCube(w.points,w.full_mask,K,D,w.roi,w.size.rejects_top);
+        // Multi-frame cloud support. Only when the frames really are the same
+        // detection of the same object does far_cloud_fusion return a cloud;
+        // the verifier below then runs its unchanged gates on it. B132_FAR_MULTIFRAME=0
+        // disables the evidence and restores the single-frame behaviour.
+        nvwa::FarCloudFusion fusion;
+        const char* multiframe_raw=std::getenv("B132_FAR_MULTIFRAME");
+        if(!(multiframe_raw&&std::string(multiframe_raw)=="0")&&!w.samples.empty()&&w.z>=1.5){
+          try{
+            fusion=nvwa::farCloudFusion(w.samples,w.roi,int(im.width),int(im.height),K,D,
+              far_cloud_history_,w.class_id,int(job.sequence),job.stamp_ns,
+              std::clamp(.0032*w.z*w.z,.010,.024));
+          }catch(const cv::Exception&){fusion={};fusion.reason="CV_EXCEPTION";}
+        }
+        w.far_mask=nvwa::previewFarMaskCube(w.points,w.full_mask,K,D,w.roi,w.size.rejects_top,
+          verified_base_for(w),&fusion);
         if(w.far_mask.cube&&fresh(job.stamp_ns)&&steadyNs()-work_start<24000000LL){
           if(w.far_mask.cube->edge<.25)w.top_cube=w.far_mask.cube;else w.base_cube=w.far_mask.cube;
+          remember_base(w.base_cube);
           w.far_mask_recovery=true;++far_mask_recovered;
           if(w.metric_pending){
             w.metric_pending=false;w.metric_rect.reason="SKIP_HAS_CUBE";
@@ -2884,12 +2941,14 @@ private:
       }
       auto w=std::make_shared<RecoveryWork>();
       w->si=si;w->size=size;w->plane_hits=b123_sampling[si].plane_max_hits;
+      w->class_id=int(b.class_id);
       std::nth_element(zs.begin(),zs.begin()+zs.size()/2,zs.end());
       w->z=zs[zs.size()/2];
       w->samples=std::move(samples);w->points=std::move(points);
       w->measured=std::move(measured);w->zs=std::move(zs);
       w->full_mask=full_mask;w->small_mask=small_mask;
       w->base_cube=std::move(base_cube);w->top_cube=std::move(top_cube);
+      remember_base(w->base_cube);
       const int lx=std::max(0,x0-4),ly=std::max(0,y0-4);
       const int rx=std::min(int(im.width),x1+4),ry=std::min(int(im.height),y1+4);
       w->roi=cv::Rect(lx,ly,rx-lx,ry-ly);
@@ -2899,7 +2958,23 @@ private:
          size.outline_m<=.78&&size.supported_span_m<=.78&&border_ok){
         w->far_mask.distance_m=w->z;
         if(w->z<1.5)w->far_mask.reason="NEAR_LEGACY";
-        else{w->far_pending=true;w->far_mask.reason="ELIGIBLE";}
+        else{
+          w->far_pending=true;w->far_mask.reason="ELIGIBLE";
+          // Keep this mask's own depth samples for the next frames of the
+          // session. Stale records are dropped before they could be fused.
+          far_cloud_history_.erase(std::remove_if(far_cloud_history_.begin(),
+            far_cloud_history_.end(),[&](const nvwa::FarCloudHistoryFrame& h){
+              return job.stamp_ns<h.stamp_ns||job.stamp_ns-h.stamp_ns>nvwa::farCloudMaxAgeNs;
+            }),far_cloud_history_.end());
+          if(job.stamp_ns>0&&far_cloud_history_.size()<256)
+            far_cloud_history_.push_back(nvwa::farCloudHistoryFrame(
+              w->full_mask,w->roi,int(b.class_id),int(job.sequence),job.stamp_ns,
+              [&](int x,int y)->float{
+                const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+                if(bytes==2){uint16_t raw;std::memcpy(&raw,ptr,2);return float(raw)*.001f;}
+                float v=0.f;std::memcpy(&v,ptr,4);return v;
+              }));
+        }
       }else w->far_mask.reason=!far_mask_enabled?"DISABLED":
         w->base_cube||w->top_cube?"LEGACY_CAD_AVAILABLE":"NOT_ELIGIBLE";
       if(w->base_cube&&w->top_cube){w->base_cube.reset();w->top_cube.reset();}
@@ -3500,6 +3575,84 @@ private:
       add(evidence,"far_mask_reason",far_mask.reason);
       add(evidence,"far_mask_350",far_mask.base_reason);add(evidence,"far_mask_200",far_mask.top_reason);
       add(evidence,"far_mask_quad",far_mask.quad_reason);
+      // Option 2 keeps far_mask_200 (the independent failure) and records the
+      // derived candidate separately, with the numbers a human needs to audit
+      // it. TOP_FROM_BASE_PLANE is a derived observation, never a verified cube.
+      add(evidence,"far_mask_top_from_base",far_mask.top_from_base_reason);
+      add(evidence,"far_mask_top_from_base_metrics",far_mask.top_from_base_reason=="NOT_ATTEMPTED"?"--":
+        cv::format("height_m=%.3f,edge_m=%.3f,ratio=%.4f,tol_m=%.3f,grazing=%.3f,"
+          "coverage=%.3f,slab_support=%.3f,points=%zu,in_slab=%zu,derived=%s,candidate=%s",
+          far_mask.top_from_base_height_m,far_mask.top_from_base_edge_m,
+          far_mask.top_from_base_ratio,far_mask.top_from_base_tolerance_m,
+          far_mask.top_from_base_grazing,far_mask.top_from_base_coverage,
+          far_mask.top_from_base_support,far_mask.top_from_base_points,
+          far_mask.top_from_base_in_slab,
+          far_mask.top_from_base_reason=="TOP_FROM_BASE_PLANE"?"true":"false",
+          far_mask.top_from_base?"true":"false"));
+      // Which independent failure made the 0.20 layer eligible, and the
+      // projected-silhouette forward model that decides the foreshortened
+      // (EDGE_LENGTH) trigger. Evidence only: the derived cube stays inferred.
+      add(evidence,"far_mask_top_from_base_trigger",far_mask.top_from_base_trigger);
+      // Which face of the verified 0.35 base cube was called its TOP face, and
+      // how strongly gravity chose it (baseTopPlane). The far base cube is a
+      // FRONT-face fit, so its col(2) is the depth axis and the vertical axis
+      // is one of the two in-face tangents; the axis is recorded, never
+      // assumed. up_axis=-1 means no base reached the derivation.
+      add(evidence,"far_mask_top_from_base_axis",far_mask.top_from_base_up_axis<0?"--":
+        cv::format("up_axis=%d,up=(%.3f,%.3f,%.3f),alignment=%.4f,runner_up=%.4f,"
+          "rule=GRAVITY_COLUMN,depth_axis_col2=true",
+          far_mask.top_from_base_up_axis,far_mask.top_from_base_up.x(),
+          far_mask.top_from_base_up.y(),far_mask.top_from_base_up.z(),
+          far_mask.top_from_base_up_alignment,far_mask.top_from_base_up_runner_up));
+      add(evidence,"far_mask_top_from_base_silhouette",far_mask.top_from_base_trigger=="--"?"--":
+        cv::format("residual_px=%.2f,tolerance_px=%.2f,hypothesis=%s",
+          far_mask.top_from_base_silhouette_px,far_mask.top_from_base_tolerance_px,
+          far_mask.top_from_base_hypothesis.c_str()));
+      // Visibility-aware second look at the same 0.20 layer (see
+      // docs/b132_far_token_visibility.md). The in-plane derivation above
+      // compares the layer with the shell of a WHOLE 0.20 cube; the recorded
+      // far class-2 masks are 0.21-0.25 m across but only 0.096-0.154 m of the
+      // token's 0.20 m height, so they are refused there (coverage 0.000). This
+      // key carries the comparison against the part of the token the camera can
+      // actually see: which hypothesis was tried, how much of the expected
+      // visible shell the mask covers, how much of the cloud lies on it, the
+      // outline residual against the tolerance, the occlusion shadow the base
+      // casts, and the per-candidate verdict trail. Still inferred, still
+      // size_status=NOT_MEASURED, still never a verified cube.
+      add(evidence,"far_mask_top_from_base_visible",
+        far_mask.top_from_base_visible_reason=="NOT_ATTEMPTED"?"--":
+        cv::format("reason=%s,derived=%s,hypothesis=%s,centre_m=(%.3f,%.3f),"
+          "visible_fraction=%.3f,covered=%.3f,coverage=%.3f,on_shell=%zu/%zu,"
+          "iou=%.3f,residual_px=%.2f,tolerance_px=%.2f,expected_px=%.0f,observed_px=%.0f,"
+          "occlusion_m=%.3f,strip_m=(%.3f,%.3f),width_m=%.3f,depth_m=%.3f,"
+          "mask_on_base=%.3f,trace=%s",
+          far_mask.top_from_base_visible_reason.c_str(),
+          far_mask.top_from_base?"true":"false",
+          far_mask.top_from_base_visible_hypothesis.c_str(),
+          far_mask.top_from_base_visible_a_m,far_mask.top_from_base_visible_b_m,
+          far_mask.top_from_base_visible_fraction,far_mask.top_from_base_visible_covered,
+          far_mask.top_from_base_visible_coverage,far_mask.top_from_base_visible_on_shell,
+          far_mask.top_from_base_visible_points,far_mask.top_from_base_visible_iou,
+          far_mask.top_from_base_visible_residual_px,
+          far_mask.top_from_base_visible_tolerance_px,
+          far_mask.top_from_base_visible_expected_px,far_mask.top_from_base_visible_observed_px,
+          far_mask.top_from_base_visible_occlusion_m,
+          far_mask.top_from_base_visible_strip_bottom_m,
+          far_mask.top_from_base_visible_strip_top_m,
+          far_mask.top_from_base_visible_width_m,far_mask.top_from_base_visible_depth_m,
+          far_mask.top_from_base_visible_mask_on_base,
+          far_mask.top_from_base_visible_trace.c_str()));
+      // Multi-frame cloud evidence: which cloud the 0.35 verdict came from, the
+      // single-frame verdict it superseded, and the track numbers that decided
+      // the frames could be fused at all.
+      add(evidence,"far_mask_cloud_evidence",far_mask.cloud_evidence);
+      add(evidence,"far_mask_single_350",far_mask.single_base_reason);
+      add(evidence,"far_mask_fusion",far_mask.fusion_reason);
+      add(evidence,"far_mask_fused",far_mask.fusion_reason=="OK_MULTI_FRAME"?
+        cv::format("frames=%d,points=%zu,span_ms=%.1f,offset_mm=%.2f,agreement=%.3f,fused_350=%s,fused_coverage=%.3f,sequences=%s",
+          far_mask.fused_frames,far_mask.fused_points,far_mask.fused_span_ms,
+          1000.*far_mask.fused_offset_m,far_mask.fused_agreement,far_mask.fused_base_reason.c_str(),
+          far_mask.fused_coverage,far_mask.fused_sequences.c_str()):"--");
       add(evidence,"far_mask_quad_iou",cv::format("%.4f",far_mask.quad_iou));
       add(evidence,"far_mask_rectified_iou",cv::format("%.4f",far_mask.rectified_iou));
       add(evidence,"far_mask_distance_m",cv::format("%.3f",far_mask.distance_m));
@@ -4880,6 +5033,11 @@ private:
   // This is a display gate, NOT a change to the detector or task observations.
   nvwa::b131::FacePreview face_preview_;
   nvwa::b131::OverlayFilter upper_filter_;
+  // Recent far-range mask observations of this process, one record per mask:
+  // the denoised cloud of far_cloud_fusion.hpp only ever fuses the same pixel
+  // across frames that observed the same detection, so nothing is inferred
+  // from a different object, a stale frame or a moved tower.
+  std::vector<nvwa::FarCloudHistoryFrame> far_cloud_history_;
   size_t drawVerifiedUpper(const GeometryRequest& r,const std::vector<WeightedRow>& weighted,
       const std::vector<WeightedRow>& inferred_only,Array& task,cv::Mat& img,
       size_t& pose_supported,size_t& partial_count,size_t& inferred_count){
@@ -5314,6 +5472,10 @@ private:
     nvwa::PreviewFaceModeFilter tower_face_mode;
     nvwa::TowerSemanticDisplay tower_semantic;
     nvwa::b132::ObservationTracker observed_tower_tracker;
+    // Display-state hysteresis for the published tower cards. It never adds
+    // evidence; it only decides whether a card with no current observation is
+    // still on screen, and for how long (see b132_card_stability.hpp).
+    nvwa::b132::CardDisplayStability card_stability;
     int64_t display_rearm=0;uint64_t display_reset_count=0,cert_reset_count=0;
     size_t multi_tower_rotation=0;
     // The cropped-base probe votes on a 45-point RGB-D grid under the current
@@ -5327,7 +5489,7 @@ private:
     const auto reset_consensus=[&](bool reset_display=true){
       ++cert_reset_count;
       multi_tower_rotation=0;b121_tracker_.reset();
-      if(reset_display){face_preview_={};upper_filter_={};++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();observed_tower_tracker.reset();cropped_base_verdict={};weighted_tracker_.reset();}
+      if(reset_display){face_preview_={};upper_filter_={};++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();observed_tower_tracker.reset();card_stability.reset();cropped_base_verdict={};weighted_tracker_.reset();}
       // Expired RGB-D work is not evidence that an object disappeared. Keep material
       // track IDs across reset_consensus(false); clear them only on a full reset.
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
@@ -7349,8 +7511,46 @@ private:
             return t.value.observed_pair_only&&t.value.missing_slot==0&&t.value.missing_slot_state=="OCCLUDED";
           })));
         add(task.status[0],"b132_geometric_card_count",std::to_string(geometric_card_count));
+        const auto raw_card_count=shown_towers.size();
         add(task.status[0],"b132_observed_only_count",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
           [](const auto& t){return t.value.observed_pair_only;})));
+        // Preview cards are a per-frame mirror of the acquisition: one frame
+        // without a mask, without a passing depth/size audit, or without a CAD
+        // fit used to remove the card for exactly that frame (170 on/off
+        // transitions, 86 off-runs, 38 of them one frame long). Decide the
+        // display state from consecutive frames instead: a bounded, labelled
+        // hold for short gaps, an appear vote for pairing-only cards, and an
+        // immediate cancel on fresh contradictory evidence. Nothing here is a
+        // measurement, a promotion, or a "verified" verdict.
+        if(r.job->zoom_mode==7){
+          // Diagnostic only, and the one piece of evidence the displayed list
+          // cannot carry: the card list BEFORE the display rule saw it. A card
+          // the appear vote withheld or a pairing card deferred behind a held
+          // outline never reaches the displayed rows, so without this row an
+          // offline replay of a recorded session re-feeds the rule its own
+          // output (measured on 2026-12-22: the replayed card count went UP
+          // instead of down). `id:observed_only:layercode:x1,y1,x2,y2` joined
+          // by `|`, in the order the rule received them; empty when the frame
+          // had no card. Recorded only, never read back by any decision.
+          std::string raw_card_rows;
+          for(const auto& t:shown_towers){
+            if(t.value.id==0)continue;
+            if(!raw_card_rows.empty())raw_card_rows+="|";
+            raw_card_rows+=std::to_string(t.value.id)+":"+
+              (t.value.observed_pair_only?"true":"false")+":"+
+              nvwa::b132::CardDisplayStability::layerCode(t.value.type)+":"+
+              cv::format("%.3f,%.3f,%.3f,%.3f",t.value.box[0],t.value.box[1],
+                t.value.box[2],t.value.box[3]);
+          }
+          add(task.status[0],"b132_card_raw_cards",raw_card_rows);
+          shown_towers=card_stability.update(shown_towers,r.job->stamp_ns);
+          add(task.status[0],"b132_card_display_hysteresis","B132_CARD_STABILITY_V1");
+          add(task.status[0],"b132_card_raw_count",std::to_string(raw_card_count));
+          add(task.status[0],"b132_card_rule",
+            cv::format("%d/%d/%.0f/%.0f",card_stability.rule().appear_frames,
+              card_stability.rule().disappear_frames,
+              card_stability.rule().max_hold_ns*1e-6,card_stability.rule().stale_gap_ns*1e-6));
+        }
         // Pose smoothing follows the persistent semantic tower identity.
         // The bottom CAD track may be recreated as layers enter/leave the view.
         uint64_t best_pose_display_id=0;
@@ -7397,6 +7597,7 @@ private:
           if(!dst.empty())dst+="|";dst+=reason;
         };
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0,short_top_holds=0,image_supported_holds=0;
+        size_t card_held_cards=0;long long card_held_max_age_ms=0;
         add(task.status[0],"tower_debug_team",flip_target_=="RED_UP"?"RED":flip_target_=="BLUE_UP"?"BLUE":"UNKNOWN");
         std::string debug_tower_codes;
         [[gnu::used]] static constexpr char card_schema[]="B123_TOWER_CARDS_V4";
@@ -7534,17 +7735,25 @@ private:
             add(task.status[0],"tower_debug_source",debug_state.source);
           }
           const auto team_id=std::to_string(v.id);
+          const bool card_hold=t.card_hysteresis=="HELD";
+          card_held_cards+=card_hold;
+          card_held_max_age_ms=std::max(card_held_max_age_ms,(long long)t.card_hold_age_ms);
+          add(task.status[0],"card_hysteresis_"+team_id,
+            t.card_hysteresis.empty()?"NOT_AUDITED":t.card_hysteresis);
+          add(task.status[0],"card_hold_age_ms_"+team_id,std::to_string(t.card_hold_age_ms));
+          add(task.status[0],"card_votes_"+team_id,
+            std::to_string(t.card_votes_fresh)+"/"+std::to_string(t.card_votes_missing));
           add(task.status[0],"tower_debug_code_"+team_id,debug_state.code);
           add(task.status[0],"tower_debug_structure_"+team_id,debug_state.structure);
           add(task.status[0],"tower_debug_source_"+team_id,debug_state.source);
           add(task.status[0],"tower_debug_slots_"+team_id,b121_slot_string(v.observed_slot_tracks));
           const std::string row_prefix="ID"+team_id+" "+debug_state.code+" ";
           const bool reference_only=debug_state.source=="HISTORY"||debug_state.source=="CURRENT_WITH_HISTORY";
-          const auto row_suffix=v.observed_pair_only?(v.missing_slot==0?"塔体续接·底层遮挡":"检测两层·几何待量测"):team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
+          const auto row_suffix=card_hold?("缺帧显示保持 "+std::to_string(t.card_hold_age_ms)+"ms"):v.observed_pair_only?(v.missing_slot==0?"塔体续接·底层遮挡":"检测两层·几何待量测"):team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
             short_top_hold?"两层·顶层待查·显示保持":
             nvwa::towerDebugStructure(debug_state.structure,true)+(reference_only?"·历史参考":
               debug_state.structure=="FULL"?"·方向待查":"");
-          const auto row_suffix_en=v.observed_pair_only?(v.missing_slot==0?"CURRENT UPPER / BOTTOM OCCLUDED":"DETECTED PAIR / GEOMETRY UNVERIFIED"):team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
+          const auto row_suffix_en=card_hold?("DISPLAY HOLD / NO CURRENT EVIDENCE / "+std::to_string(t.card_hold_age_ms)+"ms"):v.observed_pair_only?(v.missing_slot==0?"CURRENT UPPER / BOTTOM OCCLUDED":"DETECTED PAIR / GEOMETRY UNVERIFIED"):team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
             short_top_hold?"2 LAYERS / TOP UNVERIFIED / DISPLAY HOLD":
             nvwa::towerDebugStructure(debug_state.structure,false)+(reference_only?" / HISTORY":
               debug_state.structure=="FULL"?" / DIR UNKNOWN":"");
@@ -7660,6 +7869,8 @@ private:
         add(task.status[0],"b121_track_ms",cv::format("%.3f",b121_elapsed_ns*1e-6));
         add(task.status[0],"tower_display_count",std::to_string(shown_towers.size()));
         add(task.status[0],"tower_display_held",std::to_string(held_towers));
+        add(task.status[0],"card_held_cards",std::to_string(card_held_cards));
+        add(task.status[0],"card_held_max_age_ms",std::to_string(card_held_max_age_ms));
         add(task.status[0],"tower_display_short_top_holds",std::to_string(short_top_holds));
         add(task.status[0],"tower_display_image_supported_holds",std::to_string(image_supported_holds));
         add(task.status[0],"tower_display_complete",std::to_string(complete_towers));
@@ -8316,6 +8527,11 @@ private:
               add(row,"projected_unconfirmed",s.projected_unconfirmed?"true":"false");
                add(row,"single_slot_history",s.single_slot_history?"true":"false");
                add(row,"common_model",s.common_model?"true":"false");
+               // Display-state hysteresis evidence: a HELD row carries no
+               // current measurement and must never be read as one.
+               add(row,"card_hysteresis",t.card_hysteresis.empty()?"NOT_AUDITED":t.card_hysteresis);
+               add(row,"card_hold_age_ms",std::to_string(t.card_hold_age_ms));
+               add(row,"card_votes",std::to_string(t.card_votes_fresh)+"/"+std::to_string(t.card_votes_missing));
                add(row,"projection_reason",s.projection_reason);
                add(row,"missing_slot",std::to_string(s.missing_slot));
                add(row,"missing_slot_state",s.missing_slot_state);
@@ -8857,7 +9073,13 @@ private:
         ? (box.y2-box.y1)*.40/job.far_target.height : 0.;
       tile=nvwa::b132::tightNativeCrop(box,nullptr,partner,image.width,image.height,job.zoom_tile);
     }else if(job.pair_search.valid()){
-      tile=nvwa::b132::tightNativeCrop(box_at(job.pair_search.lower),
+      const char* top_roi=std::getenv("B132_TOP_ROI");
+      if(top_roi&&std::string(top_roi)!="0"){
+        tile=nvwa::b132::topAwareNativeCrop(box_at(job.pair_search.lower),
+          box_at(job.pair_search.upper),image.width,image.height);
+        job.crop_top_search=bool(tile);
+      }
+      if(!tile)tile=nvwa::b132::tightNativeCrop(box_at(job.pair_search.lower),
         &box_at(job.pair_search.upper),0.,image.width,image.height,job.zoom_tile);
     }
     if(tile){
@@ -9233,6 +9455,44 @@ private:
         }else if(!job.targeted()&&job.zoom_mode>=3){
           splitZoom(job,assoc,decisions,split,start);
         }
+        // Real current ROI model outputs enter the existing ROI-keypoint and
+        // RGB-D checks. Appending preserves every original global index.
+        if(job.zoom_mode==7&&job.crop_top_search&&job.pair_search.valid()&&
+           job.rgbd.depth&&job.rgbd.info&&coherent(job.rgbd)&&fresh(job.stamp_ns)){
+          const int upper_index=job.pair_search.upper;
+          const auto& masks=job.seg_frame.instances;
+          const auto* upper=upper_index>=0&&size_t(upper_index)<global_seg?
+            &masks[size_t(upper_index)].box:nullptr;
+          const auto& depth=*job.rgbd.depth;
+          const int bytes=depth.encoding=="16UC1"?2:depth.encoding=="32FC1"?4:0;
+          if(upper&&bytes&&!depth.is_bigendian&&depth.width==job.image->width&&depth.height==job.image->height){
+            const auto sample=[&](int x,int y)->double{
+              const size_t offset=size_t(y)*depth.step+size_t(x)*bytes;
+              if(offset+bytes>depth.data.size())return 0.;
+              if(bytes==2){uint16_t z;std::memcpy(&z,depth.data.data()+offset,2);return .001*z;}
+              float z;std::memcpy(&z,depth.data.data()+offset,4);return z;
+            };
+            for(size_t j=0;j<job.zoom_seg.size()&&job.crop_top_added==0;++j){
+              if(!fresh(job.stamp_ns)||steadyNs()-start>=4000000LL)break;
+              const int pi=assoc.seg_to_pose.at(j);
+              const auto& candidate=job.zoom_seg[j];
+              if(pi<0||job.zoom_pose[size_t(pi)].class_id!=2||job.zoom_pose[size_t(pi)].score<.50||
+                 !nvwa::b132::currentRoiTop(candidate,*upper,job.image->width,job.image->height,
+                   job.rgbd.info->k[4],sample))continue;
+              bool duplicate=false;
+              for(const auto& old:job.seg_frame.instances)if(old.box.class_id==2&&
+                  nvwa::bboxIoU(candidate.box,old.box)>.50)duplicate=true;
+              if(duplicate||job.seg_frame.instances.size()>=32||job.pose_boxes.size()>=100)continue;
+              // Reserve before mutating either collection.
+              job.pose_boxes.reserve(job.pose_boxes.size()+1);
+              job.seg_frame.instances.reserve(job.seg_frame.instances.size()+1);
+              auto kept=candidate;
+              job.pose_boxes.push_back(job.zoom_pose[size_t(pi)]);
+              job.seg_frame.instances.push_back(std::move(kept));
+              ++job.crop_top_added;++job.zoom_added;decisions[j]="CURRENT_ROI_TOP_TO_GEOMETRY";
+            }
+          }
+        }
         if(job.zoom_mode<3||(job.zoom_mode==5&&!job.zoom_split_applied)){
         for(size_t j=0;j<job.zoom_seg.size();++j){
           if(assoc.seg_to_pose[j]<0)continue;
@@ -9293,6 +9553,8 @@ private:
     add(meta,"pose_raw",std::to_string(job.zoom_pose_raw));add(meta,"seg_raw",std::to_string(job.zoom_seg_raw));
     add(meta,"pose_kept",std::to_string(job.zoom_pose.size()));add(meta,"seg_kept",std::to_string(job.zoom_seg.size()));
     add(meta,"pose_reason",job.zoom_pose_reason);add(meta,"seg_reason",job.zoom_seg_reason);add(meta,"merge_reason",merge_reason);
+    add(meta,"b132_crop_top_added",std::to_string(job.crop_top_added));
+    add(meta,"b132_top_search",job.crop_top_search?"true":"false");
     add(meta,"novel_pairs",std::to_string(add_s.size()));add(meta,"added",std::to_string(job.zoom_added));
     add(meta,"preprocess_ms",std::to_string(job.zoom_pre_ms));add(meta,"detect_ms",std::to_string(job.zoom_pose_ms));
     add(meta,"seg_ms",std::to_string(job.zoom_seg_ms));add(meta,"merge_ms",std::to_string((steadyNs()-start)*1e-6));

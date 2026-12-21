@@ -34,7 +34,8 @@ PARENT = ("session stamp_ns sequence index seg_class box score geom_mask_source 
           "geom_cad_available coast_applied upper_evidence_level upper_evidence_reason "
           "b131_top_state span_lattice_cells size_reject_reason outline_mm supported_span_mm size_audit_top_veto "
           "size_audit_top_requested size_audit_clipped size_audit_span_rejects_top "
-          "far_mask_reason far_mask_350 far_mask_200 far_mask_quad far_mask_quad_iou "
+          "far_mask_reason far_mask_350 far_mask_200 far_mask_top_from_base "
+          "far_mask_top_from_base_metrics far_mask_top_from_base_visible far_mask_quad far_mask_quad_iou "
           "far_mask_rectified_iou far_mask_distance_m far_mask_band_mm far_mask_rms_mm "
           "far_mask_inlier_fraction b128_metric_rect_reason b128_metric_rect_mask_iou "
           "b128_metric_rect_mask_coverage b128_metric_rect_plane_cover b128_metric_rect_foreign "
@@ -136,8 +137,8 @@ def write_overview(path, stats, root):
             f"post_plane_no_cad={values['post_plane_no_cad']} no_plane_no_cad={values['no_plane_no_cad']} "
             f"fail[{fail_text}]")
         detail = stats["class_range_details"].get(key, {})
-        for field in ("far_mask_quad", "far_mask_350", "far_mask_200", "size_reject_reason",
-                      "b128_metric_rect_reason"):
+        for field in ("far_mask_quad", "far_mask_350", "far_mask_200", "far_mask_top_from_base",
+                      "size_reject_reason", "b128_metric_rect_reason"):
             if field in detail:
                 counts_text = ", ".join(f"{k}={v}" for k, v in sorted(detail[field].items()))
                 lines.append(f"    {field}: {counts_text}")
@@ -320,6 +321,7 @@ def audit(root, output=None, start=0, end=None):
                     if plane and not cad:
                         failure_bins[group_key][a.get("geom_fail_reason") or "UNKNOWN"] += 1
                         for field in ("far_mask_quad", "far_mask_350", "far_mask_200",
+                                      "far_mask_top_from_base",
                                       "size_reject_reason", "b128_metric_rect_reason"):
                             value = row.get(field, "")
                             if value not in ("", "--"):

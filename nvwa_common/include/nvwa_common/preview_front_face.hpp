@@ -1,8 +1,10 @@
 #pragma once
+#include <nvwa_common/far_cloud_fusion.hpp>
 #include <nvwa_common/physical_cad.hpp>
 #include <nvwa_common/preview_tower_pose.hpp>
 #include <nvwa_common/range_noise.hpp>
 #include <nvwa_common/span_lattice_cubes.hpp>
+#include <nvwa_common/top_from_base_plane.hpp>
 #include <opencv2/imgproc.hpp>
 namespace nvwa {
 // Shared metric verification for a four-corner RGB face proposal. Corners
@@ -11,7 +13,8 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     const std::vector<Eigen::Vector3d>& cloud,double edge,
     const std::vector<cv::Point2d>& pixels,const cv::Mat& K,const cv::Mat& D,
     bool mask_boundary=false,std::string* reason=nullptr,
-    double plane_rms_limit=-1.,double depth_band=-1.,FaceOutline* face_out=nullptr){
+    double plane_rms_limit=-1.,double depth_band=-1.,FaceOutline* face_out=nullptr,
+    bool face_deconvolved=false){
   const auto fail=[&](const char* why)->std::optional<LocalCube>{if(reason)*reason=why;return std::nullopt;};
   // A negative limit selects the range-aware default. The fixed near-range
   // constants are reproduced exactly, so near-range acceptance does not move.
@@ -57,7 +60,13 @@ inline std::optional<LocalCube> previewFrontQuadCube(const MeasuredCuboid& m,
     // faces whose depth extent is 209-247 mm, i.e. 200 mm blocks whose mask also
     // took in a neighbour. 1.55*200 = 310 stays below 350-25 = 325, so the two
     // sizes remain separable, and the CAD coverage test decides inside the window.
-    const double size_hi=rangeSizeTolerance(depth_band,0.,K.at<double>(0,0))+.55*edge;
+    // A deconvolved square - one measured from the mask by inverting the block's
+    // own projection, see fitFarSilhouetteSquare - is the face's edge already,
+    // so it may not use the silhouette's +55% over-measurement window: a 0.45 m
+    // square must not pass as a 0.35 m one. It keeps the same derived size
+    // tolerance on the over side that the tight near-range path uses.
+    const double size_hi=rangeSizeTolerance(depth_band,0.,K.at<double>(0,0))+
+      (face_deconvolved?0.:.55*edge);
     const double closure_tol=.020+rangeBoundaryRim(depth_band,K.at<double>(0,0));
     double over_meas=0.;
     for(size_t i=0;i<4;++i){
@@ -197,29 +206,92 @@ inline std::vector<cv::Point2d> previewFrontMaskQuad(const cv::Mat& mask,double 
   std::vector<cv::Point> hull,quad;
   cv::convexHull(*it,hull);
   const double ha=cv::contourArea(hull),perimeter=cv::arcLength(hull,true);
-  if(ha<=0.||area/ha<.94)return fail("MASK_CONCAVITY");
+  if(ha<=0.)return fail("MASK_CONCAVITY");
+  // A Seg boundary is only resolved to about two pixels per side; that is the
+  // d=2 rim rangeBoundaryRim() converts to metres, and it is the only noise
+  // term a pixel-space mask test may carry. The mask is sampled at (sx,sy)
+  // original pixels per mask pixel (a coordinate maps back as p/sx), so the
+  // same rim is 2*sx along a horizontal and 2*sy along a vertical boundary, and
+  // the band it covers is rim_band below. A
+  // convex deficit no larger than that band, and a quad whose symmetric
+  // difference is no larger than the band plus that deficit, are both within
+  // the boundary's own resolution: an occluder notch that shallow leaves no
+  // evidence that anything occludes. Both floors are clamped to the historical
+  // .94 / .91 constants so nothing that passed before is refused now.
+  const double rim_band=.5*perimeter*(2.*sx+2.*sy);
+  const double deficit=std::max(0.,ha-area);
+  if(area/ha<std::min(.94,1.-rim_band/ha))return fail("MASK_CONCAVITY");
   for(double eps:{.01,.015,.02,.025,.03,.035,.04,.045}){
     cv::approxPolyDP(hull,quad,eps*perimeter,true);
     if(quad.size()==4)break;
-    if(quad.size()<4)return fail("MASK_QUAD_FAIL");
+    if(quad.size()<4){quad.clear();break;}
   }
-  if(quad.size()!=4||!cv::isContourConvex(quad))return fail("MASK_QUAD_FAIL");
-  const auto roi=cv::boundingRect(quad);
-  if(roi.x<3||roi.y<3||roi.x+roi.width>mask.cols-3||roi.y+roi.height>mask.rows-3)return fail("MASK_CLIPPED");
-  cv::Mat polygon=cv::Mat::zeros(roi.size(),CV_8UC1);
-  std::vector<cv::Point> local;
-  for(const auto& p:quad)local.push_back(p-roi.tl());
-  cv::fillConvexPoly(polygon,local,cv::Scalar(255));
-  cv::Mat binary,overlap;
-  cv::compare(mask(roi),0,binary,cv::CMP_GT);
-  cv::bitwise_and(binary,polygon,overlap);
-  const int inter=cv::countNonZero(overlap),uni=cv::countNonZero(mask)+cv::countNonZero(polygon)-inter;
-  const double iou=uni>0?double(inter)/uni:0.;
-  if(iou_out)*iou_out=iou;
-  if(uni<=0||iou<.91)return fail("MASK_IOU");
+  if(quad.size()!=4||!cv::isContourConvex(quad))quad.clear();
+  // The mask/quad overlap of one candidate, scored exactly as the historical
+  // single candidate was scored; false means it leaves the unclipped border.
+  const auto score=[&](const std::vector<cv::Point>& q,double* out_iou){
+    const auto roi=cv::boundingRect(q);
+    if(roi.x<3||roi.y<3||roi.x+roi.width>mask.cols-3||roi.y+roi.height>mask.rows-3)return false;
+    cv::Mat polygon=cv::Mat::zeros(roi.size(),CV_8UC1);
+    std::vector<cv::Point> local;
+    for(const auto& p:q)local.push_back(p-roi.tl());
+    cv::fillConvexPoly(polygon,local,cv::Scalar(255));
+    cv::Mat binary,overlap;
+    cv::compare(mask(roi),0,binary,cv::CMP_GT);
+    cv::bitwise_and(binary,polygon,overlap);
+    const int inter=cv::countNonZero(overlap),uni=cv::countNonZero(mask)+cv::countNonZero(polygon)-inter;
+    *out_iou=uni>0?double(inter)/uni:0.;
+    return uni>0;
+  };
+  double iou=0.;
+  // A quad that leaves the unclipped border is a clipped mask, not a shape to
+  // re-estimate: that verdict is unchanged.
+  if(quad.size()==4){
+    if(!score(quad,&iou))return fail("MASK_CLIPPED");
+    // Historical acceptance first: bit-identical for every mask that passes today.
+    if(iou>=.91){
+      if(iou_out)*iou_out=iou;
+      std::vector<cv::Point2d> out;
+      for(const auto& p:quad)out.emplace_back(p.x/sx,p.y/sy);
+      if(reason)*reason="OK";
+      return out;
+    }
+  }
+  // Otherwise estimate the quad from the silhouette instead of accepting the
+  // first polyline chunk of the hull. approxPolyDP may cut eps*perimeter off a
+  // corner (13 px on a 300 px hull), and a far silhouette's corners are its
+  // most rounded part, so the single candidate both mis-places the corners and
+  // under-reports the overlap. Every convex quadrilateral candidate that stays
+  // inside this mask is scored, and the one that explains the mask is kept.
+  // The quad still has to cover the mask to within the boundary rim, so this
+  // is a better estimate, not a looser shape test.
+  std::vector<std::vector<cv::Point>> candidates;
+  for(double eps:{.01,.015,.02,.025,.03,.035,.04,.045}){
+    std::vector<cv::Point> c;
+    cv::approxPolyDP(hull,c,eps*perimeter,true);
+    if(c.size()==4&&cv::isContourConvex(c))candidates.push_back(c);
+  }
+  {
+    cv::Point2f corner[4];
+    cv::minAreaRect(hull).points(corner);
+    std::vector<cv::Point> c;
+    for(int i=0;i<4;++i)
+      c.emplace_back(int(std::lround(corner[i].x)),int(std::lround(corner[i].y)));
+    if(cv::isContourConvex(c))candidates.push_back(c);
+  }
+  double best_iou=iou;
+  std::vector<cv::Point> best=quad;
+  for(const auto& c:candidates){
+    double c_iou=0.;
+    if(!score(c,&c_iou))continue;
+    if(c_iou>best_iou){best_iou=c_iou;best=c;}
+  }
+  if(iou_out)*iou_out=best_iou;
+  if(best.empty())return fail("MASK_QUAD_FAIL");
+  if(best_iou<std::min(.91,1.-(rim_band+deficit)/area))return fail("MASK_IOU");
   std::vector<cv::Point2d> out;
-  for(const auto& p:quad)out.emplace_back(p.x/sx,p.y/sy);
-  if(reason)*reason="OK";
+  for(const auto& p:best)out.emplace_back(p.x/sx,p.y/sy);
+  if(reason)*reason="OK_BOUNDARY_RIM";
   return out;
 }
 
@@ -272,6 +344,182 @@ inline std::vector<cv::Point2d> previewRectifiedMaskQuad(const MeasuredCuboid& m
   return total>0&&iou>=.91?out:std::vector<cv::Point2d>{};
 }
 
+// Overlap of one convex polygon with a whole mask, in the mask's own pixels.
+// The polygon may leave the mask: both are placed on the union canvas, so a
+// hypothesis that is too large is scored down instead of scoring nothing (a
+// vanished score leaves the search with no direction to move in).
+inline double maskPolygonIou(const cv::Mat& mask,const std::vector<cv::Point>& poly){
+  if(poly.size()<3||mask.empty()||mask.type()!=CV_8UC1)return 0.;
+  const cv::Rect canvas=cv::boundingRect(poly)|cv::Rect(0,0,mask.cols,mask.rows);
+  cv::Mat polygon=cv::Mat::zeros(canvas.size(),CV_8UC1),binary=cv::Mat::zeros(canvas.size(),CV_8UC1);
+  std::vector<cv::Point> local;
+  for(const auto& p:poly)local.push_back(p-canvas.tl());
+  cv::fillConvexPoly(polygon,local,cv::Scalar(255));
+  cv::compare(mask,0,binary(cv::Rect(-canvas.x,-canvas.y,mask.cols,mask.rows)),cv::CMP_GT);
+  cv::Mat overlap;
+  cv::bitwise_and(binary,polygon,overlap);
+  const int inter=cv::countNonZero(overlap),
+    uni=cv::countNonZero(binary)+cv::countNonZero(polygon)-inter;
+  return uni>0?double(inter)/uni:0.;
+}
+
+// A far Seg silhouette is the projection of a BLOCK, not of its front face: at
+// 3 m a 0.35 m blade whose own side and top faces are visible projects to
+// 0.407 x 0.384 m on its measured front plane (0.35*(cos+sin) at ~10 deg yaw),
+// and the projection of the back face is scaled by (z+edge)/z about the optical
+// axis. So the mask boundary cannot be intersected with the plane and read as a
+// square: the quad it yields is neither a parallelogram nor the face, which is
+// why the recorded far blades stop at ORTHO, SIDE_SUPPORT or CAD_FIT even when
+// the plane is sound (rms 10-14 mm at a 24 mm band, 358-424 inliers).
+// The measurement below inverts the projection instead: a square of MEASURED
+// edge, at a measured in-plane position and yaw, extruded by its own edge away
+// from the camera, whose projected silhouette explains the mask. The four
+// front-face corners it returns are then handed to the unchanged layer gates
+// (plane residual, orthogonality, size, four-side/interior/corner support, CAD
+// coverage), so nothing is verified on the strength of the fit alone.
+struct FarSilhouetteSquare {
+  bool ok=false;
+  // Front-face corners on the measured plane, in the caller's pixel frame.
+  std::vector<cv::Point2d> quad;
+  double edge_m=0.,centre_a=0.,centre_b=0.,yaw_rad=0.;
+  double mask_iou=0.,iou_floor=0.;
+  std::string reason="NOT_ATTEMPTED";
+};
+inline FarSilhouetteSquare fitFarSilhouetteSquare(const MeasuredCuboid& m,
+    const cv::Mat& mask,const cv::Mat& K,const cv::Mat& D,
+    double band,double rms_limit,double sx=1.,double sy=1.){
+  FarSilhouetteSquare out;
+  if(!m.single_face||mask.empty()||mask.type()!=CV_8UC1||K.empty()||!(sx>0.)||!(sy>0.))
+    {out.reason="MASK_INVALID";return out;}
+  const auto& plane=*m.single_face;
+  if(std::abs(plane.normal.z())<.45||!std::isfinite(plane.rmse)||plane.rmse>rms_limit)
+    {out.reason="PLANE";return out;}
+  std::vector<std::vector<cv::Point>> contours;
+  cv::findContours(mask.clone(),contours,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
+  if(contours.empty()){out.reason="MASK_EMPTY";return out;}
+  const auto& c=*std::max_element(contours.begin(),contours.end(),[](const auto& a,const auto& b){
+    return cv::contourArea(a)<cv::contourArea(b);});
+  const double area=cv::contourArea(c);
+  if(area<400.||c.size()<4){out.reason="MASK_AREA";return out;}
+  // The prediction is compared with a boundary that is only resolved to two
+  // pixels, and the square being scored was itself measured from that same
+  // boundary, so each side of the comparison may be off by the rim band
+  // (rangeBoundaryRim is that 2-px rim in metres). Two bands is the whole
+  // allowance; clamped to the historical .91 so a large near mask, where the
+  // band is a fraction of a percent, keeps the unchanged constant.
+  const double perimeter=cv::arcLength(c,true);
+  const double rim_band=.5*perimeter*(2.*sx+2.*sy);
+  out.iou_floor=std::clamp(1.-2.*rim_band/std::max(area,1.),0.,.91);
+  const Eigen::Vector3d n=plane.normal.normalized(),
+    u=n.unitOrthogonal(),v=n.cross(u).normalized();
+  // The plane point on the optical axis: the projection of the face behind the
+  // front one is scaled about the camera, so the search is parameterised from
+  // this point and the square centre is measured from it.
+  const Eigen::Vector3d pivot(0.,0.,-plane.offset/n.z());
+  // Predicted mask silhouette of one square hypothesis. Positive signed
+  // distance is away from the camera, so the block extends by +edge along n
+  // behind its front face; its silhouette is the hull of the eight vertices.
+  std::vector<cv::Point> hull;
+  const auto score=[&](double a,double b,double yaw,double e){
+    const Eigen::Vector3d ex=std::cos(yaw)*u+std::sin(yaw)*v,
+      ey=-std::sin(yaw)*u+std::cos(yaw)*v;
+    const Eigen::Vector3d centre=pivot+a*u+b*v;
+    const double h=e*.5;
+    std::vector<cv::Point3d> xyz;
+    xyz.reserve(8);
+    for(int i=0;i<4;++i){
+      const double sa=(i==0||i==3)?-1.:1.,sb=(i<2)?-1.:1.;
+      const Eigen::Vector3d p=centre+ex*(h*sa)+ey*(h*sb);
+      if(!p.allFinite())return 0.;
+      xyz.emplace_back(p.x(),p.y(),p.z());
+      const Eigen::Vector3d q=p+n*e;
+      xyz.emplace_back(q.x(),q.y(),q.z());
+    }
+    std::vector<cv::Point2d> projected;
+    cv::projectPoints(xyz,cv::Vec3d(),cv::Vec3d(),K,D,projected);
+    std::vector<cv::Point> pts;
+    for(const auto& p:projected){
+      if(!std::isfinite(p.x)||!std::isfinite(p.y)||
+         std::abs(p.x)>1e4||std::abs(p.y)>1e4)return 0.;
+      pts.emplace_back(cvRound(p.x*sx),cvRound(p.y*sy));
+    }
+    cv::convexHull(pts,hull);
+    return maskPolygonIou(mask,hull);
+  };
+  // Seed from the mask's own in-plane extent: the silhouette is the front
+  // square plus the projection of the face behind it, so the face is smaller
+  // than the bbox and centred near it.
+  std::vector<cv::Point2d> px,rays;
+  for(const auto& p:c)px.emplace_back(p.x/sx,p.y/sy);
+  cv::undistortPoints(px,rays,K,D);
+  double a_lo=1e9,a_hi=-1e9,b_lo=1e9,b_hi=-1e9;
+  for(const auto& p:rays){
+    const Eigen::Vector3d ray(p.x,p.y,1.);
+    const double d=n.dot(ray);
+    if(std::abs(d)<.30)continue;
+    const double z=-plane.offset/d;
+    if(!std::isfinite(z)||z<.15||z>4.)continue;
+    const Eigen::Vector3d q=ray*z-pivot;
+    const double a=u.dot(q),b=v.dot(q);
+    a_lo=std::min(a_lo,a);a_hi=std::max(a_hi,a);
+    b_lo=std::min(b_lo,b);b_hi=std::max(b_hi,b);
+  }
+  if(!(a_lo<a_hi&&b_lo<b_hi)){out.reason="MASK_SPAN";return out;}
+  const double a0=.5*(a_lo+a_hi),b0=.5*(b_lo+b_hi),
+    span_a=a_hi-a_lo,span_b=b_hi-b_lo;
+  double best=-1.,ba=a0,bb=b0,byaw=0.,be=.20;
+  auto consider=[&](double a,double b,double yaw,double e){
+    if(!(e>=.15&&e<=.40))return;
+    const double s=score(a,b,yaw,e);
+    if(s>best){best=s;ba=a;bb=b;byaw=yaw;be=e;}
+  };
+  // Seeds: both CAD edges, six yaws (a square repeats every 90 degrees and the
+  // plane frame's own axes are oblique to the camera's) and the in-plane bbox
+  // centre both as measured and scaled back by the projection of the face
+  // behind it. The edge is then refined freely: it is measured, not held.
+  const double axis_z=std::max(pivot.norm(),.05);
+  for(const double e:{.20,.35})
+    for(const double yaw:{0.,.2618,.5236,.7854,1.0472,1.3090})
+      for(const double k:{1.,axis_z/(axis_z+e)})consider(a0*k,b0*k,yaw,e);
+  // Pattern search: move while the silhouette agreement improves, then halve
+  // the steps. One coordinate descent pass is not enough: the edge and the
+  // in-plane position trade against each other, and a single pass stops on the
+  // first plateau instead of on the silhouette's real best square.
+  for(int round=0;round<6;++round){
+    const double f=std::pow(.5,round);
+    const double a_step=.10*span_a*f,b_step=.10*span_b*f,
+      yaw_step=.16*f,e_step=.05*f;
+    for(int pass=0;pass<3;++pass){
+      const double a_=ba,b_=bb,yaw_=byaw,e_=be;
+      consider(a_+a_step,b_,yaw_,e_);consider(a_-a_step,b_,yaw_,e_);
+      consider(a_,b_+b_step,yaw_,e_);consider(a_,b_-b_step,yaw_,e_);
+      consider(a_,b_,yaw_+yaw_step,e_);consider(a_,b_,yaw_-yaw_step,e_);
+      consider(a_,b_,yaw_,e_+e_step);consider(a_,b_,yaw_,e_-e_step);
+      if(a_==ba&&b_==bb&&yaw_==byaw&&e_==be)break;
+    }
+  }
+  out.mask_iou=best;out.centre_a=ba;out.centre_b=bb;out.yaw_rad=byaw;out.edge_m=be;
+  if(best<out.iou_floor){out.reason="SILHOUETTE_IOU";return out;}
+  const Eigen::Vector3d ex=std::cos(byaw)*u+std::sin(byaw)*v,
+    ey=-std::sin(byaw)*u+std::cos(byaw)*v;
+  const Eigen::Vector3d centre=pivot+ba*u+bb*v;
+  const double h=be*.5;
+  std::vector<cv::Point3d> front;
+  for(int i=0;i<4;++i){
+    const double sa=(i==0||i==3)?-1.:1.,sb=(i<2)?-1.:1.;
+    const Eigen::Vector3d p=centre+ex*(h*sa)+ey*(h*sb);
+    front.emplace_back(p.x(),p.y(),p.z());
+  }
+  std::vector<cv::Point2d> corners;
+  cv::projectPoints(front,cv::Vec3d(),cv::Vec3d(),K,D,corners);
+  for(const auto& p:corners)
+    if(!std::isfinite(p.x)||!std::isfinite(p.y)){out.reason="SILHOUETTE_PROJECTION";return out;}
+  out.quad=corners;
+  out.ok=true;
+  out.reason="SILHOUETTE_SQUARE";
+  return out;
+}
+
 // Independent far-range fallback. The original native RGB mask supplies
 // the boundary, not a nominal square. Refit one dominant current plane
 // with bounded range-dependent normal noise; retain raw-cloud CAD coverage,
@@ -281,17 +529,127 @@ struct FarMaskCubeResult {
   // Two-cell readings of a face the size gates refuse: inferred, never verified.
   std::vector<LocalCube> cells;
   std::string reason="NOT_ATTEMPTED",base_reason="--",top_reason="--",quad_reason="--";
+  // Option 2: the 0.20 layer derived from a verified 0.35 base layer's top
+  // plane instead of an independent face fit. A candidate with explicit
+  // evidence, never a verified cube; top_reason keeps the independent failure.
+  bool top_from_base=false;
+  std::string top_from_base_reason="NOT_ATTEMPTED";
+  std::optional<LocalCube> top_from_base_cube;
+  double top_from_base_height_m=0.,top_from_base_edge_m=0.,top_from_base_ratio=0.,
+         top_from_base_tolerance_m=0.,top_from_base_grazing=0.;
+  // Which independent failure made the layer eligible (GRAZING / EDGE_LENGTH)
+  // and, for the foreshortened trigger, the projected-silhouette forward model:
+  // its pixel residual, its pixel window and the lateral centre it used.
+  std::string top_from_base_trigger="--";
+  double top_from_base_silhouette_px=0.,top_from_base_tolerance_px=0.;
+  std::string top_from_base_hypothesis="--";
+  // Which column of the supplied verified base cube was used as the vertical
+  // axis for the derivation, the unit up vector itself and the gravity
+  // alignment that decided it (see baseTopPlane in top_from_base_plane.hpp).
+  // The far base cube's col(2) is its fitted FRONT-face normal - the depth
+  // axis - so the top face is chosen by gravity alignment and recorded here
+  // rather than assumed from a column index. up_axis is -1 when no base was
+  // supplied or the base was refused before an axis was chosen.
+  int top_from_base_up_axis=-1;
+  Eigen::Vector3d top_from_base_up=Eigen::Vector3d::Zero();
+  double top_from_base_up_alignment=0.,top_from_base_up_runner_up=0.;
+  // The derivation's own refusal metrics, recorded for a refused attempt too:
+  // the 0.20 cube's shell coverage of the layer's cloud, the fraction of that
+  // cloud inside the [0, 0.20] slab above the base top plane, and the two point
+  // counts. Zero when the derivation refused before measuring the cloud.
+  double top_from_base_coverage=0.,top_from_base_support=0.;
+  size_t top_from_base_points=0,top_from_base_in_slab=0;
+  // The measured in-plane footprint extent (metres, in the base's own frame)
+  // and how far it reaches past the base's top face.
+  double top_from_base_a_min_m=0.,top_from_base_a_max_m=0.,
+    top_from_base_b_min_m=0.,top_from_base_b_max_m=0.,
+    top_from_base_overhang_m=0.;
+  // The lateral centre the forward model chose, in the base's in-plane frame.
+  double top_from_base_hypothesis_a_m=0.,top_from_base_hypothesis_b_m=0.;
+  // Visibility-aware second attempt (topFromBaseVisibleShell): the same CAD
+  // 0.20 token compared against the VISIBLE shell - the part of its surface the
+  // camera can see, i.e. facing the camera and not hidden behind the verified
+  // base cube - instead of against a whole cube's shell. A DISTINCT verdict:
+  // top_from_base_reason keeps the in-plane/forward model's own refusal, this
+  // carries the visible-shell path's, and top_from_base is true when either
+  // accepts the candidate. Every number below is recorded for a refused attempt
+  // too, so the verdict can be audited in metres and pixels.
+  std::string top_from_base_visible_reason="NOT_ATTEMPTED";
+  std::string top_from_base_visible_hypothesis="--";
+  double top_from_base_visible_a_m=0.,top_from_base_visible_b_m=0.;
+  // Visibility of the hypothesis for this camera (the fraction of the token's
+  // projected silhouette not hidden behind the base) and how much of that
+  // visible silhouette the observed mask covers.
+  double top_from_base_visible_fraction=0.,top_from_base_visible_covered=0.;
+  // Fraction of the depth cloud on the visible shell, and the two counts.
+  double top_from_base_visible_coverage=0.;
+  size_t top_from_base_visible_points=0,top_from_base_visible_on_shell=0;
+  // Observed mask against the expected visible silhouette: IoU, the boundary
+  // residual of the mask's own contour, its pixel window and the two areas.
+  double top_from_base_visible_iou=0.,top_from_base_visible_residual_px=0.,
+         top_from_base_visible_tolerance_px=0.;
+  double top_from_base_visible_expected_px=0.,top_from_base_visible_observed_px=0.;
+  // The occlusion line (the height above the base top plane at which the base's
+  // own top edge starts hiding the token, 0 = nothing hidden at the bottom) and
+  // the visible strip's own height range, plus the visible shell's in-plane
+  // extents in metres.
+  double top_from_base_visible_occlusion_m=0.,top_from_base_visible_strip_bottom_m=0.,
+         top_from_base_visible_strip_top_m=0.;
+  double top_from_base_visible_width_m=0.,top_from_base_visible_depth_m=0.;
+  // Fraction of the observed mask explainable by the base's own silhouette.
+  double top_from_base_visible_mask_on_base=0.;
+  // One line per lateral-centre candidate tried and the verdict it reached.
+  std::string top_from_base_visible_trace="--";
   double distance_m=0.,band_m=0.,rms_m=0.,inlier_fraction=0.;
   // Diagnostic only: preserve the measured IoU for both unchanged quad gates.
   double quad_iou=-1.,rectified_iou=-1.;
+  // The mask-boundary quad is the projection of the whole block, not of its
+  // front face. When both layers refuse it, the face is measured as the square
+  // whose own projected silhouette explains the mask (fitFarSilhouetteSquare)
+  // and that square is put through the same layer gates. silhouette_reason is
+  // the fit verdict, *_base_reason/_top_reason the layer verdicts on it, and
+  // the edge/IoU/window are kept so the measurement can be audited.
+  std::string silhouette_reason="NOT_ATTEMPTED";
+  std::string silhouette_base_reason="--",silhouette_top_reason="--";
+  double silhouette_iou=-1.,silhouette_iou_floor=-1.,silhouette_edge_m=0.;
+  // The mask-quad verdicts that a later candidate face supersedes.
+  std::string mask_quad_reason="--",mask_quad_base_reason="--",mask_quad_top_reason="--";
+  // Multi-frame cloud support (see far_cloud_fusion.hpp). A cloud verdict is
+  // final for the frame it was measured on; when the SAME gates are re-run on
+  // the fused cloud of the frames that observed this same detection and they
+  // verify the 0.35 base, that is recorded here as a distinct evidence class.
+  // SINGLE is every pre-existing path, byte for byte. The fused cube is still
+  // a measured cube with CadSizeStatus::NOT_MEASURED, never inferred.
+  std::string cloud_evidence="SINGLE";
+  // The single-frame 350 verdict that the fused evidence superseded.
+  std::string single_base_reason="--";
+  // Fusion verdict (OK_MULTI_FRAME or the TRACK_* / FUSION_* refusal) and the
+  // fused layer's own gate verdict, kept so a reader can audit both.
+  std::string fusion_reason="NOT_ATTEMPTED",fused_base_reason="--";
+  int fused_frames=0;
+  size_t fused_points=0;
+  double fused_span_ms=0.,fused_offset_m=0.,fused_agreement=0.,fused_coverage=0.;
+  std::string fused_sequences="--";
   // T1 telemetry only. Input is the already mask-filtered sampled cloud.
   size_t mask_cloud_points=0,plane_hits=0;
   bool plane_hits_available=false;
 };
 inline FarMaskCubeResult previewFarMaskCube(
     const std::vector<Eigen::Vector3d>& cloud,const cv::Mat& native_mask,
-    const cv::Mat& K,const cv::Mat& D,const cv::Rect& roi,bool reject_top){
+    const cv::Mat& K,const cv::Mat& D,const cv::Rect& roi,bool reject_top,
+    const LocalCube* verified_base=nullptr,const FarCloudFusion* fusion=nullptr){
   FarMaskCubeResult out;
+  // Fusion evidence is reported even when the single-frame gates already
+  // decided, so the record shows which cloud the verdict came from.
+  if(fusion){
+    out.fusion_reason=fusion->reason;
+    out.fused_frames=fusion->frames;
+    out.fused_points=fusion->fused_points;
+    out.fused_span_ms=fusion->span_ms;
+    out.fused_offset_m=fusion->offset_max_m;
+    out.fused_agreement=fusion->agreement_mean;
+    out.fused_sequences=fusion->sequences;
+  }
   out.mask_cloud_points=cloud.size();
   if(cloud.size()<80||cloud.size()>1600){out.reason="POINT_COUNT";return out;}
   std::vector<double> zs;zs.reserve(cloud.size());
@@ -337,13 +695,211 @@ inline FarMaskCubeResult previewFarMaskCube(
     quad=previewRectifiedMaskQuad(m,mask,1.,1.,localK,D,rms_limit,&out.rectified_iou);
     if(!quad.empty())out.quad_reason="RECTIFIED_OK";
   }
-  if(quad.empty()){out.reason=out.quad_reason;return out;}
-  // Each size is tested independently against the SAME observed rays.
+  // Each size is tested independently against the SAME observed rays. Every
+  // candidate quad below ends in these same gates: a better boundary estimate
+  // only gets a face in front of the plane residual, orthogonality, size,
+  // four-side/interior/corner support, CAD coverage and the side/coast rules.
   FaceOutline faced;
-  auto base=previewFrontQuadCube(m,cloud,.35,quad,localK,D,true,&out.base_reason,rms_limit,out.band_m,&faced);
-  auto top=reject_top?std::optional<LocalCube>{}:
-    previewFrontQuadCube(m,cloud,.20,quad,localK,D,true,&out.top_reason,rms_limit,out.band_m,&faced);
-  if(reject_top)out.top_reason="SIZE_VETO";
+  std::optional<LocalCube> base,top;
+  bool verified=false;
+  // A re-estimated face may only be tried for a layer whose own verdict was
+  // about the outline (see outline_only below); a layer refused for its CLOUD
+  // is not retried at all.
+  const auto try_quad=[&](const std::vector<cv::Point2d>& q,bool deconvolved,
+      std::string& br,std::string& tr,bool allow_base=true,bool allow_top=true){
+    br.clear();tr.clear();
+    FaceOutline outline;
+    std::optional<LocalCube> b=allow_base?
+      previewFrontQuadCube(m,cloud,.35,q,localK,D,true,
+        &br,rms_limit,out.band_m,&outline,deconvolved):std::nullopt;
+    if(!allow_base)br="NOT_REESTIMATED";
+    std::optional<LocalCube> t=(reject_top||!allow_top)?std::optional<LocalCube>{}:
+      previewFrontQuadCube(m,cloud,.20,q,localK,D,true,&tr,rms_limit,out.band_m,&outline,
+        deconvolved);
+    if(reject_top)tr="SIZE_VETO";
+    else if(!allow_top)tr="NOT_REESTIMATED";
+    if(bool(b)==bool(t))return false;     // both or neither: no size is claimed
+    base=b;top=t;verified=true;faced=outline;
+    return true;
+  };
+  if(!quad.empty())try_quad(quad,false,out.base_reason,out.top_reason);
+  // Which verdicts may a better FACE ESTIMATE overturn? Only the ones about the
+  // outline itself: its shape (ORTHO), its size (EDGE_LENGTH) and its clipped
+  // border. A verdict about the CLOUD - the CAD shell coverage, the plane
+  // residual and support, the size dominance, the grazing angles - says the
+  // measured points do not support a cube there, and no better quad may
+  // override that. So the two re-estimations below are reachable only when the
+  // mask quad was refused for its own outline.
+  const auto outline_only=[&](const std::string& r){
+    return r=="EDGE_LENGTH"||r=="ORTHO"||r=="MASK_CLIPPED"||r=="--";
+  };
+  const bool redo_base=outline_only(out.base_reason),
+    redo_top=!reject_top&&outline_only(out.top_reason);
+  const bool may_reestimate=redo_base||redo_top;
+  // The mask-boundary quad can be a sound boundary and still fail as a face
+  // silhouette; the metric plane rectangle is an independent estimate of the
+  // same face, so it is retried rather than skipped once a quad exists. Its
+  // verdict is kept separately so the evidence says which face was measured.
+  if(!verified&&may_reestimate&&!quad.empty()){
+    double rect_iou=-1.;
+    const auto rect=previewRectifiedMaskQuad(m,mask,1.,1.,localK,D,rms_limit,&rect_iou);
+    out.rectified_iou=rect_iou;
+    if(!rect.empty()){
+      std::string rect_base,rect_top;
+      if(try_quad(rect,false,rect_base,rect_top,redo_base,redo_top)){
+        out.mask_quad_reason=out.quad_reason;
+        out.mask_quad_base_reason=out.base_reason;
+        out.mask_quad_top_reason=out.top_reason;
+        out.quad_reason="RECTIFIED_OK";
+        out.base_reason=rect_base;
+        out.top_reason=rect_top;
+      }
+    }
+  }
+  // A far Seg silhouette is the projection of the BLOCK, so the quad cut from
+  // it is not the front face and can be neither a parallelogram nor a square
+  // even when the plane is sound - it may not even be extractable as a quad.
+  // Measure the face directly by inverting that projection, and put the
+  // measured square through the same gates.
+  if(!verified&&may_reestimate){
+    const auto fit=fitFarSilhouetteSquare(m,mask,localK,D,out.band_m,rms_limit);
+    out.silhouette_reason=fit.reason;
+    out.silhouette_iou=fit.mask_iou;
+    out.silhouette_iou_floor=fit.iou_floor;
+    out.silhouette_edge_m=fit.edge_m;
+    if(fit.ok){
+      if(try_quad(fit.quad,true,out.silhouette_base_reason,out.silhouette_top_reason,
+          redo_base,redo_top)){
+        out.mask_quad_reason=out.quad_reason;
+        out.mask_quad_base_reason=out.base_reason;
+        out.mask_quad_top_reason=out.top_reason;
+        out.quad_reason="SILHOUETTE_SQUARE";
+        out.base_reason=base?"OK_SILHOUETTE_SQUARE":out.silhouette_base_reason;
+        out.top_reason=top?"OK_SILHOUETTE_SQUARE":out.silhouette_top_reason;
+      }
+    }
+  }
+  // No face at all: keep the first blocker as the reason, as before.
+  if(!verified&&quad.empty()){out.reason=out.quad_reason;return out;}
+  // Option 2, 0.20 layer only: a nearly horizontal head camera makes the
+  // token's top face grazing, so its independent fit is refused for exactly
+  // that reason. When a verified 0.35 base layer is supplied, derive the
+  // 0.20 cube from the base's top plane instead, keeping the CAD edge, ratio,
+  // support and coverage gates and keeping the independent failure on record.
+  // A foreshortened quad (EDGE_LENGTH) is the trigger the recorded sessions
+  // actually produce, and is accepted only through the projected-silhouette
+  // forward model of topFromBasePlane.
+  if(verified_base&&out.top_reason!="OK")
+    {
+      const auto derived=topFromBasePlane(*verified_base,.20,out.top_reason.c_str(),
+        cloud,quad,localK,D,out.band_m);
+      out.top_from_base_reason=derived.reason;
+      out.top_from_base_trigger=derived.trigger;
+      out.top_from_base_silhouette_px=derived.silhouette_px;
+      out.top_from_base_tolerance_px=derived.silhouette_tolerance_px;
+      out.top_from_base_hypothesis=derived.hypothesis;
+      // Recorded even when the derivation was refused, so the evidence shows
+      // which base face was called the top and how strongly gravity chose it.
+      out.top_from_base_up_axis=derived.up_axis;
+      out.top_from_base_up=derived.up;
+      out.top_from_base_up_alignment=derived.up_alignment;
+      out.top_from_base_up_runner_up=derived.up_runner_up;
+      // The measured refusal metrics are forwarded whether the derivation was
+      // accepted or refused: a verdict that cannot be audited is not evidence.
+      // They are zero only when the derivation refused before measuring the
+      // cloud (an ineligible trigger, base or point count).
+      out.top_from_base_height_m=derived.height_m;
+      out.top_from_base_edge_m=.5*(derived.edge_a_m+derived.edge_b_m);
+      out.top_from_base_ratio=derived.ratio;
+      out.top_from_base_tolerance_m=derived.tolerance_m;
+      out.top_from_base_grazing=derived.grazing;
+      out.top_from_base_coverage=derived.coverage;
+      out.top_from_base_support=derived.support;
+      out.top_from_base_points=derived.points;
+      out.top_from_base_in_slab=derived.in_slab;
+      out.top_from_base_a_min_m=derived.a_min_m;
+      out.top_from_base_a_max_m=derived.a_max_m;
+      out.top_from_base_b_min_m=derived.b_min_m;
+      out.top_from_base_b_max_m=derived.b_max_m;
+      out.top_from_base_overhang_m=derived.footprint_overhang_m;
+      out.top_from_base_hypothesis_a_m=derived.hypothesis_a_m;
+      out.top_from_base_hypothesis_b_m=derived.hypothesis_b_m;
+      if(derived.available){
+        out.top_from_base=true;
+        out.top_from_base_cube=derived.cube;
+      }
+    }
+  // Visibility-aware second attempt. The in-plane derivation compares the layer
+  // with the shell of a WHOLE 0.20 cube; the recorded far class-2 masks are not
+  // that shell (they measure 0.21-0.25 m across but only 0.096-0.154 m of the
+  // token's 0.20 m height, so its shell coverage is 0.000-0.007), so the second
+  // path compares them with the part of the token the camera can actually see.
+  // Reached only when a verified 0.35 base was supplied, the layer is the 0.20
+  // layer, and the in-plane derivation refused for a verdict about the cloud or
+  // the outline - never to overturn a verified cube or a base refusal.
+  if(verified_base&&!out.top_from_base&&
+     (out.top_from_base_reason=="CAD_COVERAGE"||out.top_from_base_reason=="OFF_BASE"||
+      out.top_from_base_reason=="SILHOUETTE_RESIDUAL"||
+      out.top_from_base_reason=="FOOTPRINT_TOO_LARGE"||
+      out.top_from_base_reason=="CAD_RATIO"||out.top_from_base_reason=="EDGE_LENGTH")){
+    const auto visible=topFromBaseVisibleShell(*verified_base,.20,cloud,quad,mask,
+      localK,D,out.band_m);
+    out.top_from_base_visible_reason=visible.visible_reason;
+    out.top_from_base_visible_hypothesis=visible.visible_hypothesis;
+    out.top_from_base_visible_a_m=visible.visible_a_m;
+    out.top_from_base_visible_b_m=visible.visible_b_m;
+    out.top_from_base_visible_fraction=visible.visible_fraction;
+    out.top_from_base_visible_covered=visible.visible_covered_fraction;
+    out.top_from_base_visible_coverage=visible.visible_shell_coverage;
+    out.top_from_base_visible_points=visible.visible_points;
+    out.top_from_base_visible_on_shell=visible.visible_on_shell;
+    out.top_from_base_visible_iou=visible.visible_silhouette_iou;
+    out.top_from_base_visible_residual_px=visible.visible_residual_px;
+    out.top_from_base_visible_tolerance_px=visible.visible_tolerance_px;
+    out.top_from_base_visible_expected_px=visible.visible_expected_px;
+    out.top_from_base_visible_observed_px=visible.visible_observed_px;
+    out.top_from_base_visible_occlusion_m=visible.visible_occlusion_height_m;
+    out.top_from_base_visible_strip_bottom_m=visible.visible_strip_bottom_m;
+    out.top_from_base_visible_strip_top_m=visible.visible_strip_top_m;
+    out.top_from_base_visible_width_m=visible.visible_width_m;
+    out.top_from_base_visible_depth_m=visible.visible_depth_m;
+    out.top_from_base_visible_mask_on_base=visible.visible_mask_on_base;
+    out.top_from_base_visible_trace=visible.visible_trace;
+    if(visible.available){
+      out.top_from_base=true;
+      out.top_from_base_cube=visible.cube;
+    }
+  }
+  // Multi-frame cloud support. The 350 layer may be refused for two entirely
+  // different reasons: the face OUTLINE it measured (EDGE_LENGTH, ORTHO,
+  // MASK_CLIPPED) or the CLOUD under it (coverage, side/interior/corner
+  // support, CAD shell). Only the second kind is a statement about depth noise,
+  // and at 2.6-3.1 m the noise (sigma 24-40 mm) is larger than the 24 mm band
+  // the shell test is derived from, so the 0.78 coverage gate measures the
+  // sensor rather than the geometry. When the current frame is refused on such
+  // a cloud verdict and the caller supplies the fused cloud of the frames that
+  // observed this same detection, the SAME verifier is re-run on that cloud -
+  // same mask, same quad, same band, same 0.78 shell, same 4-of-5 side bins,
+  // same CAD size window - and only the 0.35 base layer may be verified there.
+  // The single-frame verdicts stay on record. A fused cube is a measured cube.
+  const auto cloud_verdict=[](const std::string& r){
+    return r=="PLANE_SUPPORT_LOW"||r=="CLOUD_COVERAGE"||r=="MASK_DOMINANCE"||
+      r=="INTERIOR_SUPPORT"||r=="SIDE_SUPPORT"||r=="CORNER_SUPPORT"||r=="CAD_FIT";
+  };
+  if(fusion&&fusion->usable&&!base&&!top&&
+     (cloud_verdict(out.base_reason)||cloud_verdict(out.silhouette_base_reason))){
+    const auto fused=previewFarMaskCube(fusion->cloud,native_mask,K,D,roi,reject_top,
+      nullptr,nullptr);
+    out.fused_base_reason=fused.base_reason;
+    out.fused_coverage=fused.cube?fused.cube->coverage:0.;
+    if(fused.cube&&(fused.base_reason=="OK"||fused.base_reason=="OK_SILHOUETTE_SQUARE")&&
+       !fused.cube->inferred&&std::abs(fused.cube->edge-.35)<=.001){
+      out.single_base_reason=out.base_reason;
+      base=fused.cube;
+      out.base_reason="OK_MULTI_FRAME";
+      out.cloud_evidence="MULTI_FRAME";
+    }
+  }
   if(bool(base)==bool(top)){
     out.reason=base?"AMBIGUOUS_SIZE":"NO_VERIFIED_SQUARE";
     // A verified quad whose extents are a two-cell CAD lattice is two blocks in

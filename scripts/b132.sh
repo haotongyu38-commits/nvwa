@@ -19,6 +19,7 @@ export NVWA_TREE_ROOT="$root"
 export B132_DEBUG_PREFIX="${B132_DEBUG_PREFIX:-$HOME/nvwa_b132_debug_}"
 export B128_METRIC_RECT="${B128_METRIC_RECT:-off}" B128_ZOOM=off
 export B130_STACK=1 B130_MATERIAL=1 B131_SEG_ROI="${B131_SEG_ROI:-1}"
+export B132_TOP_ROI="${B132_TOP_ROI:-1}"
 export B132_TIGHT_NATIVE_ROI="${B132_TIGHT_NATIVE_ROI:-1}"
 export B132_OCCLUDED_TOWER_RECOVERY="${B132_OCCLUDED_TOWER_RECOVERY:-1}"
 export B132_WEAK_DEPTH_RECOVERY="${B132_WEAK_DEPTH_RECOVERY:-1}"
@@ -80,10 +81,32 @@ case "$cmd" in
   check)
     tmp="$(mktemp -d)"
     trap 'rm -f "$tmp/check"; rmdir "$tmp"' EXIT
-    for t in b132_observed_tower preview_tower_semantics weighted_preview_fusion b131_far_instance b131_seg_proposal b130_stack b130_seam_core b130_display_policy; do
+    for t in b132_observed_tower b132_card_stability preview_tower_semantics weighted_preview_fusion b131_far_instance b131_seg_proposal b130_stack b130_seam_core b130_display_policy; do
       g++ -std=c++17 -O2 -pthread -Invwa_common/include "nvwa_common/test/test_$t.cpp" -o "$tmp/check"
       "$tmp/check"
     done
+    # Drives the far-mask face verifier and the derived top-from-base geometry,
+    # so it needs Eigen and OpenCV like the replay tools do.
+    read -r -a cvflags <<< "$(pkg-config --cflags --libs opencv4)"
+    g++ -std=c++17 -O2 -pthread -I/usr/include/eigen3 -Invwa_common/include \
+      nvwa_common/test/test_b132_top_from_base.cpp "${cvflags[@]}" -o "$tmp/check"
+    "$tmp/check"
+    # Multi-frame cloud support: its own track rules and its own end-to-end
+    # refusal/acceptance, on the same unchanged far-mask gates.
+    g++ -std=c++17 -O2 -pthread -I/usr/include/eigen3 -Invwa_common/include \
+      nvwa_common/test/test_b132_far_cloud_fusion.cpp "${cvflags[@]}" -o "$tmp/check"
+    "$tmp/check"
+    # Which face of a verified base cube is its TOP face. The far 0.35 base is a
+    # FRONT-face fit, so axes.col(2) there is its depth axis and the vertical
+    # axis has to be chosen by gravity alignment (baseTopPlane), not assumed.
+    g++ -std=c++17 -O2 -pthread -I/usr/include/eigen3 -Invwa_common/include \
+      nvwa_common/test/test_b132_far_base_axis.cpp "${cvflags[@]}" -o "$tmp/check"
+    "$tmp/check"
+    # The visibility-aware comparison of the 0.20 layer with the part of the
+    # token's shell the camera can actually see, and its refusal matrix.
+    g++ -std=c++17 -O2 -pthread -I/usr/include/eigen3 -Invwa_common/include \
+      nvwa_common/test/test_b132_top_from_base_visible.cpp "${cvflags[@]}" -o "$tmp/check"
+    "$tmp/check"
     python3 scripts/b54_debug_capture.py --self-test
     python3 -B scripts/test_b131_audit.py
     ;;
@@ -142,6 +165,33 @@ case "$cmd" in
       nvwa_common/test/b132_pair_replay.cpp "${cvflags[@]}" -o build/b132_pair_replay/replay
     exec build/b132_pair_replay/replay "${replay_flags[@]}" "${captures[@]}"
     ;;
+  # Offline far-mask replay: one FARMASK line per mask, session-ordered so the
+  # multi-frame cloud history is fed exactly as the node feeds it.
+  replay-farmask)
+    [[ $# -ge 1 && -d "$1" ]] || {
+      echo "用法: bash scripts/b132.sh replay-farmask 调试包解压后的frames目录" >&2; exit 2; }
+    frames="$(realpath -- "$1")"
+    mapfile -d '' -t captures < <(find "$frames" -mindepth 1 -maxdepth 1 -type d -name 'frame_*' -print0 | sort -z)
+    (( ${#captures[@]} )) || { echo "没有 frame_* 原始帧目录" >&2; exit 2; }
+    read -r -a cvflags <<< "$(pkg-config --cflags --libs opencv4)"
+    mkdir -p build/b132_pair_replay
+    g++ -std=c++17 -O2 -I/usr/include/eigen3 -Invwa_common/include \
+      nvwa_common/test/b132_far_mask_replay.cpp "${cvflags[@]}" -o build/b132_pair_replay/farmask
+    exec build/b132_pair_replay/farmask "${captures[@]}"
+    ;;
+  # Offline tower-card display replay: the recorded per-frame card rows of one
+  # session in `sequence` order through the real display hysteresis header.
+  #   export: python3 scripts/b132_flicker_audit.py <debug dir> --cards cards.tsv
+  replay-card)
+    [[ $# -ge 1 && -f "$1" ]] || {
+      echo "用法: bash scripts/b132.sh replay-card cards.tsv [--appear N --disappear M --max-hold-ms X]" >&2; exit 2; }
+    cards="$(realpath -- "$1")"
+    shift
+    mkdir -p build/b132_pair_replay
+    g++ -std=c++17 -O2 -I/usr/include/eigen3 -Invwa_common/include \
+      nvwa_common/test/b132_card_replay.cpp -o build/b132_pair_replay/card
+    exec build/b132_pair_replay/card "$cards" "$@"
+    ;;
   replay) exec bash scripts/b128_replay.sh replay "$@" ;;
-  *) echo "Usage: bash scripts/b132.sh engines|build|build-lowmem|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR|replay-pairs FRAMES|replay ..."; exit 2 ;;
+  *) echo "Usage: bash scripts/b132.sh engines|build|build-lowmem|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR|replay-pairs FRAMES|replay-farmask FRAMES|replay-card CARDS_TSV|replay ..."; exit 2 ;;
 esac

@@ -5,7 +5,7 @@
 #include <cassert>
 #include <iostream>
 using namespace nvwa;
-int main(){
+int runPreviewTowerPoseTests(){
   const cv::Mat K=(cv::Mat_<double>(3,3)<<650,0,640,0,650,360,0,0,1);
   const cv::Mat D=cv::Mat::zeros(1,5,CV_64F);
   // Far stereo noise: same physical sizes, measured native silhouettes,
@@ -270,4 +270,5 @@ int main(){
     assert(!alignOrderedCorners(projected,box,18.));
   }
   std::cout<<"PASS front-face depth support, IPPE, EPNP, insufficient corners and conflict gates\n";
+  return 0;
 }
