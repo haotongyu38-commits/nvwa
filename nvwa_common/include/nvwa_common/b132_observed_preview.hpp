@@ -18,9 +18,11 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
     const std::vector<TowerDisplayResult>& geometry,std::vector<TowerDisplaySample>& frame_input,
     const std::vector<PairObservation>& current_pairs,ObservationTracker& tracker,int64_t now,
     const std::vector<ObservedLayer>& layers={},int width=0,int height=0,
-    std::function<double(int,int)> depth={}){
+    std::function<double(int,int)> depth={},const std::vector<PoseBox>& tops={},const std::vector<PoseBox>& pixels={}){
  auto pairs=current_pairs;
  if(depth){
+   auto pixel_pairs=tracker.recoverPixelPair(current_pairs,pixels,width,height,depth,now);
+   for(auto& pair:pixel_pairs)if(pairs.size()<32)pairs.push_back(std::move(pair));
    auto recovered=tracker.recoverBottom(current_pairs,layers,width,height,depth,now);
    for(auto& pair:recovered){
      if(pairs.size()>=32)break;
@@ -37,7 +39,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
    for(const auto& p:pairs){
      const double cover=intersection(g.value.box,p.box)/
        std::max(1.,std::min(area(g.value.box),area(p.box)));
-     if((p.score>=.50||p.bottom_occluded)&&iou(g.value.box,p.box)>=.30&&cover>=.55){
+     if((p.score>=.50||p.bottom_occluded||p.depth_unavailable)&&iou(g.value.box,p.box)>=.30&&cover>=.55){
        incomplete_geometry[i]=true;break;
      }
    }
@@ -79,10 +81,22 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
    const auto& p=pairs[pair_index[t.observation]];
    TowerDisplaySample s;s.id=UINT64_MAX/2-t.id;s.box=p.box;s.type=p.code+" PARTIAL";
    s.action="NO_ACT";s.current=true;s.observed_pair_only=true;
-   s.missing_slot=p.bottom_occluded?0:2;s.missing_slot_state=p.bottom_occluded?"OCCLUDED":"GEOMETRY_UNVERIFIED";
-   s.raw_veto_sources=p.bottom_occluded?
+   const auto& upper=p.layer[1].box;
+   const bool top_detected=std::any_of(tops.begin(),tops.end(),[&](const auto& top){
+     const double overlap=std::max(0.,std::min(double(top.x2),upper[2])-std::max(double(top.x1),upper[0]));
+     return top.class_id==2&&top.score>=.50&&
+       top.x2-top.x1>=.25*(upper[2]-upper[0])&&top.x2-top.x1<=1.10*(upper[2]-upper[0])&&
+       top.y2-top.y1>=.20*(upper[3]-upper[1])&&top.y2-top.y1<=.85*(upper[3]-upper[1])&&
+       overlap>=.55*std::min(double(top.x2-top.x1),upper[2]-upper[0])&&
+       (top.y1+top.y2)*.5<upper[1]&&top.y2<=upper[1]+.20*(upper[3]-upper[1])&&
+       top.y2>=upper[1]-.35*(upper[3]-upper[1]);
+   });
+   if(top_detected)s.type=p.code+"T PARTIAL";
+   s.missing_slot=p.bottom_occluded?0:2;s.missing_slot_state=p.bottom_occluded?"OCCLUDED":p.depth_unavailable?"DEPTH_UNAVAILABLE":top_detected?"TOP_DETECTED_UNVERIFIED":"GEOMETRY_UNVERIFIED";
+   s.raw_veto_sources=p.depth_unavailable?"CURRENT_YOLO_PAIR,DEPTH_UNAVAILABLE,GEOMETRY_UNVERIFIED":p.bottom_occluded?
      "CURRENT_UPPER_SEG_DEPTH,BOTTOM_OCCLUDED,REFERENCE_BOTTOM,GEOMETRY_UNVERIFIED":
      "CURRENT_SEG_DEPTH_PAIR,GEOMETRY_UNVERIFIED,TOP_EVIDENCE_MISSING";
+   if(top_detected)s.raw_veto_sources+=",CURRENT_TOP_MODEL_PROPOSAL,TOP_GEOMETRY_UNVERIFIED";
    frame_input.push_back(s);
    TowerDisplayResult result;result.current_source_id=s.id;result.value=s;result.value.id=t.id;
    result.visual_category="PENDING";result.current_veto=true;

@@ -26,7 +26,7 @@ struct ObservedLayer {
 };
 struct PairObservation {
  std::array<ObservedLayer,2> layer; // lower, upper; real current instances
- Box box{};std::string code;double score=0.,depth=0.;bool bottom_occluded=false;
+ Box box{};std::string code;double score=0.,depth=0.;bool bottom_occluded=false,depth_unavailable=false;
 };
 struct ObservationAudit {int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0,recovery_layers=0;};
 template<class Depth>
@@ -198,6 +198,75 @@ class ObservationTracker {
    !o.code.empty()&&o.code.size()<=3&&std::all_of(o.code.begin(),o.code.end(),[&](char c){return c=='R'||c=='B'||(o.geometric&&c=='T');})&&
    std::isfinite(o.depth)&&o.depth>.0&&std::isfinite(o.score)&&o.score>=.30&&o.score<=1.;}
  public:
+ template<class Depth>
+ std::vector<PairObservation> recoverPixelPair(const std::vector<PairObservation>& current,
+     std::vector<PoseBox> pixels,int w,int h,Depth depth,int64_t now)const{
+   std::vector<PairObservation> out;
+   if(pixels.size()>96||w<32||h<32||now<=last_)return out;
+   std::stable_sort(pixels.begin(),pixels.end(),[](const auto& a,const auto& b){return a.score>b.score;});
+   std::vector<PoseBox> boxes;
+   for(const auto& p:pixels){
+     if(p.class_id<0||p.class_id>1||p.score<.50||p.score>1.||
+        !std::isfinite(p.x1)||!std::isfinite(p.y1)||!std::isfinite(p.x2)||!std::isfinite(p.y2)||
+        p.x1<0||p.y1<0||p.x2>w||p.y2>h||p.x2-p.x1<16||p.y2-p.y1<16)continue;
+     bool duplicate=false;
+     for(const auto& q:boxes)if(iou({p.x1,p.y1,p.x2,p.y2},{q.x1,q.y1,q.x2,q.y2})>.60)duplicate=true;
+     if(!duplicate&&boxes.size()<32)boxes.push_back(p);
+   }
+   std::vector<std::array<int,2>> used;
+   for(const auto& e:entries_){
+     if(!e.confirmed||!e.observation.pair||now-e.seen>1500000000LL)continue;
+     bool present=false;
+     for(const auto& p:current)if(iou(p.box,e.observation.box)>.30)present=true;
+     if(present)continue;
+     const auto& previous=*e.observation.pair;
+     std::array<int,2> match{{-1,-1}};bool ambiguous=false;
+     for(int k=0;k<2;++k){
+       const auto& old=previous.layer[k];
+       double best=.45,second=0.;
+       for(size_t i=0;i<boxes.size();++i){
+         const auto& b=boxes[i];if(b.class_id!=old.color)continue;
+         const double overlap=iou({b.x1,b.y1,b.x2,b.y2},old.box);
+         const double ratio=double((b.x2-b.x1)*(b.y2-b.y1))/std::max(1.,area(old.box));
+         if(ratio<.5||ratio>2.)continue;
+         if(overlap>best){second=best;best=overlap;match[k]=int(i);}
+         else second=std::max(second,overlap);
+       }
+       if(match[k]<0||best-second<.10)ambiguous=true;
+     }
+     if(ambiguous||match[0]==match[1]||boxes[match[0]].y1<=boxes[match[1]].y1)continue;
+     auto pair=previous;bool missing=false,conflict=false;double observed_z=0.;int measured=0;
+     for(int k=0;k<2;++k){
+       const auto& b=boxes[match[k]];std::vector<double> values;
+       for(int y=0;y<3;++y)for(int x=0;x<3;++x){
+         const double z=depth(int(b.x1+(.3+.2*x)*(b.x2-b.x1)),int(b.y1+(.3+.2*y)*(b.y2-b.y1)));
+         if(std::isfinite(z)&&z>=.30&&z<=4.)values.push_back(z);
+       }
+       if(values.size()<5)missing=true;
+       else{
+         std::sort(values.begin(),values.end());const double z=values[values.size()/2];
+         if(std::abs(z-e.observation.depth)>.30)conflict=true;
+         observed_z+=z;++measured;
+       }
+       auto& layer=pair.layer[k];layer.box={b.x1,b.y1,b.x2,b.y2};
+       layer.index=match[k];layer.source=4;layer.score=b.score;
+       layer.points=0;layer.column_span.clear();
+     }
+     if(!missing||conflict)continue;
+     pair.box=joined(pair.layer[0].box,pair.layer[1].box);
+     pair.score=.49;pair.depth=measured?observed_z/measured:e.observation.depth;
+     pair.bottom_occluded=false;pair.depth_unavailable=true;
+     out.push_back(std::move(pair));used.push_back(match);
+   }
+   std::vector<PairObservation> unique;
+   for(size_t i=0;i<out.size();++i){
+     bool shared=false;
+     for(size_t j=0;j<out.size();++j)if(i!=j)
+       for(int a:used[i])for(int b:used[j])if(a==b)shared=true;
+     if(!shared)unique.push_back(std::move(out[i]));
+   }
+   return unique;
+ }
  template<class Depth>
  std::vector<PairObservation> recoverBottom(const std::vector<PairObservation>& current,
      const std::vector<ObservedLayer>& layers,int w,int h,Depth depth,int64_t now)const{

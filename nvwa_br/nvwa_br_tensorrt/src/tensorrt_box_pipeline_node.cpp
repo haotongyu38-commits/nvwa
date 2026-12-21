@@ -156,6 +156,9 @@ class BoxPipeline final:public rclcpp::Node {
     bool tight_native_crop=false;
     int crop_depth_fallbacks=0;
     int crop_top_added=0;bool crop_top_search=false;
+    int pose_top_attempted=0,pose_top_added=0;
+    std::vector<std::string> pose_top_reasons;
+    std::vector<nvwa::PoseBox> roi_top_candidates,pose_depth_top_boxes;
     std::shared_ptr<Letterboxed> zoom_input;
     int zoom_mode=0;
     bool crop_pass=false,debug_far=false;
@@ -1924,6 +1927,9 @@ private:
     nvwa::rebuildPhysicalMasks(job.seg_frame.instances,merged_seg,hints,int(im.width),int(im.height),
       color_clean,hsv,gravity_valid,split_assumed_,sample,project,budget,gravity_up);
     auto& segs=job.seg_frame.instances;
+    for(size_t i=0;i<segs.size()&&i<hints.size();++i)if(segs[i].box.class_id==2)
+      for(const auto& box:job.pose_depth_top_boxes)
+        if(nvwa::bboxIoU(segs[i].box,box)>.60)hints[i].source="POSE_TOP_RGBD_RECOVERY";
     const auto single_pixel=[&](int x,int y){
       const auto* ptr=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
       double z;
@@ -7502,14 +7508,24 @@ private:
               float z;std::memcpy(&z,depth->data.data()+offset,4);return z;
             };
           }
+          std::vector<nvwa::PoseBox> current_pixel_layers;
+          for(const auto& mask:r.job->seg_frame.instances)current_pixel_layers.push_back(mask.box);
+          for(const auto& mask:r.job->zoom_seg)current_pixel_layers.push_back(mask.box);
+          auto current_top_proposals=r.job->roi_top_candidates;
+          for(const auto& pose:r.job->zoom_pose)if(pose.class_id==2&&pose.score>=.90)
+            current_top_proposals.push_back(pose);
           shown_towers=nvwa::b132::observedTowerPreview(shown_towers,tower_display_input,
             r.job->observed_pairs,observed_tower_tracker,r.job->stamp_ns,
-            r.job->observed_layers,width,height,occlusion_depth);
+            r.job->observed_layers,width,height,occlusion_depth,current_top_proposals,current_pixel_layers);
         }
         add(task.status[0],"b132_bottom_occluded_cards",std::to_string(std::count_if(
           shown_towers.begin(),shown_towers.end(),[](const auto& t){
             return t.value.observed_pair_only&&t.value.missing_slot==0&&t.value.missing_slot_state=="OCCLUDED";
           })));
+        add(task.status[0],"b132_top_candidate_cards",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
+          [](const auto& t){return t.value.current&&!t.held&&t.value.raw_veto_sources.find("CURRENT_TOP_MODEL_PROPOSAL")!=std::string::npos;})));
+        add(task.status[0],"b132_pixel_pair_cards",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
+          [](const auto& t){return t.value.observed_pair_only&&t.value.missing_slot_state=="DEPTH_UNAVAILABLE";})));
         add(task.status[0],"b132_geometric_card_count",std::to_string(geometric_card_count));
         const auto raw_card_count=shown_towers.size();
         add(task.status[0],"b132_observed_only_count",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
@@ -7749,11 +7765,11 @@ private:
           add(task.status[0],"tower_debug_slots_"+team_id,b121_slot_string(v.observed_slot_tracks));
           const std::string row_prefix="ID"+team_id+" "+debug_state.code+" ";
           const bool reference_only=debug_state.source=="HISTORY"||debug_state.source=="CURRENT_WITH_HISTORY";
-          const auto row_suffix=card_hold?("缺帧显示保持 "+std::to_string(t.card_hold_age_ms)+"ms"):v.observed_pair_only?(v.missing_slot==0?"塔体续接·底层遮挡":"检测两层·几何待量测"):team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
+          const auto row_suffix=card_hold?("缺帧显示保持 "+std::to_string(t.card_hold_age_ms)+"ms"):v.observed_pair_only?(v.missing_slot==0?"塔体续接·底层遮挡":v.missing_slot_state=="DEPTH_UNAVAILABLE"?"两层检出·深度缺测":v.missing_slot_state=="TOP_DETECTED_UNVERIFIED"?"塔顶候选·几何待查":"检测两层·几何待量测"):team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,true):
             short_top_hold?"两层·顶层待查·显示保持":
             nvwa::towerDebugStructure(debug_state.structure,true)+(reference_only?"·历史参考":
               debug_state.structure=="FULL"?"·方向待查":"");
-          const auto row_suffix_en=card_hold?("DISPLAY HOLD / NO CURRENT EVIDENCE / "+std::to_string(t.card_hold_age_ms)+"ms"):v.observed_pair_only?(v.missing_slot==0?"CURRENT UPPER / BOTTOM OCCLUDED":"DETECTED PAIR / GEOMETRY UNVERIFIED"):team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
+          const auto row_suffix_en=card_hold?("DISPLAY HOLD / NO CURRENT EVIDENCE / "+std::to_string(t.card_hold_age_ms)+"ms"):v.observed_pair_only?(v.missing_slot==0?"CURRENT UPPER / BOTTOM OCCLUDED":v.missing_slot_state=="DEPTH_UNAVAILABLE"?"CURRENT PIXEL PAIR / DEPTH UNAVAILABLE":v.missing_slot_state=="TOP_DETECTED_UNVERIFIED"?"TOP DETECTED / GEOMETRY UNVERIFIED":"DETECTED PAIR / GEOMETRY UNVERIFIED"):team_view.relation!="UNKNOWN"?nvwa::towerTeamLabel(team_view,false):
             short_top_hold?"2 LAYERS / TOP UNVERIFIED / DISPLAY HOLD":
             nvwa::towerDebugStructure(debug_state.structure,false)+(reference_only?" / HISTORY":
               debug_state.structure=="FULL"?" / DIR UNKNOWN":"");
@@ -7766,6 +7782,10 @@ private:
           add(task.status[0],"tower_card_id_"+card_key,team_id);
           add(task.status[0],"tower_card_current_"+team_id,card_current?"true":"false");
           add(task.status[0],"tower_card_observed_only_"+team_id,v.observed_pair_only?"true":"false");
+          add(task.status[0],"tower_card_depth_missing_"+team_id,
+            v.observed_pair_only&&v.missing_slot_state=="DEPTH_UNAVAILABLE"?"true":"false");
+          add(task.status[0],"tower_card_top_candidate_"+team_id,
+            v.observed_pair_only&&v.raw_veto_sources.find("CURRENT_TOP_MODEL_PROPOSAL")!=std::string::npos?"true":"false");
           add(task.status[0],"tower_card_bottom_occluded_"+team_id,
             v.observed_pair_only&&v.missing_slot==0?"true":"false");
           add(task.status[0],"tower_card_measured_"+team_id,
@@ -7808,7 +7828,7 @@ private:
           const std::string pending_en=short_top_hold?"TOP UNVERIFIED / DISPLAY HOLD":
             unknown_layer==2?"TOP UNVERIFIED":
             unknown_layer==0?"BASE UNVERIFIED":unknown_layer==1?"MIDDLE UNVERIFIED":"";
-          const std::string action=v.observed_pair_only?(v.missing_slot==0?"塔体续接·底层遮挡":"检测两层·几何待量测"):!pending_zh.empty()?pending_zh:
+          const std::string action=v.observed_pair_only?(v.missing_slot==0?"塔体续接·底层遮挡":v.missing_slot_state=="DEPTH_UNAVAILABLE"?"两层检出·深度缺测":v.missing_slot_state=="TOP_DETECTED_UNVERIFIED"?"塔顶候选·几何待查":"检测两层·几何待量测"):!pending_zh.empty()?pending_zh:
             v.projected_unconfirmed?"缺槽外形假设·未确认":v.single_slot_history?"单层锚定·待复核":t.held?"历史复核":v.projected_history?"缺测槽位·待复核":v.remembered_full?"底层出画·待复核":
             v.partial_supported?"底层局部·待复核":current_action=="NO_ACT"?"暂无翻转建议":
             current_action=="QUARTER_TURN"?"翻转90°":current_action=="HALF_TURN"?"翻转180°":
@@ -9455,41 +9475,61 @@ private:
         }else if(!job.targeted()&&job.zoom_mode>=3){
           splitZoom(job,assoc,decisions,split,start);
         }
-        // Real current ROI model outputs enter the existing ROI-keypoint and
-        // RGB-D checks. Appending preserves every original global index.
+        // Keep current model top proposals even when Seg missed the token.
+        // Depth surfaces remain provisional inputs to the existing CAD checks.
         if(job.zoom_mode==7&&job.crop_top_search&&job.pair_search.valid()&&
            job.rgbd.depth&&job.rgbd.info&&coherent(job.rgbd)&&fresh(job.stamp_ns)){
           const int upper_index=job.pair_search.upper;
           const auto& masks=job.seg_frame.instances;
-          const auto* upper=upper_index>=0&&size_t(upper_index)<global_seg?
-            &masks[size_t(upper_index)].box:nullptr;
+          const auto* upper=job.local_layers?&job.local_layers->at(1).box:
+            upper_index>=0&&size_t(upper_index)<global_seg?&masks[size_t(upper_index)].box:nullptr;
           const auto& depth=*job.rgbd.depth;
           const int bytes=depth.encoding=="16UC1"?2:depth.encoding=="32FC1"?4:0;
+          job.pose_top_reasons.assign(job.zoom_pose.size(),"OBSERVED");
           if(upper&&bytes&&!depth.is_bigendian&&depth.width==job.image->width&&depth.height==job.image->height){
+            // Copy the box because appending to the global Seg vector may reallocate it.
+            const auto upper_box=*upper;
             const auto sample=[&](int x,int y)->double{
               const size_t offset=size_t(y)*depth.step+size_t(x)*bytes;
               if(offset+bytes>depth.data.size())return 0.;
               if(bytes==2){uint16_t z;std::memcpy(&z,depth.data.data()+offset,2);return .001*z;}
               float z;std::memcpy(&z,depth.data.data()+offset,4);return z;
             };
+            const auto accept=[&](const nvwa::SegInstance& candidate,const nvwa::PoseBox& pose,bool pose_depth){
+              job.roi_top_candidates.push_back(candidate.box);
+              for(const auto& old:job.seg_frame.instances)
+                if(old.box.class_id==2&&nvwa::bboxIoU(candidate.box,old.box)>.50)return false;
+              if(job.seg_frame.instances.size()>=32||job.pose_boxes.size()>=100)return false;
+              job.pose_boxes.reserve(job.pose_boxes.size()+1);
+              job.seg_frame.instances.reserve(job.seg_frame.instances.size()+1);
+              auto kept=candidate;
+              job.pose_boxes.push_back(pose);
+              job.seg_frame.instances.push_back(std::move(kept));
+              if(pose_depth)job.pose_depth_top_boxes.push_back(candidate.box);
+              ++job.crop_top_added;++job.zoom_added;
+              return true;
+            };
             for(size_t j=0;j<job.zoom_seg.size()&&job.crop_top_added==0;++j){
               if(!fresh(job.stamp_ns)||steadyNs()-start>=4000000LL)break;
               const int pi=assoc.seg_to_pose.at(j);
               const auto& candidate=job.zoom_seg[j];
               if(pi<0||job.zoom_pose[size_t(pi)].class_id!=2||job.zoom_pose[size_t(pi)].score<.50||
-                 !nvwa::b132::currentRoiTop(candidate,*upper,job.image->width,job.image->height,
+                 !nvwa::b132::currentRoiTop(candidate,upper_box,job.image->width,job.image->height,
                    job.rgbd.info->k[4],sample))continue;
-              bool duplicate=false;
-              for(const auto& old:job.seg_frame.instances)if(old.box.class_id==2&&
-                  nvwa::bboxIoU(candidate.box,old.box)>.50)duplicate=true;
-              if(duplicate||job.seg_frame.instances.size()>=32||job.pose_boxes.size()>=100)continue;
-              // Reserve before mutating either collection.
-              job.pose_boxes.reserve(job.pose_boxes.size()+1);
-              job.seg_frame.instances.reserve(job.seg_frame.instances.size()+1);
-              auto kept=candidate;
-              job.pose_boxes.push_back(job.zoom_pose[size_t(pi)]);
-              job.seg_frame.instances.push_back(std::move(kept));
-              ++job.crop_top_added;++job.zoom_added;decisions[j]="CURRENT_ROI_TOP_TO_GEOMETRY";
+              if(accept(candidate,job.zoom_pose[size_t(pi)],false))decisions[j]="CURRENT_ROI_TOP_TO_GEOMETRY";
+            }
+            for(size_t i=0;i<job.zoom_pose.size()&&job.crop_top_added==0;++i){
+              if(!fresh(job.stamp_ns)||steadyNs()-start>=4000000LL)break;
+              const auto& pose=job.zoom_pose[i];
+              if(pose.class_id!=2||pose.score<.85)continue;
+              ++job.pose_top_attempted;
+              if(nvwa::b132::currentTopPose(pose,upper_box,job.image->width,job.image->height))
+                job.roi_top_candidates.push_back(pose);
+              const char* reason="NOT_RUN";
+              const auto candidate=nvwa::b132::poseDepthTop(pose,upper_box,
+                job.image->width,job.image->height,job.rgbd.info->k[4],sample,&reason);
+              job.pose_top_reasons[i]=reason;
+              if(candidate&&accept(*candidate,pose,true))++job.pose_top_added;
             }
           }
         }
@@ -9553,6 +9593,9 @@ private:
     add(meta,"pose_raw",std::to_string(job.zoom_pose_raw));add(meta,"seg_raw",std::to_string(job.zoom_seg_raw));
     add(meta,"pose_kept",std::to_string(job.zoom_pose.size()));add(meta,"seg_kept",std::to_string(job.zoom_seg.size()));
     add(meta,"pose_reason",job.zoom_pose_reason);add(meta,"seg_reason",job.zoom_seg_reason);add(meta,"merge_reason",merge_reason);
+    add(meta,"b132_pose_top_attempted",std::to_string(job.pose_top_attempted));
+    add(meta,"b132_pose_top_added",std::to_string(job.pose_top_added));
+    add(meta,"b132_top_candidate_count",std::to_string(job.roi_top_candidates.size()));
     add(meta,"b132_crop_top_added",std::to_string(job.crop_top_added));
     add(meta,"b132_top_search",job.crop_top_search?"true":"false");
     add(meta,"novel_pairs",std::to_string(add_s.size()));add(meta,"added",std::to_string(job.zoom_added));
@@ -9568,7 +9611,7 @@ private:
       add(r,"box",cv::format("%.2f,%.2f,%.2f,%.2f",b.x1,b.y1,b.x2,b.y2));add(r,"decision",decision);
       trace.status.push_back(std::move(r));
     };
-    for(size_t i=0;i<job.zoom_pose.size();++i)row("b128/zoom/pose",i,job.zoom_pose[i],"OBSERVED");
+    for(size_t i=0;i<job.zoom_pose.size();++i)row("b128/zoom/pose",i,job.zoom_pose[i],i<job.pose_top_reasons.size()?job.pose_top_reasons[i]:"OBSERVED");
     for(size_t i=0;i<job.zoom_seg.size();++i)row("b128/zoom/seg",i,job.zoom_seg[i].box,decisions[i]);
     trace_pub_->publish(trace);
   }

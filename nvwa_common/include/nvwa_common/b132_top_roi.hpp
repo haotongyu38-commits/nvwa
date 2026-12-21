@@ -56,4 +56,74 @@ bool currentRoiTop(const SegInstance& top,const PoseBox& upper,
   const double mh=(b.y2-b.y1)*z/fy,mw=(b.x2-b.x1)*z/fy;
   return mh>=.08&&mh<=.30&&mw>=.08&&mw<=.40;
 }
+// A current model proposal can be reported while its metric shape is unknown.
+inline bool currentTopPose(const PoseBox& box,const PoseBox& upper,int w,int h){
+  if(box.class_id!=2||!std::isfinite(box.score)||box.score<.90||box.score>1.||
+     !std::isfinite(box.x1)||!std::isfinite(box.y1)||!std::isfinite(box.x2)||!std::isfinite(box.y2)||
+     !std::isfinite(upper.x1)||!std::isfinite(upper.y1)||!std::isfinite(upper.x2)||!std::isfinite(upper.y2)||
+     box.x1<0||box.y1<0||box.x2>w||box.y2>h||box.x2-box.x1<16||box.y2-box.y1<16||
+     upper.x2<=upper.x1||upper.y2<=upper.y1)return false;
+  const double uw=upper.x2-upper.x1,uh=upper.y2-upper.y1;
+  const double bw=box.x2-box.x1,bh=box.y2-box.y1;
+  const double overlap=std::max(0.,std::min(double(box.x2),double(upper.x2))-
+    std::max(double(box.x1),double(upper.x1)));
+  return bw>=.25*uw&&bw<=.90*uw&&bh>=.25*uh&&bh<=.85*uh&&
+    overlap>=.55*std::min(uw,bw)&&(box.y1+box.y2)*.5<upper.y1&&
+    box.y2>=upper.y1-.35*uh&&box.y2<=upper.y1+.20*uh;
+}
+// A YOLO pose top is a model proposal. Native depth supplies its observed
+// surface when the segmentation network misses that object.
+template<class Depth>
+std::optional<SegInstance> poseDepthTop(const PoseBox& box,const PoseBox& upper,
+    int width,int height,double fy,Depth depth,const char** reason=nullptr){
+  const auto reject=[&](const char* why)->std::optional<SegInstance>{
+    if(reason)*reason=why;return {};
+  };
+  if(width<32||height<32||width>4096||height>4096||!(fy>0.)||
+     box.class_id!=2||box.score<.85||box.score>1.||
+     !std::isfinite(box.x1)||!std::isfinite(box.y1)||
+     !std::isfinite(box.x2)||!std::isfinite(box.y2)||
+     box.x1<4||box.y1<4||box.x2>width-4||box.y2>height-4||
+     box.x2-box.x1<16||box.y2-box.y1<16||
+     box.y2>upper.y1+.20*(upper.y2-upper.y1)||
+     (box.y1+box.y2)*.5>=upper.y1)return reject("POSE_POSITION_OR_SCORE");
+  std::vector<double> seed;
+  for(int y=0;y<10;++y)for(int x=0;x<10;++x){
+    const double z=depth(int(box.x1+(.2+.6*(x+.5)/10)*(box.x2-box.x1)),
+      int(box.y1+(.2+.6*(y+.5)/10)*(box.y2-box.y1)));
+    if(std::isfinite(z)&&z>=.30&&z<=4.)seed.push_back(z);
+  }
+  if(seed.size()<50)return reject("POSE_DEPTH_SEED");
+  std::sort(seed.begin(),seed.end());const double center=seed[seed.size()/2];
+  const double band=.025+.003*center*center;
+  if(std::count_if(seed.begin(),seed.end(),[&](double v){return std::abs(v-center)<=band;})<.70*seed.size())
+    return reject("POSE_DEPTH_SPREAD");
+  const double mh=(box.y2-box.y1)*center/fy,mw=(box.x2-box.x1)*center/fy;
+  if(mh<.08||mh>.30||mw<.08||mw>.40)return reject("POSE_DEPTH_SIZE");
+  int edge_support=0;
+  for(int side=0;side<4;++side){
+    int valid=0,different=0;
+    for(int k=0;k<7;++k){
+      const double t=.15+.7*(k+.5)/7;
+      const int x=int(side<2?(side?box.x2+3:box.x1-3):box.x1+t*(box.x2-box.x1));
+      const int y=int(side>=2?(side==3?box.y2+3:box.y1-3):box.y1+t*(box.y2-box.y1));
+      const double z=depth(x,y);
+      if(std::isfinite(z)&&z>.15&&z<8.){++valid;different+=std::abs(z-center)>.08;}
+    }
+    if(valid>=3&&different>=.60*valid)++edge_support;
+  }
+  if(edge_support<1)return reject("POSE_DEPTH_BOUNDARY");
+  SegInstance mask;mask.box=box;mask.mask.resize(size_t(width)*height);
+  int points=0;
+  for(int y=int(std::ceil(box.y1));y<int(box.y2);++y)
+    for(int x=int(std::ceil(box.x1));x<int(box.x2);++x){
+      const double z=depth(x,y);
+      if(std::isfinite(z)&&std::abs(z-center)<=band){
+        mask.mask[size_t(y)*width+x]=1;++points;
+      }
+    }
+  if(points<64||!currentRoiTop(mask,upper,width,height,fy,depth))return reject("POSE_DEPTH_SUPPORT");
+  if(reason)*reason="POSE_DEPTH_TOP";
+  return mask;
+}
 } // namespace nvwa::b132

@@ -229,6 +229,45 @@ int main(){
  for(auto& l:known.layer){l.box[0]+=74;l.box[2]+=74;}
  const auto uncovered=observedTowerPreview({},occ_input,{known},occlusion_tracker,3280000000LL);
  assert(uncovered.size()==1&&uncovered[0].value.id==known_id&&uncovered[0].value.missing_slot==2);
+ // Two real current model masks can continue identity during a depth hole.
+ ObservationTracker pixel_tracker;auto pixel_pair=pairs.front();
+ std::vector<TowerDisplaySample> pixel_input;
+ observedTowerPreview({},pixel_input,{pixel_pair},pixel_tracker,1000000000);
+ pixel_input.clear();
+ const auto pixel_start=observedTowerPreview({},pixel_input,{pixel_pair},pixel_tracker,1030000000);
+ assert(pixel_start.size()==1);
+ std::vector<PoseBox> pixel_boxes;
+ for(const auto& l:pixel_pair.layer)
+   pixel_boxes.push_back({float(l.box[0]),float(l.box[1]),float(l.box[2]),float(l.box[3]),.97f,l.color});
+ ObservationTracker pixel_cold;
+ assert(pixel_cold.recoverPixelPair({},pixel_boxes,1280,720,[](int,int){return 0.;},1060000000).empty());
+ assert(pixel_tracker.recoverPixelPair({},pixel_boxes,1280,720,[](int,int){return .6;},1060000000).empty());
+ assert(pixel_tracker.recoverPixelPair({},pixel_boxes,1280,720,[](int,int){return 2.5;},1060000000).empty());
+ for(int frame=2;frame<20;++frame){
+   pixel_input.clear();
+   const auto active=observedTowerPreview({},pixel_input,{},pixel_tracker,1000000000LL+30000000LL*frame,
+     {},1280,720,[](int,int){return 0.;},{},pixel_boxes);
+   assert(active.size()==1&&active[0].value.id==pixel_start[0].value.id);
+   assert(active[0].value.missing_slot_state=="DEPTH_UNAVAILABLE"&&active[0].value.current);
+   assert(!active[0].held&&!active[0].value.anchor_valid&&active[0].value.action=="NO_ACT");
+ }
+ pixel_boxes.pop_back();
+ pixel_input.clear();
+ assert(observedTowerPreview({},pixel_input,{},pixel_tracker,1630000000,
+   {},1280,720,[](int,int){return 0.;},{},pixel_boxes).empty());
+ // A supported current top changes the candidate type while preserving ID.
+ ObservationTracker candidate_tracker;std::vector<TowerDisplaySample> candidate_input;
+ observedTowerPreview({},candidate_input,{pixel_pair},candidate_tracker,1000000000);
+ candidate_input.clear();
+ const auto base_candidate=observedTowerPreview({},candidate_input,{pixel_pair},candidate_tracker,1030000000);
+ const auto& upper_box=pixel_pair.layer[1].box;
+ PoseBox top_box{float(upper_box[0]+10),float(upper_box[1]-50),float(upper_box[2]-10),float(upper_box[1]),.95,2};
+ candidate_input.clear();
+ const auto with_top=observedTowerPreview({},candidate_input,{pixel_pair},candidate_tracker,1060000000,
+   {},0,0,{}, {top_box});
+ assert(with_top.size()==1&&with_top[0].value.id==base_candidate[0].value.id);
+ assert(with_top[0].value.type=="BBT PARTIAL"&&with_top[0].value.missing_slot_state=="TOP_DETECTED_UNVERIFIED");
+ assert(!with_top[0].value.metric_full_observed&&!with_top[0].value.anchor_valid&&with_top[0].semantic_action=="UNKNOWN");
  // Top certification updates preserve the independently established identity.
  ObservationTracker top_tracker;
  ViewObservation top{{100,100,200,300},"BB",1.,2.3,true,99};

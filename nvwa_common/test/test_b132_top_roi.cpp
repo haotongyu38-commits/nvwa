@@ -19,4 +19,24 @@ int main(){
  assert(!nvwa::b132::currentRoiTop(bad,hi,1280,720,600,[](int,int){return 1.5;}));
  assert(!nvwa::b132::currentRoiTop(top,hi,1280,720,600,
    [](int x,int){return x<570?1.0:2.5;}));
+ const nvwa::PoseBox pose{530,170,610,250,.95,2};
+ const auto surface=[](int x,int y){
+   return ((x>=530&&x<610&&y>=170&&y<250)||
+           (x>=500&&x<640&&y>=250&&y<390))?1.5:3.0;
+ };
+ const char* why="";
+ auto depth_top=nvwa::b132::poseDepthTop(pose,hi,1280,720,600,surface,&why);
+ assert(depth_top&&std::string(why)=="POSE_DEPTH_TOP");
+ assert(depth_top->mask[size_t(200)*1280+550]&&
+   !depth_top->mask[size_t(100)*1280+550]);
+ assert(!nvwa::b132::poseDepthTop(pose,hi,1280,720,600,[](int,int){return 0.;}));
+ assert(!nvwa::b132::poseDepthTop(pose,hi,1280,720,600,[](int,int){return 1.5;}));
+ auto false_top=pose;false_top.class_id=0;
+ assert(!nvwa::b132::poseDepthTop(false_top,hi,1280,720,600,surface));
+ false_top=lo;false_top.class_id=2;false_top.score=.95;
+ assert(!nvwa::b132::poseDepthTop(false_top,hi,1280,720,600,surface));
+ assert(nvwa::b132::currentTopPose(pose,hi,1280,720));
+ assert(!nvwa::b132::currentTopPose(false_top,hi,1280,720));
+ auto low_pose=pose;low_pose.score=.89;
+ assert(!nvwa::b132::currentTopPose(low_pose,hi,1280,720));
 }
