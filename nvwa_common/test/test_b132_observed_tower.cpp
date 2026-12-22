@@ -1,5 +1,6 @@
 #include <nvwa_common/b132_observed_preview.hpp>
 #include <nvwa_common/b132_native_crop.hpp>
+#include <nvwa_common/b132_pair_depth.hpp>
 #include <cassert>
 #include <iostream>
 #include <limits>
@@ -77,7 +78,34 @@ static void testPairTopPreview(){
  auto stale=pair;stale.current=false;
  assert(!showCurrentPairTop(stale,PairTopEvidence::MeasuredContact));
 }
+static void testStaticPairDepth(){
+ const int width=180,height=180;
+ std::array<SegInstance,2> pair;
+ for(int k=0;k<2;++k){
+   auto& seg=pair[k];
+   seg.box={30.f,float(80-50*k),100.f,float(130-50*k),.9f,0};
+   seg.mask.resize(width*height);
+   for(int y=int(seg.box.y1);y<int(seg.box.y2);++y)
+     for(int x=int(seg.box.x1);x<int(seg.box.x2);++x)
+       seg.mask[y*width+x]=1;
+ }
+ auto changed=pair;
+ assert(sameStaticPairMasks(pair,changed,width,height));
+ for(int y=90;y<110;++y)for(int x=60;x<80;++x)changed[0].mask[y*width+x]=0;
+ assert(!sameStaticPairMasks(pair,changed,width,height));
+ changed=pair;
+ changed[1].box.class_id=1;
+ assert(!sameStaticPairMasks(pair,changed,width,height));
+ assert(consecutivePairDepthFrames(1100000000,1066666667,1033333333));
+ assert(!consecutivePairDepthFrames(1100000000,1040000000,1010000000));
+ assert(!consecutivePairDepthFrames(1100000000,1100000000,1060000000));
+ assert(staticPairDepthMedian(2.55,2.50,2.51)==2.51);
+ assert(staticPairDepthMedian(0.,2.50,2.51)==0.);
+ assert(staticPairDepthMedian(2.3,2.50,2.51)==2.3);
+ assert(staticPairDepthMedian(2.6,2.50,2.51)==2.6);
+}
 int main(){
+ testStaticPairDepth();
  testNativeCrop();
  testPairTopPreview();
  // Sloping seam: 25% bounding-box overlap, but the two masks touch in every column.

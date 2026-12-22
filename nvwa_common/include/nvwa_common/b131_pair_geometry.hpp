@@ -3,6 +3,7 @@
 #include <nvwa_common/b130_stack_preview.hpp>
 #include <nvwa_common/b131_far_face.hpp>
 #include <nvwa_common/b132_plane_consensus.hpp>
+#include <functional>
 
 namespace nvwa::b131 {
 // The verified pair contains two current base layers and no TOP evidence.
@@ -12,7 +13,8 @@ struct VerifiedPair {
 };
 struct PairAudit {
   std::array<int,2> train{},held{},corners{};
-  std::array<double,2> support{{-1.,-1.}};
+  std::array<double,2> support{{-1.,-1.}},raw_support{{-1.,-1.}};
+  std::array<int,2> temporal_samples{};
   double single=-1.,top=-1.;
   int rejected_layer=-1;double rejected_support=-1.;int rejected_corners=-1;
   int volume_trials=0,pose_hypotheses=0;
@@ -73,7 +75,8 @@ template<class Sample,class Depth,class Budget>
 const char* checkPair(const SegInstance& lower,const SegInstance& upper,const std::array<PoseBox,2>& det,
     const cv::Mat& raw,const cv::Mat& hsv,bool rgb,const cv::Mat& K,const cv::Mat& D,
     const Eigen::Vector3d& up,Sample sample,Depth depth,Budget budget,bool band_step,PairAudit& a,
-    std::optional<VerifiedPair>* verified=nullptr,bool optical_level_assumed=false,bool current_recovery=false,bool separate_yaw=false){
+    std::optional<VerifiedPair>* verified=nullptr,bool optical_level_assumed=false,bool current_recovery=false,bool separate_yaw=false,
+    const std::function<double(int,int)>& temporal_depth={}){
   if(verified)verified->reset();
   if(!up.allFinite()||std::abs(up.norm()-1.)>1e-5)return "PAIR_GRAVITY";
   if(raw.empty()||hsv.empty())return "PAIR_INPUT";
@@ -82,7 +85,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   for(int k=0;k<2;++k)if(layers(k).box.class_id<0||layers(k).box.class_id>1)return "PAIR_INPUT";
   const bool mixed=layers(0).box.class_id!=layers(1).box.class_id;
   std::array<std::optional<LocalCube>,2> cubes;
-  std::array<std::vector<PhysicalSample>,2> hold;
+  std::array<std::vector<PhysicalSample>,2> hold,raw_hold;
   std::vector<PhysicalSample> train;
   cv::Mat mask=cv::Mat::zeros(raw.size(),CV_8U);
   std::array<cv::Rect,2> support_bounds;
@@ -107,8 +110,24 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
       const auto p=s.pixel;
       if(!bounds.contains(p)||layers(1-k).mask[size_t(p.y)*raw.cols+p.x])continue;
       const unsigned hash=unsigned(p.x)*2654435761u+unsigned(p.y)*2246822519u;
-      if((hash>>30)==0){hold[k].push_back(s);withheld[k].at<uint8_t>(p-bounds.tl())=1;}
-      else {points.push_back(s.point);train.push_back(s);}
+      const bool reserved=(hash>>30)==0;
+      auto observation=s;
+      if(temporal_depth){
+        if(reserved)raw_hold[k].push_back(s);
+        const double z=temporal_depth(p.x,p.y);
+        if(std::isfinite(z)&&z>=.25&&z<=4.&&s.point.z()>.25&&std::abs(z-s.point.z())<=.065&&
+           std::abs(z-s.point.z())>1e-5){
+          observation.point*=z/s.point.z();
+          ++a.temporal_samples[k];
+        }
+      }
+      if(reserved){
+        hold[k].push_back(observation);
+        withheld[k].at<uint8_t>(p-bounds.tl())=1;
+      }else {
+        points.push_back(observation.point);
+        train.push_back(observation);
+      }
     }
     a.train[k]=int(points.size());a.held[k]=int(hold[k].size());
     if(points.size()<80||hold[k].size()<40)return "PAIR_SPARSE";
@@ -207,6 +226,15 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
           rejected="PAIR_REFIT_HOLDOUT_OR_KPT";
           a.support=support;a.corners=corners;
           return false;
+        }
+      }
+      if(temporal_depth){
+        // The temporal cloud must still explain the directly observed layer.
+        // Keep the native current-ray mask, free-space, corners and contact
+        // tests in addition to the independent denoised holdout.
+        a.raw_support[k]=supportOn(refit?volume.cells[k]:*cubes[k],raw_hold[k]);
+        if(a.raw_support[k]<.68){
+          rejected="PAIR_CURRENT_DEPTH";return false;
         }
       }
       const auto& b=volume.boxes[k];

@@ -9,6 +9,7 @@
 #include <nvwa_common/b131_far_instance.hpp>
 #include <nvwa_common/b131_pair_geometry.hpp>
 #include <nvwa_common/b132_observed_preview.hpp>
+#include <nvwa_common/b132_pair_depth.hpp>
 #include <nvwa_common/b132_native_crop.hpp>
 #include <nvwa_common/b132_top_roi.hpp>
 #include <nvwa_common/b132_discovery.hpp>
@@ -4468,6 +4469,58 @@ private:
         if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
         float v;std::memcpy(&v,ptr,4);return v;
       };
+      std::function<double(int,int)> temporal_depth;
+      const char* static_depth_mode=std::getenv("B132_STATIC_PAIR_DEPTH");
+      if(job.zoom_mode==7&&static_depth_mode&&std::string_view(static_depth_mode)=="1"&&
+         job.local_layers&&depth_delta==0&&info_delta==0&&!job.rgbd.cached_calibration&&within()){
+        const auto recent=pair_depth_history_[0];
+        const auto older=pair_depth_history_[1];
+        pair_depth_history_={PairDepthFrame{job.sequence,job.rgbd.calibration_epoch,job.stamp_ns,depth,
+            job.local_layers},recent};
+        const auto compatible=[&](const PairDepthFrame& h){
+          return h.depth&&h.layers&&h.epoch==job.rgbd.calibration_epoch&&
+            h.depth->width==d.width&&h.depth->height==d.height&&h.depth->encoding==d.encoding&&
+            h.depth->header.frame_id==d.header.frame_id;
+        };
+        if(compatible(recent)&&compatible(older)&&job.sequence>recent.sequence&&
+           job.sequence-recent.sequence==1&&recent.sequence>older.sequence&&recent.sequence-older.sequence==1&&
+           nvwa::b132::consecutivePairDepthFrames(job.stamp_ns,recent.stamp,older.stamp)&&
+           nvwa::b132::sameStaticPairMasks(*job.local_layers,*recent.layers,int(d.width),int(d.height))&&
+           nvwa::b132::sameStaticPairMasks(*job.local_layers,*older.layers,int(d.width),int(d.height))&&within()){
+          const auto read_depth=[bytes](const Image& source,int x,int y){
+            const auto* ptr=source.data.data()+size_t(y)*source.step+size_t(x)*bytes;
+            if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
+            float v;std::memcpy(&v,ptr,4);return double(v);
+          };
+          // Compare depth at distributed tile centres before enabling pixelwise
+          // median. Also require the previous masks to contain each pixel.
+          bool same_surface=true;
+          for(const auto& layer:*job.local_layers){
+            int consistent=0;
+            const auto& b=layer.box;
+            for(double dy:{.3,.5,.7})for(double dx:{.3,.5,.7}){
+              const int x=int(b.x1+dx*(b.x2-b.x1)),y=int(b.y1+dy*(b.y2-b.y1));
+              const double z=pair_depth(x,y),z1=read_depth(*recent.depth,x,y),z2=read_depth(*older.depth,x,y);
+              if(z>=1.5&&z<=4.&&std::abs(z-z1)<=.090&&std::abs(z-z2)<=.090)++consistent;
+            }
+            same_surface=same_surface&&consistent>=6;
+          }
+          if(same_surface){
+            temporal_depth=[&,recent,older,read_depth](int x,int y){
+              const double current=pair_depth(x,y);
+              const size_t i=size_t(y)*d.width+x;
+              for(size_t k=0;k<2;++k){
+                if(!job.local_layers->at(k).mask[i])continue;
+                if(!recent.layers->at(k).mask[i]||!older.layers->at(k).mask[i]||
+                   recent.layers->at(1-k).mask[i]||older.layers->at(1-k).mask[i])return current;
+                return nvwa::b132::staticPairDepthMedian(current,read_depth(*recent.depth,x,y),
+                  read_depth(*older.depth,x,y));
+              }
+              return current;
+            };
+          }
+        }
+      }
       nvwa::b131::PairAudit audit;
       const auto evaluate_pair=[&]()->const char*{
         if(job.zoom_mode!=7&&!job.crop_pass)return "PAIR_NO_CROP";
@@ -4482,7 +4535,8 @@ private:
         return nvwa::b131::checkPair(job.pairMask(0),job.pairMask(1),det,color_raw,hsv,im.encoding=="rgb8",
           K,D,gravity_up,sample,pair_depth,within,job.far_band_step,audit,&job.verified_pair,
           job.zoom_mode==7&&!use_imu_gravity_&&gravity_frame_.empty()&&level_assumed_,job.zoom_mode==7,
-          job.zoom_mode==7&&std::getenv("B132_LAYER_YAW")&&std::string_view(std::getenv("B132_LAYER_YAW"))=="1");
+          job.zoom_mode==7&&std::getenv("B132_LAYER_YAW")&&std::string_view(std::getenv("B132_LAYER_YAW"))=="1",
+          temporal_depth);
       };
       const char* verdict="PAIR_ERROR";
       try{verdict=evaluate_pair();}catch(const std::exception&){verdict="PAIR_ERROR";}
@@ -4500,6 +4554,8 @@ private:
         add(row,"b132_last_failed_check",audit.rejected_support<.78?
           (audit.rejected_corners<4?"DEPTH_AND_KPT":"DEPTH"):"KPT");
       }
+      add(row,"b132_pair_static_depth_samples",cv::format("%d,%d",audit.temporal_samples[0],audit.temporal_samples[1]));
+      add(row,"b132_pair_current_depth_support",cv::format("%.4f,%.4f",audit.raw_support[0],audit.raw_support[1]));
       add(row,"b131_pair_train",cv::format("%d,%d",audit.train[0],audit.train[1]));
       add(row,"b131_pair_held",cv::format("%d,%d",audit.held[0],audit.held[1]));
       add(row,"b131_pair_corners",cv::format("%d,%d",audit.corners[0],audit.corners[1]));
@@ -5063,6 +5119,14 @@ private:
   // across frames that observed the same detection, so nothing is inferred
   // from a different object, a stale frame or a moved tower.
   std::vector<nvwa::FarCloudHistoryFrame> far_cloud_history_;
+  struct PairDepthFrame {
+    uint64_t sequence=0,epoch=0;
+    int64_t stamp=0;
+    Image::ConstSharedPtr depth;
+    std::shared_ptr<const std::array<nvwa::SegInstance,2>> layers;
+  };
+  std::array<PairDepthFrame,2> pair_depth_history_{};
+
   size_t drawVerifiedUpper(const GeometryRequest& r,const std::vector<WeightedRow>& weighted,
       const std::vector<WeightedRow>& inferred_only,Array& task,cv::Mat& img,
       size_t& pose_supported,size_t& partial_count,size_t& inferred_count){
@@ -5513,6 +5577,7 @@ private:
     std::array<CroppedBaseVerdict,4> cropped_base_verdict{};
     const auto reset_consensus=[&](bool reset_display=true){
       ++cert_reset_count;
+      pair_depth_history_={};
       multi_tower_rotation=0;b121_tracker_.reset();
       if(reset_display){face_preview_={};upper_filter_={};++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();observed_tower_tracker.reset();card_stability.reset();cropped_base_verdict={};weighted_tracker_.reset();}
       // Expired RGB-D work is not evidence that an object disappeared. Keep material
@@ -7717,6 +7782,7 @@ private:
           if(!dst.empty())dst+="|";dst+=reason;
         };
         size_t held_towers=0,complete_towers=0,three_layer_towers=0,wrong_towers=0,short_top_holds=0,image_supported_holds=0;
+        size_t current_full_three_layer=0;
         size_t card_held_cards=0;long long card_held_max_age_ms=0;
         add(task.status[0],"tower_debug_team",flip_target_=="RED_UP"?"RED":flip_target_=="BLUE_UP"?"BLUE":"UNKNOWN");
         std::string debug_tower_codes;
@@ -7844,6 +7910,7 @@ private:
             raw_matches==1&&raw!=tower_display_input.end()&&raw->current&&!t.held?raw->type:"",
             v.metric_full_observed,history_structure||t.held||v.remembered_full||v.projected_history||v.single_slot_history,
             v.projected_unconfirmed,v.partial_supported);
+          current_full_three_layer+=debug_state.structure=="FULL";
           if(shown_towers.size()<=3||std::count(debug_tower_codes.begin(),debug_tower_codes.end(),',')<2){
             if(!debug_tower_codes.empty())debug_tower_codes+=", ";
             debug_tower_codes+="ID"+std::to_string(v.id)+":"+debug_state.code;
@@ -8001,6 +8068,7 @@ private:
         add(task.status[0],"card_held_max_age_ms",std::to_string(card_held_max_age_ms));
         add(task.status[0],"tower_display_short_top_holds",std::to_string(short_top_holds));
         add(task.status[0],"tower_display_image_supported_holds",std::to_string(image_supported_holds));
+        add(task.status[0],"tower_current_full_three_layer",std::to_string(current_full_three_layer));
         add(task.status[0],"tower_display_complete",std::to_string(complete_towers));
         add(task.status[0],"tower_display_three_layer",std::to_string(three_layer_towers));
         add(task.status[0],"tower_display_wrong",std::to_string(wrong_towers));

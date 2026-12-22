@@ -275,6 +275,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   }
   const auto current=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current;});
   const auto full=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current&&c.structure=="FULL";});
+  const auto contact=std::count_if(cards.begin(),cards.end(),[](const Card& c){return c.current&&c.top_contact;});
   // The tower count on this panel is the DISPLAYED card count. A card kept on
   // screen through a short evidence gap by the display hysteresis is shown in
   // grey and counted in "历史", never as current: the panel must not flicker
@@ -295,8 +296,9 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   const auto held_count=size_t(displayed)-size_t(current);
   put("显示 "+std::to_string(displayed)+" 座塔（当前 "+std::to_string(current)+
       " · 保持 "+std::to_string(held_count)+"）",16,34,24,white);
-  put("完整 "+std::to_string(full)+"   待确认 "+std::to_string(current-full)+
-      "   历史 "+std::to_string(cards.size()-size_t(current)),16,66,19,muted);
+  put("完整 "+std::to_string(full)+"   三层接触 "+std::to_string(contact)+
+      "   待确认 "+std::to_string(current-full-contact)+
+      "   历史 "+std::to_string(cards.size()-size_t(current)),16,66,17,muted);
   put(target=="RED_UP"?"红队":target=="BLUE_UP"?"蓝队":"队伍未设",16,95,18,
       target=="RED_UP"?red:target=="BLUE_UP"?blue:muted);
   put("RGB "+rgb+"  GEO "+geo+" FPS",130,95,15,muted);
