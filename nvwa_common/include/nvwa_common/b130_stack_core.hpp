@@ -22,15 +22,29 @@ inline double q(std::vector<double> a,double t){if(a.empty())return 0.;size_t k=
 inline double first(V r,V c){double lo=0.,hi=INFINITY;for(int k=0;k<3;++k){if(std::abs(r[k])<1e-10){if(std::abs(c[k])>h)return INFINITY;continue;}double a=(c[k]-h)/r[k],b=(c[k]+h)/r[k];lo=std::max(lo,std::min(a,b));hi=std::min(hi,std::max(a,b));if(lo>hi)return INFINITY;}return lo>.15&&lo<=4.?lo:INFINITY;}
 inline double shell(V p,V c){V a=sub(p,c);return std::max({std::abs(a[0]),std::abs(a[1]),std::abs(a[2])})-h;}
 inline double robust(double x){x=std::abs(x);return x<.012?x*x/.024:std::min(.10,x-.006);}
-struct Fit {bool valid=false;Ax axes{};std::array<V,2> c{};double height=0.,cost=INFINITY,contact=0.;const char* reason="NO_FIT";};
+struct Fit {
+  bool valid=false;
+  Ax axes{};
+  std::array<V,2> c{};
+  double height=0.,cost=INFINITY,contact=0.;
+  const char* reason="NO_FIT";
+  Ax upper_axes{};
+  bool separate=false;
+  const Ax& frame(int j)const{return separate&&j==1?upper_axes:axes;}
+};
 inline double contact(const std::array<V,2>& c){return std::max(0.,e-std::abs(c[0][0]-c[1][0]))*std::max(0.,e-std::abs(c[0][1]-c[1][1]))/(e*e);}
 // Labels are optional. A separately segmented pair can constrain the fit to
 // its measured layers. The material/merged-mask fit still partitions by height.
 template<class Budget> Fit fit(const std::vector<V>& cloud,const Ax& axes,Budget budget,
-    const std::vector<unsigned char>& labels={}){
+    const std::vector<unsigned char>& labels={},const Ax* upper=nullptr){
   Fit f;f.axes=axes;
   if(cloud.size()<150||cloud.size()>1600||!validAxes(axes)||
      (!labels.empty()&&labels.size()!=cloud.size())){f.reason="INVALID_INPUT";return f;}
+  if(upper){
+    if(labels.size()!=cloud.size()||!validAxes(*upper)||dot((*upper)[2],axes[2])<.999999||
+       std::any_of(labels.begin(),labels.end(),[](auto k){return k>1;}))return f;
+    f.upper_axes=*upper;f.separate=true;
+  }
   struct Point {V position;V ray;double depth;unsigned char layer;};
   std::vector<Point> points;
   std::vector<double> zz,heights;
@@ -41,7 +55,7 @@ template<class Budget> Fit fit(const std::vector<V>& cloud,const Ax& axes,Budget
   for(size_t i=0;i<cloud.size();++i){
     const V v=cloud[i];
     if(!finite(v)||v[2]<=.25||v[2]>4.||std::abs(v[2]-zmed)>.55)continue;
-    const V w=local(v,axes);
+    const V w=local(v,f.frame(labels.empty()?0:labels[i]));
     const unsigned char layer=labels.empty()?2:labels[i];
     points.push_back({w,mul(w,1./v[2]),v[2],layer});
     heights.push_back(w[2]);
@@ -114,7 +128,9 @@ template<class Budget> Fit fit(const std::vector<V>& cloud,const Ax& axes,Budget
       const double s=cost(c);if(s<best){best=s;f.c=c;}
     }
   }
-  f.cost=best;f.contact=contact(f.c);
+  f.cost=best;auto aligned=f.c;
+  if(upper)aligned[1]=local(optical(f.c[1],*upper),axes);
+  f.contact=contact(aligned);
   if(f.contact<.55){f.reason="CONTACT";return f;}
   f.valid=true;f.reason="PROPOSED";return f;
 }
@@ -124,11 +140,11 @@ inline Evidence validate(const Fit& f,const std::vector<Ray>& rays){
   Evidence a;if(!f.valid||rays.size()<100||rays.size()>5000)return a;
   int inter=0,uni=0,obs=0,good=0,fr=0,vis=0;
   std::array<V,2> mn{{V{INFINITY,INFINITY,INFINITY},V{INFINITY,INFINITY,INFINITY}}},mx{{V{-INFINITY,-INFINITY,-INFINITY},V{-INFINITY,-INFINITY,-INFINITY}}};
-  for(auto r:rays){if(!finite(r.direction))continue;V d=local(r.direction,f.axes);double t0=first(d,f.c[0]),t1=first(d,f.c[1]);int j=t0<=t1?0:1;double t=std::min(t0,t1);bool hit=std::isfinite(t);bool zvalid=std::isfinite(r.z)&&r.z>.25&&r.z<=4.;double band=zvalid?std::max(.024,2.5*std::clamp(.0032*r.z*r.z,.006,.024)):.024;bool occ=hit&&zvalid&&r.z<t-band;bool predicted=hit&&!occ;
+  for(auto r:rays){if(!finite(r.direction))continue;V d=local(r.direction,f.axes);V du=f.separate?local(r.direction,f.upper_axes):d;double t0=first(d,f.c[0]),t1=first(du,f.c[1]);int j=t0<=t1?0:1;double t=std::min(t0,t1);bool hit=std::isfinite(t);bool zvalid=std::isfinite(r.z)&&r.z>.25&&r.z<=4.;double band=zvalid?std::max(.024,2.5*std::clamp(.0032*r.z*r.z,.006,.024)):.024;bool occ=hit&&zvalid&&r.z<t-band;bool predicted=hit&&!occ;
     inter+=predicted&&r.mask;uni+=predicted||r.mask;obs+=r.mask&&zvalid;
     if(!predicted||!zvalid)continue;
     ++vis;if(r.z>t+band){++fr;continue;}if(!r.mask||!r.material)continue;
-    ++good;++a.count[j];auto& b=a.pixel_box[j];b[0]=std::min(b[0],r.x);b[1]=std::min(b[1],r.y);b[2]=std::max(b[2],r.x);b[3]=std::max(b[3],r.y);V w=mul(d,r.z);for(int k=0;k<3;++k){mn[j][k]=std::min(mn[j][k],w[k]);mx[j][k]=std::max(mx[j][k],w[k]);}
+    ++good;++a.count[j];auto& b=a.pixel_box[j];b[0]=std::min(b[0],r.x);b[1]=std::min(b[1],r.y);b[2]=std::max(b[2],r.x);b[3]=std::max(b[3],r.y);V w=mul(j?du:d,r.z);for(int k=0;k<3;++k){mn[j][k]=std::min(mn[j][k],w[k]);mx[j][k]=std::max(mx[j][k],w[k]);}
   }
   a.iou=double(inter)/std::max(1,uni);a.support=double(good)/std::max(1,obs);a.free=double(fr)/std::max(1,vis);a.score=.55*a.iou+.45*a.support-2*a.free;
   bool spread=true;for(int j=0;j<2;++j){V span=sub(mx[j],mn[j]);std::sort(span.begin(),span.end());spread=spread&&a.count[j]>=25&&span[1]>.0875;}
@@ -152,13 +168,52 @@ inline std::vector<Ax> axesCandidates(const std::vector<V>& p,const std::vector<
  const size_t n=out.size();for(double angle:{-3.,3.,-6.,6.})for(size_t i=0;i<n;++i){Ax a=out[i];double r=angle*3.141592653589793/180.;V x=add(mul(a[0],std::cos(r)),mul(a[1],std::sin(r)));V y=cross(a[2],x);out.push_back({x,y,a[2]});}
  return out;
 }
+// Estimate yaw independently from each labelled training surface. Keep the
+// common vertical and never use withheld samples to optimise either angle.
+template<class Budget>
+inline bool layerAxes(const std::vector<V>& points,const std::vector<unsigned char>& labels,
+                      V up,Budget budget,std::array<Ax,2>& result){
+  if(points.size()!=labels.size()||points.size()<150||!finite(up))return false;
+  up=unit(up);
+  const V x=unit(cross({0,0,1},up)),y=cross(up,x);
+  if(!validAxes({x,y,up}))return false;
+  for(int j=0;j<2;++j){
+    std::vector<V> cloud;
+    for(size_t i=0;i<points.size();++i)
+      if(labels[i]==j&&finite(points[i])&&points[i][2]>.25&&points[i][2]<=4.)cloud.push_back(points[i]);
+    if(cloud.size()<45)return false;
+    double best=INFINITY;
+    for(int degree=-45;degree<45;degree+=5){
+      if(!budget())return false;
+      const double a=degree*.017453292519943295;
+      const V u=add(mul(x,std::cos(a)),mul(y,std::sin(a)));
+      const Ax axes{u,cross(up,u),up};
+      std::array<std::vector<double>,2> coords;
+      const size_t stride=(cloud.size()+159)/160;
+      for(size_t i=0;i<cloud.size();i+=stride)
+        for(int k=0;k<2;++k)coords[k].push_back(dot(cloud[i],axes[k]));
+      V center{};
+      for(int k=0;k<2;++k){
+        const double low=q(coords[k],.06),high=q(coords[k],.94);
+        center[k]=std::abs(low)<std::abs(high)?low+h:high-h;
+      }
+      double cost=0.;
+      for(size_t i=0;i<coords[0].size();++i){
+        const double dx=std::abs(coords[0][i]-center[0]),dy=std::abs(coords[1][i]-center[1]);
+        cost+=robust(std::max(dx,dy)-h);
+      }
+      if(cost<best){best=cost;result[j]=axes;}
+    }
+  }
+  return true;
+}
 struct Solution{Fit fit;Evidence evidence;int tried=0;const char* reason="NO_AXES";};
 // A measured consumer can reject an aggregate fit using its own observations.
 struct AcceptAnyFit {bool operator()(const Fit&,const Evidence&)const{return true;}};
 template<class Budget,class Accept=AcceptAnyFit>
 Solution solveStack(const std::vector<V>& p,const std::vector<V>& normals,V up,
     const std::vector<Ray>& rays,Budget budget,int max_trials=8,Accept accept={},
-    const std::vector<unsigned char>& labels={},const std::vector<Ax>& observations={}){
+    const std::vector<unsigned char>& labels={},const std::vector<Ax>& observations={},bool separate_yaw=false){
   Solution best;
   auto candidates=axesCandidates(p,normals,up);
   if(candidates.size()>size_t(std::max(0,max_trials)))candidates.resize(std::max(0,max_trials));
@@ -182,6 +237,22 @@ Solution solveStack(const std::vector<V>& p,const std::vector<V>& normals,V up,
     if(!accept(f,evidence)){best.reason="ADDITIONAL_EVIDENCE";continue;}
     best.fit=f;best.evidence=evidence;best.reason="CURRENT_TWO_LAYER";
     break;
+  }
+  if(separate_yaw&&!best.evidence.valid&&max_trials>0&&budget()&&
+     labels.size()==p.size()&&p.size()>=150&&p.size()<=1600&&!normals.empty()){
+    const V estimated=longAxis(p,up);
+    for(V vertical:{estimated,up}){
+      if(!budget()||dot(vertical,up)<.94)continue;
+      std::array<Ax,2> frames;
+      if(!layerAxes(p,labels,vertical,budget,frames))break;
+      ++best.tried;
+      auto f=fit(p,frames[0],budget,labels,&frames[1]);
+      if(!f.valid||!budget())continue;
+      auto evidence=validate(f,rays);
+      if(!evidence.valid||!budget()||!accept(f,evidence))continue;
+      best.fit=f;best.evidence=evidence;best.reason="CURRENT_INDEPENDENT_YAW";
+      break;
+    }
   }
   if(!budget()){best.fit.valid=false;best.evidence.valid=false;best.reason="BUDGET";}
   return best;

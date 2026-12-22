@@ -42,7 +42,32 @@ static void checkLabeledFit(double range,double yaw_deg,double pitch_deg){
   require(!fit(scene.cloud,axes,[]{return true;},labels).valid,"inverted layer observations passed");
 }
 static Solution run(const Scene& s){return solveStack(s.cloud,s.normals,{0,-1,0},s.rays,[]{return true;},6);}
+static void independentYaw(){
+  const V up{0,-1,0};
+  const auto axis=[&](double a){V x{std::cos(a),0,std::sin(a)};return Ax{x,cross(up,x),up};};
+  const auto lo=axis(-.61),hi=axis(-.17);
+  const auto l=local({0,.175,2.8},lo),u=local({0,-.175,2.8},hi);
+  Scene scene;std::vector<unsigned char> labels;
+  for(int y=-33;y<=33;++y)for(int x=-33;x<=33;++x){
+    V ray{x*.005,y*.005,1.};
+    double t0=first(local(ray,lo),l),t1=first(local(ray,hi),u);
+    double z=std::min(t0,t1);bool hit=std::isfinite(z);
+    scene.rays.push_back({ray,hit?z:4.,hit,hit,x+33,y+33});
+    if(hit&&x%2==0){scene.cloud.push_back(mul(ray,z));labels.push_back(t0<=t1?0:1);}
+  }
+  auto attempt=[&](bool accept){
+    return solveStack(scene.cloud,{{0,0,1}},up,scene.rays,[]{return true;},1,
+      [=](const Fit& f,const Evidence&){return f.separate&&accept;},labels,{},true);
+  };
+  const auto sol=attempt(true);
+  require(sol.evidence.valid&&sol.fit.separate,"different yaw not recovered");
+  require(dot(sol.fit.axes[0],sol.fit.upper_axes[0])<.98,"angles collapsed");
+  require(!attempt(false).evidence.valid,"separate yaw bypassed veto");
+  for(auto& r:scene.rays)r.material=false;
+  require(!attempt(true).evidence.valid,"separate yaw bypassed material");
+}
 int main(int argc,char**argv){try{
+ independentYaw();
  for(double z:{1.3,1.8,2.2})for(double offset:{-.07,0.,.07}){auto s=synthetic(z,offset);auto r=run(s);require(r.evidence.valid,"stack synthetic "+std::to_string(z)+" "+std::to_string(offset)+" "+r.reason);for(int j=0;j<2;++j){auto expected=optical(s.centers[j],Ax{{{1,0,0},{0,0,1},{0,-1,0}}});auto found=optical(r.fit.c[j],r.fit.axes);auto d=sub(expected,found);require(std::sqrt(dot(d,d))<.045,"center error");}}
  for(double range:{1.6,2.3,3.0})for(double yaw:{-30.,0.,30.})checkLabeledFit(range,yaw,12.);
  auto s=synthetic(1.6,.07);auto a=s;for(auto& r:a.rays)r.material=false;require(!run(a).evidence.valid,"wrong material");a=s;for(auto& r:a.rays)if(r.mask)r.z+=.20;require(!run(a).evidence.valid,"free space");a=s;for(auto& r:a.rays)r.mask=false;require(!run(a).evidence.valid,"empty mask");a=s;a.cloud.clear();require(!run(a).evidence.valid,"empty cloud");require(!solveStack(s.cloud,s.normals,{0,-1,0},s.rays,[]{return false;}).evidence.valid,"budget");

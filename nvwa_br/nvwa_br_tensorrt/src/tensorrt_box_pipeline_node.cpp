@@ -4481,7 +4481,8 @@ private:
         }
         return nvwa::b131::checkPair(job.pairMask(0),job.pairMask(1),det,color_raw,hsv,im.encoding=="rgb8",
           K,D,gravity_up,sample,pair_depth,within,job.far_band_step,audit,&job.verified_pair,
-          job.zoom_mode==7&&!use_imu_gravity_&&gravity_frame_.empty()&&level_assumed_,job.zoom_mode==7);
+          job.zoom_mode==7&&!use_imu_gravity_&&gravity_frame_.empty()&&level_assumed_,job.zoom_mode==7,
+          job.zoom_mode==7&&std::getenv("B132_LAYER_YAW")&&std::string_view(std::getenv("B132_LAYER_YAW"))=="1");
       };
       const char* verdict="PAIR_ERROR";
       try{verdict=evaluate_pair();}catch(const std::exception&){verdict="PAIR_ERROR";}
@@ -4494,6 +4495,11 @@ private:
       };
       add(row,"b131_pair_masks_source",cv::format("%s,%s",mask_source(0),mask_source(1)));
       add(row,"b131_pair_roi",cv::format("%s,%s",job.local_roi_state[0],job.local_roi_state[1]));
+      if(std::string_view(verdict)=="PAIR_REFIT_HOLDOUT_OR_KPT"){
+        add(row,"b132_last_failed_layer",audit.rejected_layer==0?"LOWER":"UPPER");
+        add(row,"b132_last_failed_check",audit.rejected_support<.78?
+          (audit.rejected_corners<4?"DEPTH_AND_KPT":"DEPTH"):"KPT");
+      }
       add(row,"b131_pair_train",cv::format("%d,%d",audit.train[0],audit.train[1]));
       add(row,"b131_pair_held",cv::format("%d,%d",audit.held[0],audit.held[1]));
       add(row,"b131_pair_corners",cv::format("%d,%d",audit.corners[0],audit.corners[1]));

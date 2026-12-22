@@ -14,6 +14,7 @@ struct PairAudit {
   std::array<int,2> train{},held{},corners{};
   std::array<double,2> support{{-1.,-1.}};
   double single=-1.,top=-1.;
+  int rejected_layer=-1;double rejected_support=-1.;int rejected_corners=-1;
   int volume_trials=0,pose_hypotheses=0;
   const char* volume_reason="NOT_RUN";
   bool contact=false,seam=false,contact_refit=false,independent_fit_missing=false,local_contact_axis=false;
@@ -72,7 +73,7 @@ template<class Sample,class Depth,class Budget>
 const char* checkPair(const SegInstance& lower,const SegInstance& upper,const std::array<PoseBox,2>& det,
     const cv::Mat& raw,const cv::Mat& hsv,bool rgb,const cv::Mat& K,const cv::Mat& D,
     const Eigen::Vector3d& up,Sample sample,Depth depth,Budget budget,bool band_step,PairAudit& a,
-    std::optional<VerifiedPair>* verified=nullptr,bool optical_level_assumed=false,bool current_recovery=false){
+    std::optional<VerifiedPair>* verified=nullptr,bool optical_level_assumed=false,bool current_recovery=false,bool separate_yaw=false){
   if(verified)verified->reset();
   if(!up.allFinite()||std::abs(up.norm()-1.)>1e-5)return "PAIR_GRAVITY";
   if(raw.empty()||hsv.empty())return "PAIR_INPUT";
@@ -202,6 +203,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
         support[k]=supportOn(volume.cells[k],hold[k]);
         corners[k]=cornerSupport(volume.cells[k],det[k],K,D);
         if(support[k]<.78||corners[k]<4){
+          a.rejected_layer=k;a.rejected_support=support[k];a.rejected_corners=corners[k];
           rejected="PAIR_REFIT_HOLDOUT_OR_KPT";
           a.support=support;a.corners=corners;
           return false;
@@ -269,7 +271,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   a.pose_hypotheses=int(orientations.size());
   const auto volume=b130StackPreview(train,whole,up,mask,hsv,double(hsv.cols)/raw.cols,
     double(hsv.rows)/raw.rows,K,D,occupied,layers(0).box.class_id,
-    fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask,orientations);
+    fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask,orientations,separate_yaw&&refit);
   a.volume_trials=volume.trials;
   a.volume_reason=volume.reason;
   if(!budget())return "PAIR_BUDGET";

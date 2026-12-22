@@ -1,6 +1,7 @@
 #include <nvwa_common/b131_pair_geometry.hpp>
 #include <nvwa_common/b131_measured_stack.hpp>
 #include <fstream>
+#include <cstdlib>
 #include <sstream>
 #include <iomanip>
 #include <iostream>
@@ -159,7 +160,7 @@ int main(int argc,char**argv){try{
    const auto begin=std::chrono::steady_clock::now();
    auto result=b131::checkPair(lower,upper,observations[k],rgb,hsv,is_rgb,K,D,gravity,sample,depth,[]{return true;},true,audit,&verified
 #ifndef NVWA_B132_REPLAY_BASELINE
-     ,assumed,true
+     ,assumed,true,k==0&&std::getenv("B132_LAYER_YAW")&&std::string(std::getenv("B132_LAYER_YAW"))=="1"
 #endif
    );
    const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();

@@ -38,7 +38,7 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
     Depth depth,Budget budget,int padding_divisor=3,
     const StackUpperMaterial* upper=nullptr,
     const std::function<bool(const B130StackPreview&)>& accept={},
-    const cv::Mat& lower_mask={},const std::vector<b130_stack::Ax>& observations={}){
+    const cv::Mat& lower_mask={},const std::vector<b130_stack::Ax>& observations={},bool separate_yaw=false){
   using namespace b130_stack;
   B130StackPreview out;
   if(samples.size()<150||samples.size()>1600||color<0||color>1||!up.allFinite()||
@@ -82,8 +82,8 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
   const auto project=[&](const Fit& fit,const Evidence& evidence,B130StackPreview& candidate){
     for(int j=0;j<2;++j){
       LocalCube c;c.edge=.35;c.inferred=true;c.size_status=CadSizeStatus::NOT_MEASURED;c.coverage=evidence.support;
-      const auto v=optical(fit.c[j],fit.axes);c.center=Eigen::Vector3d(v[0],v[1],v[2]);
-      for(int k=0;k<3;++k){auto a=fit.axes[k];c.axes.col(k)=Eigen::Vector3d(a[0],a[1],a[2]);}
+      const auto v=optical(fit.c[j],fit.frame(j));c.center=Eigen::Vector3d(v[0],v[1],v[2]);
+      for(int k=0;k<3;++k){auto a=fit.frame(j)[k];c.axes.col(k)=Eigen::Vector3d(a[0],a[1],a[2]);}
       std::vector<cv::Point3d> xyz;
       for(const auto& a:c.vertices()){
         if(!a.allFinite()||a.z()<=.15)return "PROJECTION";
@@ -109,7 +109,7 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
       if(project(fit,evidence,candidate)||!budget()||!accept(candidate))return false;
       selected=std::move(candidate);
       return true;
-    },labels,observations);
+    },labels,observations,separate_yaw);
   out.evidence=sol.evidence;out.trials=sol.tried;out.reason=sol.reason;
   if(!sol.evidence.valid||!budget())return out;
   if(accept){
