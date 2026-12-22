@@ -345,7 +345,24 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
       const Eigen::Vector3d x=middle.axes.col((axis+1)%3),y=z.cross(x);
       const b130_stack::Ax axes{{{x.x(),x.y(),x.z()},{y.x(),y.y(),y.z()},{z.x(),z.y(),z.z()}}};
       const auto& c=middle.center;
-      const auto fit=b130_stack::fitBelowAnchor(lower_training,axes,{c.x(),c.y(),c.z()},budget);
+      auto fit=b130_stack::fitBelowAnchor(lower_training,axes,{c.x(),c.y(),c.z()},budget);
+      // Refine the lower yaw independently using training points only.
+      // The middle's measured pose remains fixed in its original frame.
+      for(double degrees:{-6.,6.,-12.,12.}){
+        if(!budget())break;
+        const double angle=degrees*.017453292519943295;
+        const auto x_axis=b130_stack::add(b130_stack::mul(axes[0],std::cos(angle)),
+          b130_stack::mul(axes[1],std::sin(angle)));
+        const b130_stack::Ax lower_axes{x_axis,b130_stack::cross(axes[2],x_axis),axes[2]};
+        auto candidate=b130_stack::fitBelowAnchor(lower_training,lower_axes,{c.x(),c.y(),c.z()},budget);
+        if(candidate.valid&&(!fit.valid||candidate.cost<fit.cost)){
+          candidate.separate=true;
+          candidate.upper_axes=axes;
+          candidate.c[1]=b130_stack::local({c.x(),c.y(),c.z()},axes);
+          candidate.reason="CURRENT_ANCHORED_LOWER_YAW";
+          fit=candidate;
+        }
+      }
       if(fit.valid)measured_seed=fit;
     }
   }
