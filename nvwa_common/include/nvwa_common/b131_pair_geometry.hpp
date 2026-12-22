@@ -297,9 +297,26 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     }catch(const cv::Exception&){continue;}
   }
   a.pose_hypotheses=int(orientations.size());
+  std::optional<b130_stack::Fit> measured_seed;
+  if(current_recovery&&a.contact){
+    // Both independent fits already passed their own holdout, corner and
+    // contact checks. Verify their joint silhouette/free-space directly.
+    b130_stack::Fit fit;
+    fit.separate=true;
+    for(int i=0;i<2;++i){
+      const auto& cube=*cubes[i];
+      auto& axes=i?fit.upper_axes:fit.axes;
+      for(int j=0;j<3;++j)axes[j]={cube.axes(0,j),cube.axes(1,j),cube.axes(2,j)};
+      const auto& c=cube.center;
+      fit.c[i]=b130_stack::local({c.x(),c.y(),c.z()},axes);
+    }
+    fit.valid=b130_stack::validAxes(fit.axes)&&b130_stack::validAxes(fit.upper_axes)&&
+      b130_stack::finite(fit.c[0])&&b130_stack::finite(fit.c[1]);
+    if(fit.valid)measured_seed=fit;
+  }
   const auto volume=b130StackPreview(train,whole,up,mask,hsv,double(hsv.cols)/raw.cols,
     double(hsv.rows)/raw.rows,K,D,occupied,layers(0).box.class_id,
-    fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask,orientations,separate_yaw&&refit);
+    fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask,orientations,separate_yaw&&refit,measured_seed?&*measured_seed:nullptr);
   a.volume_trials=volume.trials;
   a.volume_reason=volume.reason;
   if(!budget())return "PAIR_BUDGET";

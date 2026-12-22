@@ -28,8 +28,9 @@ struct B130StackPreview {
   cv::Mat evidence_mask;
 };
 // The same native RGB-D acquisition and original YOLO mask as the old ladder.
-// Uses measured plane normals, but never FaceOutline or inferred historical CAD.
-// Call only after ordinary geometry has failed. All results are DISPLAY_ONLY.
+// Search uses measured plane normals. A seed may come from independent
+// current depth fits that already passed their layer checks.
+// All results are DISPLAY_ONLY.
 template<class Depth,class Budget>
 inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samples,
     const MeasuredCuboid& measured,const Eigen::Vector3d& up,
@@ -38,7 +39,8 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
     Depth depth,Budget budget,int padding_divisor=3,
     const StackUpperMaterial* upper=nullptr,
     const std::function<bool(const B130StackPreview&)>& accept={},
-    const cv::Mat& lower_mask={},const std::vector<b130_stack::Ax>& observations={},bool separate_yaw=false){
+    const cv::Mat& lower_mask={},const std::vector<b130_stack::Ax>& observations={},bool separate_yaw=false,
+    const b130_stack::Fit* measured_seed=nullptr){
   using namespace b130_stack;
   B130StackPreview out;
   if(samples.size()<150||samples.size()>1600||color<0||color>1||!up.allFinite()||
@@ -109,7 +111,7 @@ inline B130StackPreview b130StackPreview(const std::vector<PhysicalSample>& samp
       if(project(fit,evidence,candidate)||!budget()||!accept(candidate))return false;
       selected=std::move(candidate);
       return true;
-    },labels,observations,separate_yaw);
+    },labels,observations,separate_yaw,measured_seed);
   out.evidence=sol.evidence;out.trials=sol.tried;out.reason=sol.reason;
   if(!sol.evidence.valid||!budget())return out;
   if(accept){

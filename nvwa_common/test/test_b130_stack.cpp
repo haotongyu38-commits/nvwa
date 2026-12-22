@@ -66,7 +66,40 @@ static void independentYaw(){
   for(auto& r:scene.rays)r.material=false;
   require(!attempt(true).evidence.valid,"separate yaw bypassed material");
 }
+static void measuredPairSeed(){
+  const auto scene=synthetic(2.2,.03);
+  const Ax axes{{{1,0,0},{0,0,1},{0,-1,0}}};
+  Fit seed;
+  seed.valid=true;
+  seed.axes=axes;
+  seed.upper_axes=axes;
+  seed.separate=true;
+  seed.c=scene.centers;
+  const auto pass=[](){return true;};
+  const auto direct=solveStack(scene.cloud,scene.normals,{0,-1,0},scene.rays,pass,
+    6,AcceptAnyFit{},{},{},false,&seed);
+  require(direct.evidence.valid&&direct.tried==1&&
+    std::string(direct.reason)=="CURRENT_MEASURED_PAIR","current measured pair should verify without refit");
+  const auto reject=solveStack(scene.cloud,scene.normals,{0,-1,0},scene.rays,pass,6,
+    [](const Fit&,const Evidence&){return false;},{},{},false,&seed);
+  require(!reject.evidence.valid,"measured seed bypassed the consumer check");
+
+  auto shifted=seed;
+  shifted.c[0][0]+=.6;
+  const auto retry=solveStack(scene.cloud,scene.normals,{0,-1,0},scene.rays,pass,
+    6,AcceptAnyFit{},{},{},false,&shifted);
+  require(retry.evidence.valid&&retry.tried>1&&
+    std::string(retry.reason)!="CURRENT_MEASURED_PAIR","a contradicted seed must fall back to fitting");
+
+  auto no_material=scene.rays;
+  for(auto& r:no_material)r.material=false;
+  require(!solveStack(scene.cloud,scene.normals,{0,-1,0},no_material,pass,
+    6,AcceptAnyFit{},{},{},false,&seed).evidence.valid,"seed bypassed current depth/material validation");
+  require(!solveStack(scene.cloud,scene.normals,{0,-1,0},scene.rays,[]{return false;},
+    6,AcceptAnyFit{},{},{},false,&seed).evidence.valid,"seed bypassed budget");
+}
 int main(int argc,char**argv){try{
+ measuredPairSeed();
  independentYaw();
  for(double z:{1.3,1.8,2.2})for(double offset:{-.07,0.,.07}){auto s=synthetic(z,offset);auto r=run(s);require(r.evidence.valid,"stack synthetic "+std::to_string(z)+" "+std::to_string(offset)+" "+r.reason);for(int j=0;j<2;++j){auto expected=optical(s.centers[j],Ax{{{1,0,0},{0,0,1},{0,-1,0}}});auto found=optical(r.fit.c[j],r.fit.axes);auto d=sub(expected,found);require(std::sqrt(dot(d,d))<.045,"center error");}}
  for(double range:{1.6,2.3,3.0})for(double yaw:{-30.,0.,30.})checkLabeledFit(range,yaw,12.);

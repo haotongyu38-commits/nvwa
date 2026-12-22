@@ -110,22 +110,37 @@ template<class Budget> Fit fit(const std::vector<V>& cloud,const Ax& axes,Budget
     }
     f.c[j]=c;
   }
+  // With two disjoint labels, translating one layer cannot change the
+  // other layer's loss. Cache the unaffected term for each x/y trial.
+  std::array<std::vector<const Point*>,2> layer_points;
+  const bool fully_labelled=!labels.empty()&&std::all_of(points.begin(),points.end(),
+    [](const Point& p){return p.layer<2;});
+  if(fully_labelled)for(const auto& p:points)layer_points[p.layer].push_back(&p);
+  const auto layer_cost=[&](int layer,V center){
+    double sum=0.;
+    for(const auto* p:layer_points[layer])sum+=robust(shell(p->position,center));
+    return sum;
+  };
   const auto cost=[&](const std::array<V,2>& c){
+    if(fully_labelled)return (layer_cost(0,c[0])+layer_cost(1,c[1]))/points.size();
     double sum=0.;
     for(const auto& p:points){
-      const double lower=std::abs(shell(p.position,c[0])),upper=std::abs(shell(p.position,c[1]));
-      const double residual=p.layer==0?lower:p.layer==1?upper:std::min(lower,upper);
-      sum+=robust(residual);
+      if(p.layer<2)sum+=robust(shell(p.position,c[p.layer]));
+      else sum+=robust(std::min(std::abs(shell(p.position,c[0])),std::abs(shell(p.position,c[1]))));
     }
     return sum/points.size();
   };
   double best=cost(f.c);
   for(double step:{.0125,.00625,.003125})for(int k=0;k<5;++k){
     if(!budget()){f.reason="BUDGET";return f;}
+    const int layer=k/2;
+    const double fixed=fully_labelled&&k<4?layer_cost(1-layer,f.c[1-layer]):0.;
     for(int sign:{-1,1}){
       auto c=f.c;
-      if(k==4){c[0][2]+=sign*step;c[1][2]+=sign*step;}else c[k/2][k%2]+=sign*step;
-      const double s=cost(c);if(s<best){best=s;f.c=c;}
+      if(k==4){c[0][2]+=sign*step;c[1][2]+=sign*step;}
+      else c[layer][k%2]+=sign*step;
+      const double s=fully_labelled&&k<4?(layer_cost(layer,c[layer])+fixed)/points.size():cost(c);
+      if(s<best){best=s;f.c=c;}
     }
   }
   f.cost=best;auto aligned=f.c;
@@ -136,15 +151,74 @@ template<class Budget> Fit fit(const std::vector<V>& cloud,const Ax& axes,Budget
 }
 struct Ray{V direction;double z;bool mask,material;int x=0,y=0;};
 struct Evidence {bool valid=false;double iou=0.,support=0.,free=1.,score=-INFINITY;std::array<int,2> count{};std::array<std::array<int,4>,2> pixel_box{{{{999999,999999,-1,-1}},{{999999,999999,-1,-1}}}};const char* reason="REJECTED";};
+// For rays with z=1, an oriented box with all vertices in front of the
+// camera can only be hit inside its normalised projection rectangle.
+struct RayBounds {
+  V low{INFINITY,INFINITY,0.},high{-INFINITY,-INFINITY,0.};
+  bool usable=false;
+
+  bool contains(V ray) const {
+    return !usable||ray[2]!=1.||
+      (ray[0]>=low[0]&&ray[0]<=high[0]&&ray[1]>=low[1]&&ray[1]<=high[1]);
+  }
+};
+
+inline RayBounds rayBounds(const Ax& axes,V center){
+  RayBounds bounds;
+  for(double x:{-h,h})for(double y:{-h,h})for(double z:{-h,h}){
+    const auto p=optical(add(center,{x,y,z}),axes);
+    if(!finite(p)||p[2]<=.15)return {};
+    for(int axis=0;axis<2;++axis){
+      const double coord=p[axis]/p[2];
+      bounds.low[axis]=std::min(bounds.low[axis],coord-1e-10);
+      bounds.high[axis]=std::max(bounds.high[axis],coord+1e-10);
+    }
+  }
+  bounds.usable=true;
+  return bounds;
+}
+
 inline Evidence validate(const Fit& f,const std::vector<Ray>& rays){
   Evidence a;if(!f.valid||rays.size()<100||rays.size()>5000)return a;
   int inter=0,uni=0,obs=0,good=0,fr=0,vis=0;
   std::array<V,2> mn{{V{INFINITY,INFINITY,INFINITY},V{INFINITY,INFINITY,INFINITY}}},mx{{V{-INFINITY,-INFINITY,-INFINITY},V{-INFINITY,-INFINITY,-INFINITY}}};
-  for(auto r:rays){if(!finite(r.direction))continue;V d=local(r.direction,f.axes);V du=f.separate?local(r.direction,f.upper_axes):d;double t0=first(d,f.c[0]),t1=first(du,f.c[1]);int j=t0<=t1?0:1;double t=std::min(t0,t1);bool hit=std::isfinite(t);bool zvalid=std::isfinite(r.z)&&r.z>.25&&r.z<=4.;double band=zvalid?std::max(.024,2.5*std::clamp(.0032*r.z*r.z,.006,.024)):.024;bool occ=hit&&zvalid&&r.z<t-band;bool predicted=hit&&!occ;
-    inter+=predicted&&r.mask;uni+=predicted||r.mask;obs+=r.mask&&zvalid;
+  const auto lower_bounds=rayBounds(f.axes,f.c[0]);
+  const auto upper_bounds=rayBounds(f.frame(1),f.c[1]);
+  for(const auto& r:rays){
+    if(!finite(r.direction))continue;
+    const bool lower_candidate=lower_bounds.contains(r.direction);
+    const bool upper_candidate=upper_bounds.contains(r.direction);
+    const bool zvalid=std::isfinite(r.z)&&r.z>.25&&r.z<=4.;
+    obs+=r.mask&&zvalid;
+    if(!lower_candidate&&!upper_candidate){
+      uni+=r.mask;
+      continue;
+    }
+
+    const V d=lower_candidate||!f.separate?local(r.direction,f.axes):V{};
+    const V du=f.separate&&upper_candidate?local(r.direction,f.upper_axes):d;
+    const double t0=lower_candidate?first(d,f.c[0]):INFINITY;
+    const double t1=upper_candidate?first(du,f.c[1]):INFINITY;
+    const int j=t0<=t1?0:1;
+    const double t=std::min(t0,t1);
+    const double band=zvalid?std::max(.024,2.5*std::clamp(.0032*r.z*r.z,.006,.024)):.024;
+    const bool hit=std::isfinite(t);
+    const bool occ=hit&&zvalid&&r.z<t-band;
+    const bool predicted=hit&&!occ;
+    inter+=predicted&&r.mask;
+    uni+=predicted||r.mask;
     if(!predicted||!zvalid)continue;
-    ++vis;if(r.z>t+band){++fr;continue;}if(!r.mask||!r.material)continue;
-    ++good;++a.count[j];auto& b=a.pixel_box[j];b[0]=std::min(b[0],r.x);b[1]=std::min(b[1],r.y);b[2]=std::max(b[2],r.x);b[3]=std::max(b[3],r.y);V w=mul(j?du:d,r.z);for(int k=0;k<3;++k){mn[j][k]=std::min(mn[j][k],w[k]);mx[j][k]=std::max(mx[j][k],w[k]);}
+    ++vis;
+    if(r.z>t+band){++fr;continue;}
+    if(!r.mask||!r.material)continue;
+    ++good;++a.count[j];
+    auto& b=a.pixel_box[j];
+    b[0]=std::min(b[0],r.x);b[1]=std::min(b[1],r.y);
+    b[2]=std::max(b[2],r.x);b[3]=std::max(b[3],r.y);
+    const V w=mul(j?du:d,r.z);
+    for(int k=0;k<3;++k){
+      mn[j][k]=std::min(mn[j][k],w[k]);mx[j][k]=std::max(mx[j][k],w[k]);
+    }
   }
   a.iou=double(inter)/std::max(1,uni);a.support=double(good)/std::max(1,obs);a.free=double(fr)/std::max(1,vis);a.score=.55*a.iou+.45*a.support-2*a.free;
   bool spread=true;for(int j=0;j<2;++j){V span=sub(mx[j],mn[j]);std::sort(span.begin(),span.end());spread=spread&&a.count[j]>=25&&span[1]>.0875;}
@@ -213,8 +287,19 @@ struct AcceptAnyFit {bool operator()(const Fit&,const Evidence&)const{return tru
 template<class Budget,class Accept=AcceptAnyFit>
 Solution solveStack(const std::vector<V>& p,const std::vector<V>& normals,V up,
     const std::vector<Ray>& rays,Budget budget,int max_trials=8,Accept accept={},
-    const std::vector<unsigned char>& labels={},const std::vector<Ax>& observations={},bool separate_yaw=false){
+    const std::vector<unsigned char>& labels={},const std::vector<Ax>& observations={},bool separate_yaw=false,
+    const Fit* measured_seed=nullptr){
   Solution best;
+  if(measured_seed&&measured_seed->valid&&max_trials>0&&budget()){
+    ++best.tried;
+    const auto evidence=validate(*measured_seed,rays);
+    if(evidence.valid&&budget()&&accept(*measured_seed,evidence)&&budget()){
+      best.fit=*measured_seed;
+      best.evidence=evidence;
+      best.reason="CURRENT_MEASURED_PAIR";
+      return best;
+    }
+  }
   auto candidates=axesCandidates(p,normals,up);
   if(candidates.size()>size_t(std::max(0,max_trials)))candidates.resize(std::max(0,max_trials));
   // Try the first depth orientation first, then at most two current ROI
