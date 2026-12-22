@@ -7487,13 +7487,67 @@ private:
             }
           }
         }
+        using nvwa::b132::PairTopEvidence;
+        const std::array<const std::optional<nvwa::b131::VerifiedPair>*,3> verified_pairs{{
+          &r.job->verified_pair,&r.job->second_verified_pair,&r.job->third_verified_pair}};
+        std::vector<std::pair<uint64_t,PairTopEvidence>> pair_top_previews;
+        size_t pair_top_contact_pass=0,pair_top_candidate_pass=0,pair_top_attempts=0;
+        const auto base_box=[](const nvwa::PoseBox& b){
+          return std::array<double,4>{b.x1,b.y1,b.x2,b.y2};
+        };
+        const auto unique_top=[&](const nvwa::PoseBox& top,const nvwa::b131::VerifiedPair& pair){
+          if(!nvwa::b132::topAboveBase(top,base_box(pair.boxes[1])))return false;
+          for(const auto* other:verified_pairs){
+            if(!other->has_value()||&other->value()==&pair)continue;
+            if(nvwa::b132::topAboveBase(top,base_box(other->value().boxes[1])))return false;
+          }
+          const auto box=base_box(top);
+          for(const auto& tower:tower_display_input){
+            if(nvwa::b132::intersection(tower.box,box)>.50*nvwa::b132::area(box))return false;
+          }
+          return true;
+        };
         const auto append_pair=[&](const std::optional<nvwa::b131::VerifiedPair>& verified){
           if(r.job->zoom_mode!=7||!verified)return false;
           const auto& pair=*verified;
           const auto& lower=pair.boxes[0];const auto& upper=pair.boxes[1];
-          return nvwa::appendCurrentRgbdPair(tower_display_input,
-            {{{lower.x1,lower.y1,lower.x2,lower.y2},{upper.x1,upper.y1,upper.x2,upper.y2}}},
-            {{lower.class_id,upper.class_id}},pair.upper_center);
+          const auto& center=pair.upper_cube.center;
+          auto evidence=PairTopEvidence::None;
+          size_t contacts=0;
+          std::optional<nvwa::PreviewLayerContact> contact_audit;
+          if(gravity_valid&&fresh(r.job->stamp_ns)&&steadyNs()-begin<28000000LL){
+            for(const auto& w:weighted){
+              if(!fresh(r.job->stamp_ns)||steadyNs()-begin>=28000000LL)break;
+              if(!w.metric_top||!w.cube||w.inferred||w.cube->inferred||
+                 w.b130_coasted||w.observation.veto_top||!w.cad_display_valid||
+                 std::abs(w.cube->edge-.20)>.001)continue;
+              const auto& b=w.observation.box;
+              const nvwa::PoseBox top{float(b[0]),float(b[1]),float(b[2]),float(b[3]),1.f,2};
+              if(!unique_top(top,pair))continue;
+              const auto contact=nvwa::measurePreviewLayerContact(pair.upper_cube,*w.cube,gravity_up);
+              if(!contact_audit||contact.within_limits)contact_audit=contact;
+              contacts+=contact.within_limits;
+            }
+          }
+          if(contact_audit){
+            const auto& contact=*contact_audit;
+            add(task.status[0],"b132_rgbd_top_contact_"+std::to_string(pair_top_attempts++),
+              cv::format("%s gap_mm=%.2f corner_mm=%.2f support=%.3f",
+                contacts>1?"AMBIGUOUS":contact.reason,
+                contact.normal_gap_m*1000.,contact.worst_gap_m*1000.,contact.support_ratio));
+          }
+          if(contacts==1)evidence=PairTopEvidence::MeasuredContact;
+          else if(contacts==0){
+            const auto proposal=[&](const nvwa::PoseBox& top){return top.score>=.90&&unique_top(top,pair);};
+            if(std::any_of(r.job->roi_top_candidates.begin(),r.job->roi_top_candidates.end(),proposal)||
+               std::any_of(r.job->zoom_pose.begin(),r.job->zoom_pose.end(),proposal))
+              evidence=PairTopEvidence::ModelProposal;
+          }
+          if(!nvwa::appendCurrentRgbdPair(tower_display_input,{{base_box(lower),base_box(upper)}},
+               {{lower.class_id,upper.class_id}},{{center.x(),center.y(),center.z()}}))return false;
+          if(evidence!=PairTopEvidence::None)
+            pair_top_previews.emplace_back(tower_display_input.back().id,evidence);
+          return true;
         };
         const bool pair_added=append_pair(r.job->verified_pair);
         const bool second_pair_added=append_pair(r.job->second_verified_pair);
@@ -7537,6 +7591,37 @@ private:
             r.job->observed_pairs,observed_tower_tracker,r.job->stamp_ns,
             r.job->observed_layers,width,height,occlusion_depth,current_top_proposals,current_pixel_layers);
         }
+        for(auto& shown:shown_towers){
+          if(shown.held||!shown.value.current)continue;
+          const auto evidence=std::find_if(pair_top_previews.begin(),pair_top_previews.end(),
+            [&](const auto& e){return e.first==shown.current_source_id;});
+          if(evidence==pair_top_previews.end())continue;
+          auto raw_sample=std::find_if(tower_display_input.begin(),tower_display_input.end(),
+            [&](const auto& v){return v.id==shown.current_source_id;});
+          if(raw_sample==tower_display_input.end()||
+             !nvwa::b132::showCurrentPairTop(*raw_sample,evidence->second))continue;
+          // Keep the filtered base box and persistent display ID.
+          shown.value.type=raw_sample->type;
+          shown.value.action=raw_sample->action;
+          shown.value.missing_slot=raw_sample->missing_slot;
+          shown.value.missing_slot_state=raw_sample->missing_slot_state;
+          shown.value.raw_veto_sources=raw_sample->raw_veto_sources;
+          shown.value.current_rgbd_pair=true;
+          shown.value.metric_full_observed=false;
+          shown.visual_category="THREE_LAYER";
+          shown.current_veto=true;
+          shown.confirming=true;
+          shown.action_held=false;
+          shown.top_action_current=false;
+          shown.top_action_visual="UNKNOWN";
+          shown.veto_sources=raw_sample->raw_veto_sources;
+          shown.semantic_action="UNKNOWN";
+          shown.semantic_state="UNKNOWN";
+          pair_top_contact_pass+=evidence->second==PairTopEvidence::MeasuredContact;
+          pair_top_candidate_pass+=evidence->second==PairTopEvidence::ModelProposal;
+        }
+        add(task.status[0],"b132_rgbd_pair_top_contact",std::to_string(pair_top_contact_pass));
+        add(task.status[0],"b132_rgbd_pair_top_proposal",std::to_string(pair_top_candidate_pass));
         add(task.status[0],"b132_bottom_occluded_cards",std::to_string(std::count_if(
           shown_towers.begin(),shown_towers.end(),[](const auto& t){
             return t.value.observed_pair_only&&t.value.missing_slot==0&&t.value.missing_slot_state=="OCCLUDED";
@@ -7803,8 +7888,12 @@ private:
           add(task.status[0],"tower_card_observed_only_"+team_id,v.observed_pair_only?"true":"false");
           add(task.status[0],"tower_card_depth_missing_"+team_id,
             v.observed_pair_only&&v.missing_slot_state=="DEPTH_UNAVAILABLE"?"true":"false");
+          add(task.status[0],"tower_card_rgbd_pair_"+team_id,
+            card_current&&raw->current_rgbd_pair?"true":"false");
+          add(task.status[0],"tower_card_top_contact_"+team_id,
+            card_current&&raw->missing_slot_state=="TOP_CONTACT_SUPPORTED"?"true":"false");
           add(task.status[0],"tower_card_top_candidate_"+team_id,
-            v.observed_pair_only&&v.raw_veto_sources.find("CURRENT_TOP_MODEL_PROPOSAL")!=std::string::npos?"true":"false");
+            card_current&&raw->raw_veto_sources.find("CURRENT_TOP_MODEL_PROPOSAL")!=std::string::npos?"true":"false");
           add(task.status[0],"tower_card_bottom_occluded_"+team_id,
             v.observed_pair_only&&v.missing_slot==0?"true":"false");
           add(task.status[0],"tower_card_measured_"+team_id,

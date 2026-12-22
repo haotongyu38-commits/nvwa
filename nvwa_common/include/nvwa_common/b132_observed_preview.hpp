@@ -12,6 +12,36 @@ inline std::string baseCode(const std::string& type){
  if(code.size()>=2&&code[0]!='T'&&code[1]!='T')return code.substr(0,2);
  return code;
 }
+inline bool topAboveBase(const PoseBox& top,const std::array<double,4>& upper){
+  const double width=upper[2]-upper[0],height=upper[3]-upper[1];
+  const double bw=top.x2-top.x1,bh=top.y2-top.y1;
+  const double overlap=std::max(0.,std::min(double(top.x2),upper[2])-std::max(double(top.x1),upper[0]));
+  return top.class_id==2&&top.score>=.50&&width>0.&&height>0.&&
+    bw>=.25*width&&bw<=1.10*width&&bh>=.20*height&&bh<=.85*height&&
+    overlap>=.55*std::min(bw,width)&&(top.y1+top.y2)*.5<upper[1]&&
+    top.y2<=upper[1]+.20*height&&top.y2>=upper[1]-.35*height;
+}
+enum class PairTopEvidence { None, ModelProposal, MeasuredContact };
+
+// Decorate only the current preview. The semantic tracker still receives the
+// original measured pair, so model proposals and depth dropout share its ID.
+inline bool showCurrentPairTop(TowerDisplaySample& sample,PairTopEvidence evidence){
+  if(evidence==PairTopEvidence::None||!sample.current||!sample.current_rgbd_pair||
+     sample.missing_slot!=2||sample.metric_full_observed)return false;
+  const auto code=baseCode(sample.type);
+  if(code.size()!=2||code[1]=='T')return false;
+  sample.type=code+"T PARTIAL";
+  sample.action="NO_ACT";
+  if(evidence==PairTopEvidence::MeasuredContact){
+    sample.missing_slot=-1;
+    sample.missing_slot_state="TOP_CONTACT_SUPPORTED";
+    sample.raw_veto_sources="TWO_CURRENT_RGBD_BASES,CURRENT_TOP_CONTACT,GEOMETRY_UNVERIFIED";
+  }else{
+    sample.missing_slot_state="TOP_DETECTED_UNVERIFIED";
+    sample.raw_veto_sources="TWO_CURRENT_RGBD_BASES,CURRENT_TOP_MODEL_PROPOSAL,TOP_GEOMETRY_UNVERIFIED";
+  }
+  return true;
+}
 // Fuse current detector groups with existing geometric results, without sending
 // detection-only groups through the geometric/ownership/task evidence pipeline.
 inline std::vector<TowerDisplayResult> observedTowerPreview(
@@ -83,13 +113,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
    s.action="NO_ACT";s.current=true;s.observed_pair_only=true;
    const auto& upper=p.layer[1].box;
    const bool top_detected=std::any_of(tops.begin(),tops.end(),[&](const auto& top){
-     const double overlap=std::max(0.,std::min(double(top.x2),upper[2])-std::max(double(top.x1),upper[0]));
-     return top.class_id==2&&top.score>=.50&&
-       top.x2-top.x1>=.25*(upper[2]-upper[0])&&top.x2-top.x1<=1.10*(upper[2]-upper[0])&&
-       top.y2-top.y1>=.20*(upper[3]-upper[1])&&top.y2-top.y1<=.85*(upper[3]-upper[1])&&
-       overlap>=.55*std::min(double(top.x2-top.x1),upper[2]-upper[0])&&
-       (top.y1+top.y2)*.5<upper[1]&&top.y2<=upper[1]+.20*(upper[3]-upper[1])&&
-       top.y2>=upper[1]-.35*(upper[3]-upper[1]);
+     return topAboveBase(top,upper);
    });
    if(top_detected)s.type=p.code+"T PARTIAL";
    s.missing_slot=p.bottom_occluded?0:2;s.missing_slot_state=p.bottom_occluded?"OCCLUDED":p.depth_unavailable?"DEPTH_UNAVAILABLE":top_detected?"TOP_DETECTED_UNVERIFIED":"GEOMETRY_UNVERIFIED";

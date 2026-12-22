@@ -8,7 +8,7 @@ namespace nvwa::b131 {
 // The verified pair contains two current base layers and no TOP evidence.
 struct VerifiedPair {
   std::array<PoseBox,2> boxes;
-  std::array<double,3> upper_center;
+  LocalCube upper_cube;
 };
 struct PairAudit {
   std::array<int,2> train{},held{},corners{};
@@ -283,8 +283,8 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   a.contact_refit=refit;
   a.independent_fit_missing=missing_fit;
   if(verified){
-    const auto& center=refit?volume.cells[1].center:cubes[1]->center;
-    *verified=VerifiedPair{{layers(0).box,layers(1).box},{center.x(),center.y(),center.z()}};
+    const auto& upper_cube=refit?volume.cells[1]:*cubes[1];
+    *verified=VerifiedPair{{layers(0).box,layers(1).box},upper_cube};
   }
   return "SHADOW_PAIR_SUPPORTED";
 }

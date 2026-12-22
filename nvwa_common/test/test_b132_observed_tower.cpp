@@ -46,8 +46,40 @@ static void testNativeCrop(){
    <<" px, native mask round trip and aligned depth checks\n";
 }
 
+static void testPairTopPreview(){
+ // Native capture 372. The current two-base fit was accepted even though
+ // the stand-alone bottom CAD was rejected.
+ const std::array<std::array<double,4>,2> bases{{
+   {429.60,419.0,547.80,516.90},{433.66,337.40,539.0,427.83}}};
+ const PoseBox top{469.31f,289.37f,530.61f,341.93f,.96f,2};
+ assert(topAboveBase(top,bases[1]));
+ assert(!topAboveBase(top,bases[0]));
+ auto background=top;
+ background.x1+=150.;background.x2+=150.;
+ assert(!topAboveBase(background,bases[1]));
+ std::vector<TowerDisplaySample> input;
+ assert(appendCurrentRgbdPair(input,bases,{{0,0}},{{0.,0.,2.7}}));
+ const auto pair=input.front();
+ assert(!showCurrentPairTop(input.front(),PairTopEvidence::None));
+ assert(input.front().type=="RR PARTIAL");
+ auto candidate=pair;
+ assert(showCurrentPairTop(candidate,PairTopEvidence::ModelProposal));
+ assert(candidate.type=="RRT PARTIAL"&&candidate.missing_slot==2);
+ assert(candidate.missing_slot_state=="TOP_DETECTED_UNVERIFIED");
+ auto contact=pair;
+ assert(showCurrentPairTop(contact,PairTopEvidence::MeasuredContact));
+ assert(contact.type=="RRT PARTIAL"&&contact.missing_slot==-1);
+ assert(contact.missing_slot_state=="TOP_CONTACT_SUPPORTED");
+ for(const auto& s:{candidate,contact}){
+   assert(s.id==pair.id&&s.box==pair.box&&!s.metric_full_observed&&s.action=="NO_ACT");
+   assert((s.observed_slot_tracks==std::array<uint64_t,3>{}));
+ }
+ auto stale=pair;stale.current=false;
+ assert(!showCurrentPairTop(stale,PairTopEvidence::MeasuredContact));
+}
 int main(){
  testNativeCrop();
+ testPairTopPreview();
  // Sloping seam: 25% bounding-box overlap, but the two masks touch in every column.
  {
    SegInstance hi,lo;

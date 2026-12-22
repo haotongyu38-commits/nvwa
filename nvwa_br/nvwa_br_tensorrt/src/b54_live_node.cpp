@@ -238,7 +238,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
   const auto put=[&](const std::string& s,int x,int y,int size,cv::Scalar c){
     text.put(panel,s,s,{x,y},size,c);
   };
-  struct Card {std::string id,code,structure,source,up,relation,flip;bool current=false,top_current=false,observed_only=false,bottom_occluded=false,top_candidate=false,depth_missing=false;
+  struct Card {std::string id,code,structure,source,up,relation,flip;bool current=false,top_current=false,observed_only=false,bottom_occluded=false,top_candidate=false,depth_missing=false,rgbd_pair=false,top_contact=false;
     std::array<bool,3> measured{};};
   std::vector<Card> cards;
   for(int i=0;i<32;++i){
@@ -254,6 +254,8 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
     c.current=field(evidence,"tower_card_current_"+id)=="true";
     c.observed_only=field(evidence,"tower_card_observed_only_"+id)=="true";
     c.bottom_occluded=field(evidence,"tower_card_bottom_occluded_"+id)=="true";
+    c.rgbd_pair=field(evidence,"tower_card_rgbd_pair_"+id)=="true";
+    c.top_contact=field(evidence,"tower_card_top_contact_"+id)=="true";
     c.top_candidate=field(evidence,"tower_card_top_candidate_"+id)=="true";
     c.depth_missing=field(evidence,"tower_card_depth_missing_"+id)=="true";
     std::stringstream ss(field(evidence,"tower_card_measured_"+id,"0,0,0"));
@@ -326,7 +328,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
           const int ww=ch=='T'?std::max(12,bw*4/7):bw;
           const int hh=ch=='T'?std::max(8,bh*4/7):bh;
           const cv::Rect r(cx-ww/2,bottom-hh,ww,hh);
-          const bool measured=c.measured[size_t(slot)];
+          const bool measured=c.measured[size_t(slot)]||(slot<2&&c.rgbd_pair)||(slot==2&&c.top_contact);
           if(c.current&&!measured&&!((c.observed_only&&slot<2)||(ch=='T'&&c.top_candidate))){bottom-=hh+2;continue;}
           cv::rectangle(panel,r,{26,26,26},-1);
           if(ch=='T'&&c.top_candidate&&!measured){
@@ -354,7 +356,7 @@ static void drawTowerCards(cv::Mat& panel,Text& text,const Diag::ConstSharedPtr&
           bottom-=hh+2;
         }
       }
-      std::string status=c.depth_missing?"两层检出 / 深度缺测":c.top_candidate?"塔顶候选 / 待量测":c.bottom_occluded?"底层遮挡 / 已续接":c.observed_only?"已检出 / 待量测":!c.current?"历史参考":c.structure=="WRONG"?"结构异常":
+      std::string status=c.top_contact?"三层接触 / 待确认":c.depth_missing?"两层检出 / 深度缺测":c.top_candidate?"塔顶候选 / 待量测":c.bottom_occluded?"底层遮挡 / 已续接":c.observed_only?"已检出 / 待量测":!c.current?"历史参考":c.structure=="WRONG"?"结构异常":
         complete?(c.flip=="KEEP"?"本队 / 保持":c.flip=="HALF_TURN"?"对方 / 翻180":c.flip=="QUARTER_TURN"?"翻90":"完整 / 待定"):
         c.code.size()==2?"两层 / 待查":"待确认";
       put(status,x+5,y+h-5,12,accent);
