@@ -69,7 +69,26 @@ if [[ "$label" == B131 ]]; then
   bash scripts/b123.sh run three > "$out/console.log" 2>&1 || {
     rc=$?
     if [[ "$rc" -ne 130 && "$rc" -ne 143 ]]; then
-      echo "[B131] 视觉进程已结束，退出码 $rc。详见包内 console.log。"
+      if [[ -n "${B132_MODEL_DIR:-}" ]]; then
+        echo "[B132] 视觉进程异常退出（$rc），日志 $out/console.log" >&2
+        # A transient not-found warning is common during USB enumeration.
+        # Only diagnose a missing device after the final failed camera retry.
+        if awk '
+          /Started (composed|camera) \(pid=/ { missing=0; failed=0 }
+          /No RealSense devices were found/ { missing=1 }
+          /Camera streams ready|Device with serial number .* was found/ { missing=0 }
+          /Camera startup failed after one RealSense recovery attempt/ { failed=1 }
+          END { exit !(missing && failed) }
+        ' "$out/console.log"; then
+          echo "[B132] 重试后 RealSense 仍未找到相机。请检查 D455 连接，再运行 lsusb 和 rs-enumerate-devices -s。" >&2
+          if command -v lsusb >/dev/null 2>&1; then
+            timeout 3s lsusb | grep -iE 'realsense|D455' | tee "$out/usb-camera.log" >&2 || true
+          fi
+        fi
+        tail -n 15 "$out/console.log" >&2 || true
+      else
+        echo "[B131] 视觉进程已结束，退出码 $rc。详见包内 console.log。"
+      fi
     fi
     exit "$rc"
   }
