@@ -229,6 +229,58 @@ inline Evidence validate(const Fit& f,const std::vector<Ray>& rays){
 namespace nvwa { namespace b130_stack {
 inline V cross(V a,V b){return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};}
 inline V unit(V a){double n=std::sqrt(dot(a,a));return n>1e-9?mul(a,1./n):V{};}
+// Register the lower layer to its own training rays. The measured middle
+// cube supplies the contact plane and orientation, and stays fixed.
+template<class Budget>
+Fit fitBelowAnchor(const std::vector<V>& lower,const Ax& axes,V upper_center,Budget budget){
+  Fit result;
+  if(lower.size()<80||lower.size()>1600||!validAxes(axes)||!finite(upper_center)||!budget())return result;
+  result.axes=axes;
+  result.c[1]=local(upper_center,axes);
+  const V predicted=sub(result.c[1],{0.,0.,e});
+  struct TrainingRay {V direction;double depth;};
+  std::vector<TrainingRay> rays;
+  const size_t stride=(lower.size()+319)/320;
+  for(size_t i=0;i<lower.size();i+=stride){
+    const V p=lower[i];
+    if(finite(p)&&p[2]>.25&&p[2]<=4.)rays.push_back({local(mul(p,1./p[2]),axes),p[2]});
+  }
+  if(rays.size()<60)return result;
+  V best_center=predicted;
+  double best=INFINITY;
+  const auto try_offset=[&](V offset){
+    const V center=add(predicted,offset);
+    if(std::hypot(offset[0],offset[1])>.085||std::abs(offset[2])>.020||
+       contact({center,result.c[1]})<.65)return;
+    double sum=0.;
+    for(const auto& r:rays){
+      const double front=first(r.direction,center);
+      sum+=std::isfinite(front)?std::min(.11,std::abs(front-r.depth)):.11;
+    }
+    const double cost=sum/rays.size()+.025*std::sqrt(dot(offset,offset));
+    if(cost<best){best=cost;best_center=center;}
+  };
+  try_offset({});
+  for(double x:{-.036,0.,.036})for(double y:{-.036,0.,.036}){
+    if(!budget())return result;
+    try_offset({x,y,0.});
+  }
+  for(double step:{.018,.009,.0045})for(int axis=0;axis<3;++axis){
+    if(!budget())return result;
+    const V offset=sub(best_center,predicted);
+    for(int sign:{-1,1}){
+      V candidate=offset;
+      candidate[axis]+=sign*step;
+      try_offset(candidate);
+    }
+  }
+  if(best>.055||!budget())return result;
+  result.c[0]=best_center;
+  result.cost=best;
+  result.valid=true;
+  result.reason="CURRENT_ANCHORED_LOWER";
+  return result;
+}
 inline V longAxis(const std::vector<V>& p,V up){V m{};for(auto x:p)m=add(m,x);m=mul(m,1./p.size());double c[3][3]{};for(auto x:p){V t=sub(x,m);for(int i=0;i<3;++i)for(int j=0;j<3;++j)c[i][j]+=t[i]*t[j];}V v=up;for(int it=0;it<15;++it){V w{};for(int i=0;i<3;++i)for(int j=0;j<3;++j)w[i]+=c[i][j]*v[j];v=unit(w);}return dot(v,up)<0.?mul(v,-1.):v;}
 // Current plane normals and gravity are independent of FaceOutline. Include
 // estimated up when the optical-level assumption differs from the scene.
@@ -296,7 +348,7 @@ Solution solveStack(const std::vector<V>& p,const std::vector<V>& normals,V up,
     if(evidence.valid&&budget()&&accept(*measured_seed,evidence)&&budget()){
       best.fit=*measured_seed;
       best.evidence=evidence;
-      best.reason="CURRENT_MEASURED_PAIR";
+      best.reason=measured_seed->reason;
       return best;
     }
   }

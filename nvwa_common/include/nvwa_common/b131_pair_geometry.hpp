@@ -4,6 +4,7 @@
 #include <nvwa_common/b131_far_face.hpp>
 #include <nvwa_common/b132_plane_consensus.hpp>
 #include <functional>
+#include <string_view>
 
 namespace nvwa::b131 {
 // The verified pair contains two current base layers and no TOP evidence.
@@ -20,7 +21,12 @@ struct PairAudit {
   int volume_trials=0,pose_hypotheses=0;
   const char* volume_reason="NOT_RUN";
   bool contact=false,seam=false,contact_refit=false,independent_fit_missing=false,local_contact_axis=false;
+  bool lower_seam_confirmed=false;
 };
+
+inline bool retryPairWithFixedGrid(std::string_view verdict){
+  return verdict=="PAIR_REFIT_HOLDOUT_OR_KPT"||verdict=="PAIR_NO_MEASURED_SEAM"||verdict=="PAIR_JOINT_FIT";
+}
 
 inline double supportOn(const LocalCube& c,const std::vector<PhysicalSample>& held){
   if(held.empty())return 0.;
@@ -87,6 +93,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   std::array<std::optional<LocalCube>,2> cubes;
   std::array<std::vector<PhysicalSample>,2> hold,raw_hold;
   std::vector<PhysicalSample> train;
+  std::vector<b130_stack::V> lower_training;
   cv::Mat mask=cv::Mat::zeros(raw.size(),CV_8U);
   std::array<cv::Rect,2> support_bounds;
   std::array<cv::Mat,2> withheld;
@@ -127,6 +134,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
       }else {
         points.push_back(observation.point);
         train.push_back(observation);
+        if(k==0&&current_recovery)lower_training.push_back({s.point.x(),s.point.y(),s.point.z()});
       }
     }
     a.train[k]=int(points.size());a.held[k]=int(hold[k].size());
@@ -214,6 +222,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     }
     auto support=a.support;
     auto corners=a.corners;
+    bool lower_seam_fallback=false;
     for(int k=0;k<2;++k){
       if(cubes[k]&&(cubes[k]->center-volume.cells[k].center).norm()>.085){
         rejected="PAIR_CENTER";return false;
@@ -221,7 +230,13 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
       if(refit){
         support[k]=supportOn(volume.cells[k],hold[k]);
         corners[k]=cornerSupport(volume.cells[k],det[k],K,D);
-        if(support[k]<.78||corners[k]<4){
+        // Far lower corners can be weak at the table boundary. Permit a
+        // single missing match only if independent current RGB-D can supply
+        // a stronger lower-face measurement, checked below.
+        const bool use_seam=current_recovery&&k==0&&volume.cells[0].center.z()>=1.5&&
+          corners[0]==3&&support[0]>=.82;
+        lower_seam_fallback=lower_seam_fallback||use_seam;
+        if(support[k]<.78||(corners[k]<4&&!use_seam)){
           a.rejected_layer=k;a.rejected_support=support[k];a.rejected_corners=corners[k];
           rejected="PAIR_REFIT_HOLDOUT_OR_KPT";
           a.support=support;a.corners=corners;
@@ -233,13 +248,17 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
         // Keep the native current-ray mask, free-space, corners and contact
         // tests in addition to the independent denoised holdout.
         a.raw_support[k]=supportOn(refit?volume.cells[k]:*cubes[k],raw_hold[k]);
-        if(a.raw_support[k]<.68){
+        const double min_raw_support=k==0&&lower_seam_fallback ? .82 : .68;
+        if(a.raw_support[k]<min_raw_support){
           rejected="PAIR_CURRENT_DEPTH";return false;
         }
       }
       const auto& b=volume.boxes[k];
       PoseBox box;box.x1=b[0];box.y1=b[1];box.x2=b[2];box.y2=b[3];
-      if(!(bboxIoU(box,layers(k).box)>=.55)){rejected="PAIR_PROJECTION";return false;}
+      const double min_iou=k==0&&lower_seam_fallback ? .68 : .55;
+      if(!(bboxIoU(box,layers(k).box)>=min_iou)){
+        rejected="PAIR_PROJECTION";return false;
+      }
     }
     double single_support=a.single;
     if(refit)for(const auto& cell:volume.cells)single_support=std::max(single_support,single(cell));
@@ -261,6 +280,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     }
     if(!budget())return false;
     a.support=support;a.corners=corners;a.single=single_support;a.seam=seam;
+    a.lower_seam_confirmed=lower_seam_fallback;
     a.local_contact_axis=!contact_up.isApprox(up,1e-5);
     return true;
   };
@@ -303,6 +323,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     // contact checks. Verify their joint silhouette/free-space directly.
     b130_stack::Fit fit;
     fit.separate=true;
+    fit.reason="CURRENT_MEASURED_PAIR";
     for(int i=0;i<2;++i){
       const auto& cube=*cubes[i];
       auto& axes=i?fit.upper_axes:fit.axes;
@@ -313,10 +334,25 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     fit.valid=b130_stack::validAxes(fit.axes)&&b130_stack::validAxes(fit.upper_axes)&&
       b130_stack::finite(fit.c[0])&&b130_stack::finite(fit.c[1]);
     if(fit.valid)measured_seed=fit;
+  }else if(current_recovery&&cubes[1]&&budget()){
+    const auto& middle=*cubes[1];
+    int axis=0;
+    for(int i=1;i<3;++i)
+      if(std::abs(middle.axes.col(i).dot(up))>std::abs(middle.axes.col(axis).dot(up)))axis=i;
+    Eigen::Vector3d z=middle.axes.col(axis);
+    if(z.dot(up)<0.)z=-z;
+    if(z.dot(up)>=.90){
+      const Eigen::Vector3d x=middle.axes.col((axis+1)%3),y=z.cross(x);
+      const b130_stack::Ax axes{{{x.x(),x.y(),x.z()},{y.x(),y.y(),y.z()},{z.x(),z.y(),z.z()}}};
+      const auto& c=middle.center;
+      const auto fit=b130_stack::fitBelowAnchor(lower_training,axes,{c.x(),c.y(),c.z()},budget);
+      if(fit.valid)measured_seed=fit;
+    }
   }
   const auto volume=b130StackPreview(train,whole,up,mask,hsv,double(hsv.cols)/raw.cols,
     double(hsv.rows)/raw.rows,K,D,occupied,layers(0).box.class_id,
-    fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask,orientations,separate_yaw&&refit,measured_seed?&*measured_seed:nullptr);
+    fit_depth,budget,3,&upper_layer_material,validate_layers,lower_mask,orientations,separate_yaw&&refit,
+    measured_seed?&*measured_seed:nullptr);
   a.volume_trials=volume.trials;
   a.volume_reason=volume.reason;
   if(!budget())return "PAIR_BUDGET";

@@ -71,6 +71,7 @@ static void measuredPairSeed(){
   const Ax axes{{{1,0,0},{0,0,1},{0,-1,0}}};
   Fit seed;
   seed.valid=true;
+  seed.reason="CURRENT_MEASURED_PAIR";
   seed.axes=axes;
   seed.upper_axes=axes;
   seed.separate=true;
@@ -98,8 +99,36 @@ static void measuredPairSeed(){
   require(!solveStack(scene.cloud,scene.normals,{0,-1,0},scene.rays,[]{return false;},
     6,AcceptAnyFit{},{},{},false,&seed).evidence.valid,"seed bypassed budget");
 }
+static void lowerRegistration(){
+  const auto scene=synthetic(2.8,.045);
+  const Ax axes{{{1,0,0},{0,0,1},{0,-1,0}}};
+  const auto middle=optical(scene.centers[1],axes);
+  std::vector<V> lower;
+  for(const auto& ray:scene.rays){
+    const auto direction=local(ray.direction,axes);
+    if(ray.x%2==0&&first(direction,scene.centers[0])<first(direction,scene.centers[1]))
+      lower.push_back(mul(ray.direction,ray.z));
+  }
+  const auto pass=[](){return true;};
+  const auto fit=fitBelowAnchor(lower,axes,middle,pass);
+  require(fit.valid&&fit.c[1]==scene.centers[1],"lower registration must keep the measured middle fixed");
+  require(std::abs(fit.c[0][1]-scene.centers[0][1])<.012,"current lower rays must correct the initial depth");
+  require(validate(fit,scene.rays).valid,"registered lower must explain independent rays");
+  require(!fitBelowAnchor({},axes,middle,pass).valid,"the middle alone cannot measure the lower");
+  require(!fitBelowAnchor(lower,axes,middle,[]{return false;}).valid,"registration bypassed budget");
+  auto empty_lower=scene.rays;
+  for(auto& ray:empty_lower){
+    const auto direction=local(ray.direction,axes);
+    if(first(direction,scene.centers[0])<first(direction,scene.centers[1])){
+      ray.z=4.;
+      ray.mask=false;
+    }
+  }
+  require(!validate(fit,empty_lower).valid,"independent free-space evidence must veto predicted lower");
+}
 int main(int argc,char**argv){try{
  measuredPairSeed();
+ lowerRegistration();
  independentYaw();
  for(double z:{1.3,1.8,2.2})for(double offset:{-.07,0.,.07}){auto s=synthetic(z,offset);auto r=run(s);require(r.evidence.valid,"stack synthetic "+std::to_string(z)+" "+std::to_string(offset)+" "+r.reason);for(int j=0;j<2;++j){auto expected=optical(s.centers[j],Ax{{{1,0,0},{0,0,1},{0,-1,0}}});auto found=optical(r.fit.c[j],r.fit.axes);auto d=sub(expected,found);require(std::sqrt(dot(d,d))<.045,"center error");}}
  for(double range:{1.6,2.3,3.0})for(double yaw:{-30.,0.,30.})checkLabeledFit(range,yaw,12.);

@@ -50,6 +50,14 @@ int main(){
   assert(run(true,false,true,true)!="SHADOW_PAIR_SUPPORTED");
   assert(run(true,true)=="PAIR_HOLDOUT");
   assert(run(true,true,false,true)!="SHADOW_PAIR_SUPPORTED");
+  const auto lower_corner=det[0].keypoints[3];
+  det[0].keypoints[3]={};
+  assert(run(true,false,false,true)=="SHADOW_PAIR_SUPPORTED");
+  assert(run(true,true,false,true)!="SHADOW_PAIR_SUPPORTED");
+  raw.rowRange(238,242).setTo(cv::Scalar(160,30,20));
+  assert(run(true,false,false,true)!="SHADOW_PAIR_SUPPORTED");
+  det[0].keypoints[3]=lower_corner;
+  raw.rowRange(238,242).setTo(cv::Scalar(76,15,10));
   layers[1].box.class_id=0;
   assert(run(true)=="PAIR_LAYER_MATERIAL");
   assert(run(true,false,false,true)!="SHADOW_PAIR_SUPPORTED");

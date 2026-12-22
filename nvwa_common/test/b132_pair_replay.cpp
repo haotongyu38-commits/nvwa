@@ -10,6 +10,7 @@
 #include <stdexcept>
 using namespace nvwa;
 // Standalone replay of saved native RGB-D/masks/keypoints. No model inference.
+// Per-frame replay compares the geometry without a live queue or deadline.
 // Usage: nvwa_b132_pair_replay frame_*/
 int main(int argc,char**argv){try{
  const bool raw_cad=argc>1&&std::string(argv[1])=="--raw-cad";
@@ -93,7 +94,12 @@ int main(int argc,char**argv){try{
   bytes(path+"rgb.bin",rgb_bytes.data(),rgb_bytes.size());
   cv::Mat rgb(height,width,CV_8UC3,rgb_bytes.data(),rgb_step),hsv;
   const bool is_rgb=rgb_encoding=="rgb8";
-  cv::cvtColor(rgb,hsv,is_rgb?cv::COLOR_RGB2HSV:cv::COLOR_BGR2HSV);
+  const double scale=std::min(640.0/width,360.0/height);
+  cv::Mat display;
+  cv::resize(rgb,display,{std::max(1,int(std::lround(width*scale))),
+                         std::max(1,int(std::lround(height*scale)))},0.,0.,cv::INTER_AREA);
+  cv::cvtColor(display,hsv,is_rgb?cv::COLOR_RGB2HSV:cv::COLOR_BGR2HSV);
+  bool fixed_grid=false;
   auto sample=[&](const SegInstance& mask,int){
    const auto& b=mask.box;
    int x0=std::max(1,int(std::ceil(b.x1))),y0=std::max(1,int(std::ceil(b.y1)));
@@ -104,7 +110,9 @@ int main(int argc,char**argv){try{
    std::vector<double> zs;
    auto collect=[&](int step){
     pixels.clear();zs.clear();
-    for(int y=y0;y<y1;y+=step)for(int x=x0;x<x1;x+=step){
+    const int gx=fixed_grid?step*((x0+step-1)/step):x0;
+    const int gy=fixed_grid?step*((y0+step-1)/step):y0;
+    for(int y=gy;y<y1;y+=step)for(int x=gx;x<x1;x+=step){
      int q=y*width+x;float z=value(x,y)*.001f;
      if(mask.mask[q]&&mask.mask[q-1]&&mask.mask[q+1]&&mask.mask[q-width]&&mask.mask[q+width]&&z>=.15f&&z<=4.f){pixels.emplace_back(x,y);zs.push_back(z);}
     }
@@ -158,14 +166,26 @@ int main(int argc,char**argv){try{
    auto upper=k==0&&!children[1].mask.empty()?children[1]:masks.at(pair.upper);
    b131::PairAudit audit;std::optional<b131::VerifiedPair> verified;
    const auto begin=std::chrono::steady_clock::now();
+   fixed_grid=false;
    auto result=b131::checkPair(lower,upper,observations[k],rgb,hsv,is_rgb,K,D,gravity,sample,depth,[]{return true;},true,audit,&verified
 #ifndef NVWA_B132_REPLAY_BASELINE
      ,assumed,true,k==0&&std::getenv("B132_LAYER_YAW")&&std::string(std::getenv("B132_LAYER_YAW"))=="1"
 #endif
    );
+   const char* grid_retry="NOT_RUN";
+#ifndef NVWA_B132_REPLAY_BASELINE
+   if(k==0&&!verified&&!pairs[1].valid()&&!pairs[2].valid()&&b131::retryPairWithFixedGrid(result)){
+     fixed_grid=true;
+     b131::PairAudit retry_audit;
+     grid_retry=b131::checkPair(lower,upper,observations[k],rgb,hsv,is_rgb,K,D,gravity,sample,depth,
+       []{return true;},true,retry_audit,&verified,assumed,true,false);
+     if(verified){result=grid_retry;audit=retry_audit;}
+   }
+#endif
    const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
    ++evaluated;accepted+=std::string(result)=="SHADOW_PAIR_SUPPORTED";
-   std::cout<<"PAIR "<<path<<" "<<k<<" "<<result<<" "<<audit.support[0]<<","<<audit.support[1]<<" "<<audit.corners[0]<<","<<audit.corners[1]<<" "<<audit.volume_trials<<" "<<ms<<"\n";
+   std::cout<<"PAIR "<<path<<" "<<k<<" "<<result<<" "<<audit.support[0]<<","<<audit.support[1]<<" "<<audit.corners[0]<<","<<audit.corners[1]<<" "<<audit.volume_trials<<" "<<ms
+     <<" "<<audit.volume_reason<<" "<<(audit.lower_seam_confirmed?"RGBD_SEAM":"--")<<" "<<grid_retry<<"\n";
   }
  }
  std::cout<<"SUMMARY frames="<<argc-first<<" evaluated="<<evaluated<<" accepted="<<accepted

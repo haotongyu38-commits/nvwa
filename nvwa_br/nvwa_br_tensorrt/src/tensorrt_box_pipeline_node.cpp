@@ -1845,7 +1845,8 @@ private:
       return cv::Point(int(std::lround(uv->x*sx)),int(std::lround(uv->y*sy)));
     };
     size_t dense_small_roi_samples=0,adaptive_depth_retries=0;
-    const auto sample=[&](const nvwa::SegInstance& inst,int requested,nvwa::PhysicalSamplingAudit* out=nullptr,const cv::Mat* exclude=nullptr){
+    const auto sample=[&](const nvwa::SegInstance& inst,int requested,nvwa::PhysicalSamplingAudit* out=nullptr,
+        const cv::Mat* exclude=nullptr,bool fixed_grid=false){
       std::vector<nvwa::PhysicalSample> result;
       const auto& b=inst.box;
       const int x0=std::max(1,int(std::ceil(b.x1))),y0=std::max(1,int(std::ceil(b.y1)));
@@ -1866,7 +1867,11 @@ private:
       auto collect=[&](int step){
         uv.clear();z.clear();audit={};audit.stride=step;audit.available=true;
         const int offset=exclude?step/2:0;
-        for(int y=y0+offset;y<y1;y+=step)for(int x=x0+offset;x<x1;x+=step){
+        // Keep the pair's sampling phase fixed in the image. A one-pixel
+        // shift of the Seg bbox should only add/drop points at its border.
+        const int gx=fixed_grid?step*((x0+step-1)/step):x0+offset;
+        const int gy=fixed_grid?step*((y0+step-1)/step):y0+offset;
+        for(int y=gy;y<y1;y+=step)for(int x=gx;x<x1;x+=step){
           if(exclude&&exclude->at<uint8_t>(y-y0,x-x0))continue;
           ++audit.probes;
           const size_t q=size_t(y)*im.width+x;
@@ -4522,7 +4527,7 @@ private:
         }
       }
       nvwa::b131::PairAudit audit;
-      const auto evaluate_pair=[&]()->const char*{
+      const auto evaluate_pair=[&](nvwa::b131::PairAudit& report,bool fixed_grid)->const char*{
         if(job.zoom_mode!=7&&!job.crop_pass)return "PAIR_NO_CROP";
         if(!job.hasPairMasks())return "PAIR_NO_INPUT";
         if(!stack_enabled)return "PAIR_STACK_DISABLED";
@@ -4532,15 +4537,34 @@ private:
           if(!job.seg_roi[k]||job.far_corners[k]<4)return "PAIR_KPT_MISSING";
           det[k]=*job.seg_roi[k];
         }
+        const auto pair_sample=[&](const nvwa::SegInstance& mask,int stride){
+          return sample(mask,stride,nullptr,nullptr,fixed_grid);
+        };
         return nvwa::b131::checkPair(job.pairMask(0),job.pairMask(1),det,color_raw,hsv,im.encoding=="rgb8",
-          K,D,gravity_up,sample,pair_depth,within,job.far_band_step,audit,&job.verified_pair,
+          K,D,gravity_up,pair_sample,pair_depth,within,job.far_band_step,report,&job.verified_pair,
           job.zoom_mode==7&&!use_imu_gravity_&&gravity_frame_.empty()&&level_assumed_,job.zoom_mode==7,
-          job.zoom_mode==7&&std::getenv("B132_LAYER_YAW")&&std::string_view(std::getenv("B132_LAYER_YAW"))=="1",
+          !fixed_grid&&job.zoom_mode==7&&std::getenv("B132_LAYER_YAW")&&std::string_view(std::getenv("B132_LAYER_YAW"))=="1",
           temporal_depth);
       };
       const char* verdict="PAIR_ERROR";
-      try{verdict=evaluate_pair();}catch(const std::exception&){verdict="PAIR_ERROR";}
+      const char* grid_retry="NOT_RUN";
+      try{verdict=evaluate_pair(audit,false);}catch(const std::exception&){verdict="PAIR_ERROR";}
+      // Another sampling phase can recover a fit that fell on a bad depth
+      // grid. Use only time left after the primary and never take time from
+      // another tower's current pair attempt.
+      if(job.zoom_mode==7&&!job.verified_pair&&!job.second_pair_search.valid()&&!job.third_pair_search.valid()&&
+         nvwa::b131::retryPairWithFixedGrid(verdict)){
+        grid_retry="PAIR_BUDGET";
+        if(within()&&steadyNs()-work_start<19000000LL){
+          nvwa::b131::PairAudit retry_audit;
+          try{
+            grid_retry=evaluate_pair(retry_audit,true);
+            if(job.verified_pair){verdict=grid_retry;audit=retry_audit;}
+          }catch(const std::exception&){grid_retry="PAIR_ERROR";}
+        }
+      }
       auto& row=task.status[0];
+      add(row,"b132_pair_fixed_grid_retry",grid_retry);
       add(row,"b131_pair_indices",cv::format("%d,%d",job.pair_search.lower,job.pair_search.upper));
       const auto mask_source=[&](int k){
         if(job.pair_crop_masks[k]>=0)return "CROP_SEG";
@@ -4567,6 +4591,8 @@ private:
       add(row,"b132_pair_local_contact_axis",audit.local_contact_axis?"true":"false");
       add(row,"b132_pair_candidate_count",std::to_string(1+int(job.second_pair_search.valid())+int(job.third_pair_search.valid())));
       add(row,"b131_pair_volume_reason",audit.volume_reason);
+      add(row,"b132_pair_lower_confirmation",!job.verified_pair?"NONE":
+        audit.lower_seam_confirmed?"RGBD_SEAM":"KEYPOINTS");
       add(row,"b131_child_contact",audit.contact?"true":"false");
       add(row,"b131_seam_both",audit.seam?"true":"false");
       add(row,"b131_pair_contact_refit",audit.contact_refit?"true":"false");
