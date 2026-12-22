@@ -25,6 +25,7 @@ tests=(
   test_pose_seg
   test_b132_discovery
   test_b132_top_roi
+  test_track_reference
   test_b132_card_stability
   test_b132_observed_tower
   test_seg_mask_wire

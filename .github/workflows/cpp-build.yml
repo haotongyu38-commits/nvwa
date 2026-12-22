@@ -42,7 +42,7 @@ jobs:
         run: |
           source /opt/ros/humble/setup.bash
           source install/setup.bash
-          colcon test --packages-select nvwa_common --event-handlers console_direct+
+          colcon test --packages-select nvwa_common nvwa_br_tensorrt --event-handlers console_direct+
           colcon test-result --verbose
       - name: Test isolated ROS main mission integration
         timeout-minutes: 5
