@@ -11,6 +11,7 @@
 #include <nvwa_common/b132_observed_preview.hpp>
 #include <nvwa_common/b132_native_crop.hpp>
 #include <nvwa_common/b132_top_roi.hpp>
+#include <nvwa_common/b132_discovery.hpp>
 #include <nvwa_common/b131_capture.hpp>
 #include <nvwa_common/b128_metric_rect.hpp>
 #include <nvwa_common/b129_surface_audit.hpp>
@@ -138,6 +139,8 @@ class BoxPipeline final:public rclcpp::Node {
     int64_t stamp_ns=0;
     RgbdMatch rgbd;
     std::vector<nvwa::PoseBox> pose_boxes;
+    std::vector<nvwa::PoseBox> discovery_pose; // Seg-owned snapshot after completed Pose worker
+    bool discovery_pose_ready=false;
     // Original raw mask -> detector association used for R9 ROI inference.
     // Shadow reads this acquisition-local map, never a later CAD association.
     std::vector<int> b123_roi_seg_to_pose;
@@ -727,7 +730,17 @@ private:
       const auto worker_start=steadyNs();
       if(!job->crop_pass)runSeg(*job);
       if(!job->targeted()||job->crop_pass)runZoomSeg(*job);
-      else prepareZoom(*job,true); // Only Seg owns the target and crop until the join.
+      else {
+        // Pose writes are published by mutex_. Never read its vector while
+        // that worker is still decoding. Blind discovery remains available.
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if(!pose_busy_&&job->pose_ok){
+            job->discovery_pose=job->pose_boxes;job->discovery_pose_ready=true;
+          }
+        }
+        prepareZoom(*job,true);
+      }
       {
         std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
         seg_wall_latency_.record(worker_start,steadyNs());
@@ -9086,13 +9099,9 @@ private:
         job.far_proposals.at(size_t(index)-raw.size()).box;
     };
     std::optional<nvwa::zoom128::Tile> tile;
-    if(parent>=0&&size_t(parent)<raw.size()){
-      // For an orphan, search on both sides of the current layer.
-      const auto& box=raw[parent].box;
-      const double partner=job.proposal_reason=="UNPAIRED_SEG_ROI"&&job.far_target.height<.48
-        ? (box.y2-box.y1)*.40/job.far_target.height : 0.;
-      tile=nvwa::b132::tightNativeCrop(box,nullptr,partner,image.width,image.height,job.zoom_tile);
-    }else if(job.pair_search.valid()){
+    const char* top_mode=std::getenv("B132_TOP_ROI");
+    if(top_mode&&std::string_view(top_mode)=="1"&&job.pair_search.valid()&&
+       job.proposal_reason!="UNPAIRED_SEG_ROI"){
       const char* top_roi=std::getenv("B132_TOP_ROI");
       if(top_roi&&std::string(top_roi)!="0"){
         tile=nvwa::b132::topAwareNativeCrop(box_at(job.pair_search.lower),
@@ -9100,6 +9109,14 @@ private:
         job.crop_top_search=bool(tile);
       }
       if(!tile)tile=nvwa::b132::tightNativeCrop(box_at(job.pair_search.lower),
+        &box_at(job.pair_search.upper),0.,image.width,image.height,job.zoom_tile);
+    }else if(parent>=0&&size_t(parent)<raw.size()){
+      const auto& box=raw[parent].box;
+      const double partner=job.proposal_reason=="UNPAIRED_SEG_ROI"&&job.far_target.height<.48
+        ? (box.y2-box.y1)*.40/job.far_target.height : 0.;
+      tile=nvwa::b132::tightNativeCrop(box,nullptr,partner,image.width,image.height,job.zoom_tile);
+    }else if(job.pair_search.valid()){
+      tile=nvwa::b132::tightNativeCrop(box_at(job.pair_search.lower),
         &box_at(job.pair_search.upper),0.,image.width,image.height,job.zoom_tile);
     }
     if(tile){
@@ -9138,11 +9155,28 @@ private:
         if(job.far_target.parent>=0&&(job.proposal_reason!="UNPAIRED_SEG_ROI"||adaptive_roi)){
           if(job.proposal_reason!="UNPAIRED_SEG_ROI")job.proposal_reason="RAW_TALL";
         }else if(!job.pair_search.valid()&&!job.far_low_conf){
-          job.zoom_tile=guidedZoomTile(job);
-          if(job.zoom_tile.w)job.proposal_reason="MATERIAL_EXPLORATION";
-          else if(job.sequence%8==0){
-            job.zoom_tile=nvwa::zoom128::tileFor(int(image.width),int(image.height),unsigned((job.sequence/8)%6));
-            if(job.zoom_tile.w)job.proposal_reason="TILE_EXPLORATION";
+          const char* b132_discovery=std::getenv("B132_DISCOVERY");
+          if(job.zoom_mode==7&&b132_discovery&&std::string_view(b132_discovery)=="1"){
+            // Acquisition-time Pose can find a crop even if Seg/depth has no
+            // parent. Keep blind slots so one false proposal cannot monopolize it.
+            const auto pose_crop=nvwa::b132::poseDiscoveryCrop(job.discovery_pose,
+              image.width,image.height,job.sequence);
+            if(pose_crop&&!nvwa::b132::blindDiscoverySlot(job.sequence)){
+              job.zoom_tile=*pose_crop;job.proposal_reason="CURRENT_POSE_DISCOVERY";
+            }else{
+              job.zoom_tile=pose_crop
+                ?nvwa::zoom128::tileFor(image.width,image.height,unsigned((job.sequence/8)%6))
+                :nvwa::b132::discoverySweep(image.width,image.height,job.sequence);
+              if(job.zoom_tile.w)job.proposal_reason="TILE_EXPLORATION";
+              else job.proposal_reason="DISCOVERY_INTERVAL";
+            }
+          }else{
+            job.zoom_tile=guidedZoomTile(job);
+            if(job.zoom_tile.w)job.proposal_reason="MATERIAL_EXPLORATION";
+            else if(job.sequence%8==0){
+              job.zoom_tile=nvwa::zoom128::tileFor(image.width,image.height,unsigned((job.sequence/8)%6));
+              if(job.zoom_tile.w)job.proposal_reason="TILE_EXPLORATION";
+            }
           }
         }
         job.zoom_original_side=job.zoom_tile.w;
@@ -9589,6 +9623,9 @@ private:
       add(meta,"scale",std::to_string(job.zoom_input->info.scale));
       add(meta,"padding",cv::format("%.2f,%.2f",job.zoom_input->info.pad_x,job.zoom_input->info.pad_y));
     }
+    add(meta,"b132_discovery_pose_ready",job.discovery_pose_ready?"true":"false");
+    add(meta,"b132_discovery_pose_count",std::to_string(job.discovery_pose.size()));
+    add(meta,"b132_discovery_proposal",job.proposal_reason);
     add(meta,"global_pose",std::to_string(job.zoom_global_pose));add(meta,"global_seg",std::to_string(global_seg));
     add(meta,"pose_raw",std::to_string(job.zoom_pose_raw));add(meta,"seg_raw",std::to_string(job.zoom_seg_raw));
     add(meta,"pose_kept",std::to_string(job.zoom_pose.size()));add(meta,"seg_kept",std::to_string(job.zoom_seg.size()));

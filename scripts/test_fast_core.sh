@@ -23,6 +23,7 @@ tests=(
   test_logo_decode
   test_yolo_led_decode
   test_pose_seg
+  test_b132_discovery
   test_b132_top_roi
   test_b132_card_stability
   test_b132_observed_tower
