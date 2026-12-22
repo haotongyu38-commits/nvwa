@@ -5712,7 +5712,12 @@ private:
           for(int i=0;i<3;++i)for(int j=0;j<3;++j)
             odom_from_optical(i,j)=track_pose.rotation[size_t(3*i+j)];
         if(reference.changed){
-          reset_consensus(true);
+          const bool reference_discontinuity=reference.reason=="START"||
+            reference.reason=="FRAME_CHANGED"||reference.reason=="TF_RECOVERED"||
+            reference.reason=="TF_LOST"||reference.reason=="TF_JUMP";
+          // A short acquisition gap resets per-frame association, not the
+          // odom-frame display posterior. The Kalman owns its own 450 ms age gate.
+          reset_consensus(reference_discontinuity);
           previous_track_gray.release();previous_track_stamp=0;previous_track_frame.clear();
         }
         // Explicitly configured frame must be gravity aligned (+Z up).
