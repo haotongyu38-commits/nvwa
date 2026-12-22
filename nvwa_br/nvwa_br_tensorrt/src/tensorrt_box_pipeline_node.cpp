@@ -22,6 +22,7 @@
 #include "preview_shm.hpp"
 #include "b54_raw_preview_producer.hpp"
 #include "b54_aux_worker.hpp"
+#include "b54_tower_flow.hpp"
 #include "b54_chinese_text.hpp"
 #include "b54_hatch.hpp"
 #include <nvwa_common/preview_tower_semantics.hpp>
@@ -332,7 +333,12 @@ public:
     if(const char* target=std::getenv("B53_TARGET_UP"))flip_target_=target;
     declare_parameter<int64_t>("preview_flip_track_id",0);
     declare_parameter<int64_t>("preview_flip_rearm",0);
-    if(depth_preview_){flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);}
+    // Tracking and gravity also need acquisition-time TF; do not couple the
+    // listener lifetime to the optional depth-preview window.
+    if(depth_preview_||track_use_odom_||use_imu_gravity_||!gravity_frame_.empty()){
+      flip_tf_=std::make_shared<tf2_ros::Buffer>(get_clock());
+      flip_listener_=std::make_shared<tf2_ros::TransformListener>(*flip_tf_);
+    }
     if(use_imu_gravity_){
       const char* cal=std::getenv("B56_IMU_ACCEL_CALIBRATION");
       if(cal&&*cal){
@@ -3215,15 +3221,51 @@ private:
       const bool inferred=hints[si].inferred||(cube&&cube->inferred);
       std::optional<nvwa::DisplayCubeEstimate> display_cube;
       if(display_kf&&cube&&!inferred&&!track_state.coasted){
+        Eigen::Matrix3d reference_rotation=Eigen::Matrix3d::Identity();
+        Eigen::Vector3d reference_translation=Eigen::Vector3d::Zero();
+        if(world){
+          for(int i=0;i<3;++i)for(int j=0;j<3;++j)
+            reference_rotation(i,j)=track_pose.rotation[size_t(3*i+j)];
+          reference_translation=Eigen::Vector3d(track_pose.translation[0],
+            track_pose.translation[1],track_pose.translation[2]);
+        }
+        const auto to_reference=[&](const Eigen::Vector3d& point){
+          return world?reference_rotation*point+reference_translation:point;
+        };
+        const auto from_reference=[&](const Eigen::Vector3d& point){
+          return world?reference_rotation.transpose()*(point-reference_translation):point;
+        };
+        auto filter_cube=*cube;
+        if(world){
+          filter_cube.center=to_reference(filter_cube.center);
+          filter_cube.axes=reference_rotation*filter_cube.axes;
+        }
         std::vector<nvwa::DisplayObservedCorner> observed;
-        for(const auto& p:measured.corners)observed.push_back({p,3});
-        for(const auto& p:measured.edge_corners)observed.push_back({p,2});
-        for(const auto& f:measured.outlines)for(size_t k=0;k<4;++k)
-          if(f.corner_supported[k])observed.push_back({f.corners[k],1});
+        for(const auto& point:measured.corners)observed.push_back({to_reference(point),3});
+        for(const auto& point:measured.edge_corners)observed.push_back({to_reference(point),2});
+        for(const auto& face:measured.outlines)for(size_t k=0;k<4;++k)
+          if(face.corner_supported[k])observed.push_back({to_reference(face.corners[k]),1});
         const uint64_t display_id=si<display_tracks.size()?display_tracks[si].id:0;
         const bool track_budget=rigid_depth_track_&&steadyNs()-work_start<22000000LL;
-        if(track_budget)display_cube=geometry_display_kalman_.update(display_id,*cube,observed,points);
-        else display_cube=geometry_display_kalman_.update(display_id,*cube,observed);
+        nvwa::DisplayCubeEstimate estimate;
+        if(track_budget){
+          std::vector<Eigen::Vector3d> reference_points;reference_points.reserve(points.size());
+          for(const auto& point:points)reference_points.push_back(to_reference(point));
+          estimate=geometry_display_kalman_.update(display_id,filter_cube,observed,reference_points);
+        }else estimate=geometry_display_kalman_.update(display_id,filter_cube,observed);
+        // Filter stationary geometry in odom, then express the result back in
+        // the current optical frame before projection. Raw evidence is untouched.
+        if(world){
+          estimate.raw.center=from_reference(estimate.raw.center);
+          estimate.raw.axes=reference_rotation.transpose()*estimate.raw.axes;
+          estimate.shown.center=from_reference(estimate.shown.center);
+          estimate.shown.axes=reference_rotation.transpose()*estimate.shown.axes;
+          for(size_t i=0;i<8;++i)if(estimate.supported[i]){
+            estimate.anchors[i]=from_reference(estimate.anchors[i]);
+            estimate.corrections[i]=reference_rotation.transpose()*estimate.corrections[i];
+          }
+        }
+        display_cube=std::move(estimate);
         if(display_cube->depth_tracked)++rigid_depth_tracks;
         if(display_cube->pose_rejected)++rigid_pose_rejected;
         if(display_cube->filtered)++display_filtered_cubes;
@@ -5580,6 +5622,9 @@ private:
     const auto trigger_file=std::filesystem::path(capture_dir)/"TRIGGER";
     nvwa::TrackReference track_reference;
     nvwa::TrackMotionFilter motion_filter;
+    cv::Mat previous_track_gray;
+    int64_t previous_track_stamp=0;
+    std::string previous_track_frame;
     nvwa::FlipPreviewTarget flip_preview_target;
     nvwa::UniqueTopColorPreview unique_top_color;
     nvwa::FlipColorDisplayFilter flip_color_display;
@@ -5637,7 +5682,11 @@ private:
         r.job=std::make_shared<Job>(*request);
         mergeFlags(*r.job,r.merged_seg,r.merged_pose);
         const auto active_epoch=calibration_epoch_->load();
-        if(geometry_epoch!=active_epoch){reset_consensus();track_reference.reset();geometry_epoch=active_epoch;}
+        if(geometry_epoch!=active_epoch){
+          reset_consensus();track_reference.reset();
+          previous_track_gray.release();previous_track_stamp=0;previous_track_frame.clear();
+          geometry_epoch=active_epoch;
+        }
         if(r.job->rgbd.calibration_epoch!=active_epoch)
           r.job->rgbd=captureRgbd(*r.job->image,r.job->stamp_ns,"EPOCH_RECHECK");
         // Query once at the original acquisition timestamp, with zero wait.
@@ -5658,7 +5707,14 @@ private:
           }catch(const tf2::TransformException&){}
         }
         const auto reference=track_reference.update(r.job->stamp_ns,r.job->image->header.frame_id,"odom",track_pose);
-        if(reference.changed)reset_consensus(false); // optical display is independent of odom reference
+        Eigen::Matrix3d odom_from_optical=Eigen::Matrix3d::Identity();
+        if(reference.world)
+          for(int i=0;i<3;++i)for(int j=0;j<3;++j)
+            odom_from_optical(i,j)=track_pose.rotation[size_t(3*i+j)];
+        if(reference.changed){
+          reset_consensus(true);
+          previous_track_gray.release();previous_track_stamp=0;previous_track_frame.clear();
+        }
         // Explicitly configured frame must be gravity aligned (+Z up).
         // Missing acquisition-time TF is UNKNOWN, never an optical fallback.
         Eigen::Vector3d gravity_up(0,-1,0);
@@ -5702,6 +5758,14 @@ private:
                 else gravity_up=Eigen::Vector3d(0,-1,0);
               }
             }catch(const tf2::TransformException&){}
+          }
+        }
+        if(!use_imu_gravity_&&gravity_frame_.empty()&&reference.world&&level_assumed_){
+          // REP-103 odom is Z-up. Rotate gravity into the current optical frame
+          // so camera roll/pitch is not mistaken for tower tilt.
+          const Eigen::Vector3d up=odom_from_optical.transpose()*Eigen::Vector3d::UnitZ();
+          if(up.allFinite()&&std::abs(up.norm()-1.)<1e-6){
+            gravity_up=up;gravity_valid=true;gravity_source="ODOM_Z_UP";
           }
         }
         if(use_imu_gravity_&&!gravity_valid){
@@ -5766,6 +5830,10 @@ private:
           const_cast<uint8_t*>(im.data.data()),im.step);
         cv::resize(raw,r.base,r.base.size(),0,0,cv::INTER_AREA);
         if(im.encoding=="rgb8")cv::cvtColor(r.base,r.base,cv::COLOR_RGB2BGR);
+        // Clean acquisition-aligned gray reference for per-object LK. This
+        // estimate is association-only and never becomes geometry evidence.
+        cv::Mat current_track_gray;
+        cv::cvtColor(r.base,current_track_gray,cv::COLOR_BGR2GRAY);
         cv::Mat verified_upper;
         if(render_enabled_&&verifiedUpperPreview())verified_upper=r.base.clone();
         const auto duplicates=nvwa::duplicatePreviewMasks(r.job->seg_frame.instances,r.merged_seg,
@@ -6288,7 +6356,60 @@ private:
           observations.push_back(std::move(o));
         }
         if(r.job->rgbd.calibration_epoch!=calibration_epoch_->load()){reset_consensus();++geometry_calibration_changed_;continue;}
-        const auto stable=weighted_tracker_.update(observations,r.job->stamp_ns,reference.world);
+        std::vector<nvwa::TrackBoxPrediction> flow_predictions;
+        size_t flow_hints=0,flow_attempted=0,flow_inliers_sum=0;
+        double flow_rms_sum=0.,flow_max_shift_px=0.;
+        const auto optical_hints=weighted_tracker_.associationHints(r.job->stamp_ns);
+        flow_hints=optical_hints.size();
+        const bool flow_pair_valid=!reference.world&&!previous_track_gray.empty()&&
+          previous_track_stamp>0&&r.job->stamp_ns>previous_track_stamp&&
+          r.job->stamp_ns-previous_track_stamp<=120000000LL&&
+          previous_track_frame==im.header.frame_id&&
+          previous_track_gray.size()==current_track_gray.size();
+        if(flow_pair_valid){
+          for(const auto& hint:optical_hints){
+            const cv::Rect2d roi(hint.box[0]*r.sx,hint.box[1]*r.sy,
+              (hint.box[2]-hint.box[0])*r.sx,(hint.box[3]-hint.box[1])*r.sy);
+            ++flow_attempted;
+            const auto tracked=b54::followTowerBox(previous_track_gray,current_track_gray,roi);
+            if(!tracked)continue;
+            nvwa::TrackBoxPrediction prediction;
+            prediction.track=hint.track;
+            prediction.box={tracked->box.x/r.sx,tracked->box.y/r.sy,
+              (tracked->box.x+tracked->box.width)/r.sx,
+              (tracked->box.y+tracked->box.height)/r.sy};
+            prediction.inliers=tracked->inliers;prediction.rms=tracked->rms;
+            prediction.quality=std::clamp(.85+.15*std::min(1.,(tracked->inliers-8)/24.)-
+              .08*tracked->rms,.65,1.);
+            const double dx=(tracked->box.x+tracked->box.width*.5)-
+              (roi.x+roi.width*.5);
+            const double dy=(tracked->box.y+tracked->box.height*.5)-
+              (roi.y+roi.height*.5);
+            flow_max_shift_px=std::max(flow_max_shift_px,std::hypot(dx/r.sx,dy/r.sy));
+            flow_inliers_sum+=size_t(tracked->inliers);flow_rms_sum+=tracked->rms;
+            flow_predictions.push_back(prediction);
+          }
+        }
+        // Advance only with the real current image. A failed estimate never
+        // propagates a predicted box into the next acquisition.
+        previous_track_gray=current_track_gray.clone();
+        previous_track_stamp=r.job->stamp_ns;
+        previous_track_frame=im.header.frame_id;
+        const auto stable=weighted_tracker_.update(observations,r.job->stamp_ns,
+          reference.world,flow_predictions);
+        const auto flow_used=std::count_if(stable.begin(),stable.end(),
+          [](const auto& track){return track.motion_compensated;});
+        add(task.status[0],"track_motion_compensation",reference.world?"ODOM_3D":
+          flow_predictions.empty()?"OPTICAL_LOCAL_NO_FLOW":"LK_BOX_FLOW");
+        add(task.status[0],"track_flow_hints",std::to_string(flow_hints));
+        add(task.status[0],"track_flow_attempted",std::to_string(flow_attempted));
+        add(task.status[0],"track_flow_predictions",std::to_string(flow_predictions.size()));
+        add(task.status[0],"track_flow_used",std::to_string(flow_used));
+        add(task.status[0],"track_flow_mean_inliers",flow_predictions.empty()?"0":
+          cv::format("%.2f",double(flow_inliers_sum)/flow_predictions.size()));
+        add(task.status[0],"track_flow_mean_rms",flow_predictions.empty()?"--":
+          cv::format("%.3f",flow_rms_sum/flow_predictions.size()));
+        add(task.status[0],"track_flow_max_shift_px",cv::format("%.1f",flow_max_shift_px));
         std::vector<nvwa::TrackMotionSample> motion_samples;
         motion_samples.reserve(weighted.size());
         for(size_t i=0;i<weighted.size();++i){
@@ -6320,6 +6441,8 @@ private:
           add(row,"display_class_id",std::to_string(w.metric_top?2:st.id>=0?st.id:st.display_id));
           add(row,"track_id",std::to_string(st.track));
           add(row,"track_reference",reference.world?"ODOM":"OPTICAL_LOCAL");
+          add(row,"track_association_source",reference.world?"ODOM_3D":
+            st.motion_compensated?"LK_BOX_FLOW":"OPTICAL_LOCAL_3D");
           add(row,"track_reference_epoch",std::to_string(reference.epoch));
           add(row,"track_measurement_valid",observations[i].has_center?"true":"false");
           if(observations[i].has_center){const auto& p=observations[i].center;

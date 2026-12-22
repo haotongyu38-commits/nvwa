@@ -14,13 +14,13 @@ inline std::optional<TowerFlowResult> followTowerBox(const cv::Mat& from,const c
   if(from.empty()||from.type()!=CV_8UC1||to.type()!=CV_8UC1||from.size()!=to.size()||
      !std::isfinite(box.x)||!std::isfinite(box.y)||!std::isfinite(box.width)||!std::isfinite(box.height))return {};
   const cv::Rect2d bounds(0,0,from.cols,from.rows);
-  box=box&bounds;if(box.width<20||box.height<25)return {};
+  box=box&bounds;if(box.width<18||box.height<20)return {};
   const int x=int(std::ceil(box.x)),y=int(std::ceil(box.y));
   const cv::Rect roi(x,y,int(std::floor(box.x+box.width))-x,int(std::floor(box.y+box.height))-y);
-  if(roi.width<20||roi.height<25)return {};
+  if(roi.width<18||roi.height<20)return {};
   cv::Mat mask=cv::Mat::zeros(from.size(),CV_8UC1);mask(roi).setTo(255);
   std::vector<cv::Point2f> p,q,back;std::vector<uchar> a,b;std::vector<float> ea,eb;
-  cv::goodFeaturesToTrack(from,p,64,.015,7.,mask,5);
+  cv::goodFeaturesToTrack(from,p,96,.01,4.,mask,3);
   if(p.size()<8)return {};
   cv::calcOpticalFlowPyrLK(from,to,p,q,a,ea,{21,21},3);
   cv::calcOpticalFlowPyrLK(to,from,q,back,b,eb,{21,21},3);
@@ -36,7 +36,7 @@ inline std::optional<TowerFlowResult> followTowerBox(const cv::Mat& from,const c
   if(A.empty()||A.type()!=CV_64F||!cv::checkRange(A)||inliers.total()!=src.size())return {};
   const double scale=std::hypot(A.at<double>(0,0),A.at<double>(1,0));
   const double angle=std::abs(std::atan2(A.at<double>(1,0),A.at<double>(0,0)));
-  if(scale<.78||scale>1.28||angle>.30)return {};
+  if(scale<.72||scale>1.38||angle>.35)return {};
   auto transform=[&](cv::Point2d p){return cv::Point2d(
     A.at<double>(0,0)*p.x+A.at<double>(0,1)*p.y+A.at<double>(0,2),
     A.at<double>(1,0)*p.x+A.at<double>(1,1)*p.y+A.at<double>(1,2));};
@@ -46,16 +46,16 @@ inline std::optional<TowerFlowResult> followTowerBox(const cv::Mat& from,const c
   }
   if(n<8||n<.70*src.size())return {};
   const auto support=cv::boundingRect(spread);
-  if(support.width<.35*box.width||support.height<.35*box.height)return {};
-  const double rms=std::sqrt(err/n);if(rms>1.5)return {};
+  if(support.width<.30*box.width||support.height<.30*box.height)return {};
+  const double rms=std::sqrt(err/n);if(rms>2.0)return {};
   const auto center=transform({box.x+box.width*.5,box.y+box.height*.5});
-  if(cv::norm(center-cv::Point2d(box.x+box.width*.5,box.y+box.height*.5))>.35*std::max(box.width,box.height))return {};
+  if(cv::norm(center-cv::Point2d(box.x+box.width*.5,box.y+box.height*.5))>.80*std::max(box.width,box.height))return {};
   double x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;
   for(double u:{box.x,box.x+box.width})for(double v:{box.y,box.y+box.height}){
     auto z=transform({u,v});x0=std::min(x0,z.x);y0=std::min(y0,z.y);x1=std::max(x1,z.x);y1=std::max(y1,z.y);
   }
   const cv::Rect2d result=cv::Rect2d(x0,y0,x1-x0,y1-y0)&bounds;
-  if(result.width<20||result.height<25)return {};
+  if(result.width<18||result.height<20)return {};
   return TowerFlowResult{result,n,rms};
 }
 }

@@ -52,6 +52,26 @@ int main(){
   assert(tr.update({b},t+7*dt,true)[0].track!=before);
   auto local=tr.update({a},t+8*dt,false)[0];
   assert(local.track!=id&&local.count==1);
+  // Optical-local 3D centers and raw boxes both move beyond the legacy gate.
+  FusionObservation motion_seed;
+  motion_seed.box={100,100,150,150};motion_seed.depth=2.70;
+  motion_seed.center={0.,0.,2.70};motion_seed.has_center=true;
+  motion_seed.edge=.35;motion_seed.observed_color=0;motion_seed.veto_top=true;
+  motion_seed.cls=weightedMaterial(0,.9,0,.9,1.,0.,0,false,true);
+  WeightedMaterialTracker local_plain,local_flow;
+  const auto plain_id=local_plain.update({motion_seed},t+10*dt,false)[0].track;
+  const auto flow_id=local_flow.update({motion_seed},t+10*dt,false)[0].track;
+  auto moved=motion_seed;
+  moved.box={130,104,180,154};moved.depth=2.74;moved.center={.10,.02,2.74};
+  const auto plain_next=local_plain.update({moved},t+11*dt,false)[0];
+  assert(plain_next.track!=plain_id);
+  TrackBoxPrediction prediction;prediction.track=flow_id;prediction.box=moved.box;
+  prediction.quality=.90;prediction.inliers=14;prediction.rms=.6;
+  const auto flow_next=local_flow.update({moved},t+11*dt,false,{prediction})[0];
+  assert(flow_next.track==flow_id&&flow_next.motion_compensated&&flow_next.count==2);
+  const auto hints=local_flow.associationHints(t+12*dt);
+  assert(hints.size()==1&&hints[0].track==flow_id);
+  assert(local_flow.associationHints(t+12*dt+200000000LL).empty());
   WeightedMaterialTracker ambiguous;
   const auto original=ambiguous.update({a},t,true)[0].track;
   const auto pair=ambiguous.update({a,a},t+dt,true);

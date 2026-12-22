@@ -148,39 +148,60 @@ inline int upperPartialEvidence(const FusionObservation& o,bool has_cube,bool in
   if(!has_cube&&span_quality>=.60)return 2;
   return 0;
 }
-struct StableMaterial {int id=-1;uint64_t track=0;int count=0;int display_id=-1;};
+struct StableMaterial {int id=-1;uint64_t track=0;int count=0;int display_id=-1;bool motion_compensated=false;};
+struct TrackBoxPrediction {
+  uint64_t track=0;
+  std::array<double,4> box{};
+  double quality=0.;
+  int inliers=0;
+  double rms=0.;
+};
 class WeightedMaterialTracker {
   struct Track {FusionObservation obs;FusionScores ema{};int id=-1,count=0;uint64_t track=0;int display_id=-1,miss=0,absent=0;int64_t seen=0;};
   std::vector<Track> prev_;
   int64_t last_=0;
   uint64_t next_=0;
   bool world_=false;
-  static double boxOverlap(const FusionObservation& a,const FusionObservation& b){
-    const auto& x=a.box;const auto& y=b.box;
+  static double boxOverlap(const std::array<double,4>& x,const std::array<double,4>& y){
     const double aa=(x[2]-x[0])*(x[3]-x[1]),bb=(y[2]-y[0])*(y[3]-y[1]);
     const double both=std::max(0.,std::min(x[2],y[2])-std::max(x[0],y[0]))*
       std::max(0.,std::min(x[3],y[3])-std::max(x[1],y[1]));
     return aa>0.&&bb>0.&&aa+bb>both?both/(aa+bb-both):0.;
   }
-  double similarity(const FusionObservation& a,const FusionObservation& b)const{
+  static double boxOverlap(const FusionObservation& a,const FusionObservation& b){
+    return boxOverlap(a.box,b.box);
+  }
+  double similarity(const FusionObservation& a,const FusionObservation& b,
+      const TrackBoxPrediction* prediction=nullptr)const{
     if(a.has_center&&b.has_center){
       if(a.edge>0.&&b.edge>0.&&std::abs(a.edge-b.edge)>.06)return 0.;
       double sq=0.;for(int i=0;i<3;++i){const double d=a.center[i]-b.center[i];sq+=d*d;}
-      // World association requires compatible physical evidence. Strong measurements
-      // use a tighter gate, weak ones never exceed the old 85 mm bound.
       if(world_&&contradicts(a,b))return 0.;
       const double quality=std::min(evidenceQuality(a.cls.support),evidenceQuality(b.cls.support));
       const double gate=world_?.085-.025*quality:.085;
-      if(!std::isfinite(sq)||sq>gate*gate)return 0.;
-      return 1.-.45*std::sqrt(sq)/gate;
+      double score=std::isfinite(sq)&&sq<=gate*gate?1.-.45*std::sqrt(sq)/gate:0.;
+      // Per-object LK is association-only when no odometry reference exists.
+      // Current class, size, depth and mutual-uniqueness gates remain mandatory.
+      if(!world_&&prediction&&evidenceQuality(prediction->quality)>=.65&&
+         !contradicts(a,b)&&a.edge>0.&&b.edge>0.&&std::abs(a.edge-b.edge)<=.03&&
+         a.depth>0.&&b.depth>0.){
+        const double overlap=boxOverlap(a.box,prediction->box);
+        const double depth_gate=std::max(.18,.10*std::min(a.depth,b.depth));
+        const double depth_delta=std::abs(a.depth-b.depth);
+        const auto ratio=[](double x,double y){
+          if(!(x>0.&&y>0.))return 1e9;
+          return std::max(x,y)/std::min(x,y);
+        };
+        const double wr=ratio(a.box[2]-a.box[0],prediction->box[2]-prediction->box[0]);
+        const double hr=ratio(a.box[3]-a.box[1],prediction->box[3]-prediction->box[1]);
+        if(overlap>=.25&&depth_delta<=depth_gate&&wr<=1.50&&hr<=1.50)
+          score=std::max(score,.52+.48*evidenceQuality(prediction->quality)*overlap);
+      }
+      return score;
     }
     if(world_)return 0.; // never mix pixel/depth fallback with world coordinates
     if(!(a.depth>0.&&b.depth>0.)||std::abs(a.depth-b.depth)>.12)return 0.;
-    const auto& x=a.box;const auto& y=b.box;
-    const double aa=(x[2]-x[0])*(x[3]-x[1]),bb=(y[2]-y[0])*(y[3]-y[1]);
-    const double both=std::max(0.,std::min(x[2],y[2])-std::max(x[0],y[0]))*
-      std::max(0.,std::min(x[3],y[3])-std::max(x[1],y[1]));
-    return aa>0.&&bb>0.&&aa+bb>both?both/(aa+bb-both):0.;
+    return boxOverlap(a,b);
   }
   static bool contradicts(const FusionObservation& a,const FusionObservation& b){
     return (a.edge>0.&&b.edge>0.&&std::abs(a.edge-b.edge)>.03)||
@@ -189,10 +210,12 @@ class WeightedMaterialTracker {
       (a.edge>.30&&b.edge>.30&&a.observed_color>=0&&b.observed_color>=0&&
        a.observed_color!=b.observed_color);
   }
-  bool imageSupport(const FusionObservation& a,const FusionObservation& b)const{
-    // Camera motion can eliminate all image overlap. World 3D evidence must
-    // instead be mutually unique; this tight secondary gate is not a prediction.
-    return world_?(a.has_center&&b.has_center&&similarity(a,b)>=.80):boxOverlap(a,b)>=.40;
+  bool imageSupport(const FusionObservation& a,const FusionObservation& b,
+      const TrackBoxPrediction* prediction=nullptr)const{
+    if(world_)return a.has_center&&b.has_center&&similarity(a,b)>=.80;
+    const double overlap=prediction&&evidenceQuality(prediction->quality)>=.65?
+      boxOverlap(a.box,prediction->box):boxOverlap(a,b);
+    return overlap>=.40;
   }
 public:
   void reset(){prev_.clear();last_=0;}
@@ -204,6 +227,21 @@ public:
     for(const auto& t:prev_)if(t.obs.has_center&&t.obs.edge>0.&&t.seen>0&&now-t.seen<=150000000LL&&t.obs.cls.id>=0&&out.size()<8)out.push_back(t.obs.box);
     return out;
   }
+  // Current optical-frame boxes seed LK only; they are never observations.
+  // Do not use stale, absent or world-referenced tracks as flow sources.
+  std::vector<TrackBoxPrediction> associationHints(int64_t now)const{
+    std::vector<TrackBoxPrediction> out;
+    if(world_||last_<=0||now<=last_||now-last_>120000000LL)return out;
+    for(const auto& t:prev_){
+      const auto& b=t.obs.box;
+      if(t.absent||!t.track||!t.obs.has_center||t.obs.edge<=0.||t.seen<=0||
+         now<t.seen||now-t.seen>120000000LL||!(b[2]>b[0]&&b[3]>b[1])||
+         !std::all_of(b.begin(),b.end(),[](double v){return std::isfinite(v);}))continue;
+      TrackBoxPrediction hint;hint.track=t.track;hint.box=b;out.push_back(hint);
+      if(out.size()>=16)break;
+    }
+    return out;
+  }
   // Historical measured CAD vertices, for current-image search only.
   // Do not carry any previous class, mask or pose into new evidence.
   std::vector<std::array<std::array<double,3>,8>> recoveryWorldVertices(int64_t now)const{
@@ -213,7 +251,8 @@ public:
       t.seen>0&&now-t.seen<=150000000LL&&out.size()<8)out.push_back(t.obs.recovery_vertices);
     return out;
   }
-  std::vector<StableMaterial> update(const std::vector<FusionObservation>& obs,int64_t now,bool world=false){
+  std::vector<StableMaterial> update(const std::vector<FusionObservation>& obs,int64_t now,
+      bool world=false,const std::vector<TrackBoxPrediction>& predictions={}){
     if(world!=world_||last_<=0||now<=last_||now-last_>120000000LL)reset();
     world_=world;
     last_=now;
@@ -229,16 +268,25 @@ public:
     std::vector<Best> strong_f(obs.size()),strong_r(prev_.size());
     std::vector<bool> contradiction(prev_.size(),false);
     std::vector<double> competing(prev_.size(),0.);
+    std::vector<const TrackBoxPrediction*> prediction_by_prev(prev_.size(),nullptr);
+    if(!world_)for(size_t j=0;j<prev_.size();++j){
+      const auto it=std::find_if(predictions.begin(),predictions.end(),[&](const auto& p){
+        return p.track==prev_[j].track&&evidenceQuality(p.quality)>=.65;
+      });
+      if(it!=predictions.end())prediction_by_prev[j]=&*it;
+    }
     for(size_t i=0;i<obs.size();++i)for(size_t j=0;j<prev_.size();++j){
       const auto& old=prev_[j];const auto& cur=obs[i];
-      double s=similarity(cur,old.obs);
+      const auto* prediction=prediction_by_prev[j];
+      double s=similarity(cur,old.obs,prediction);
       // A contradictory nearby object must retire the dormant identity, even
       // if the size/class gate makes its association score zero.
+      const double overlap=prediction?boxOverlap(cur.box,prediction->box):boxOverlap(cur,old.obs);
       const bool spatially_near=world_?([&]{
         if(!cur.has_center||!old.obs.has_center)return false;
         double sq=0.;for(int k=0;k<3;++k){const auto d=cur.center[k]-old.obs.center[k];sq+=d*d;}
         return std::isfinite(sq)&&sq<=.085*.085;
-      })():boxOverlap(cur,old.obs)>=.40&&std::abs(cur.depth-old.obs.depth)<=.12;
+      })():overlap>=.40&&std::abs(cur.depth-old.obs.depth)<=.12;
       if(spatially_near&&
          ((cur.edge>0.&&old.obs.edge>0.&&std::abs(cur.edge-old.obs.edge)>.03)||
           (cur.cls.id>=0&&old.obs.cls.id>=0&&cur.cls.id!=old.obs.cls.id)||
@@ -248,7 +296,7 @@ public:
         // No predicted observation, class or manipulation evidence is emitted.
         if(now-old.seen>150000000LL||!cur.has_center||!old.obs.has_center||
            cur.edge<=0.||old.obs.edge<=0.||std::abs(cur.edge-old.obs.edge)>.03||
-           s<.80||!imageSupport(cur,old.obs)||
+           s<.80||!imageSupport(cur,old.obs,prediction)||
            (cur.cls.id>=0&&old.obs.cls.id>=0&&cur.cls.id!=old.obs.cls.id)||
            (cur.veto_top&&old.obs.cls.id==2))s=0.;
       }
@@ -260,7 +308,7 @@ public:
         cur.edge>0.&&old.obs.edge>0.&&std::abs(cur.edge-old.obs.edge)<=.03&&
         cls==prior&&evidenceWinner(cur.cls.scores)==cls&&
         (cls==2?cur.mixed&&!cur.veto_top:cur.observed_color==cls&&!cur.mixed);
-      if(physical&&s>=.80&&imageSupport(cur,old.obs)){
+      if(physical&&s>=.80&&imageSupport(cur,old.obs,prediction)){
         strong_f[i].offer(int(j),s);strong_r[j].offer(int(i),s);
       }
     }
@@ -285,13 +333,24 @@ public:
     for(size_t i=0;i<obs.size();++i){
       const auto& v=obs[i];Track t;
       const bool match=assigned[i]>=0||(f[i].unique()&&r[size_t(f[i].i)].unique()&&r[size_t(f[i].i)].i==int(i));
-      if(match){const auto j=size_t(assigned[i]>=0?assigned[i]:f[i].i);t=prev_[j];consumed[j]=true;}
-      else {t.track=++next_;t.ema=v.cls.scores;}
+      const TrackBoxPrediction* matched_prediction=nullptr;
+      if(match){
+        const size_t j=size_t(assigned[i]>=0?assigned[i]:f[i].i);
+        t=prev_[j];consumed[j]=true;matched_prediction=prediction_by_prev[j];
+      }else {t.track=++next_;t.ema=v.cls.scores;}
+      double local_center_sq=0.;
+      if(v.has_center&&t.obs.has_center)for(int k=0;k<3;++k){
+        const double d=v.center[k]-t.obs.center[k];local_center_sq+=d*d;
+      }
+      const bool flow_match=match&&matched_prediction&&!world_&&
+        evidenceQuality(matched_prediction->quality)>=.65&&
+        boxOverlap(v.box,matched_prediction->box)>=.25&&
+        v.has_center&&t.obs.has_center&&local_center_sq>.085*.085;
       const int prior=t.display_id;
       const bool compatible=match&&!t.absent&&prior>=0&&v.has_center&&t.obs.has_center&&
         v.edge>0.&&t.obs.edge>0.&&std::abs(v.edge-t.obs.edge)<=.03&&
         std::abs(v.edge-(prior==2?.20:.35))<=.03&&
-        similarity(v,t.obs)>=.80&&imageSupport(v,t.obs)&&
+        similarity(v,t.obs,matched_prediction)>=.80&&imageSupport(v,t.obs,matched_prediction)&&
         !(prior==2&&v.veto_top)&&
         !(prior<2&&(v.mixed||(v.observed_color>=0&&v.observed_color!=prior)))&&
         (v.cls.id<0||v.cls.id==prior);
@@ -319,7 +378,7 @@ public:
       if(confirmed>=0){t.display_id=confirmed;t.miss=0;}
       else if(current>=0){t.display_id=-1;t.miss=0;}
       // Held identity is only a structure/display hint, not current class evidence.
-      out[i]={confirmed,t.track,t.count,t.display_id};
+      out[i]={confirmed,t.track,t.count,t.display_id,flow_match};
       next.push_back(t);
     }
     // Retain dormant identities only if no current observation competes.
