@@ -1,5 +1,8 @@
 #pragma once
 #include <nvwa_common/b132_native_crop.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
 
 namespace nvwa::b132 {
 // Reserve the native pixels above two observed bases for a 200mm token.
@@ -55,6 +58,28 @@ bool currentRoiTop(const SegInstance& top,const PoseBox& upper,
   if(std::abs(z-upper_depth[upper_depth.size()/2])>.28)return false;
   const double mh=(b.y2-b.y1)*z/fy,mw=(b.x2-b.x1)*z/fy;
   return mh>=.08&&mh<=.30&&mw>=.08&&mw<=.40;
+}
+// A depth-derived top mask may refine a same-object Seg mask only when it
+// retains most of the old pixels and adds a meaningful amount of coherent
+// current-depth support. The caller must already have passed poseDepthTop()
+// and currentRoiTop(); this helper never certifies metric geometry.
+inline bool preferPoseDepthTopReplacement(const SegInstance& candidate,
+    const SegInstance& existing,int width,int height){
+  if(width<32||height<32||width>4096||height>4096||
+     candidate.box.class_id!=2||existing.box.class_id!=2||
+     !std::isfinite(candidate.box.score)||candidate.box.score<.85f||
+     candidate.mask.size()!=size_t(width)*height||
+     existing.mask.size()!=size_t(width)*height)return false;
+  size_t candidate_points=0,existing_points=0,retained_points=0;
+  for(size_t i=0,n=size_t(width)*height;i<n;++i){
+    const bool fresh=candidate.mask[i]!=0,old=existing.mask[i]!=0;
+    candidate_points+=fresh;existing_points+=old;retained_points+=fresh&&old;
+  }
+  if(existing_points<64||candidate_points<64)return false;
+  // Require >=10% more current-depth pixels while preserving >=70% of the
+  // original Seg support. This is a mask-quality comparison, not a CAD gate.
+  return candidate_points*10>=existing_points*11&&
+    retained_points*10>=existing_points*7;
 }
 // A current model proposal can be reported while its metric shape is unknown.
 inline bool currentTopPose(const PoseBox& box,const PoseBox& upper,int w,int h){

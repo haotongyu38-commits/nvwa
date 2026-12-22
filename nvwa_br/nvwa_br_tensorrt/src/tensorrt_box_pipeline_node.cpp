@@ -160,7 +160,8 @@ class BoxPipeline final:public rclcpp::Node {
     bool tight_native_crop=false;
     int crop_depth_fallbacks=0;
     int crop_top_added=0;bool crop_top_search=false;
-    int pose_top_attempted=0,pose_top_added=0;
+    int pose_top_attempted=0,pose_top_added=0,pose_top_replaced=0;
+    int pose_top_duplicate_preserved=0;
     std::vector<std::string> pose_top_reasons;
     std::vector<nvwa::PoseBox> roi_top_candidates,pose_depth_top_boxes;
     std::shared_ptr<Letterboxed> zoom_input;
@@ -9720,15 +9721,66 @@ private:
             };
             const auto accept=[&](const nvwa::SegInstance& candidate,const nvwa::PoseBox& pose,bool pose_depth){
               job.roi_top_candidates.push_back(candidate.box);
-              for(const auto& old:job.seg_frame.instances)
-                if(old.box.class_id==2&&nvwa::bboxIoU(candidate.box,old.box)>.50)return false;
+              int duplicate=-1;
+              for(size_t i=0;i<job.seg_frame.instances.size();++i){
+                const auto& old=job.seg_frame.instances[i];
+                if(old.box.class_id!=2||nvwa::bboxIoU(candidate.box,old.box)<=.50)continue;
+                if(duplicate>=0){
+                  if(pose_depth){++job.pose_top_duplicate_preserved;}
+                  return false;
+                }
+                duplicate=int(i);
+              }
+              if(duplicate>=0){
+                const auto& old=job.seg_frame.instances[size_t(duplicate)];
+                if(!pose_depth||!nvwa::b132::preferPoseDepthTopReplacement(
+                     candidate,old,job.image->width,job.image->height)){
+                  if(pose_depth){++job.pose_top_duplicate_preserved;}
+                  return false;
+                }
+                int pose_duplicate=-1;
+                for(size_t i=0;i<job.pose_boxes.size();++i){
+                  const auto& old_pose=job.pose_boxes[i];
+                  if(old_pose.class_id!=2||nvwa::bboxIoU(candidate.box,old_pose)<=.50)continue;
+                  if(pose_duplicate>=0){++job.pose_top_duplicate_preserved;return false;}
+                  pose_duplicate=int(i);
+                }
+                if(pose_duplicate<0&&job.pose_boxes.size()>=100){
+                  ++job.pose_top_duplicate_preserved;
+                  return false;
+                }
+                auto kept=candidate;
+                job.pose_depth_top_boxes.reserve(job.pose_depth_top_boxes.size()+1);
+                if(pose_duplicate<0){job.pose_boxes.reserve(job.pose_boxes.size()+1);}
+                job.seg_frame.instances[size_t(duplicate)]=std::move(kept);
+                if(pose_duplicate<0){
+                  job.pose_boxes.push_back(pose);
+                }else{
+                  auto& old_pose=job.pose_boxes[size_t(pose_duplicate)];
+                  const auto keypoints=[](const nvwa::PoseBox& box){
+                    return std::count_if(box.keypoints.begin(),box.keypoints.end(),[](const auto& kp){
+                      return std::isfinite(kp.x)&&std::isfinite(kp.y)&&
+                        std::isfinite(kp.confidence)&&kp.confidence>=.50f&&kp.confidence<=1.f;
+                    });
+                  };
+                  const auto new_keypoints=keypoints(pose);
+                  const auto old_keypoints=keypoints(old_pose);
+                  if(new_keypoints>old_keypoints||
+                     (new_keypoints==old_keypoints&&pose.score>=old_pose.score))
+                    old_pose=pose;
+                }
+                job.pose_depth_top_boxes.push_back(candidate.box);
+                ++job.pose_top_replaced;
+                ++job.crop_top_added;++job.zoom_added;
+                return true;
+              }
               if(job.seg_frame.instances.size()>=32||job.pose_boxes.size()>=100)return false;
               job.pose_boxes.reserve(job.pose_boxes.size()+1);
               job.seg_frame.instances.reserve(job.seg_frame.instances.size()+1);
               auto kept=candidate;
               job.pose_boxes.push_back(pose);
               job.seg_frame.instances.push_back(std::move(kept));
-              if(pose_depth)job.pose_depth_top_boxes.push_back(candidate.box);
+              if(pose_depth){job.pose_depth_top_boxes.push_back(candidate.box);}
               ++job.crop_top_added;++job.zoom_added;
               return true;
             };
@@ -9752,7 +9804,17 @@ private:
               const auto candidate=nvwa::b132::poseDepthTop(pose,upper_box,
                 job.image->width,job.image->height,job.rgbd.info->k[4],sample,&reason);
               job.pose_top_reasons[i]=reason;
-              if(candidate&&accept(*candidate,pose,true))++job.pose_top_added;
+              if(candidate){
+                const int replaced_before=job.pose_top_replaced;
+                const int preserved_before=job.pose_top_duplicate_preserved;
+                if(accept(*candidate,pose,true)){
+                  ++job.pose_top_added;
+                  if(job.pose_top_replaced>replaced_before)
+                    job.pose_top_reasons[i]="POSE_DEPTH_TOP_REPLACED";
+                }else if(job.pose_top_duplicate_preserved>preserved_before){
+                  job.pose_top_reasons[i]="POSE_DEPTH_TOP_DUPLICATE_KEPT_RAW";
+                }
+              }
             }
           }
         }
@@ -9821,6 +9883,8 @@ private:
     add(meta,"pose_reason",job.zoom_pose_reason);add(meta,"seg_reason",job.zoom_seg_reason);add(meta,"merge_reason",merge_reason);
     add(meta,"b132_pose_top_attempted",std::to_string(job.pose_top_attempted));
     add(meta,"b132_pose_top_added",std::to_string(job.pose_top_added));
+    add(meta,"b132_pose_top_replaced",std::to_string(job.pose_top_replaced));
+    add(meta,"b132_pose_top_duplicate_preserved",std::to_string(job.pose_top_duplicate_preserved));
     add(meta,"b132_top_candidate_count",std::to_string(job.roi_top_candidates.size()));
     add(meta,"b132_crop_top_added",std::to_string(job.crop_top_added));
     add(meta,"b132_top_search",job.crop_top_search?"true":"false");
