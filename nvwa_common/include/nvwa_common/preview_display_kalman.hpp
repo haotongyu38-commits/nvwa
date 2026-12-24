@@ -20,7 +20,7 @@ struct DisplayKalmanAxis {
     if(!std::isfinite(z)){reset();return z;}
     const double R=sigma*sigma;
     const auto init=[&](){x=z;v=0.;pp=R;pv=0.;vv=velocity_sigma*velocity_sigma;valid=true;outliers=0;return x;};
-    if(!valid||dt<=0.||dt>.12)return init();
+    if(!valid||dt<0.||dt>.12)return init();
     const double p=x+v*dt,d2=dt*dt,d3=d2*dt,d4=d2*d2,q=accel*accel;
     const double a=pp+2.*dt*pv+d2*vv+q*d4*.25,b=pv+dt*vv+q*d3*.5,c=vv+q*d2;
     const double S=a+R,e=z-p;
@@ -47,6 +47,7 @@ struct DisplayKalmanAxis {
     return x;
   }
 };
+struct DisplayCameraMotion {std::array<double,6> affine{{1.,0.,0.,0.,1.,0.}};bool valid=false;};
 struct DisplayKeypoint {double x=0.,y=0.,confidence=0.;bool valid=false;};
 struct DisplayBoxSample {
   std::array<double,4> box{};
@@ -56,7 +57,7 @@ struct DisplayBoxSample {
 struct DisplayBoxResult {DisplayBoxSample sample;uint64_t id=0;bool continued=false;};
 class PreviewDisplayKalman {
   struct Track {
-    uint64_t id=0;DisplayBoxSample raw;int64_t stamp=0;
+    uint64_t id=0;DisplayBoxSample raw;int64_t stamp=0,state_stamp=0;
     std::array<DisplayKalmanAxis,4> box;
     std::array<std::array<DisplayKalmanAxis,2>,8> points;
     std::array<int64_t,8> point_stamp{};
@@ -75,30 +76,58 @@ class PreviewDisplayKalman {
   }
 public:
   void reset(){last_.clear();stamp_=0;}
-  std::vector<DisplayBoxResult> update(const std::vector<DisplayBoxSample>& samples,int64_t stamp,bool match_class=true){
+  std::vector<DisplayBoxResult> update(const std::vector<DisplayBoxSample>& samples,int64_t stamp,bool match_class=true,const DisplayCameraMotion& motion={}){
     std::vector<DisplayBoxResult> out(samples.size());
     for(size_t i=0;i<samples.size();++i)out[i].sample=samples[i];
     if(stamp<=0||samples.size()>100){reset();return out;}
     if(stamp<=stamp_||stamp-stamp_>350000000LL)reset();
+    const int64_t previous_stamp=stamp_;
+    const double frame_dt=previous_stamp>0&&stamp>previous_stamp?std::min(.12,(stamp-previous_stamp)*1e-9):0.;
+    const bool motion_applied=motion.valid&&frame_dt>0.;
     stamp_=stamp;
+    const auto transform_box=[&](const std::array<double,4>& b){
+      double x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;
+      for(double x:{b[0],b[2]})for(double y:{b[1],b[3]}){
+        const double u=motion.affine[0]*x+motion.affine[1]*y+motion.affine[2];
+        const double v=motion.affine[3]*x+motion.affine[4]*y+motion.affine[5];
+        x0=std::min(x0,u);y0=std::min(y0,v);x1=std::max(x1,u);y1=std::max(y1,v);
+      }
+      return std::array<double,4>{{x0,y0,x1,y1}};
+    };
+    const double camera_scale=motion_applied?std::sqrt(std::abs(motion.affine[0]*motion.affine[4]-motion.affine[1]*motion.affine[3])):1.;
+    for(auto& t:last_){
+      if(!motion_applied){t.state_stamp=0;continue;}
+      if(t.state_stamp<=0||stamp-t.state_stamp>120000000LL){t.state_stamp=0;continue;}
+      const double x=t.box[0].x,y=t.box[1].x,vx=t.box[0].v,vy=t.box[1].v;
+      t.box[0].x=motion.affine[0]*x+motion.affine[1]*y+motion.affine[2];
+      t.box[1].x=motion.affine[3]*x+motion.affine[4]*y+motion.affine[5];
+      t.box[0].v=motion.affine[0]*vx+motion.affine[1]*vy;
+      t.box[1].v=motion.affine[3]*vx+motion.affine[4]*vy;
+      t.box[2].x*=camera_scale;t.box[3].x*=camera_scale;t.box[2].v*=camera_scale;t.box[3].v*=camera_scale;
+      t.raw.box=transform_box(t.raw.box);
+      for(size_t k=0;k<8;++k){
+        const double ox=t.points[k][0].x,oy=t.points[k][1].x,ovx=t.points[k][0].v,ovy=t.points[k][1].v;
+        t.points[k][0].x=motion.affine[0]*ox+motion.affine[1]*oy;t.points[k][1].x=motion.affine[3]*ox+motion.affine[4]*oy;
+        t.points[k][0].v=motion.affine[0]*ovx+motion.affine[1]*ovy;t.points[k][1].v=motion.affine[3]*ovx+motion.affine[4]*ovy;
+      }
+      t.box[0].pp+=2.;t.box[1].pp+=2.;t.state_stamp=stamp;
+    }
     std::vector<std::vector<double>> cost(samples.size(),std::vector<double>(last_.size(),1e6));
     for(size_t i=0;i<samples.size();++i)if(valid(samples[i]))
       for(size_t j=0;j<last_.size();++j){
         const auto& t=last_[j];const auto& s=samples[i];
         if(stamp-t.stamp>350000000LL)continue;
         if(match_class&&s.cls!=t.raw.cls)continue;
-        const double dt=std::min(.35,(stamp-t.stamp)*1e-9);
+        const double age=std::min(.35,(stamp-t.stamp)*1e-9);
+        const double dt=t.state_stamp>0?std::min(.35,(stamp-t.state_stamp)*1e-9):age;
         const double w=s.box[2]-s.box[0],h=s.box[3]-s.box[1];
         const double tw=t.raw.box[2]-t.raw.box[0],th=t.raw.box[3]-t.raw.box[1];
         const std::array<double,4> z{{(s.box[0]+s.box[2])*.5,(s.box[1]+s.box[3])*.5,w,h}};
         double d2=0.;std::array<double,4> pred{};
         for(int k=0;k<4;++k){
-          const auto& f=t.box[k];
-          pred[k]=f.x+f.v*dt;
-          // Association covariance includes scale-dependent model error
-          // and camera motion, unlike the narrow display covariance.
+          const auto& f=t.box[k];pred[k]=f.x+f.v*dt;
           const double floor=std::max(8.,(k%2?th:tw)*(k<2?.13:.22));
-          const double variance=std::max(0.,f.pp+2.*dt*f.pv+dt*dt*f.vv)+floor*floor+2500.*dt*dt;
+          const double variance=std::max(0.,f.pp+2.*dt*f.pv+dt*dt*f.vv)+floor*floor+2500.*age*age;
           const double e=z[k]-pred[k];d2+=e*e/variance;
         }
         pred[2]=std::max(4.,pred[2]);pred[3]=std::max(4.,pred[3]);
@@ -128,7 +157,7 @@ public:
       Track t;const int j=assigned[i];
       const bool cont=j>=0;
       if(cont)t=last_[size_t(j)];else t.id=++next_;
-      double dt=cont?std::min(.10,(stamp-t.stamp)*1e-9):0.;
+      double dt=cont?(t.state_stamp>0?std::min(.10,(stamp-t.state_stamp)*1e-9):std::min(.13,(stamp-t.stamp)*1e-9)):0.;
       const double w=s.box[2]-s.box[0],h=s.box[3]-s.box[1];
       const double scale=std::max(w,h),jump=std::clamp(scale*.13,12.,60.);
       const double confidence=std::isfinite(s.score)?std::clamp(s.score,0.,1.):0.;
@@ -156,7 +185,7 @@ public:
         const double d=std::hypot(v.x-p.x,v.y-p.y);
         if(d>jump*.55){const double f=jump*.55/d;v.x=p.x+(v.x-p.x)*f;v.y=p.y+(v.y-p.y)*f;}
       }
-      t.raw=s;t.stamp=stamp;next.push_back(std::move(t));
+      t.raw=s;t.stamp=stamp;t.state_stamp=stamp;next.push_back(std::move(t));
     }
     // Retain missed state for short reacquisition only. No ghost drawing.
     for(auto& t:last_)if(stamp-t.stamp<=300000000LL&&next.size()<100&&

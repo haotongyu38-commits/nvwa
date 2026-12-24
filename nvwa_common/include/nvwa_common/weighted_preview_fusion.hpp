@@ -148,13 +148,10 @@ inline int upperPartialEvidence(const FusionObservation& o,bool has_cube,bool in
   if(!has_cube&&span_quality>=.60)return 2;
   return 0;
 }
-struct StableMaterial {int id=-1;uint64_t track=0;int count=0;int display_id=-1;bool motion_compensated=false;};
+struct StableMaterial {int id=-1;uint64_t track=0;int count=0;int display_id=-1;bool motion_compensated=false;int motion_source=0;};
 struct TrackBoxPrediction {
-  uint64_t track=0;
-  std::array<double,4> box{};
-  double quality=0.;
-  int inliers=0;
-  double rms=0.;
+  uint64_t track=0;std::array<double,4> box{};double quality=0.;int inliers=0;double rms=0.;
+  int source=1;bool has_center=false;std::array<double,3> center{};
 };
 class WeightedMaterialTracker {
   struct Track {FusionObservation obs;FusionScores ema{};int id=-1,count=0;uint64_t track=0;int display_id=-1,miss=0,absent=0;int64_t seen=0;};
@@ -182,7 +179,7 @@ class WeightedMaterialTracker {
       double score=std::isfinite(sq)&&sq<=gate*gate?1.-.45*std::sqrt(sq)/gate:0.;
       // Per-object LK is association-only when no odometry reference exists.
       // Current class, size, depth and mutual-uniqueness gates remain mandatory.
-      if(!world_&&prediction&&evidenceQuality(prediction->quality)>=.65&&
+      if(prediction&&evidenceQuality(prediction->quality)>=.65&&(!world_||prediction->source>=2)&&
          !contradicts(a,b)&&a.edge>0.&&b.edge>0.&&std::abs(a.edge-b.edge)<=.03&&
          a.depth>0.&&b.depth>0.){
         const double overlap=boxOverlap(a.box,prediction->box);
@@ -195,7 +192,7 @@ class WeightedMaterialTracker {
         const double wr=ratio(a.box[2]-a.box[0],prediction->box[2]-prediction->box[0]);
         const double hr=ratio(a.box[3]-a.box[1],prediction->box[3]-prediction->box[1]);
         if(overlap>=.25&&depth_delta<=depth_gate&&wr<=1.50&&hr<=1.50)
-          score=std::max(score,.52+.48*evidenceQuality(prediction->quality)*overlap);
+          score=std::max(score,.77+.23*evidenceQuality(prediction->quality)*overlap);
       }
       return score;
     }
@@ -212,10 +209,12 @@ class WeightedMaterialTracker {
   }
   bool imageSupport(const FusionObservation& a,const FusionObservation& b,
       const TrackBoxPrediction* prediction=nullptr)const{
-    if(world_)return a.has_center&&b.has_center&&similarity(a,b)>=.80;
-    const double overlap=prediction&&evidenceQuality(prediction->quality)>=.65?
-      boxOverlap(a.box,prediction->box):boxOverlap(a,b);
-    return overlap>=.40;
+    if(world_){
+      if(a.has_center&&b.has_center&&similarity(a,b,prediction)>=.80)return true;
+      return prediction&&prediction->source>=2&&evidenceQuality(prediction->quality)>=.65&&boxOverlap(a.box,prediction->box)>=.25;
+    }
+    const double overlap=prediction&&evidenceQuality(prediction->quality)>=.65?boxOverlap(a.box,prediction->box):boxOverlap(a,b);
+    return overlap>=(prediction ? .25 : .40);
   }
 public:
   void reset(){prev_.clear();last_=0;}
@@ -231,7 +230,7 @@ public:
   // Do not use stale, absent or world-referenced tracks as flow sources.
   std::vector<TrackBoxPrediction> associationHints(int64_t now)const{
     std::vector<TrackBoxPrediction> out;
-    if(world_||last_<=0||now<=last_||now-last_>120000000LL)return out;
+    if(last_<=0||now<=last_||now-last_>120000000LL)return out;
     for(const auto& t:prev_){
       const auto& b=t.obs.box;
       if(t.absent||!t.track||!t.obs.has_center||t.obs.edge<=0.||t.seen<=0||
@@ -269,9 +268,9 @@ public:
     std::vector<bool> contradiction(prev_.size(),false);
     std::vector<double> competing(prev_.size(),0.);
     std::vector<const TrackBoxPrediction*> prediction_by_prev(prev_.size(),nullptr);
-    if(!world_)for(size_t j=0;j<prev_.size();++j){
+    for(size_t j=0;j<prev_.size();++j){
       const auto it=std::find_if(predictions.begin(),predictions.end(),[&](const auto& p){
-        return p.track==prev_[j].track&&evidenceQuality(p.quality)>=.65;
+        return p.track==prev_[j].track&&evidenceQuality(p.quality)>=.65&&(!world_||p.source>=2);
       });
       if(it!=predictions.end())prediction_by_prev[j]=&*it;
     }
@@ -283,6 +282,7 @@ public:
       // if the size/class gate makes its association score zero.
       const double overlap=prediction?boxOverlap(cur.box,prediction->box):boxOverlap(cur,old.obs);
       const bool spatially_near=world_?([&]{
+        if(prediction&&prediction->source>=2&&overlap>=.25)return true;
         if(!cur.has_center||!old.obs.has_center)return false;
         double sq=0.;for(int k=0;k<3;++k){const auto d=cur.center[k]-old.obs.center[k];sq+=d*d;}
         return std::isfinite(sq)&&sq<=.085*.085;
@@ -338,14 +338,8 @@ public:
         const size_t j=size_t(assigned[i]>=0?assigned[i]:f[i].i);
         t=prev_[j];consumed[j]=true;matched_prediction=prediction_by_prev[j];
       }else {t.track=++next_;t.ema=v.cls.scores;}
-      double local_center_sq=0.;
-      if(v.has_center&&t.obs.has_center)for(int k=0;k<3;++k){
-        const double d=v.center[k]-t.obs.center[k];local_center_sq+=d*d;
-      }
-      const bool flow_match=match&&matched_prediction&&!world_&&
-        evidenceQuality(matched_prediction->quality)>=.65&&
-        boxOverlap(v.box,matched_prediction->box)>=.25&&
-        v.has_center&&t.obs.has_center&&local_center_sq>.085*.085;
+      const bool flow_match=match&&matched_prediction&&
+        evidenceQuality(matched_prediction->quality)>=.65&&boxOverlap(v.box,matched_prediction->box)>=.25;
       const int prior=t.display_id;
       const bool compatible=match&&!t.absent&&prior>=0&&v.has_center&&t.obs.has_center&&
         v.edge>0.&&t.obs.edge>0.&&std::abs(v.edge-t.obs.edge)<=.03&&
@@ -378,7 +372,7 @@ public:
       if(confirmed>=0){t.display_id=confirmed;t.miss=0;}
       else if(current>=0){t.display_id=-1;t.miss=0;}
       // Held identity is only a structure/display hint, not current class evidence.
-      out[i]={confirmed,t.track,t.count,t.display_id,flow_match};
+      out[i]={confirmed,t.track,t.count,t.display_id,flow_match,flow_match?matched_prediction->source:0};
       next.push_back(t);
     }
     // Retain dormant identities only if no current observation competes.
