@@ -381,6 +381,24 @@ int main(){
    assert(!consecutivePairDepthFrames(200000000LL,100000000LL,0LL));
    assert(std::abs(staticPairDepthMedian(2.50,2.52,2.49)-2.50)<1e-6);
    assert(std::abs(staticPairDepthMedian(2.50,2.80,2.51)-2.50)<1e-6);
+   TrackReferencePose capture,previous;
+   capture.valid=previous.valid=true;
+   capture.translation={.04,0.,.03};
+   const PairDepthProjection camera{600.,600.,320.,240.,{}};
+   assert(pairDepthMotionBounded(capture,previous));
+   assert(!pairDepthCameraStationary(capture,previous));
+   assert(compatiblePairDepthLayers(current,shifted,w,h));
+   assert(!compatiblePairDepthLayers(current,wrong_class,w,h));
+   const std::array<double,3> point{-.65,.1,3.};
+   const auto measure=[&](double z,const std::array<SegInstance,2>& source){
+     return reprojectPairDepth(point,190,260,0,source,w,h,camera,capture,previous,
+       [=](int x,int y){return x>=196&&x<=201&&y==260?z:0.;});
+   };
+   assert(std::abs(measure(3.06,shifted)-3.03)<1e-9);
+   assert(measure(2.85,shifted)==0.);
+   assert(measure(3.06,swapped)==0.);
+   capture.translation[0]=.2;
+   assert(!pairDepthMotionBounded(capture,previous));
  }
  std::cout<<"PASS three independent groups, ambiguity, weak recovery, no hold, identity and certification separation\n";
 }

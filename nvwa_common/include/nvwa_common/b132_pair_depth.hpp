@@ -77,4 +77,66 @@ inline double staticPairDepthMedian(double current,double recent,double older){
   return std::abs(z[1]-current)<=.065?z[1]:current;
 }
 
+// Pair depth uses the calibrated, aligned color grid. Unsupported distortion
+// leaves motion fusion unavailable.
+struct PairDepthProjection {
+  double fx=0.,fy=0.,cx=0.,cy=0.;
+  std::array<double,8> d{};
+
+  std::array<double,2> pixel(const std::array<double,3>& p)const{
+    const double x=p[0]/p[2],y=p[1]/p[2],r2=x*x+y*y;
+    const double radial=(1.+r2*(d[0]+r2*(d[1]+r2*d[4])))/
+      (1.+r2*(d[5]+r2*(d[6]+r2*d[7])));
+    return {fx*(x*radial+2.*d[2]*x*y+d[3]*(r2+2.*x*x))+cx,
+      fy*(y*radial+d[2]*(r2+2.*y*y)+2.*d[3]*x*y)+cy};
+  }
+};
+
+inline bool pairDepthMotionBounded(const TrackReferencePose& current,const TrackReferencePose& previous){
+  if(!current.usable()||!previous.usable())return false;
+  const auto offset=previous.inverse(current.translation);
+  const double distance2=offset[0]*offset[0]+offset[1]*offset[1]+offset[2]*offset[2];
+  double trace=0.;
+  for(size_t i=0;i<9;++i)trace+=current.rotation[i]*previous.rotation[i];
+  return distance2<=.12*.12&&trace>=1.+2.*std::cos(.14);
+}
+
+inline bool compatiblePairDepthLayers(const std::array<SegInstance,2>& current,
+    const std::array<SegInstance,2>& previous,int width,int height){
+  if(width<3||height<3||width>4096||height>4096)return false;
+  for(int k=0;k<2;++k)
+    if(current[k].box.class_id!=previous[k].box.class_id||
+       current[k].mask.size()!=size_t(width)*height||
+       previous[k].mask.size()!=current[k].mask.size())return false;
+  return true;
+}
+
+// Query a current depth sample back into an earlier acquisition. Its source
+// pixel and immediate neighbours must all belong to the same observed layer.
+// Transform the measured historical Z back to the current optical frame;
+// comparing Z values in their original frames would blur moving-camera edges.
+template<class Depth>
+inline double reprojectPairDepth(const std::array<double,3>& point,int current_x,int current_y,
+    int layer,const std::array<SegInstance,2>& masks,int width,int height,
+    const PairDepthProjection& camera,const TrackReferencePose& current,
+    const TrackReferencePose& previous,Depth depth){
+  const auto predicted=previous.inverse(current.apply(point));
+  if(!(predicted[2]>=.25&&predicted[2]<=4.))return 0.;
+  const auto uv=camera.pixel(predicted);
+  if(!(uv[0]>=1.&&uv[0]<=width-2.&&uv[1]>=1.&&uv[1]<=height-2.))return 0.;
+  const int x=int(std::lround(uv[0])),y=int(std::lround(uv[1]));
+  const size_t center=size_t(y)*width+x;
+  for(size_t i:{center,center-1,center+1,center-width,center+width}){
+    if(!masks[layer].mask[i]||masks[1-layer].mask[i])return 0.;
+  }
+  const double z=depth(x,y);
+  if(!(z>=.25&&z<=4.)||std::abs(z-predicted[2])>.110)return 0.;
+  const double scale=z/predicted[2];
+  const auto back=current.inverse(previous.apply({predicted[0]*scale,predicted[1]*scale,z}));
+  if(!(back[2]>=.25&&back[2]<=4.)||std::abs(back[2]-point[2])>.110)return 0.;
+  const auto round_trip=camera.pixel(back);
+  if(!(std::hypot(round_trip[0]-current_x,round_trip[1]-current_y)<=2.5))return 0.;
+  return back[2];
+}
+
 } // namespace nvwa::b132

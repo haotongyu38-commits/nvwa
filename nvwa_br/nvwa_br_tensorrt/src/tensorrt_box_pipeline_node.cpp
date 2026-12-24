@@ -945,7 +945,7 @@ private:
                 for(int k=0;k<2;++k){
                   const int index=k?search.upper:search.lower;
                   if(const auto& measured=raw_roi.at(index)){
-                    if(measured->count>=4){
+                    if(measured->count>=nvwa::b131::minimumPairCorners(k,job->zoom_mode==7)){
                       auto& observation=observations[k].emplace(job->seg_frame.instances.at(index).box);
                       observation.keypoints=measured->points;
                     }
@@ -971,7 +971,7 @@ private:
                     transforms[j],int(im.width),int(im.height));
                   const int k=layers[j];
                   if(k>=2){
-                    if(local.count>=4){
+                    if(local.count>=nvwa::b131::minimumPairCorners(k%2,job->zoom_mode==7)){
                       const bool third=k>=4;
                       const auto& search=third?job->third_pair_search:job->second_pair_search;
                       auto& observations=third?job->third_pair_roi:job->second_pair_roi;
@@ -4520,10 +4520,13 @@ private:
         if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
         float v;std::memcpy(&v,ptr,4);return v;
       };
-      std::function<double(int,int)> temporal_depth;
+      std::function<double(const nvwa::PhysicalSample&,int)> temporal_depth,moving_depth;
       std::string pair_depth_state="DISABLED";
       const char* static_depth_mode=std::getenv("B132_STATIC_PAIR_DEPTH");
-      if(job.zoom_mode==7&&static_depth_mode&&std::string_view(static_depth_mode)=="1"){
+      const char* moving_depth_mode=std::getenv("B132_MOVING_PAIR_DEPTH");
+      const bool static_enabled=static_depth_mode&&std::string_view(static_depth_mode)=="1";
+      const bool moving_enabled=moving_depth_mode&&std::string_view(moving_depth_mode)=="1";
+      if(job.zoom_mode==7&&(static_enabled||moving_enabled)){
         if(!job.local_layers)pair_depth_state="NO_PAIR";
         else if(depth_delta!=0||info_delta!=0||job.rgbd.cached_calibration)pair_depth_state="RGBD_NOT_CURRENT";
         else if(!within())pair_depth_state="TIME_BUDGET";
@@ -4535,28 +4538,51 @@ private:
           const auto compatible=[&](const PairDepthFrame& h){
             return h.depth&&h.layers&&h.epoch==job.rgbd.calibration_epoch&&
               h.depth->width==d.width&&h.depth->height==d.height&&h.depth->encoding==d.encoding&&
-              h.depth->header.frame_id==d.header.frame_id;
+              h.depth->header.frame_id==d.header.frame_id&&!h.depth->is_bigendian&&
+              h.depth->step>=size_t(d.width)*bytes&&h.depth->data.size()>=size_t(h.depth->step)*d.height;
+          };
+          const auto read_depth=[bytes](const Image& source,int x,int y){
+            const auto* ptr=source.data.data()+size_t(y)*source.step+size_t(x)*bytes;
+            if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
+            float v;std::memcpy(&v,ptr,4);return double(v);
           };
           if(!compatible(recent)||!compatible(older))pair_depth_state="HISTORY_INCOMPLETE";
           else if(!world||!reference_motion_valid||!recent.motion_valid||!older.motion_valid)
             pair_depth_state="MOTION_UNKNOWN";
-          else if(!nvwa::b132::pairDepthCameraStationary(track_pose,recent.reference_pose)||
-                  !nvwa::b132::pairDepthCameraStationary(track_pose,older.reference_pose))
-            pair_depth_state="CAMERA_MOVING";
           else if(!nvwa::b132::pairDepthSequenceGapsAllowed(job.sequence,recent.sequence,older.sequence))
             pair_depth_state="SEQUENCE_GAP";
           else if(!nvwa::b132::consecutivePairDepthFrames(job.stamp_ns,recent.stamp,older.stamp))
             pair_depth_state="TIME_GAP";
+          else if(!nvwa::b132::pairDepthCameraStationary(track_pose,recent.reference_pose)||
+                  !nvwa::b132::pairDepthCameraStationary(track_pose,older.reference_pose)){
+            pair_depth_state="CAMERA_MOVING";
+            if(moving_enabled&&nvwa::b132::pairDepthMotionBounded(track_pose,recent.reference_pose)&&
+               nvwa::b132::pairDepthMotionBounded(track_pose,older.reference_pose)&&
+               nvwa::b132::compatiblePairDepthLayers(*job.local_layers,*recent.layers,int(d.width),int(d.height))&&
+               nvwa::b132::compatiblePairDepthLayers(*job.local_layers,*older.layers,int(d.width),int(d.height))&&
+               nvwa::b123::calibrationValid(K,D)&&(D.empty()||D.isContinuous())){
+              nvwa::b132::PairDepthProjection camera{K.at<double>(0,0),K.at<double>(1,1),
+                K.at<double>(0,2),K.at<double>(1,2),{}};
+              if(!D.empty())std::copy_n(D.ptr<double>(),D.total(),camera.d.begin());
+              const int width=int(d.width),height=int(d.height);
+              moving_depth=[recent,older,camera,track_pose,width,height,read_depth](
+                  const nvwa::PhysicalSample& sample,int layer){
+                const auto& p=sample.point;
+                const auto previous_depth=[&](const PairDepthFrame& frame){
+                  return nvwa::b132::reprojectPairDepth({p.x(),p.y(),p.z()},sample.pixel.x,sample.pixel.y,layer,
+                    *frame.layers,width,height,camera,track_pose,frame.reference_pose,
+                    [&](int x,int y){return read_depth(*frame.depth,x,y);});
+                };
+                return nvwa::b132::staticPairDepthMedian(p.z(),previous_depth(recent),previous_depth(older));
+              };
+              pair_depth_state="MOTION_ALIGNED_READY";
+            }
+          }else if(!static_enabled)pair_depth_state="STATIONARY";
           else if(!nvwa::b132::sameStaticPairMasks(*job.local_layers,*recent.layers,int(d.width),int(d.height))||
                   !nvwa::b132::sameStaticPairMasks(*job.local_layers,*older.layers,int(d.width),int(d.height)))
             pair_depth_state="MASK_MISMATCH";
           else if(!within())pair_depth_state="TIME_BUDGET";
           else{
-            const auto read_depth=[bytes](const Image& source,int x,int y){
-              const auto* ptr=source.data.data()+size_t(y)*source.step+size_t(x)*bytes;
-              if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
-              float v;std::memcpy(&v,ptr,4);return double(v);
-            };
             bool same_surface=true;
             for(size_t k=0;k<2;++k){
               int eligible=0,consistent=0;
@@ -4577,19 +4603,15 @@ private:
             }
             if(!same_surface)pair_depth_state="DEPTH_SURFACE_MISMATCH";
             else{
-              temporal_depth=[&,recent,older,read_depth](int x,int y){
-                if(x<0||y<0||x>=int(d.width)||y>=int(d.height))return 0.;
-                const double current=pair_depth(x,y);
+              temporal_depth=[&,recent,older,read_depth](const nvwa::PhysicalSample& sample,int k){
+                const int x=sample.pixel.x,y=sample.pixel.y;
+                const double current=sample.point.z();
                 const size_t i=size_t(y)*d.width+x;
-                for(size_t k=0;k<2;++k){
-                  if(!job.local_layers->at(k).mask[i])continue;
-                  if(job.local_layers->at(1-k).mask[i]||
-                     !recent.layers->at(k).mask[i]||!older.layers->at(k).mask[i]||
-                     recent.layers->at(1-k).mask[i]||older.layers->at(1-k).mask[i])return current;
-                  return nvwa::b132::staticPairDepthMedian(current,read_depth(*recent.depth,x,y),
-                    read_depth(*older.depth,x,y));
-                }
-                return current;
+                if(!job.local_layers->at(k).mask[i]||job.local_layers->at(1-k).mask[i]||
+                   !recent.layers->at(k).mask[i]||!older.layers->at(k).mask[i]||
+                   recent.layers->at(1-k).mask[i]||older.layers->at(1-k).mask[i])return current;
+                return nvwa::b132::staticPairDepthMedian(current,read_depth(*recent.depth,x,y),
+                  read_depth(*older.depth,x,y));
               };
               pair_depth_state="ACTIVE";
             }
@@ -4597,14 +4619,15 @@ private:
         }
       }
       nvwa::b131::PairAudit audit;
-      const auto evaluate_pair=[&](nvwa::b131::PairAudit& report,bool fixed_grid)->const char*{
+      const auto evaluate_pair=[&](nvwa::b131::PairAudit& report,bool fixed_grid,bool motion_retry=false)->const char*{
         if(job.zoom_mode!=7&&!job.crop_pass)return "PAIR_NO_CROP";
         if(!job.hasPairMasks())return "PAIR_NO_INPUT";
         if(!stack_enabled)return "PAIR_STACK_DISABLED";
         if(!within())return "PAIR_BUDGET";
         std::array<nvwa::PoseBox,2> det;
         for(int k=0;k<2;++k){
-          if(!job.seg_roi[k]||job.far_corners[k]<4)return "PAIR_KPT_MISSING";
+          if(!job.seg_roi[k]||job.far_corners[k]<nvwa::b131::minimumPairCorners(k,job.zoom_mode==7))
+            return "PAIR_KPT_MISSING";
           det[k]=*job.seg_roi[k];
         }
         const auto pair_sample=[&](const nvwa::SegInstance& mask,int stride){
@@ -4614,28 +4637,37 @@ private:
           K,D,gravity_up,pair_sample,pair_depth,within,job.far_band_step,report,&job.verified_pair,
           job.zoom_mode==7&&!use_imu_gravity_&&gravity_frame_.empty()&&level_assumed_,job.zoom_mode==7,
           !fixed_grid&&job.zoom_mode==7&&std::getenv("B132_LAYER_YAW")&&std::string_view(std::getenv("B132_LAYER_YAW"))=="1",
-          temporal_depth);
+          motion_retry?moving_depth:temporal_depth,motion_retry);
       };
       const char* verdict="PAIR_ERROR";
       const char* grid_retry="NOT_RUN";
+      const char* motion_retry="NOT_RUN";
       try{verdict=evaluate_pair(audit,false);}catch(const std::exception&){verdict="PAIR_ERROR";}
-      // Another sampling phase can recover a fit that fell on a bad depth
-      // grid. Use only time left after the primary and never take time from
-      // another tower's current pair attempt.
+      // A retry may use the spare single-pair budget. Other towers keep
+      // their primary measurement opportunity.
       if(job.zoom_mode==7&&!job.verified_pair&&!job.second_pair_search.valid()&&!job.third_pair_search.valid()&&
          nvwa::b131::retryPairWithFixedGrid(verdict)){
-        grid_retry="PAIR_BUDGET";
-        if(within()&&steadyNs()-work_start<19000000LL){
+        const auto retry=[&](bool motion)->const char*{
+          if(!within()||steadyNs()-work_start>=19000000LL)return "PAIR_BUDGET";
           nvwa::b131::PairAudit retry_audit;
           try{
-            grid_retry=evaluate_pair(retry_audit,true);
-            if(job.verified_pair){verdict=grid_retry;audit=retry_audit;}
-          }catch(const std::exception&){grid_retry="PAIR_ERROR";}
-        }
+            const char* result=evaluate_pair(retry_audit,!motion,motion);
+            if(motion){
+              pair_depth_state="MOTION_ALIGNED_RETRY";
+              add(task.status[0],"b132_pair_motion_depth_samples",
+                cv::format("%d,%d",retry_audit.temporal_samples[0],retry_audit.temporal_samples[1]));
+            }
+            if(job.verified_pair){verdict=result;audit=retry_audit;}
+            return result;
+          }catch(const std::exception&){return "PAIR_ERROR";}
+        };
+        if(moving_depth)motion_retry=retry(true);
+        if(!job.verified_pair)grid_retry=retry(false);
       }
       auto& row=task.status[0];
       add(row,"b132_pair_static_depth_state",pair_depth_state);
       add(row,"b132_pair_fixed_grid_retry",grid_retry);
+      add(row,"b132_pair_motion_depth_retry",motion_retry);
       add(row,"b131_pair_indices",cv::format("%d,%d",job.pair_search.lower,job.pair_search.upper));
       const auto mask_source=[&](int k){
         if(job.pair_crop_masks[k]>=0)return "CROP_SEG";

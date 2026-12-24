@@ -7,6 +7,10 @@
 #include <string_view>
 
 namespace nvwa::b131 {
+inline int minimumPairCorners(int layer,bool current_recovery){
+  return layer==0&&current_recovery?3:4;
+}
+
 // The verified pair contains two current base layers and no TOP evidence.
 struct VerifiedPair {
   std::array<PoseBox,2> boxes;
@@ -82,7 +86,8 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     const cv::Mat& raw,const cv::Mat& hsv,bool rgb,const cv::Mat& K,const cv::Mat& D,
     const Eigen::Vector3d& up,Sample sample,Depth depth,Budget budget,bool band_step,PairAudit& a,
     std::optional<VerifiedPair>* verified=nullptr,bool optical_level_assumed=false,bool current_recovery=false,bool separate_yaw=false,
-    const std::function<double(int,int)>& temporal_depth={}){
+    const std::function<double(const PhysicalSample&,int)>& temporal_depth={},
+    bool training_depth_only=false){
   if(verified)verified->reset();
   if(!up.allFinite()||std::abs(up.norm()-1.)>1e-5)return "PAIR_GRAVITY";
   if(raw.empty()||hsv.empty())return "PAIR_INPUT";
@@ -119,9 +124,9 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
       const unsigned hash=unsigned(p.x)*2654435761u+unsigned(p.y)*2246822519u;
       const bool reserved=(hash>>30)==0;
       auto observation=s;
-      if(temporal_depth){
+      if(temporal_depth&&(!training_depth_only||!reserved)){
         if(reserved)raw_hold[k].push_back(s);
-        const double z=temporal_depth(p.x,p.y);
+        const double z=temporal_depth(s,k);
         if(std::isfinite(z)&&z>=.25&&z<=4.&&s.point.z()>.25&&std::abs(z-s.point.z())<=.065&&
            std::abs(z-s.point.z())>1e-5){
           observation.point*=z/s.point.z();
@@ -134,7 +139,10 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
       }else {
         points.push_back(observation.point);
         train.push_back(observation);
-        if(k==0&&current_recovery)lower_training.push_back({s.point.x(),s.point.y(),s.point.z()});
+        if(k==0&&current_recovery){
+          const auto& p3=training_depth_only?observation.point:s.point;
+          lower_training.push_back({p3.x(),p3.y(),p3.z()});
+        }
       }
     }
     a.train[k]=int(points.size());a.held[k]=int(hold[k].size());
@@ -244,7 +252,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
           return false;
         }
       }
-      if(temporal_depth){
+      if(temporal_depth&&!training_depth_only){
         // The temporal cloud must still explain the directly observed layer.
         // Keep the native current-ray mask, free-space, corners and contact
         // tests in addition to the independent denoised holdout.
@@ -254,6 +262,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
           rejected="PAIR_CURRENT_DEPTH";return false;
         }
       }
+      if(temporal_depth&&training_depth_only)a.raw_support[k]=support[k];
       const auto& b=volume.boxes[k];
       PoseBox box;box.x1=b[0];box.y1=b[1];box.x2=b[2];box.y2=b[3];
       const double min_iou=k==0&&lower_seam_fallback ? .68 : .55;

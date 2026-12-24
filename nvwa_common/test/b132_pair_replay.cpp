@@ -85,7 +85,8 @@ int main(int argc,char**argv){try{
   std::ifstream decisions(path+"decisions.txt");
   if(!decisions)throw std::runtime_error("Missing saved decisions: "+path);
   while(std::getline(decisions,line)){
-   if(line.find("\"tower_gravity_source\" \"OPTICAL_LEVEL_ASSUMPTION\"")!=std::string::npos)assumed=true;
+   if(line.find("\"tower_gravity_source\" \"OPTICAL_LEVEL_ASSUMPTION\"")!=std::string::npos||
+      line.find("\"tower_gravity_source\" \"VISUAL_ODOM_INITIAL_LEVEL")!=std::string::npos)assumed=true;
    sscanf(line.c_str(),"\"b131_pair_indices\" \"%d,%d",&pairs[0].lower,&pairs[0].upper);
    sscanf(line.c_str(),"\"b131_second_pair_indices\" \"%d,%d",&pairs[1].lower,&pairs[1].upper);
    sscanf(line.c_str(),"\"b131_third_pair_indices\" \"%d,%d",&pairs[2].lower,&pairs[2].upper);
@@ -161,7 +162,16 @@ int main(int argc,char**argv){try{
   }
   for(int k=0;k<3;++k){
    auto pair=pairs[k];if(!pair.valid())continue;
-   if(std::any_of(observations[k].begin(),observations[k].end(),[](const auto& b){return std::count_if(b.keypoints.begin(),b.keypoints.end(),[](auto p){return p.confidence>=.5;})<4;}))continue;
+   auto enough_corners=[&](int layer){
+     const auto& points=observations[k][layer].keypoints;
+     const int count=std::count_if(points.begin(),points.end(),[](auto p){return p.confidence>=.5&&p.confidence<=1.;});
+#ifdef NVWA_B132_REPLAY_BASELINE
+     return count>=4;
+#else
+     return count>=b131::minimumPairCorners(layer,true);
+#endif
+   };
+   if(!enough_corners(0)||!enough_corners(1))continue;
    auto lower=k==0&&!children[0].mask.empty()?children[0]:masks.at(pair.lower);
    auto upper=k==0&&!children[1].mask.empty()?children[1]:masks.at(pair.upper);
    b131::PairAudit audit;std::optional<b131::VerifiedPair> verified;
