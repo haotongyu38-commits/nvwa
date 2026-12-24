@@ -28,6 +28,7 @@ tests=(
   test_track_reference
   test_b132_card_stability
   test_b132_observed_tower
+  test_preview_tower_semantics
   test_seg_mask_wire
   test_acquisition_cache
   test_depth_wait_budget

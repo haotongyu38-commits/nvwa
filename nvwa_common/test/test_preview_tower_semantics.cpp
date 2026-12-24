@@ -564,8 +564,11 @@ int main(){
    assert(merged.observed_slot_tracks[0]==11&&merged.observed_slot_tracks[1]==12&&merged.observed_slot_tracks[2]==0);
    assert(!merged.metric_full_observed&&!merged.partial_supported&&merged.action=="NO_ACT");
    assert(merged.raw_veto_sources.find("TWO_CURRENT_RGBD_BASES")!=std::string::npos);
-   assert(appendOrMergeCurrentRgbdPair(input,pair_boxes,{{1,1}},{{.009,-.2,1.8}},&source)==CurrentRgbdPairAppendResult::Merged);
-   assert(source==77&&input.size()==1);
+   auto overlapping_owner=owner;overlapping_owner.id=78;
+   input.push_back(overlapping_owner);
+   assert(appendOrMergeCurrentRgbdPair(input,pair_boxes,{{1,1}},{{.015,-.2,1.8}},&source)==CurrentRgbdPairAppendResult::Rejected);
+   assert(source==0&&input.size()==2&&input[0].id==77&&input[0].anchor[0]==.009);
+   assert(input[1].id==78&&!input[1].current_rgbd_pair);
    auto wrong_anchor=owner;wrong_anchor.anchor[0]+=.35;
    input={wrong_anchor};
    assert(appendOrMergeCurrentRgbdPair(input,pair_boxes,{{1,1}},{{.009,-.2,1.8}},&source)==CurrentRgbdPairAppendResult::Rejected);

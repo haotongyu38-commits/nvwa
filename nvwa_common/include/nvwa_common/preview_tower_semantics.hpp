@@ -82,10 +82,16 @@ inline CurrentRgbdPairAppendResult appendOrMergeCurrentRgbdPair(
   std::vector<size_t> owners;
   for(size_t i=0;i<current.size();++i){
     const auto& s=current[i];
+    // This acquisition already assigned the observed layer to a pair.
+    // Reject duplicates before they can mutate even a different owner.
+    if(s.current_rgbd_pair){
+      if(currentPairBoxCoverage(s.box,boxes[0])>=.50||
+         currentPairBoxCoverage(s.box,boxes[1])>=.50)return CurrentRgbdPairAppendResult::Rejected;
+      continue;
+    }
     if(!s.id||!s.current||!s.anchor_valid||s.metric_full_observed||s.partial_supported||
        s.projected_history||s.remembered_full||s.observed_pair_only||
-       s.type.find("WRONG")!=std::string::npos||currentPairBaseCode(s.type)!=pair_code||
-       (s.current_rgbd_pair&&s.box!=pair_box))continue;
+       s.type.find("WRONG")!=std::string::npos||currentPairBaseCode(s.type)!=pair_code)continue;
     double d2=0.;
     for(size_t k=0;k<3;++k){
       const double d=s.anchor[k]-upper_center[k];
