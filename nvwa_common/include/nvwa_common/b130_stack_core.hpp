@@ -298,7 +298,7 @@ inline std::vector<Ax> axesCandidates(const std::vector<V>& p,const std::vector<
 // common vertical and never use withheld samples to optimise either angle.
 template<class Budget>
 inline bool layerAxes(const std::vector<V>& points,const std::vector<unsigned char>& labels,
-                      V up,Budget budget,std::array<Ax,2>& result){
+                      V up,Budget budget,std::array<Ax,2>& result,bool refine=false){
   if(points.size()!=labels.size()||points.size()<150||!finite(up))return false;
   up=unit(up);
   const V x=unit(cross({0,0,1},up)),y=cross(up,x);
@@ -309,26 +309,34 @@ inline bool layerAxes(const std::vector<V>& points,const std::vector<unsigned ch
       if(labels[i]==j&&finite(points[i])&&points[i][2]>.25&&points[i][2]<=4.)cloud.push_back(points[i]);
     if(cloud.size()<45)return false;
     double best=INFINITY;
-    for(int degree=-45;degree<45;degree+=5){
-      if(!budget())return false;
-      const double a=degree*.017453292519943295;
-      const V u=add(mul(x,std::cos(a)),mul(y,std::sin(a)));
-      const Ax axes{u,cross(up,u),up};
-      std::array<std::vector<double>,2> coords;
-      const size_t stride=(cloud.size()+159)/160;
-      for(size_t i=0;i<cloud.size();i+=stride)
-        for(int k=0;k<2;++k)coords[k].push_back(dot(cloud[i],axes[k]));
-      V center{};
-      for(int k=0;k<2;++k){
-        const double low=q(coords[k],.06),high=q(coords[k],.94);
-        center[k]=std::abs(low)<std::abs(high)?low+h:high-h;
+    int best_degree=0;
+    // Coarse-to-fine search uses the same labelled training surface.
+    // Snapshot each stage's centre so the refinement window cannot drift.
+    for(int stage=0;stage<(refine?2:1);++stage){
+      const int begin=stage==0 ? -45 : best_degree-4;
+      const int end=stage==0 ? 45 : best_degree+5;
+      const int step=stage==0 ? 5 : 1;
+      for(int degree=begin;degree<end;degree+=step){
+        if(!budget())return false;
+        const double a=degree*.017453292519943295;
+        const V u=add(mul(x,std::cos(a)),mul(y,std::sin(a)));
+        const Ax axes{u,cross(up,u),up};
+        std::array<std::vector<double>,2> coords;
+        const size_t stride=(cloud.size()+159)/160;
+        for(size_t i=0;i<cloud.size();i+=stride)
+          for(int k=0;k<2;++k)coords[k].push_back(dot(cloud[i],axes[k]));
+        V center{};
+        for(int k=0;k<2;++k){
+          const double low=q(coords[k],.06),high=q(coords[k],.94);
+          center[k]=std::abs(low)<std::abs(high)?low+h:high-h;
+        }
+        double cost=0.;
+        for(size_t i=0;i<coords[0].size();++i){
+          const double dx=std::abs(coords[0][i]-center[0]),dy=std::abs(coords[1][i]-center[1]);
+          cost+=robust(std::max(dx,dy)-h);
+        }
+        if(cost<best){best=cost;best_degree=degree;result[j]=axes;}
       }
-      double cost=0.;
-      for(size_t i=0;i<coords[0].size();++i){
-        const double dx=std::abs(coords[0][i]-center[0]),dy=std::abs(coords[1][i]-center[1]);
-        cost+=robust(std::max(dx,dy)-h);
-      }
-      if(cost<best){best=cost;result[j]=axes;}
     }
   }
   return true;
@@ -362,8 +370,32 @@ Solution solveStack(const std::vector<V>& p,const std::vector<V>& normals,V up,
     if(validAxes(observations[i]))pose_candidates.push_back(observations[i]);
   candidates.insert(candidates.begin()+std::min<size_t>(1,candidates.size()),
     pose_candidates.begin(),pose_candidates.end());
-  for(const Ax& a:candidates){
-    if(!budget())break;
+  std::array<bool,2> independent_attempted{};
+  const auto try_independent=[&](bool refine){
+    if(independent_attempted[refine])return;
+    independent_attempted[refine]=true;
+    if(!separate_yaw||best.evidence.valid||max_trials<=0||!budget()||
+       labels.size()!=p.size()||p.size()<150||p.size()>1600||normals.empty())return;
+    const V estimated=longAxis(p,up);
+    for(V vertical:{estimated,up}){
+      if(best.evidence.valid||!budget()||dot(vertical,up)<.94)continue;
+      std::array<Ax,2> frames;
+      if(!layerAxes(p,labels,vertical,budget,frames,refine))return;
+      ++best.tried;
+      auto f=fit(p,frames[0],budget,labels,&frames[1]);
+      if(!f.valid||!budget())continue;
+      auto evidence=validate(f,rays);
+      if(!evidence.valid||!budget()||!accept(f,evidence))continue;
+      best.fit=f;best.evidence=evidence;
+      best.reason=refine?"CURRENT_REFINED_YAW":"CURRENT_INDEPENDENT_YAW";
+    }
+  };
+  for(size_t candidate=0;candidate<candidates.size();++candidate){
+    // Try independent layer angles after the first shared depth fit.
+    // Both still pass the same consumer and native-ray validation.
+    if(candidate==1)try_independent(false);
+    if(best.evidence.valid||!budget())break;
+    const Ax& a=candidates[candidate];
     ++best.tried;
     auto f=fit(p,a,budget,labels);
     if(!f.valid){best.reason=f.reason;continue;}
@@ -375,22 +407,8 @@ Solution solveStack(const std::vector<V>& p,const std::vector<V>& normals,V up,
     best.fit=f;best.evidence=evidence;best.reason="CURRENT_TWO_LAYER";
     break;
   }
-  if(separate_yaw&&!best.evidence.valid&&max_trials>0&&budget()&&
-     labels.size()==p.size()&&p.size()>=150&&p.size()<=1600&&!normals.empty()){
-    const V estimated=longAxis(p,up);
-    for(V vertical:{estimated,up}){
-      if(!budget()||dot(vertical,up)<.94)continue;
-      std::array<Ax,2> frames;
-      if(!layerAxes(p,labels,vertical,budget,frames))break;
-      ++best.tried;
-      auto f=fit(p,frames[0],budget,labels,&frames[1]);
-      if(!f.valid||!budget())continue;
-      auto evidence=validate(f,rays);
-      if(!evidence.valid||!budget()||!accept(f,evidence))continue;
-      best.fit=f;best.evidence=evidence;best.reason="CURRENT_INDEPENDENT_YAW";
-      break;
-    }
-  }
+  if(!best.evidence.valid)try_independent(false);
+  if(!best.evidence.valid)try_independent(true);
   if(!budget()){best.fit.valid=false;best.evidence.valid=false;best.reason="BUDGET";}
   return best;
 }

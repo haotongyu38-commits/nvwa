@@ -56,11 +56,12 @@ static void independentYaw(){
     if(hit&&x%2==0){scene.cloud.push_back(mul(ray,z));labels.push_back(t0<=t1?0:1);}
   }
   auto attempt=[&](bool accept){
-    return solveStack(scene.cloud,{{0,0,1}},up,scene.rays,[]{return true;},1,
+    return solveStack(scene.cloud,{{0,0,1}},up,scene.rays,[]{return true;},6,
       [=](const Fit& f,const Evidence&){return f.separate&&accept;},labels,{},true);
   };
   const auto sol=attempt(true);
   require(sol.evidence.valid&&sol.fit.separate,"different yaw not recovered");
+  require(sol.tried<=3,"independent yaw must run before the shared-axis retry list");
   require(dot(sol.fit.axes[0],sol.fit.upper_axes[0])<.98,"angles collapsed");
   require(!attempt(false).evidence.valid,"separate yaw bypassed veto");
   for(auto& r:scene.rays)r.material=false;

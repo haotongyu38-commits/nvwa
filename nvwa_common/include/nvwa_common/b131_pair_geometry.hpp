@@ -231,12 +231,13 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
         support[k]=supportOn(volume.cells[k],hold[k]);
         corners[k]=cornerSupport(volume.cells[k],det[k],K,D);
         // Far lower corners can be weak at the table boundary. Permit a
-        // single missing match only if independent current RGB-D can supply
-        // a stronger lower-face measurement, checked below.
-        const bool use_seam=current_recovery&&k==0&&volume.cells[0].center.z()>=1.5&&
-          corners[0]==3&&support[0]>=.82;
+        // single missing match, or a modest far-depth support deficit, only
+        // if a measured RGB seam and two metric face extents confirm the pair.
+        const bool use_seam=current_recovery&&k==0&&
+          ((volume.cells[0].center.z()>=1.5&&corners[0]==3&&support[0]>=.82)||
+           (volume.cells[0].center.z()>=2.&&corners[0]>=4&&support[0]>=.74&&support[0]<.78));
         lower_seam_fallback=lower_seam_fallback||use_seam;
-        if(support[k]<.78||(corners[k]<4&&!use_seam)){
+        if((support[k]<.78||corners[k]<4)&&!use_seam){
           a.rejected_layer=k;a.rejected_support=support[k];a.rejected_corners=corners[k];
           rejected="PAIR_REFIT_HOLDOUT_OR_KPT";
           a.support=support;a.corners=corners;

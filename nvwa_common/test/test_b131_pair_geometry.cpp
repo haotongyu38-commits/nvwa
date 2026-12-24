@@ -17,12 +17,14 @@ int main(){
     for(int k=0;k<4;++k)det[i].keypoints[k]={k%2?271.f:369.f,float(y+98*(k/2)),.8f};
   }
   auto depth=[](int x,int y){return x>=271&&x<369&&y>=142&&y<338?2.5:3.5;};
-  auto run=[&](bool allow,bool corrupt=false,bool small=false,bool joint=false){
+  auto run=[&](bool allow,bool corrupt=false,bool small=false,bool joint=false,bool marginal=false){
     auto sample=[&](const SegInstance& m,int){
       std::vector<PhysicalSample> s;
       for(int y=int(m.box.y1);y<m.box.y2;y+=3)for(int x=271;x<369;x+=3){
         double z=depth(x,y);
-        if(corrupt&&((unsigned(x)*2654435761u+unsigned(y)*2246822519u)>>30)==0)z+=.6;
+        const unsigned hash=unsigned(x)*2654435761u+unsigned(y)*2246822519u;
+        if(corrupt&&(hash>>30)==0)z+=.6;
+        if(marginal&&m.box.y1>200&&(hash>>30)==0&&(hash&3u)==0)z+=.05;
         const double focal=small?1225.:700.;
         s.push_back({{x,y},{(x-320)*z/focal,(y-240)*z/focal,z}});
       }
@@ -43,9 +45,11 @@ int main(){
   assert(run(false,false,false,true)=="PAIR_BUDGET");
   assert(run(true)=="PAIR_UNKNOWN_STRUCTURE");
   assert(run(true,false,false,true)!="SHADOW_PAIR_SUPPORTED");
+  assert(run(true,false,false,true,true)!="SHADOW_PAIR_SUPPORTED");
   raw.rowRange(238,242).setTo(cv::Scalar(76,15,10));
   assert(run(true)=="SHADOW_PAIR_SUPPORTED");
   assert(run(true,false,false,true)=="SHADOW_PAIR_SUPPORTED");
+  assert(run(true,false,false,true,true)=="SHADOW_PAIR_SUPPORTED");
   assert(run(true,false,true)=="PAIR_COMPETING_200");
   assert(run(true,false,true,true)!="SHADOW_PAIR_SUPPORTED");
   assert(run(true,true)=="PAIR_HOLDOUT");
