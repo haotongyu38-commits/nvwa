@@ -2,12 +2,28 @@
 #include <nvwa_common/preview_dual_face.hpp>
 #include <nvwa_common/preview_ordered_corners.hpp>
 #include <nvwa_common/tower_pose_display_filter.hpp>
+#include <nvwa_common/preview_tower_model.hpp>
 #include <cassert>
 #include <iostream>
 using namespace nvwa;
 int runPreviewTowerPoseTests(){
   const cv::Mat K=(cv::Mat_<double>(3,3)<<650,0,640,0,650,360,0,0,1);
   const cv::Mat D=cv::Mat::zeros(1,5,CV_64F);
+  // A noisy TOP axis may enter only the center/size-only display fallback.
+  {
+    LocalCube top;top.edge=.20;top.coverage=.84;top.inferred=false;
+    assert(previewTopGravityContactOnly(top,true,false,false,true,.923));
+    assert(previewTopGravityContactOnly(top,true,false,false,true,.9650));
+    assert(!previewTopGravityContactOnly(top,true,false,false,true,.9659));
+    assert(!previewTopGravityContactOnly(top,true,false,false,true,.899));
+    assert(!previewTopGravityContactOnly(top,true,true,false,true,.923));
+    assert(!previewTopGravityContactOnly(top,true,false,true,true,.923));
+    assert(!previewTopGravityContactOnly(top,true,false,false,false,.923));
+    top.coverage=.779;
+    assert(!previewTopGravityContactOnly(top,true,false,false,true,.923));
+    top.coverage=.84;top.edge=.35;
+    assert(!previewTopGravityContactOnly(top,true,false,false,true,.923));
+  }
   // Far stereo noise: same physical sizes, measured native silhouettes,
   // neither missing corners nor nominal dimensions filled by the solver.
   for(double e:{.20,.35})for(double z:{2.5,3.0}){

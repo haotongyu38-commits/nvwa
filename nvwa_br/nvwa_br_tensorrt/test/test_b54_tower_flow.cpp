@@ -40,10 +40,13 @@ int main(){
  cv::Mat dep0(720,1280,CV_16UC1,cv::Scalar(0)),dep1(720,1280,CV_16UC1,cv::Scalar(0));
  const cv::Mat K=(cv::Mat_<double>(3,3)<<632.8,0,629.3,0,632.1,376.1,0,0,1),D=cv::Mat::zeros(1,5,CV_64F);
  const cv::Mat Rvec=(cv::Mat_<double>(3,1)<<.012,-.028,.006);cv::Mat Rmat;cv::Rodrigues(Rvec,Rmat);
+ const cv::Matx33d R(Rmat.at<double>(0,0),Rmat.at<double>(0,1),Rmat.at<double>(0,2),
+   Rmat.at<double>(1,0),Rmat.at<double>(1,1),Rmat.at<double>(1,2),
+   Rmat.at<double>(2,0),Rmat.at<double>(2,1),Rmat.at<double>(2,2));
  const cv::Vec3d trans(.012,-.006,.018);cv::RNG cloud_rng(4412);
  for(int i=0;i<700;++i){
    const cv::Point3d X(cloud_rng.uniform(-1.25,1.25),cloud_rng.uniform(-.68,.68),cloud_rng.uniform(2.0,3.8));
-   const cv::Vec3d Y=Rmat*cv::Vec3d(X.x,X.y,X.z)+trans;if(Y[2]<=.5)continue;
+   const cv::Vec3d Y=R*cv::Vec3d(X.x,X.y,X.z)+trans;if(Y[2]<=.5)continue;
    const auto draw=[&](const cv::Point3d& point,cv::Mat& image,cv::Mat& depth,int intensity){
      const double u=K.at<double>(0,0)*point.x/point.z+K.at<double>(0,2),v=K.at<double>(1,1)*point.y/point.z+K.at<double>(1,2);
      const cv::Point at(int(std::lround(u)),int(std::lround(v)));if(at.x<5||at.y<5||at.x>=image.cols-5||at.y>=image.rows-5)return;

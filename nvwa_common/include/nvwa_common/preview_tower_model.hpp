@@ -14,6 +14,17 @@ struct PreviewTowerModel {
   std::array<bool,3> observed{};
   double max_center_residual=0.,max_axis_error=0.;
 };
+// A current, independently size-supported TOP may have an uncertain local
+// cube-axis fit when only one face is visible. It may participate in the
+// separate center/size-only soft-contact DISPLAY path, but never in strict
+// measured contact, tower pose, or action evidence.
+inline bool previewTopGravityContactOnly(const LocalCube& cube,bool metric_top,
+    bool inferred,bool coasted,bool cad_display_valid,double vertical_alignment){
+  return metric_top&&!inferred&&!cube.inferred&&!coasted&&cad_display_valid&&
+    std::isfinite(cube.edge)&&std::abs(cube.edge-.20)<=.001&&
+    std::isfinite(cube.coverage)&&cube.coverage>=.78&&
+    std::isfinite(vertical_alignment)&&vertical_alignment>=.90&&vertical_alignment<.9659;
+}
 inline std::optional<PreviewTowerModel> fitPreviewTowerModel(
     const std::array<const LocalCube*,3>& measured,
     const Eigen::Vector3d& up=Eigen::Vector3d(0,-1,0),

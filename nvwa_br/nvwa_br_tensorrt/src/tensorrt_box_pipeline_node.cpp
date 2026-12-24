@@ -6580,7 +6580,7 @@ private:
         std::vector<size_t> candidates;
         std::vector<nvwa::LocalLayerMetric> layers;
         size_t no_cad=0,no_class=0,not_upright=0,provisional_layers=0;
-        size_t no_gravity_reference=0,axis_outside_level_gate=0;
+        size_t no_gravity_reference=0,axis_outside_level_gate=0,top_gravity_contact_only_candidates=0;
         // Only the uncalibrated B131 preview may recover a tilted pair.
         // Keep the reference local to that exact pair. Never extend it to TOP.
         const size_t unmatched_layer=weighted.size();
@@ -6613,14 +6613,19 @@ private:
           // Reject non-upright CAD hypotheses for stacked tower contact.
           double vertical=0.;for(int k=0;k<3;++k)vertical=std::max(vertical,std::abs(q.axes.col(k).dot(gravity_up)));
           add(task.status[w.row],"tower_vertical_alignment",cv::format("%.6f",vertical));
-          if(!gravity_valid||(vertical<.9659&&mate[i]==unmatched_layer)){
+          const bool top_gravity_contact_only=nvwa::previewTopGravityContactOnly(
+            q,w.metric_top,w.inferred,w.b130_coasted,w.cad_display_valid,vertical);
+          if(!gravity_valid||(vertical<.9659&&mate[i]==unmatched_layer&&!top_gravity_contact_only)){
             ++not_upright;
             if(!gravity_valid)++no_gravity_reference;else ++axis_outside_level_gate;
             add(task.status[w.row],"tower_layer_gate",!gravity_valid?"NO_GRAVITY_REFERENCE":"AXIS_OUTSIDE_LEVEL_GATE");
             add(task.status[w.row],"not_upright_reason",!gravity_valid?gravity_source:cv::format("AXIS_TILT_DEG=%.3f",57.295779513*std::acos(std::clamp(vertical,0.,1.))));
             continue;
           }
-          add(task.status[w.row],"tower_layer_gate",vertical<.9659?"LOCAL_STACK_AXIS":"UPRIGHT_OK");
+          if(top_gravity_contact_only){
+            ++top_gravity_contact_only_candidates;
+            add(task.status[w.row],"tower_layer_gate","TOP_GRAVITY_CONTACT_ONLY");
+          }else add(task.status[w.row],"tower_layer_gate",vertical<.9659?"LOCAL_STACK_AXIS":"UPRIGHT_OK");
           if(st.id<0)++provisional_layers;
           candidates.push_back(i);
           const Eigen::Vector3d c=level_from_optical*q.center;
@@ -6643,7 +6648,7 @@ private:
         // screen is diagnostic only: pitch/roll must not veto local contact.
         std::vector<std::vector<bool>> contact_ok(layers.size(),std::vector<bool>(layers.size(),false));
         size_t contact_pairs=0,nominal_contact_pairs=0,contact_local_recovered=0,contact_tested=0;
-        size_t contact_logged=0;
+        size_t contact_logged=0,top_gravity_contact_strict_skips=0;
         for(size_t i=0;i<layers.size();++i)for(size_t j=0;j<layers.size();++j){
           if(i==j||layers[i].cls<0||layers[i].cls>=2||layers[j].cls<0||layers[j].cls>2)continue;
           const bool nominal=nvwa::localLayerContact(layers[i],layers[j]);
@@ -6654,6 +6659,16 @@ private:
           // face-center offsets plus both allowed gap components.
           if((up.center-lo.center).norm()>(lo.edge+up.edge)*.5+.100)continue;
           const auto li=candidates[i],ui_index=candidates[j];
+          const auto& upper_weighted=weighted[ui_index];
+          double upper_vertical=0.;
+          for(int k=0;k<3;++k)upper_vertical=std::max(upper_vertical,
+            std::abs(up.axes.col(k).dot(gravity_up)));
+          if(layers[j].cls==2&&nvwa::previewTopGravityContactOnly(
+              up,upper_weighted.metric_top,upper_weighted.inferred,upper_weighted.b130_coasted,
+              upper_weighted.cad_display_valid,upper_vertical)){
+            ++top_gravity_contact_strict_skips;
+            continue;
+          }
           const bool local=mate[li]==ui_index;
           if(!local&&((mate[li]!=unmatched_layer&&lo.axes.row(1).cwiseAbs().maxCoeff()<.9659)||
                       (mate[ui_index]!=unmatched_layer&&up.axes.row(1).cwiseAbs().maxCoeff()<.9659)))continue;
@@ -6673,6 +6688,8 @@ private:
         const auto supports=[&](size_t lower,size_t upper){return contact_ok[lower][upper];};
         add(task.status[0],"layer_contact_tested",std::to_string(contact_tested));
         add(task.status[0],"layer_contact_local_recovered",std::to_string(contact_local_recovered));
+        add(task.status[0],"tower_top_gravity_contact_only_candidates",std::to_string(top_gravity_contact_only_candidates));
+        add(task.status[0],"tower_top_gravity_contact_strict_skips",std::to_string(top_gravity_contact_strict_skips));
         add(task.status[0],"layer_contact_pairs_unlogged",std::to_string(contact_tested-contact_logged));
         // Prefer top-anchored chains. A two-base tower without an observed
         // top is also a useful incomplete candidate (never a full tower).
