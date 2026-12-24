@@ -1,12 +1,27 @@
 #pragma once
 
 #include <nvwa_common/yolo_seg_decode.hpp>
+#include <nvwa_common/track_reference.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 
 namespace nvwa::b132 {
+
+// Limit same-pixel temporal depth to a small measured camera displacement.
+// Test a conservative 1.5 m near surface and the four image-ray corners.
+inline bool pairDepthCameraStationary(const TrackReferencePose& now,const TrackReferencePose& previous){
+  if(!now.usable()||!previous.usable())return false;
+  for(double x:{-.9,.9})for(double y:{-.6,.6}){
+    const std::array<double,3> p{{x,y,1.5}};
+    const auto q=previous.inverse(now.apply(p));
+    double squared=0.;
+    for(int k=0;k<3;++k)squared+=(q[k]-p[k])*(q[k]-p[k]);
+    if(squared>.000009)return false;
+  }
+  return true;
+}
 
 // The geometry worker keeps only the latest frames. With processing slower
 // than the 30 Hz camera, adjacent processed samples can skip one acquisition.

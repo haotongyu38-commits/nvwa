@@ -79,6 +79,20 @@ static void testPairTopPreview(){
  assert(!showCurrentPairTop(stale,PairTopEvidence::MeasuredContact));
 }
 static void testStaticPairDepth(){
+ TrackReferencePose reference;reference.valid=true;
+ assert(pairDepthCameraStationary(reference,reference));
+ auto moving=reference;
+ moving.translation[0]=.020;
+ assert(!pairDepthCameraStationary(moving,reference));
+ moving=reference;
+ const double angle=.01;
+ moving.rotation={std::cos(angle),0,std::sin(angle),0,1,0,-std::sin(angle),0,std::cos(angle)};
+ assert(!pairDepthCameraStationary(moving,reference));
+ auto unknown=reference;unknown.valid=false;
+ assert(!pairDepthCameraStationary(reference,unknown));
+ // A fixed world-frame offset has no effect on relative-motion gating.
+ reference.translation={10.,-3.,1.};
+ assert(pairDepthCameraStationary(reference,reference));
  const int width=180,height=180;
  std::array<SegInstance,2> pair;
  for(int k=0;k<2;++k){

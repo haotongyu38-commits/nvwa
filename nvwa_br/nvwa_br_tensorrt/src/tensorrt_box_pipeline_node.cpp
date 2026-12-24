@@ -4531,13 +4531,18 @@ private:
           const auto recent=pair_depth_history_[0];
           const auto older=pair_depth_history_[1];
           pair_depth_history_={PairDepthFrame{job.sequence,job.rgbd.calibration_epoch,job.stamp_ns,depth,
-              job.local_layers},recent};
+              job.local_layers,track_pose,world&&reference_motion_valid},recent};
           const auto compatible=[&](const PairDepthFrame& h){
             return h.depth&&h.layers&&h.epoch==job.rgbd.calibration_epoch&&
               h.depth->width==d.width&&h.depth->height==d.height&&h.depth->encoding==d.encoding&&
               h.depth->header.frame_id==d.header.frame_id;
           };
           if(!compatible(recent)||!compatible(older))pair_depth_state="HISTORY_INCOMPLETE";
+          else if(!world||!reference_motion_valid||!recent.motion_valid||!older.motion_valid)
+            pair_depth_state="MOTION_UNKNOWN";
+          else if(!nvwa::b132::pairDepthCameraStationary(track_pose,recent.reference_pose)||
+                  !nvwa::b132::pairDepthCameraStationary(track_pose,older.reference_pose))
+            pair_depth_state="CAMERA_MOVING";
           else if(!nvwa::b132::pairDepthSequenceGapsAllowed(job.sequence,recent.sequence,older.sequence))
             pair_depth_state="SEQUENCE_GAP";
           else if(!nvwa::b132::consecutivePairDepthFrames(job.stamp_ns,recent.stamp,older.stamp))
@@ -5216,6 +5221,8 @@ private:
     int64_t stamp=0;
     Image::ConstSharedPtr depth;
     std::shared_ptr<const std::array<nvwa::SegInstance,2>> layers;
+    nvwa::TrackReferencePose reference_pose;
+    bool motion_valid=false;
   };
   std::array<PairDepthFrame,2> pair_depth_history_{};
 
@@ -5761,7 +5768,9 @@ private:
         std::optional<b54::TowerRgbdMotionResult> visual_motion;
         cv::Mat current_vo_depth;
         const auto& depth_msg=r.job->rgbd.depth;const auto& info_msg=r.job->rgbd.info;
-        if(!odom_tf_valid&&depth_msg&&info_msg&&depth_msg->width==im.width&&depth_msg->height==im.height&&
+        if(!odom_tf_valid&&coherent(r.job->rgbd)&&!r.job->rgbd.cached_calibration&&
+           r.job->rgbd.calibration_epoch==active_epoch&&
+           depth_msg&&info_msg&&depth_msg->width==im.width&&depth_msg->height==im.height&&
            !depth_msg->is_bigendian&&depth_msg->data.size()>=size_t(depth_msg->step)*depth_msg->height){
           if(depth_msg->encoding=="16UC1"&&depth_msg->step>=depth_msg->width*2u)
             current_vo_depth=cv::Mat(int(depth_msg->height),int(depth_msg->width),CV_16UC1,const_cast<uint8_t*>(depth_msg->data.data()),depth_msg->step);
@@ -5878,6 +5887,14 @@ private:
           if(up.allFinite()&&std::abs(up.norm()-1.)<1e-6){
             gravity_up=up;gravity_valid=true;gravity_source="ODOM_Z_UP";
           }
+        }
+        if(!use_imu_gravity_&&gravity_frame_.empty()&&!odom_tf_valid&&level_assumed_&&
+           visual_world_initialized&&reference_motion_valid){
+          // The visual reference starts in the initial optical frame.
+          // Preserve that initial level assumption through measured rotation.
+          gravity_up=visual_world_from_optical.linear().transpose()*Eigen::Vector3d(0,-1,0);
+          gravity_valid=gravity_up.allFinite()&&std::abs(gravity_up.norm()-1.)<1e-6;
+          gravity_source=gravity_valid?"VISUAL_ODOM_INITIAL_LEVEL":"NONE";
         }
         if(use_imu_gravity_&&!gravity_valid){
           // Do not reset material IDs or display tracking on an IMU dropout.
