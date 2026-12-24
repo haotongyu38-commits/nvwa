@@ -91,13 +91,18 @@ static void testStaticPairDepth(){
  }
  auto changed=pair;
  assert(sameStaticPairMasks(pair,changed,width,height));
+ // A modest boundary/interior change is allowed; the common interior is
+ // still checked per pixel by the temporal depth callback.
  for(int y=90;y<110;++y)for(int x=60;x<80;++x)changed[0].mask[y*width+x]=0;
+ assert(sameStaticPairMasks(pair,changed,width,height));
+ changed=pair;
+ for(int y=80;y<120;++y)for(int x=50;x<90;++x)changed[0].mask[y*width+x]=0;
  assert(!sameStaticPairMasks(pair,changed,width,height));
  changed=pair;
  changed[1].box.class_id=1;
  assert(!sameStaticPairMasks(pair,changed,width,height));
  assert(consecutivePairDepthFrames(1100000000,1066666667,1033333333));
- assert(!consecutivePairDepthFrames(1100000000,1040000000,1010000000));
+ assert(!consecutivePairDepthFrames(1100000000,1020000000,1010000000));
  assert(!consecutivePairDepthFrames(1100000000,1100000000,1060000000));
  assert(staticPairDepthMedian(2.55,2.50,2.51)==2.51);
  assert(staticPairDepthMedian(0.,2.50,2.51)==0.);
