@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <deque>
 namespace nvwa {
@@ -34,39 +35,121 @@ struct TowerDisplaySample {
  bool current_rgbd_pair=false; // two independently verified bases, without synthetic slot IDs
  bool observed_pair_only=false; // current YOLO+depth group, geometry is UNKNOWN
 };
-inline bool appendCurrentRgbdPair(std::vector<TowerDisplaySample>& current,
+enum class CurrentRgbdPairAppendResult { Rejected, Added, Merged };
+
+inline std::string currentPairBaseCode(const std::string& type){
+  std::string_view code=type;
+  if(code.rfind("STANDARD ",0)==0)code.remove_prefix(9);
+  else if(code.rfind("PENDING ",0)==0)code.remove_prefix(8);
+  std::string out;
+  for(char c:code)if(c=='R'||c=='B'){
+    out.push_back(c);
+    if(out.size()==2)break;
+  }
+  return out;
+}
+
+inline double currentPairBoxCoverage(const std::array<double,4>& outer,
+    const std::array<double,4>& inner){
+  const double area=(inner[2]-inner[0])*(inner[3]-inner[1]);
+  if(!(area>0.))return 0.;
+  const double w=std::max(0.,std::min(outer[2],inner[2])-std::max(outer[0],inner[0]));
+  const double h=std::max(0.,std::min(outer[3],inner[3])-std::max(outer[1],inner[1]));
+  return w*h/area;
+}
+
+// Geometry assembly creates a partial chain before the independent B131
+// pair result. Merge only when both measured boxes, the upper 3-D anchor and
+// the two-base color code identify that exact same current chain.
+inline CurrentRgbdPairAppendResult appendOrMergeCurrentRgbdPair(
+    std::vector<TowerDisplaySample>& current,
     const std::array<std::array<double,4>,2>& boxes,const std::array<int,2>& colors,
-    const std::array<double,3>& upper_center){
-  if(current.size()>=32||!(upper_center[2]>0.)||
-     !std::all_of(upper_center.begin(),upper_center.end(),[](double x){return std::isfinite(x);}))return false;
+    const std::array<double,3>& upper_center,uint64_t* source_id=nullptr){
+  if(source_id)*source_id=0;
+  if(!(upper_center[2]>0.)||
+     !std::all_of(upper_center.begin(),upper_center.end(),[](double x){return std::isfinite(x);}))
+    return CurrentRgbdPairAppendResult::Rejected;
   for(size_t k=0;k<2;++k){
     const auto& b=boxes[k];
     if((colors[k]!=0&&colors[k]!=1)||!(b[2]>b[0]&&b[3]>b[1])||
-       !std::all_of(b.begin(),b.end(),[](double x){return std::isfinite(x);}))return false;
-    const double area=(b[2]-b[0])*(b[3]-b[1]);
-    for(const auto& existing:current){
-      const auto& a=existing.box;
-      const double x=std::max(0.,std::min(a[2],b[2])-std::max(a[0],b[0]));
-      const double y=std::max(0.,std::min(a[3],b[3])-std::max(a[1],b[1]));
-      if(x*y>=.50*area)return false; // a measured layer cannot belong to two towers
-    }
+       !std::all_of(b.begin(),b.end(),[](double x){return std::isfinite(x);}))
+      return CurrentRgbdPairAppendResult::Rejected;
   }
-  // Frame-local IDs keep independently verified pairs distinct during association.
-  uint64_t source_id=UINT64_MAX;
-  while(std::any_of(current.begin(),current.end(),[&](const auto& sample){return sample.id==source_id;}))
-    --source_id;
-  TowerDisplaySample pair{
-    source_id,
-    {std::min(boxes[0][0],boxes[1][0]),std::min(boxes[0][1],boxes[1][1]),
-     std::max(boxes[0][2],boxes[1][2]),std::max(boxes[0][3],boxes[1][3])},
-    std::string{colors[0]?'B':'R',colors[1]?'B':'R'}+" PARTIAL","NO_ACT",
-    true,upper_center,true,true};
+  const std::string pair_code{colors[0]?'B':'R',colors[1]?'B':'R'};
+  const std::array<double,4> pair_box{{
+    std::min(boxes[0][0],boxes[1][0]),std::min(boxes[0][1],boxes[1][1]),
+    std::max(boxes[0][2],boxes[1][2]),std::max(boxes[0][3],boxes[1][3])}};
+  std::vector<size_t> owners;
+  for(size_t i=0;i<current.size();++i){
+    const auto& s=current[i];
+    if(!s.id||!s.current||!s.anchor_valid||s.metric_full_observed||s.partial_supported||
+       s.projected_history||s.remembered_full||s.observed_pair_only||
+       s.type.find("WRONG")!=std::string::npos||currentPairBaseCode(s.type)!=pair_code||
+       (s.current_rgbd_pair&&s.box!=pair_box))continue;
+    double d2=0.;
+    for(size_t k=0;k<3;++k){
+      const double d=s.anchor[k]-upper_center[k];
+      d2+=d*d;
+    }
+    if(!std::isfinite(d2)||d2>.0100)continue;
+    if(currentPairBoxCoverage(s.box,boxes[0])<.50||
+       currentPairBoxCoverage(s.box,boxes[1])<.50)continue;
+    owners.push_back(i);
+  }
+  if(owners.size()>1)return CurrentRgbdPairAppendResult::Rejected;
+  if(owners.size()==1){
+    auto& s=current[owners.front()];
+    s.box=pair_box;
+    s.type=pair_code+" PARTIAL";
+    s.action="NO_ACT";
+    s.current=true;
+    s.anchor=upper_center;
+    s.anchor_valid=true;
+    s.rigid_box=false;
+    s.partial_supported=false;
+    s.metric_full_observed=false;
+    s.measured_slot_tracks={};
+    s.observed_slot_tracks[2]=0;
+    s.current_rgbd_pair=true;
+    s.missing_slot=2;
+    s.missing_slot_state="SIZE_UNKNOWN";
+    s.missing_extent_valid=false;
+    s.missing_depth_support=false;
+    s.projected_history=false;
+    s.projected_unconfirmed=false;
+    s.remembered_full=false;
+    s.common_model=false;
+    s.projection_reason.clear();
+    s.single_slot_history=false;
+    s.measured_top_action="UNKNOWN";
+    s.raw_veto_sources="TWO_CURRENT_RGBD_BASES,TOP_EVIDENCE_MISSING";
+    if(source_id)*source_id=s.id;
+    return CurrentRgbdPairAppendResult::Merged;
+  }
+  for(const auto& existing:current)for(const auto& b:boxes){
+    const double area=(b[2]-b[0])*(b[3]-b[1]);
+    const double w=std::max(0.,std::min(existing.box[2],b[2])-std::max(existing.box[0],b[0]));
+    const double h=std::max(0.,std::min(existing.box[3],b[3])-std::max(existing.box[1],b[1]));
+    if(w*h>=.50*area)return CurrentRgbdPairAppendResult::Rejected;
+  }
+  if(current.size()>=32)return CurrentRgbdPairAppendResult::Rejected;
+  uint64_t id=UINT64_MAX;
+  while(std::any_of(current.begin(),current.end(),[&](const auto& sample){return sample.id==id;}))--id;
+  TowerDisplaySample pair{id,pair_box,pair_code+" PARTIAL","NO_ACT",true,upper_center,true,true};
   pair.current_rgbd_pair=true;
   pair.missing_slot=2;
   pair.missing_slot_state="SIZE_UNKNOWN";
   pair.raw_veto_sources="TWO_CURRENT_RGBD_BASES,TOP_EVIDENCE_MISSING";
   current.push_back(std::move(pair));
-  return true;
+  if(source_id)*source_id=id;
+  return CurrentRgbdPairAppendResult::Added;
+}
+
+inline bool appendCurrentRgbdPair(std::vector<TowerDisplaySample>& current,
+    const std::array<std::array<double,4>,2>& boxes,const std::array<int,2>& colors,
+    const std::array<double,3>& upper_center){
+  return appendOrMergeCurrentRgbdPair(current,boxes,colors,upper_center)!=
+    CurrentRgbdPairAppendResult::Rejected;
 }
 // Current independently measured base; only a prior complete measurement
 // with the same slot identity may select this hypothesis.

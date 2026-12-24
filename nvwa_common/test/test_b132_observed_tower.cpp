@@ -336,5 +336,32 @@ int main(){
  const auto top_next=top_tracker.update({top},1030000000);assert(top_next.size()==1&&top_next[0].id==top_first[0].id);
  top.depth=std::numeric_limits<double>::quiet_NaN();
  assert(top_tracker.update({top},1060000000).empty());
+ // Temporal pair depth accepts one dropped 30 Hz acquisition only when
+ // both native layer masks still share a large, class-consistent interior.
+ {
+   constexpr int w=640,h=480;
+   auto make_layer=[&](int x,int y,int cls){
+     SegInstance s;s.box={float(x),float(y),float(x+100),float(y+100),.95f,cls};
+     s.mask.assign(size_t(w)*h,0);
+     for(int yy=y;yy<y+100;++yy)for(int xx=x;xx<x+100;++xx)s.mask[size_t(yy)*w+xx]=255;
+     return s;
+   };
+   std::array<SegInstance,2> current{{make_layer(100,220,0),make_layer(100,110,0)}};
+   std::array<SegInstance,2> shifted{{make_layer(105,225,0),make_layer(105,115,0)}};
+   std::array<SegInstance,2> too_far{{make_layer(125,245,0),make_layer(125,135,0)}};
+   assert(sameStaticPairMasks(current,shifted,w,h));
+   assert(!sameStaticPairMasks(current,too_far,w,h));
+   auto swapped=shifted;std::swap(swapped[0],swapped[1]);
+   assert(!sameStaticPairMasks(current,swapped,w,h));
+   auto wrong_class=shifted;wrong_class[0].box.class_id=1;
+   assert(!sameStaticPairMasks(current,wrong_class,w,h));
+   assert(pairDepthSequenceGapsAllowed(104,102,100));
+   assert(pairDepthSequenceGapsAllowed(103,102,100));
+   assert(!pairDepthSequenceGapsAllowed(105,102,100));
+   assert(consecutivePairDepthFrames(166000000LL,100000000LL,34000000LL));
+   assert(!consecutivePairDepthFrames(200000000LL,100000000LL,0LL));
+   assert(std::abs(staticPairDepthMedian(2.50,2.52,2.49)-2.50)<1e-6);
+   assert(std::abs(staticPairDepthMedian(2.50,2.80,2.51)-2.50)<1e-6);
+ }
  std::cout<<"PASS three independent groups, ambiguity, weak recovery, no hold, identity and certification separation\n";
 }

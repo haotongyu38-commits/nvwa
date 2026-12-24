@@ -544,6 +544,41 @@ int main(){
     shown=tracker.update(input,now+133333333LL,{},&raw,false);
     assert(shown.size()==2&&shown[0].value.id==other_id&&shown[1].value.id==id);
   }
+ // A verified pair must merge into the already-created same-tower partial
+ // chain. It must not be discarded as an overlapping duplicate or mint a
+ // second semantic identity.
+ {
+   const std::array<std::array<double,4>,2> pair_boxes{{{101,230,241,360},{101,100,241,230}}};
+   TowerDisplaySample owner{77,{95,95,250,370},"PENDING BBT","UNKNOWN",true};
+   owner.anchor_valid=true;owner.anchor={.009,-.2,1.8};
+   owner.observed_slot_tracks={11,12,13};
+   std::vector<TowerDisplaySample> input{owner};
+   uint64_t source=0;
+   const auto result=appendOrMergeCurrentRgbdPair(input,pair_boxes,{{1,1}},{{.009,-.2,1.8}},&source);
+   assert(result==CurrentRgbdPairAppendResult::Merged&&source==77&&input.size()==1);
+   const auto& merged=input.front();
+   assert(merged.id==77&&merged.current_rgbd_pair&&merged.type=="BB PARTIAL");
+   assert((merged.box==std::array<double,4>{{101,100,241,360}}));
+   assert(merged.anchor_valid&&merged.anchor[0]==.009&&merged.anchor[1]==-.2&&merged.anchor[2]==1.8);
+   assert(merged.missing_slot==2&&merged.missing_slot_state=="SIZE_UNKNOWN");
+   assert(merged.observed_slot_tracks[0]==11&&merged.observed_slot_tracks[1]==12&&merged.observed_slot_tracks[2]==0);
+   assert(!merged.metric_full_observed&&!merged.partial_supported&&merged.action=="NO_ACT");
+   assert(merged.raw_veto_sources.find("TWO_CURRENT_RGBD_BASES")!=std::string::npos);
+   assert(appendOrMergeCurrentRgbdPair(input,pair_boxes,{{1,1}},{{.009,-.2,1.8}},&source)==CurrentRgbdPairAppendResult::Merged);
+   assert(source==77&&input.size()==1);
+   auto wrong_anchor=owner;wrong_anchor.anchor[0]+=.35;
+   input={wrong_anchor};
+   assert(appendOrMergeCurrentRgbdPair(input,pair_boxes,{{1,1}},{{.009,-.2,1.8}},&source)==CurrentRgbdPairAppendResult::Rejected);
+   auto wrong_color=owner;wrong_color.type="PENDING RRT";
+   input={wrong_color};
+   assert(appendOrMergeCurrentRgbdPair(input,pair_boxes,{{1,1}},{{.009,-.2,1.8}},&source)==CurrentRgbdPairAppendResult::Rejected);
+   auto one_layer=owner;one_layer.box={95,95,250,230};
+   input={one_layer};
+   assert(appendOrMergeCurrentRgbdPair(input,pair_boxes,{{1,1}},{{.009,-.2,1.8}},&source)==CurrentRgbdPairAppendResult::Rejected);
+   auto full=owner;full.metric_full_observed=true;
+   input={full};
+   assert(appendOrMergeCurrentRgbdPair(input,pair_boxes,{{1,1}},{{.009,-.2,1.8}},&source)==CurrentRgbdPairAppendResult::Rejected);
+ }
  // Current two-base measurements may recover an ID after geometry expires.
  {
    TowerSemanticDisplay tracker;

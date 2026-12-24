@@ -4521,54 +4521,73 @@ private:
         float v;std::memcpy(&v,ptr,4);return v;
       };
       std::function<double(int,int)> temporal_depth;
+      std::string pair_depth_state="DISABLED";
       const char* static_depth_mode=std::getenv("B132_STATIC_PAIR_DEPTH");
-      if(job.zoom_mode==7&&static_depth_mode&&std::string_view(static_depth_mode)=="1"&&
-         job.local_layers&&depth_delta==0&&info_delta==0&&!job.rgbd.cached_calibration&&within()){
-        const auto recent=pair_depth_history_[0];
-        const auto older=pair_depth_history_[1];
-        pair_depth_history_={PairDepthFrame{job.sequence,job.rgbd.calibration_epoch,job.stamp_ns,depth,
-            job.local_layers},recent};
-        const auto compatible=[&](const PairDepthFrame& h){
-          return h.depth&&h.layers&&h.epoch==job.rgbd.calibration_epoch&&
-            h.depth->width==d.width&&h.depth->height==d.height&&h.depth->encoding==d.encoding&&
-            h.depth->header.frame_id==d.header.frame_id;
-        };
-        if(compatible(recent)&&compatible(older)&&job.sequence>recent.sequence&&
-           job.sequence-recent.sequence==1&&recent.sequence>older.sequence&&recent.sequence-older.sequence==1&&
-           nvwa::b132::consecutivePairDepthFrames(job.stamp_ns,recent.stamp,older.stamp)&&
-           nvwa::b132::sameStaticPairMasks(*job.local_layers,*recent.layers,int(d.width),int(d.height))&&
-           nvwa::b132::sameStaticPairMasks(*job.local_layers,*older.layers,int(d.width),int(d.height))&&within()){
-          const auto read_depth=[bytes](const Image& source,int x,int y){
-            const auto* ptr=source.data.data()+size_t(y)*source.step+size_t(x)*bytes;
-            if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
-            float v;std::memcpy(&v,ptr,4);return double(v);
+      if(job.zoom_mode==7&&static_depth_mode&&std::string_view(static_depth_mode)=="1"){
+        if(!job.local_layers)pair_depth_state="NO_PAIR";
+        else if(depth_delta!=0||info_delta!=0||job.rgbd.cached_calibration)pair_depth_state="RGBD_NOT_CURRENT";
+        else if(!within())pair_depth_state="TIME_BUDGET";
+        else{
+          const auto recent=pair_depth_history_[0];
+          const auto older=pair_depth_history_[1];
+          pair_depth_history_={PairDepthFrame{job.sequence,job.rgbd.calibration_epoch,job.stamp_ns,depth,
+              job.local_layers},recent};
+          const auto compatible=[&](const PairDepthFrame& h){
+            return h.depth&&h.layers&&h.epoch==job.rgbd.calibration_epoch&&
+              h.depth->width==d.width&&h.depth->height==d.height&&h.depth->encoding==d.encoding&&
+              h.depth->header.frame_id==d.header.frame_id;
           };
-          // Compare depth at distributed tile centres before enabling pixelwise
-          // median. Also require the previous masks to contain each pixel.
-          bool same_surface=true;
-          for(const auto& layer:*job.local_layers){
-            int consistent=0;
-            const auto& b=layer.box;
-            for(double dy:{.3,.5,.7})for(double dx:{.3,.5,.7}){
-              const int x=int(b.x1+dx*(b.x2-b.x1)),y=int(b.y1+dy*(b.y2-b.y1));
-              const double z=pair_depth(x,y),z1=read_depth(*recent.depth,x,y),z2=read_depth(*older.depth,x,y);
-              if(z>=1.5&&z<=4.&&std::abs(z-z1)<=.090&&std::abs(z-z2)<=.090)++consistent;
-            }
-            same_surface=same_surface&&consistent>=6;
-          }
-          if(same_surface){
-            temporal_depth=[&,recent,older,read_depth](int x,int y){
-              const double current=pair_depth(x,y);
-              const size_t i=size_t(y)*d.width+x;
-              for(size_t k=0;k<2;++k){
-                if(!job.local_layers->at(k).mask[i])continue;
-                if(!recent.layers->at(k).mask[i]||!older.layers->at(k).mask[i]||
-                   recent.layers->at(1-k).mask[i]||older.layers->at(1-k).mask[i])return current;
-                return nvwa::b132::staticPairDepthMedian(current,read_depth(*recent.depth,x,y),
-                  read_depth(*older.depth,x,y));
-              }
-              return current;
+          if(!compatible(recent)||!compatible(older))pair_depth_state="HISTORY_INCOMPLETE";
+          else if(!nvwa::b132::pairDepthSequenceGapsAllowed(job.sequence,recent.sequence,older.sequence))
+            pair_depth_state="SEQUENCE_GAP";
+          else if(!nvwa::b132::consecutivePairDepthFrames(job.stamp_ns,recent.stamp,older.stamp))
+            pair_depth_state="TIME_GAP";
+          else if(!nvwa::b132::sameStaticPairMasks(*job.local_layers,*recent.layers,int(d.width),int(d.height))||
+                  !nvwa::b132::sameStaticPairMasks(*job.local_layers,*older.layers,int(d.width),int(d.height)))
+            pair_depth_state="MASK_MISMATCH";
+          else if(!within())pair_depth_state="TIME_BUDGET";
+          else{
+            const auto read_depth=[bytes](const Image& source,int x,int y){
+              const auto* ptr=source.data.data()+size_t(y)*source.step+size_t(x)*bytes;
+              if(bytes==2){uint16_t v;std::memcpy(&v,ptr,2);return .001*v;}
+              float v;std::memcpy(&v,ptr,4);return double(v);
             };
+            bool same_surface=true;
+            for(size_t k=0;k<2;++k){
+              int eligible=0,consistent=0;
+              const auto& b=job.local_layers->at(k).box;
+              for(double dy:{.20,.35,.50,.65,.80})for(double dx:{.20,.35,.50,.65,.80}){
+                const int x=int(b.x1+dx*(b.x2-b.x1)),y=int(b.y1+dy*(b.y2-b.y1));
+                if(x<0||y<0||x>=int(d.width)||y>=int(d.height))continue;
+                const size_t i=size_t(y)*d.width+x;
+                if(!job.local_layers->at(k).mask[i]||!recent.layers->at(k).mask[i]||
+                   !older.layers->at(k).mask[i]||job.local_layers->at(1-k).mask[i]||
+                   recent.layers->at(1-k).mask[i]||older.layers->at(1-k).mask[i])continue;
+                ++eligible;
+                const double z=pair_depth(x,y),z1=read_depth(*recent.depth,x,y),z2=read_depth(*older.depth,x,y);
+                if(z>=1.5&&z<=4.&&z1>=1.5&&z1<=4.&&z2>=1.5&&z2<=4.&&
+                   std::abs(z-z1)<=.090&&std::abs(z-z2)<=.090)++consistent;
+              }
+              if(eligible<6||consistent*4<eligible*3)same_surface=false;
+            }
+            if(!same_surface)pair_depth_state="DEPTH_SURFACE_MISMATCH";
+            else{
+              temporal_depth=[&,recent,older,read_depth](int x,int y){
+                if(x<0||y<0||x>=int(d.width)||y>=int(d.height))return 0.;
+                const double current=pair_depth(x,y);
+                const size_t i=size_t(y)*d.width+x;
+                for(size_t k=0;k<2;++k){
+                  if(!job.local_layers->at(k).mask[i])continue;
+                  if(job.local_layers->at(1-k).mask[i]||
+                     !recent.layers->at(k).mask[i]||!older.layers->at(k).mask[i]||
+                     recent.layers->at(1-k).mask[i]||older.layers->at(1-k).mask[i])return current;
+                  return nvwa::b132::staticPairDepthMedian(current,read_depth(*recent.depth,x,y),
+                    read_depth(*older.depth,x,y));
+                }
+                return current;
+              };
+              pair_depth_state="ACTIVE";
+            }
           }
         }
       }
@@ -4610,6 +4629,7 @@ private:
         }
       }
       auto& row=task.status[0];
+      add(row,"b132_pair_static_depth_state",pair_depth_state);
       add(row,"b132_pair_fixed_grid_retry",grid_retry);
       add(row,"b131_pair_indices",cv::format("%d,%d",job.pair_search.lower,job.pair_search.upper));
       const auto mask_source=[&](int k){
@@ -7816,7 +7836,7 @@ private:
         const auto base_box=[](const nvwa::PoseBox& b){
           return std::array<double,4>{b.x1,b.y1,b.x2,b.y2};
         };
-        const auto unique_top=[&](const nvwa::PoseBox& top,const nvwa::b131::VerifiedPair& pair){
+        const auto unique_top=[&](const nvwa::PoseBox& top,const nvwa::b131::VerifiedPair& pair,uint64_t owner_id){
           if(!nvwa::b132::topAboveBase(top,base_box(pair.boxes[1])))return false;
           for(const auto* other:verified_pairs){
             if(!other->has_value()||&other->value()==&pair)continue;
@@ -7824,15 +7844,31 @@ private:
           }
           const auto box=base_box(top);
           for(const auto& tower:tower_display_input){
+            if(tower.id==owner_id)continue;
             if(nvwa::b132::intersection(tower.box,box)>.50*nvwa::b132::area(box))return false;
           }
           return true;
         };
+        size_t pair_samples_added=0,pair_samples_merged=0,pair_samples_rejected=0;
+        std::vector<uint64_t> pair_source_ids;
         const auto append_pair=[&](const std::optional<nvwa::b131::VerifiedPair>& verified){
           if(r.job->zoom_mode!=7||!verified)return false;
           const auto& pair=*verified;
           const auto& lower=pair.boxes[0];const auto& upper=pair.boxes[1];
           const auto& center=pair.upper_cube.center;
+          uint64_t pair_source_id=0;
+          const auto append_result=nvwa::appendOrMergeCurrentRgbdPair(tower_display_input,
+            {{base_box(lower),base_box(upper)}},{{lower.class_id,upper.class_id}},
+            {{center.x(),center.y(),center.z()}},&pair_source_id);
+          if(append_result==nvwa::CurrentRgbdPairAppendResult::Rejected){
+            ++pair_samples_rejected;return false;
+          }
+          if(std::find(pair_source_ids.begin(),pair_source_ids.end(),pair_source_id)!=pair_source_ids.end()){
+            ++pair_samples_rejected;return false;
+          }
+          pair_source_ids.push_back(pair_source_id);
+          if(append_result==nvwa::CurrentRgbdPairAppendResult::Added)++pair_samples_added;
+          else ++pair_samples_merged;
           auto evidence=PairTopEvidence::None;
           size_t contacts=0;
           std::optional<nvwa::PreviewLayerContact> contact_audit;
@@ -7844,7 +7880,7 @@ private:
                  std::abs(w.cube->edge-.20)>.001)continue;
               const auto& b=w.observation.box;
               const nvwa::PoseBox top{float(b[0]),float(b[1]),float(b[2]),float(b[3]),1.f,2};
-              if(!unique_top(top,pair))continue;
+              if(!unique_top(top,pair,pair_source_id))continue;
               const auto contact=nvwa::measurePreviewLayerContact(pair.upper_cube,*w.cube,gravity_up);
               if(!contact_audit||contact.within_limits)contact_audit=contact;
               contacts+=contact.within_limits;
@@ -7859,15 +7895,13 @@ private:
           }
           if(contacts==1)evidence=PairTopEvidence::MeasuredContact;
           else if(contacts==0){
-            const auto proposal=[&](const nvwa::PoseBox& top){return top.score>=.90&&unique_top(top,pair);};
+            const auto proposal=[&](const nvwa::PoseBox& top){return top.score>=.90&&unique_top(top,pair,pair_source_id);};
             if(std::any_of(r.job->roi_top_candidates.begin(),r.job->roi_top_candidates.end(),proposal)||
                std::any_of(r.job->zoom_pose.begin(),r.job->zoom_pose.end(),proposal))
               evidence=PairTopEvidence::ModelProposal;
           }
-          if(!nvwa::appendCurrentRgbdPair(tower_display_input,{{base_box(lower),base_box(upper)}},
-               {{lower.class_id,upper.class_id}},{{center.x(),center.y(),center.z()}}))return false;
           if(evidence!=PairTopEvidence::None)
-            pair_top_previews.emplace_back(tower_display_input.back().id,evidence);
+            pair_top_previews.emplace_back(pair_source_id,evidence);
           return true;
         };
         const bool pair_added=append_pair(r.job->verified_pair);
@@ -7876,6 +7910,9 @@ private:
         add(task.status[0],"b131_pair_admitted",pair_added?"true":"false");
         add(task.status[0],"b131_second_pair_admitted",second_pair_added?"true":"false");
         add(task.status[0],"b131_third_pair_admitted",third_pair_added?"true":"false");
+        add(task.status[0],"b132_pair_sample_added",std::to_string(pair_samples_added));
+        add(task.status[0],"b132_pair_sample_merged",std::to_string(pair_samples_merged));
+        add(task.status[0],"b132_pair_sample_rejected",std::to_string(pair_samples_rejected));
         add(task.status[0],"tower_current_chain_count",std::to_string(tower_display_input.size()));
         const bool current_structure_contradiction=std::any_of(tower_display_input.begin(),tower_display_input.end(),[](const auto& s){
           return s.type.find(" WRONG")!=std::string::npos||s.missing_slot_state=="EMPTY_CANDIDATE"||
