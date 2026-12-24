@@ -163,7 +163,9 @@ public:
       const double confidence=std::isfinite(s.score)?std::clamp(s.score,0.,1.):0.;
       const double sigma=3.+5.*(1.-confidence);
       // No unconditional reset on a large observation; each axis gates innovations.
-      auto& o=out[i];o.id=t.id;o.continued=cont&&dt>0.;
+      // Camera compensation already advances state_stamp to this frame.
+      // A zero prediction interval still continues the last observation.
+      auto& o=out[i];o.id=t.id;o.continued=cont&&stamp>t.stamp;
       const std::array<double,4> z{{(s.box[0]+s.box[2])*.5,(s.box[1]+s.box[3])*.5,w,h}};
       std::array<double,4> q{};
       for(size_t k=0;k<4;++k)q[k]=t.box[k].update(z[k],dt,sigma,k<2?100.:45.,65.,jump);

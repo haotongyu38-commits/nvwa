@@ -5889,12 +5889,13 @@ private:
           }
         }
         if(!use_imu_gravity_&&gravity_frame_.empty()&&!odom_tf_valid&&level_assumed_&&
-           visual_world_initialized&&reference_motion_valid){
+           visual_world_initialized&&(reference_motion_valid||visual_odom_held)){
           // The visual reference starts in the initial optical frame.
           // Preserve that initial level assumption through measured rotation.
           gravity_up=visual_world_from_optical.linear().transpose()*Eigen::Vector3d(0,-1,0);
           gravity_valid=gravity_up.allFinite()&&std::abs(gravity_up.norm()-1.)<1e-6;
-          gravity_source=gravity_valid?"VISUAL_ODOM_INITIAL_LEVEL":"NONE";
+          gravity_source=gravity_valid?
+            (visual_odom_held?"VISUAL_ODOM_INITIAL_LEVEL_HELD":"VISUAL_ODOM_INITIAL_LEVEL"):"NONE";
         }
         if(use_imu_gravity_&&!gravity_valid){
           // Do not reset material IDs or display tracking on an IMU dropout.
