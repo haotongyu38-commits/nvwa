@@ -72,6 +72,21 @@ int main(){
   const auto hints=local_flow.associationHints(t+12*dt);
   assert(hints.size()==1&&hints[0].track==flow_id);
   assert(local_flow.associationHints(t+12*dt+200000000LL).empty());
+  // During a short visual-odometry hold, optical-frame motion moves the
+  // measured center outside the 85 mm world gate. Only source-3 LK may bridge it.
+  WeightedMaterialTracker held_plain,held_flow;
+  const auto held_plain_id=held_plain.update({motion_seed},t+12*dt,true)[0].track;
+  const auto held_flow_id=held_flow.update({motion_seed},t+12*dt,true)[0].track;
+  auto held_moved=motion_seed;held_moved.box={130,104,180,154};
+  held_moved.depth=2.74;held_moved.center={.10,.02,2.74};
+  const auto held_without=held_plain.update({held_moved},t+13*dt,true)[0];
+  assert(held_without.track!=held_plain_id);
+  TrackBoxPrediction held_prediction;held_prediction.track=held_flow_id;
+  held_prediction.box=held_moved.box;held_prediction.quality=.90;
+  held_prediction.inliers=14;held_prediction.rms=.6;held_prediction.source=3;
+  const auto held_with=held_flow.update({held_moved},t+13*dt,true,{held_prediction})[0];
+  assert(held_with.track==held_flow_id&&held_with.motion_compensated&&
+    held_with.motion_source==3&&held_with.count==2);
   WeightedMaterialTracker ambiguous;
   const auto original=ambiguous.update({a},t,true)[0].track;
   const auto pair=ambiguous.update({a,a},t+dt,true);

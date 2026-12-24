@@ -6481,7 +6481,6 @@ private:
           if(source==1)++local_predictions;else ++global_predictions;flow_predictions.push_back(prediction);
         }
         // Advance only with the real current image. A failed estimate never
-        // propagates a predicted box into the next acquisition.        // Advance only with the real current image. A failed estimate never
         // propagates a predicted box into the next acquisition.
         previous_track_gray=current_track_gray.clone();
         previous_track_stamp=r.job->stamp_ns;

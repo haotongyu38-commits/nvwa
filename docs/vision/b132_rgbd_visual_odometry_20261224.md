@@ -22,6 +22,7 @@ Debug archive: \`nvwa_b132_debug_20261224_171159_712643.tar.gz\`.
 - Use local per-object LK first and global background flow as fallback for short-term identity association. During a held visual reference, image flow may maintain identity but cannot become geometry evidence.
 - Run the 3-D CAD display Kalman only with fresh reference motion. With held/unavailable reference, show current raw geometry rather than contaminating the 3-D posterior.
 - Add diagnostics for visual odometry, global camera flow, and per-track association source.
+- Extend the pure C++ tracker regression to verify that source-3 local LK can maintain a world-referenced track during a short visual-odometry hold, while the same moved observation is rejected without that prediction.
 
 ## Safety boundary
 
