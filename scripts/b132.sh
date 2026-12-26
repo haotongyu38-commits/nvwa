@@ -93,7 +93,8 @@ case "$cmd" in
     # so it needs Eigen and OpenCV like the replay tools do.
     read -r -a cvflags <<< "$(pkg-config --cflags --libs opencv4)"
     for t in b131_pair_geometry b131_measured_stack b130_seam_adapter; do
-      g++ -std=c++17 -O2 -pthread -I/usr/include/eigen3 -Invwa_common/include +        "nvwa_common/test/test_$t.cpp" "${cvflags[@]}" -o "$tmp/check"
+      g++ -std=c++17 -O2 -pthread -I/usr/include/eigen3 -Invwa_common/include \
+        "nvwa_common/test/test_$t.cpp" "${cvflags[@]}" -o "$tmp/check"
       "$tmp/check"
     done
     g++ -std=c++17 -O2 -pthread -I/usr/include/eigen3 -Invwa_common/include \
