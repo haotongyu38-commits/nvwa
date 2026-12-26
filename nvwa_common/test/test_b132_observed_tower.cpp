@@ -1,3 +1,5 @@
+#include <nvwa_common/b132_occlusion_seam.hpp>
+#include <nvwa_common/b132_card_stability.hpp>
 #include <nvwa_common/b132_observed_preview.hpp>
 #include <nvwa_common/b132_native_crop.hpp>
 #include <nvwa_common/b132_pair_depth.hpp>
@@ -123,7 +125,154 @@ static void testStaticPairDepth(){
  assert(staticPairDepthMedian(2.3,2.50,2.51)==2.3);
  assert(staticPairDepthMedian(2.6,2.50,2.51)==2.6);
 }
+static void testReferenceRecovery(const std::vector<PairObservation>& pairs){
+ const int64_t t=1000000000LL;
+ const auto frame=[](ObservationTracker& tracker,int64_t time,const std::vector<PairObservation>& input){
+   std::vector<TowerDisplaySample> samples;
+   return observedTowerPreview({},samples,input,tracker,time);
+ };
+ ObservationTracker start;
+ assert(frame(start,t,pairs).empty());
+ const auto seen=frame(start,t+33000000,pairs);
+ assert(seen.size()==3);
+ auto live=start;
+ const auto now=t+66000000;
+ live.resetReference(now);
+ assert(live.recoverBottom({}, {pairs[0].layer[1]},1280,720,[](int,int){return 1.;},now).empty());
+ auto shuffled=pairs;
+ std::reverse(shuffled.begin(),shuffled.end());
+ for(auto& p:shuffled){
+   for(auto& l:p.layer){l.box[0]+=8.;l.box[2]+=8.;}
+   p.box=joined(p.layer[0].box,p.layer[1].box);
+ }
+ const auto back=frame(live,now,shuffled);
+ CardDisplayStability cards;
+ assert(back.size()==3&&cards.update(back,now).size()==3);
+ for(size_t i=0;i<back.size();++i){
+   assert(back[i].value.id==seen[i].value.id&&back[i].value.box[0]==pairs[i].box[0]+8.);
+   assert(std::string(back[i].identity_recovery)=="CURRENT_REACQUIRED_PAIR");
+   assert(!back[i].held&&!back[i].value.anchor_valid&&!back[i].value.metric_full_observed);
+   assert(back[i].value.action=="NO_ACT"&&back[i].current_veto);
+ }
+ auto refuse=[&](const std::vector<PairObservation>& input,int64_t when){
+   auto tracker=start;tracker.resetReference(when);
+   assert(frame(tracker,when,input).empty());
+ };
+ auto p=pairs.front();
+ // Rapid pan: both layers move beyond the original IoU gate. Image motion
+ // is valid only for the exact acquisition pair and cannot emit a prediction.
+ auto shifted_pair=p;
+ for(auto& l:shifted_pair.layer){l.box[0]+=96;l.box[2]+=96;}
+ shifted_pair.box=joined(shifted_pair.layer[0].box,shifted_pair.layer[1].box);
+ const PairMotion pan{t+33000000,now,{1.,0.,96.,0.,1.,0.}};
+ const auto moved=[&](const std::vector<PairObservation>& input,const PairMotion& warp,bool restart){
+   auto tracker=start;
+   if(restart)tracker.resetReference(now);
+   std::vector<TowerDisplaySample> samples;
+   return observedTowerPreview({},samples,input,tracker,now,{},1280,720,{},{},{},warp);
+ };
+ for(bool reset:{false,true}){
+   auto matched=moved({shifted_pair},pan,reset);
+   assert(matched.size()==1&&matched[0].value.id==seen[0].value.id);
+   assert(matched[0].value.box==shifted_pair.box&&matched[0].value.action=="NO_ACT");
+   assert(std::string(matched[0].identity_recovery)=="CURRENT_MOTION_PAIR");
+   assert(moved({},pan,reset).empty());
+   assert(moved({shifted_pair},PairMotion{},reset).empty());
+   auto stale=pan;stale.from-=1;
+   assert(moved({shifted_pair},stale,reset).empty());
+   auto partial=shifted_pair;partial.layer[1].box=p.layer[1].box;
+   assert(moved({partial},pan,reset).empty());
+   auto farther=shifted_pair;farther.layer[0].depth+=.4;
+   assert(moved({farther},pan,reset).empty());
+   assert(moved({shifted_pair,shifted_pair},pan,reset).empty());
+ }
+ refuse({},now);refuse({p,p},now);refuse({p},t+200000000);
+ auto bad=p;bad.layer[0].box[0]+=50;bad.layer[0].box[2]+=50;refuse({bad},now);
+ bad=p;bad.layer[1].depth+=.25;refuse({bad},now);
+ bad=p;bad.depth_unavailable=true;refuse({bad},now);
+ bad=p;bad.bottom_occluded=true;refuse({bad},now);
+ bad=p;bad.score=.49;refuse({bad},now);
+ bad=p;bad.code="RR";bad.layer[0].color=bad.layer[1].color=0;refuse({bad},now);
+ ObservationTracker uncertain;
+ frame(uncertain,t,{p,p});frame(uncertain,t+33000000,{p,p});
+ uncertain.resetReference(now);
+ assert(frame(uncertain,now,{p}).empty());
+ // A blank first observation cannot be bridged by old weak candidates.
+ auto gap=start;gap.resetReference(now);assert(frame(gap,now,{}).empty());
+ assert(frame(gap,now+33000000,pairs).empty());
+ auto hard=start;hard.reset();assert(frame(hard,now,pairs).empty());
+ std::cout<<"PASS VO reset: unique two-layer matches, depth/color/age/ambiguity veto and no stale votes\n";
+}
+
+static void testOcclusionAndMaskChoice(){
+ constexpr int w=400,h=400;
+ const auto make=[](int y0,int y1){
+   SegInstance m;
+   m.box={100.f,float(y0),190.f,float(y1),.95f,0};
+   m.mask.resize(size_t(w)*h);
+   for(int y=y0;y<y1;++y)for(int x=100;x<190;++x)m.mask[y*w+x]=1;
+   return m;
+ };
+ const auto low=make(190,255),hi=make(100,190);
+ auto crop=make(184,256);crop.box.score=.82f;
+ const auto depth=[](int,int y){return y>=255?2.0:2.5;};
+ assert(preferNativePair(low,hi,crop,hi,w,h,640.,depth));
+ assert(retryNativeStructure(true,"PAIR_UNKNOWN_STRUCTURE"));
+ assert(!retryNativeStructure(false,"PAIR_UNKNOWN_STRUCTURE"));
+ assert(!retryNativeStructure(true,"PAIR_SINGLE"));
+ assert(!retryNativeStructure(true,"PAIR_LAYER_MATERIAL"));
+ auto clipped=crop;clipped.mask.clear();
+ assert(!preferNativePair(low,hi,clipped,hi,w,h,640.,depth));
+ auto wrong=crop;wrong.box.class_id=1;
+ assert(!preferNativePair(low,hi,wrong,hi,w,h,640.,depth));
+ assert(!preferNativePair(low,hi,hi,crop,w,h,640.,depth));
+ ObservationAudit audit;
+ const auto lo=observeLayer(low,0,0,w,h,640.,depth,audit,true);
+ const auto up=observeLayer(hi,1,0,w,h,640.,depth,audit,true);
+ assert(lo&&up);
+ auto pairs=associateLayers({*lo,*up},640.,audit);assert(pairs.size()==1);
+ auto pair=pairs[0];
+ const auto rgb=[](int,int y){return std::array<int,3>{y==190?80:160,15,10};};
+ const auto flat=[](int,int){return std::array<int,3>{160,15,10};};
+ assert(occludedSeam(pair,{low,hi},w,h,640.,depth,rgb));
+ assert(!occludedSeam(pair,{low,hi},w,h,640.,depth,flat));
+ assert(!occludedSeam(pair,{low,hi},w,h,640.,[](int,int){return 2.5;},rgb));
+ assert(!occludedSeam(pair,{low,hi},w,h,640.,[](int,int y){return y>=255?0.:2.5;},rgb));
+ assert(!occludedSeam(pair,{low,hi},w,h,640.,[](int x,int y){return y>=255&&x<134?2.0:2.5;},rgb));
+ assert(!occludedSeam(pair,{low,hi},w,h,640.,[](int,int y){return y==190?0.:y>=255?2.0:2.5;},rgb));
+ assert(!occludedSeam(pair,{clipped,hi},w,h,640.,depth,rgb));
+ // A single profile cannot invent a tower. A subsequent current pair and
+ // token can be reported, still pending and ineligible for manipulation.
+ pair.foreground_seam=true;
+ const PoseBox token{117,52,170,100,.95f,2};
+ std::vector<TowerDisplaySample> samples;ObservationTracker tracker;CardDisplayStability cards;
+ assert(observedTowerPreview({},samples,{pair},tracker,1000000000,{},w,h,depth,{token}).empty());
+ auto found=observedTowerPreview({},samples,{pair},tracker,1030000000,{},w,h,depth,{token});
+ const auto result=cards.update(found,1030000000);
+ assert(result.size()==1&&result[0].value.type=="RRT PARTIAL"&&result[0].current_veto);
+ assert(!result[0].value.metric_full_observed&&!result[0].value.anchor_valid&&result[0].value.action=="NO_ACT");
+ cards.clearGeometry();
+ assert(cards.update({},1060000000).empty());
+ const auto unique=[](const PoseBox&){return true;};
+ assert(uniqueTopProposal({token,token},up->box,w,h,depth,unique));
+ assert(!uniqueTopProposal({token},up->box,w,h,depth,[](const PoseBox&){return false;}));
+ assert(!uniqueTopProposal({token},up->box,w,h,[](int,int y){return y<100?1.8:2.5;},unique));
+ PoseBox shifted=token;shifted.x1+=25;shifted.x2+=25;
+ assert(!uniqueTopProposal({shifted,token},up->box,w,h,depth,unique));
+ auto multi=pair;
+ for(auto& l:multi.layer){l.box[0]+=40;l.box[2]+=40;}
+ multi.box=joined(multi.layer[0].box,multi.layer[1].box);
+ assert(topAboveBase(token,multi.layer[1].box));
+ ObservationTracker two;
+ observedTowerPreview({},samples,{pair,multi},two,1000000000);
+ auto disputed=observedTowerPreview({},samples,{pair,multi},two,1030000000,{},w,h,depth,{token});
+ assert(disputed.size()==2);
+ for(const auto& r:disputed)assert(r.value.type=="RR PARTIAL");
+ std::cout<<"PASS current foreground + seam, no shared/depth-conflicting token or false measurement\n";
+}
+
 int main(){
+ testOcclusionAndMaskChoice();
  testStaticPairDepth();
  testNativeCrop();
  testPairTopPreview();
@@ -149,6 +298,7 @@ int main(){
  std::vector<ObservedLayer> six;
  for(int t=0;t<3;++t){six.push_back(layer(2*t,100+200*t,210));six.push_back(layer(2*t+1,100+200*t,300,t==1?0:1));}
  auto pairs=associateLayers(six,640,audit);assert(pairs.size()==3);
+ testReferenceRecovery(pairs);
  std::array<bool,6> used{};for(const auto& p:pairs)for(const auto& l:p.layer){assert(!used[l.index]);used[l.index]=true;}
  // Counts follow observations, not a configured target of three.
  auto eight=six;eight.push_back(layer(6,700,210));eight.push_back(layer(7,700,300));
@@ -299,6 +449,14 @@ int main(){
  assert(occlusion_tracker.recoverBottom({}, {known.layer[1]},1280,720,blocker,3030000000LL).empty());
  assert(occlusion_tracker.recoverBottom({}, {},1280,720,blocker,1060000000).empty());
  assert(occlusion_tracker.recoverBottom({known}, {known.layer[1]},1280,720,blocker,1060000000).empty());
+ auto same_crop=known.layer[1];same_crop.source=2;
+ assert(occlusion_tracker.recoverBottom({}, {known.layer[1],same_crop},1280,720,blocker,1060000000).size()==1);
+ // The strongest crop must not hide multiple matches from one detector.
+ auto weaker=known.layer[1];weaker.score=.55;same_crop.score=.99;
+ assert(occlusion_tracker.recoverBottom({}, {weaker,same_crop,weaker},1280,720,blocker,1060000000).empty());
+ assert(occlusion_tracker.recoverBottom({}, {same_crop,weaker,weaker},1280,720,blocker,1060000000).empty());
+ same_crop.box[0]+=23;same_crop.box[2]+=23;
+ assert(occlusion_tracker.recoverBottom({}, {known.layer[1],same_crop},1280,720,blocker,1060000000).empty());
  ObservationTracker unseen;
  assert(unseen.recoverBottom({}, {known.layer[1]},1280,720,blocker,1060000000).empty());
  for(int frame=2;frame<75;++frame){

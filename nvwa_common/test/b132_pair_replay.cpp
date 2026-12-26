@@ -1,3 +1,4 @@
+#include <nvwa_common/b132_native_crop.hpp>
 #include <nvwa_common/b131_pair_geometry.hpp>
 #include <nvwa_common/b131_measured_stack.hpp>
 #include <fstream>
@@ -82,9 +83,14 @@ int main(int argc,char**argv){try{
    if(name=="seg_roi_third_upper")observations[2][1]=b;
   }
   std::array<b131::PairSearch,3> pairs;
+  bool exact=false,has_crop=false;
   std::ifstream decisions(path+"decisions.txt");
   if(!decisions)throw std::runtime_error("Missing saved decisions: "+path);
   while(std::getline(decisions,line)){
+   if(line=="\"rgbd_sync\" \"EXACT\"")exact=true;
+   // New logs record the selected scale; older ones report the input masks.
+   if((line.rfind("\"b131_pair_masks_source\" ",0)==0&&line.find("CROP_SEG")!=std::string::npos)||
+      line=="\"b132_pair_native_consensus\" \"true\"")has_crop=true;
    if(line.find("\"tower_gravity_source\" \"OPTICAL_LEVEL_ASSUMPTION\"")!=std::string::npos||
       line.find("\"tower_gravity_source\" \"VISUAL_ODOM_INITIAL_LEVEL")!=std::string::npos)assumed=true;
    sscanf(line.c_str(),"\"b131_pair_indices\" \"%d,%d",&pairs[0].lower,&pairs[0].upper);
@@ -176,6 +182,14 @@ int main(int argc,char**argv){try{
 #endif
    auto lower=k==0&&!children[0].mask.empty()?children[0]:masks.at(pair.lower);
    auto upper=k==0&&!children[1].mask.empty()?children[1]:masks.at(pair.upper);
+#ifndef NVWA_B132_REPLAY_BASELINE
+   const bool native_pair=!k&&exact&&has_crop&&!children[0].mask.empty()&&!children[1].mask.empty()&&
+      pair.lower>=0&&pair.upper>=0&&size_t(std::max(pair.lower,pair.upper))<masks.size()&&
+      b132::preferNativePair(masks[pair.lower],masks[pair.upper],lower,upper,width,height,K.at<double>(1,1),depth);
+   if(native_pair){
+     lower=masks[pair.lower];upper=masks[pair.upper];
+   }
+#endif
    b131::PairAudit audit;std::optional<b131::VerifiedPair> verified;
    const auto begin=std::chrono::steady_clock::now();
    fixed_grid=false;
@@ -186,7 +200,8 @@ int main(int argc,char**argv){try{
    );
    const char* grid_retry="NOT_RUN";
 #ifndef NVWA_B132_REPLAY_BASELINE
-   if(k==0&&!verified&&!pairs[1].valid()&&!pairs[2].valid()&&b131::retryPairWithFixedGrid(result)){
+   if(k==0&&!verified&&!pairs[1].valid()&&!pairs[2].valid()&&
+      (b131::retryPairWithFixedGrid(result)||b132::retryNativeStructure(native_pair,result))){
      fixed_grid=true;
      b131::PairAudit retry_audit;
      grid_retry=b131::checkPair(lower,upper,observations[k],rgb,hsv,is_rgb,K,D,gravity,sample,depth,

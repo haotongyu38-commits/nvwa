@@ -26,7 +26,7 @@ struct ObservedLayer {
 };
 struct PairObservation {
  std::array<ObservedLayer,2> layer; // lower, upper; real current instances
- Box box{};std::string code;double score=0.,depth=0.;bool bottom_occluded=false,depth_unavailable=false;
+ Box box{};std::string code;double score=0.,depth=0.;bool bottom_occluded=false,depth_unavailable=false,foreground_seam=false;
 };
 struct ObservationAudit {int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0,recovery_layers=0;};
 template<class Depth>
@@ -187,17 +187,80 @@ std::optional<UnpairedRoi> unpairedRoi(const std::vector<SegInstance>& masks,
  return result;
 }
 struct ViewObservation {Box box{};std::string code;double score=0.,depth=0.;bool geometric=false;uint64_t geometric_identity=0;std::optional<PairObservation> pair;};
-struct ViewTrack {size_t observation=0;uint64_t id=0;bool weak=false;};
+struct ViewTrack {size_t observation=0;uint64_t id=0;bool weak=false,reacquired=false,motion_matched=false;};
+// Optional global image motion between consecutive acquisitions. Matrix
+// maps native pixels to native pixels. It is never applied to output boxes.
+struct PairMotion {
+ int64_t from=0,to=0;
+ std::array<double,6> affine{};
+ bool usable(int64_t previous,int64_t current)const{
+   if(from<=0||to<=from||to-from>120000000LL||from!=previous||to!=current)return false;
+   const auto& a=affine;
+   if(!std::all_of(a.begin(),a.end(),[](double v){return std::isfinite(v);}))return false;
+   const double det=a[0]*a[4]-a[1]*a[3];
+   return det>=.64&&det<=1.44&&a[0]>.7&&a[4]>.7&&
+     std::abs(a[1])<.32&&std::abs(a[3])<.32;
+ }
+ Box project(const Box& b)const{
+   Box out{{1e9,1e9,-1e9,-1e9}};
+   for(double x:{b[0],b[2]})for(double y:{b[1],b[3]}){
+     const auto& a=affine;
+     const double u=a[0]*x+a[1]*y+a[2],v=a[3]*x+a[4]*y+a[5];
+     out[0]=std::min(out[0],u);out[1]=std::min(out[1],v);
+     out[2]=std::max(out[2],u);out[3]=std::max(out[3],v);
+   }
+   return out;
+ }
+};
 // ByteTrack-style two-stage association. Only a current observation is output.
 // Predicted positions and unmatched tracks are association memory, never boxes.
 class ObservationTracker {
- struct Entry {uint64_t id;ViewObservation observation;int64_t seen;int streak;bool confirmed;double vx=0.,vy=0.;};
+ struct Entry {uint64_t id;ViewObservation observation;int64_t seen;int streak;bool confirmed;double vx=0.,vy=0.;bool needs_pair=false;};
  std::vector<Entry> entries_;uint64_t serial_=0;int64_t last_=0;
  static bool valid(const ViewObservation& o){return area(o.box)>0&&
    std::all_of(o.box.begin(),o.box.end(),[](double v){return std::isfinite(v);})&&
    !o.code.empty()&&o.code.size()<=3&&std::all_of(o.code.begin(),o.code.end(),[&](char c){return c=='R'||c=='B'||(o.geometric&&c=='T');})&&
    std::isfinite(o.depth)&&o.depth>.0&&std::isfinite(o.score)&&o.score>=.30&&o.score<=1.;}
+ static bool strongPair(const ViewObservation& o){
+   if(!o.pair||!valid(o)||o.score<.50)return false;
+   const auto& p=*o.pair;
+   if(p.bottom_occluded||p.depth_unavailable||p.code.size()!=2||p.code!=o.code||
+      !(p.score>=.50&&p.score<=1.&&p.depth>=.30&&p.depth<=4.))return false;
+   for(int k=0;k<2;++k){
+     const auto& l=p.layer[k];
+     if(l.source<0||l.source>2||!(l.score>=.50&&l.score<=1.)||
+        !(l.depth>=.30&&l.depth<=4.)||!(area(l.box)>0.)||
+        (l.color!=0&&l.color!=1)||p.code[k]!=(l.color?'B':'R'))return false;
+   }
+   return true;
+ }
+ static bool samePair(const ViewObservation& a,const ViewObservation& b,const PairMotion* motion=nullptr){
+   if(!strongPair(a)||!strongPair(b)||a.code!=b.code||std::abs(a.pair->depth-b.pair->depth)>.15)return false;
+   for(int k=0;k<2;++k){
+     const auto& x=a.pair->layer[k];const auto& y=b.pair->layer[k];
+     if(!(iou(x.box,motion?motion->project(y.box):y.box)>=.50)||std::abs(x.depth-y.depth)>.18)return false;
+   }
+   return true;
+ }
  public:
+ // A silent world origin change does not interrupt the optical stream.
+ // Drop the geometry namespace so a recycled world ID cannot bypass color.
+ void clearGeometryIds(){
+   for(auto& e:entries_){e.observation.geometric_identity=0;e.observation.geometric=false;}
+ }
+ // A local VO restart invalidates every world estimate. Keep only a one-shot
+ // image-space identity match, never a position prediction or a hold.
+ void resetReference(int64_t now){
+   if(now<=last_){reset();return;}
+   entries_.erase(std::remove_if(entries_.begin(),entries_.end(),[&](const Entry& e){
+     return !e.confirmed||now-e.seen>150000000LL||!strongPair(e.observation);
+   }),entries_.end());
+   for(auto& e:entries_){
+     e.needs_pair=true;e.vx=e.vy=0.;e.streak=0;
+     e.observation.geometric=false;e.observation.geometric_identity=0;
+     e.observation.box=e.observation.pair->box;e.observation.depth=e.observation.pair->depth;
+   }
+ }
  template<class Depth>
  std::vector<PairObservation> recoverPixelPair(const std::vector<PairObservation>& current,
      std::vector<PoseBox> pixels,int w,int h,Depth depth,int64_t now)const{
@@ -215,7 +278,7 @@ class ObservationTracker {
    }
    std::vector<std::array<int,2>> used;
    for(const auto& e:entries_){
-     if(!e.confirmed||!e.observation.pair||now-e.seen>1500000000LL)continue;
+     if(e.needs_pair||!e.confirmed||!e.observation.pair||now-e.seen>1500000000LL)continue;
      bool present=false;
      for(const auto& p:current)if(iou(p.box,e.observation.box)>.30)present=true;
      if(present)continue;
@@ -255,7 +318,7 @@ class ObservationTracker {
      if(!missing||conflict)continue;
      pair.box=joined(pair.layer[0].box,pair.layer[1].box);
      pair.score=.49;pair.depth=measured?observed_z/measured:e.observation.depth;
-     pair.bottom_occluded=false;pair.depth_unavailable=true;
+     pair.bottom_occluded=false;pair.depth_unavailable=true;pair.foreground_seam=false;
      out.push_back(std::move(pair));used.push_back(match);
    }
    std::vector<PairObservation> unique;
@@ -275,13 +338,14 @@ class ObservationTracker {
    struct Candidate {size_t layer;PairObservation pair;};
    std::vector<Candidate> candidates;
    for(const auto& e:entries_){
-     if(!e.confirmed||!e.observation.pair||now-e.seen>1500000000LL)continue;
+     if(e.needs_pair||!e.confirmed||!e.observation.pair||now-e.seen>1500000000LL)continue;
      const auto& previous=*e.observation.pair;
      bool paired=false;
      for(const auto& p:current)if(iou(p.box,e.observation.box)>.30){paired=true;break;}
      if(paired)continue;
      std::optional<Candidate> candidate;
      bool ambiguous=false;
+     std::array<bool,3> seen_source{};
      for(size_t i=0;i<layers.size();++i){
        const auto& upper=layers[i];const auto& old=previous.layer[1];
        if(upper.color!=old.color||upper.score<.50||std::abs(upper.depth-old.depth)>.20||
@@ -306,26 +370,38 @@ class ObservationTracker {
          if(std::isfinite(z)&&z>.15&&z<upper.depth-.15)++near;
        }
        if(probes<24||near<.55*probes)continue;
+       if(upper.source<0||size_t(upper.source)>=seen_source.size()||seen_source[upper.source]){
+         ambiguous=true;break;
+       }
+       seen_source[upper.source]=true;
        lower.index=-1;lower.source=3;lower.points=0;lower.column_span.clear();
        PairObservation p{{lower,upper},joined(lower.box,upper.box),previous.code,.49,upper.depth,true};
-       if(candidate)ambiguous=true;
-       else candidate=Candidate{i,std::move(p)};
+       if(candidate){
+         // The full-frame and crop networks can see the same middle block.
+         // Never merge competing instances from the same detector.
+         const auto& other=layers[candidate->layer];
+         if(iou(other.box,upper.box)<.80||
+            std::abs(other.depth-upper.depth)>.08)ambiguous=true;
+         else if(upper.score>other.score)candidate=Candidate{i,std::move(p)};
+       }else candidate=Candidate{i,std::move(p)};
      }
      if(candidate&&!ambiguous)candidates.push_back(std::move(*candidate));
    }
    for(size_t i=0;i<candidates.size();++i){
      bool shared=false;
-     for(size_t j=0;j<candidates.size();++j)if(i!=j&&candidates[i].layer==candidates[j].layer)shared=true;
+     for(size_t j=0;j<candidates.size();++j)if(i!=j&&
+       (candidates[i].layer==candidates[j].layer||
+        iou(candidates[i].pair.layer[1].box,candidates[j].pair.layer[1].box)>.60))shared=true;
      if(!shared)recovered.push_back(std::move(candidates[i].pair));
    }
    return recovered;
  }
  void reset(){entries_.clear();last_=0;}
- std::vector<ViewTrack> update(const std::vector<ViewObservation>& observations,int64_t now){
+ std::vector<ViewTrack> update(const std::vector<ViewObservation>& observations,int64_t now,const PairMotion& motion={}){
    std::vector<ViewTrack> out;
    if(now<=0||observations.size()>32)return out;
    if(last_&&now<=last_){reset();return out;}last_=now;
-   entries_.erase(std::remove_if(entries_.begin(),entries_.end(),[&](const auto& e){return now-e.seen>1500000000LL;}),entries_.end());
+   entries_.erase(std::remove_if(entries_.begin(),entries_.end(),[&](const auto& e){return now-e.seen>(e.needs_pair?150000000LL:1500000000LL);}),entries_.end());
    std::vector<bool> used(entries_.size()),assigned(observations.size());
    for(int phase=0;phase<2;++phase){
      std::vector<size_t> indices;
@@ -334,16 +410,36 @@ class ObservationTracker {
           o.score>=(phase?.30:.50)&&(phase?o.score<.50:true))indices.push_back(i);
      }
      std::vector<std::vector<double>> costs(indices.size(),std::vector<double>(entries_.size(),1e6));
+     std::vector<std::vector<bool>> compensated(indices.size(),std::vector<bool>(entries_.size()));
      for(size_t i=0;i<indices.size();++i)for(size_t j=0;j<entries_.size();++j)if(!used[j]){
        const auto& o=observations[indices[i]];const auto& e=entries_[j];
+       const auto motion_match=[&](){
+         if(phase||!e.confirmed||!motion.usable(e.seen,now)||!samePair(o,e.observation,&motion))return;
+         costs[i][j]=.5;
+         compensated[i][j]=true;
+       };
+       if(e.needs_pair){
+         if(!phase&&samePair(o,e.observation))costs[i][j]=0.;
+         else motion_match();
+         continue;
+       }
        const bool same_geometry=o.geometric&&e.observation.geometric&&o.geometric_identity&&
          o.geometric_identity==e.observation.geometric_identity;
        if((o.code!=e.observation.code&&!same_geometry)||std::abs(o.depth-e.observation.depth)>.40||(phase&&!e.confirmed))continue;
        Box predicted=e.observation.box;const double dt=std::min(.15,(now-e.seen)*1e-9);
        for(int k=0;k<4;++k)predicted[k]+=std::clamp(k%2?e.vy*dt:e.vx*dt,-80.,80.);
        const double overlap=std::max(iou(o.box,predicted),iou(o.box,e.observation.box));
-       if(overlap<.30)continue;
+       if(overlap<.30){motion_match();continue;}
        costs[i][j]=1.-overlap+.3*std::abs(o.depth-e.observation.depth);
+     }
+     // Require mutual uniqueness before assignment. Neither observation order
+     // nor a tie breaker may decide which of two adjacent towers inherits an ID.
+     if(!phase){
+       std::vector<int> rows(indices.size()),cols(entries_.size());
+       for(size_t i=0;i<indices.size();++i)for(size_t j=0;j<entries_.size();++j)
+         if(costs[i][j]<1.){++rows[i];++cols[j];}
+       for(size_t i=0;i<indices.size();++i)for(size_t j=0;j<entries_.size();++j)
+         if((entries_[j].needs_pair||compensated[i][j])&&(rows[i]!=1||cols[j]!=1))costs[i][j]=1e6;
      }
      const auto match=previewAssignment(costs,1.0);
      for(size_t i=0;i<indices.size();++i){
@@ -351,13 +447,18 @@ class ObservationTracker {
        if(found>=0){
          auto& e=entries_[found];used[found]=true;assigned[index]=true;
          const double dt=(now-e.seen)*1e-9;
-         if(dt>0&&dt<.20){e.vx=std::clamp(.5*(o.box[0]+o.box[2]-e.observation.box[0]-e.observation.box[2])/dt,-1600.,1600.);e.vy=std::clamp(.5*(o.box[1]+o.box[3]-e.observation.box[1]-e.observation.box[3])/dt,-1600.,1600.);}
+         const bool reacquired=e.needs_pair;e.needs_pair=false;
+         const bool moved=compensated[i][found];
+         if(moved)e.vx=e.vy=0.; // do not extrapolate the camera displacement
+         if(!moved&&!reacquired&&dt>0&&dt<.20){e.vx=std::clamp(.5*(o.box[0]+o.box[2]-e.observation.box[0]-e.observation.box[2])/dt,-1600.,1600.);e.vy=std::clamp(.5*(o.box[1]+o.box[3]-e.observation.box[1]-e.observation.box[3])/dt,-1600.,1600.);}
          e.streak=now-e.seen<=150000000LL?e.streak+1:1;
          e.confirmed=e.confirmed||o.geometric||(!phase&&e.streak>=2);e.observation=o;e.seen=now;
-         if(e.confirmed)out.push_back({index,e.id,bool(phase)});
+         if(e.confirmed)out.push_back({index,e.id,bool(phase),reacquired,moved});
        }
      }
    }
+   entries_.erase(std::remove_if(entries_.begin(),entries_.end(),
+     [](const Entry& e){return e.needs_pair;}),entries_.end());
    for(size_t i=0;i<observations.size();++i)if(!assigned[i]&&valid(observations[i])&&observations[i].score>=.50){
      const auto& o=observations[i];entries_.push_back({++serial_,o,now,1,o.geometric});
      if(o.geometric)out.push_back({i,serial_,false});

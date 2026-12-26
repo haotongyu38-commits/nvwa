@@ -182,6 +182,7 @@ struct TowerDisplayResult {TowerDisplaySample value;bool held=false,confirming=f
  std::string card_hysteresis;
  int card_hold_age_ms=-1; // ms since the last fresh observation; 0 when CURRENT, -1 when not audited
  int card_votes_fresh=0,card_votes_missing=0;
+ bool current_pair_corroborated=false; // B132 appearance vote only, never a pose
 };
 // Semantic state belongs to the associated object, not the current rectangle.
  // Evidence timestamps describe freshness; they never erase an associated model.

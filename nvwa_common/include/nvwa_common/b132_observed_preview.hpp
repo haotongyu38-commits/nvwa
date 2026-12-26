@@ -11,10 +11,46 @@ inline bool topAboveBase(const PoseBox& top,const std::array<double,4>& upper){
   const double width=upper[2]-upper[0],height=upper[3]-upper[1];
   const double bw=top.x2-top.x1,bh=top.y2-top.y1;
   const double overlap=std::max(0.,std::min(double(top.x2),upper[2])-std::max(double(top.x1),upper[0]));
-  return top.class_id==2&&top.score>=.50&&width>0.&&height>0.&&
+  return top.class_id==2&&top.score>=.50&&top.score<=1.&&width>0.&&height>0.&&
     bw>=.25*width&&bw<=1.10*width&&bh>=.20*height&&bh<=.85*height&&
     overlap>=.55*std::min(bw,width)&&(top.y1+top.y2)*.5<upper[1]&&
     top.y2<=upper[1]+.20*height&&top.y2>=upper[1]-.35*height;
+}
+// All three models report the same optical grid. A detection may support one
+// parent only. Multiple views of the same token count once, conflicting
+// locations do not get resolved by detector order or maximum confidence.
+inline std::optional<double> surfaceDepth(const Box& box,int w,int h,
+    const std::function<double(int,int)>& depth){
+  if(!depth||!(area(box)>0.)||!(box[0]>=0&&box[1]>=0&&box[2]<=w&&box[3]<=h))return {};
+  std::vector<double> z;
+  for(int row=0;row<3;++row)for(int col=0;col<3;++col){
+    const int x=int(box[0]+(.30+.20*col)*(box[2]-box[0]));
+    const int y=int(box[1]+(.30+.20*row)*(box[3]-box[1]));
+    if(x<0||y<0||x>=w||y>=h)continue;
+    const double v=depth(x,y);
+    if(std::isfinite(v)&&v>=.30&&v<=4.)z.push_back(v);
+  }
+  if(z.size()<5)return {};
+  std::sort(z.begin(),z.end());
+  return z[z.size()/2];
+}
+template<class UniqueOwner>
+bool uniqueTopProposal(const std::vector<PoseBox>& proposals,const Box& upper,
+    int w,int h,const std::function<double(int,int)>& depth,UniqueOwner unique_owner){
+  if(proposals.size()>96)return false;
+  std::vector<Box> matches;
+  const auto base_z=surfaceDepth(upper,w,h,depth);
+  for(const auto& p:proposals){
+    if(!topAboveBase(p,upper))continue;
+    const Box box{p.x1,p.y1,p.x2,p.y2};
+    if(w>0&&h>0&&!(p.x1>=0&&p.y1>=0&&p.x2<=w&&p.y2<=h))continue;
+    const auto top_z=surfaceDepth(box,w,h,depth);
+    if(base_z&&top_z&&std::abs(*top_z-*base_z)>.28)continue;
+    if(!unique_owner(p))return false;
+    for(const auto& other:matches)if(iou(other,box)<.50)return false;
+    matches.push_back(box);
+  }
+  return !matches.empty();
 }
 enum class PairTopEvidence { None, ModelProposal, MeasuredContact };
 
@@ -43,12 +79,13 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
     const std::vector<TowerDisplayResult>& geometry,std::vector<TowerDisplaySample>& frame_input,
     const std::vector<PairObservation>& current_pairs,ObservationTracker& tracker,int64_t now,
     const std::vector<ObservedLayer>& layers={},int width=0,int height=0,
-    std::function<double(int,int)> depth={},const std::vector<PoseBox>& tops={},const std::vector<PoseBox>& pixels={}){
+    std::function<double(int,int)> depth={},const std::vector<PoseBox>& tops={},const std::vector<PoseBox>& pixels={},
+    const PairMotion& motion={}){
  auto pairs=current_pairs;
  if(depth){
    auto pixel_pairs=tracker.recoverPixelPair(current_pairs,pixels,width,height,depth,now);
    for(auto& pair:pixel_pairs)if(pairs.size()<32)pairs.push_back(std::move(pair));
-   auto recovered=tracker.recoverBottom(current_pairs,layers,width,height,depth,now);
+   auto recovered=tracker.recoverBottom(pairs,layers,width,height,depth,now);
    for(auto& pair:recovered){
      if(pairs.size()>=32)break;
      pairs.push_back(std::move(pair));
@@ -97,11 +134,13 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
    if(blocked)continue;
    const auto& p=pairs[j];obs.push_back({p.box,p.code,p.score,p.depth,false,0,p});geometric.push_back(-1);pair_index.push_back(int(j));
  }
- const auto active=tracker.update(obs,now);std::vector<TowerDisplayResult> out;
+ const auto active=tracker.update(obs,now,motion);std::vector<TowerDisplayResult> out;
  for(const auto& t:active){
+   const char* identity=t.motion_matched?"CURRENT_MOTION_PAIR":t.reacquired?"CURRENT_REACQUIRED_PAIR":
+     t.weak?"CURRENT_WEAK_OBSERVATION":"CURRENT_OBSERVATION";
    if(geometric[t.observation]>=0){
      auto g=geometry[geometric[t.observation]];g.value.id=t.id;
-     g.identity_recovery=t.weak?"CURRENT_WEAK_OBSERVATION":"CURRENT_OBSERVATION";
+     g.identity_recovery=identity;
      out.push_back(std::move(g));continue;
    }
    if(frame_input.size()>=32)continue;
@@ -109,21 +148,35 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
    TowerDisplaySample s;s.id=UINT64_MAX/2-t.id;s.box=p.box;s.type=p.code+" PARTIAL";
    s.action="NO_ACT";s.current=true;s.observed_pair_only=true;
    const auto& upper=p.layer[1].box;
-   const bool top_detected=std::any_of(tops.begin(),tops.end(),[&](const auto& top){
-     return topAboveBase(top,upper);
+   const bool top_detected=uniqueTopProposal(tops,upper,width,height,depth,[&](const auto& top){
+     for(const auto& other:pairs)
+       if(&other!=&p&&topAboveBase(top,other.layer[1].box))return false;
+     const Box token{top.x1,top.y1,top.x2,top.y2};
+     for(size_t i=0;i<geometry.size();++i){
+       const auto& g=geometry[i];
+       if(!incomplete_geometry[i]&&!g.held&&g.value.current&&
+          intersection(token,g.value.box)>.50*area(token))return false;
+     }
+     return true;
    });
    if(top_detected)s.type=p.code+"T PARTIAL";
    s.missing_slot=p.bottom_occluded?0:2;s.missing_slot_state=p.bottom_occluded?"OCCLUDED":p.depth_unavailable?"DEPTH_UNAVAILABLE":top_detected?"TOP_DETECTED_UNVERIFIED":"GEOMETRY_UNVERIFIED";
    s.raw_veto_sources=p.depth_unavailable?"CURRENT_YOLO_PAIR,DEPTH_UNAVAILABLE,GEOMETRY_UNVERIFIED":p.bottom_occluded?
      "CURRENT_UPPER_SEG_DEPTH,BOTTOM_OCCLUDED,REFERENCE_BOTTOM,GEOMETRY_UNVERIFIED":
-     "CURRENT_SEG_DEPTH_PAIR,GEOMETRY_UNVERIFIED,TOP_EVIDENCE_MISSING";
+     "CURRENT_SEG_DEPTH_PAIR,GEOMETRY_UNVERIFIED";
+   if(p.foreground_seam){
+     s.raw_veto_sources+=",CURRENT_RGB_SEAM,FOREGROUND_BELOW_LOWER";
+     if(!top_detected)s.missing_slot_state="VISIBLE_PAIR_OCCLUDED";
+   }
+   if(!top_detected)s.raw_veto_sources+=",TOP_EVIDENCE_MISSING";
    if(top_detected)s.raw_veto_sources+=",CURRENT_TOP_MODEL_PROPOSAL,TOP_GEOMETRY_UNVERIFIED";
    frame_input.push_back(s);
    TowerDisplayResult result;result.current_source_id=s.id;result.value=s;result.value.id=t.id;
    result.visual_category="PENDING";result.current_veto=true;
    result.semantic_action="UNKNOWN";result.semantic_state="UNKNOWN";
    result.veto_sources=s.raw_veto_sources;
-   result.identity_recovery=t.weak?"CURRENT_WEAK_OBSERVATION":"CURRENT_OBSERVATION";
+   result.current_pair_corroborated=t.reacquired||(p.foreground_seam&&top_detected&&!t.weak);
+   result.identity_recovery=identity;
    out.push_back(std::move(result));
  }
  std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.value.id<b.value.id;});

@@ -126,7 +126,7 @@ class CardDisplayStability {
     t.top_action_raw="UNKNOWN";t.top_action_visual="UNKNOWN";
     t.top_action_pending="UNKNOWN";t.top_action_streak=0;
     t.top_action_current=false;t.base_identity_reused=false;
-    t.image_supported=false;
+    t.image_supported=false;t.current_pair_corroborated=false;
     if(t.veto_sources.find("CARD_DISPLAY_HOLD")==std::string::npos)
       t.veto_sources+=(t.veto_sources.empty()?"":",")+std::string("CARD_DISPLAY_HOLD");
   }
@@ -136,6 +136,15 @@ class CardDisplayStability {
   // Remembered identities; bounded CPU and bounded memory (<= 32).
   size_t size()const{return entries_.size();}
   void reset(){entries_.clear();last_=0;}
+  // Continuous image stream, new VO origin: keep only fresh vote counts.
+  // A missing observation on the next frame cannot emit an old-world hold.
+  void clearGeometry(){
+    entries_.erase(std::remove_if(entries_.begin(),entries_.end(),
+      [](const Entry& e){return !e.observed;}),entries_.end());
+    for(auto& e:entries_){
+      e.last={};e.displayed=false;e.box={};e.code.clear();
+    }
+  }
   std::vector<TowerDisplayResult> update(const std::vector<TowerDisplayResult>& shown,int64_t now){
     std::vector<TowerDisplayResult> out;
     if(now<=0||shown.size()>32){reset();return {};}
@@ -203,7 +212,12 @@ class CardDisplayStability {
     for(size_t i=0;i<entries_.size();++i){
       const auto& e=entries_[i];
       if(!e.observed)continue;
+      // A mutual two-layer re-match already includes a confirmed identity
+      // and two current independent masks. Old votes and holds were cleared.
+      // For a confirmed pair, an independent current RGB seam, foreground
+      // boundary and token can supply the appearance vote. Keep it partial.
       if(!e.last.value.observed_pair_only||e.displayed||
+         (rule_.appear_frames==2&&e.last.current_pair_corroborated)||
          e.fresh_streak>=rule_.appear_frames){keep[i]=true;continue;}
     }
     //    A pairing-only card that is NOT already on screen is also withheld

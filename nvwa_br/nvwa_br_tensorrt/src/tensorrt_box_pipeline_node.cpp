@@ -11,6 +11,7 @@
 #include <nvwa_common/b132_observed_preview.hpp>
 #include <nvwa_common/b132_pair_depth.hpp>
 #include <nvwa_common/b132_native_crop.hpp>
+#include <nvwa_common/b132_occlusion_seam.hpp>
 #include <nvwa_common/b132_top_roi.hpp>
 #include <nvwa_common/b132_discovery.hpp>
 #include <nvwa_common/b131_capture.hpp>
@@ -1741,6 +1742,29 @@ private:
       collect(job.far_proposals,1);
       job.observed_layers=std::move(observations);
       job.observed_pairs=nvwa::b132::associateLayers(job.observed_layers,k[4],job.observed_audit);
+      int foreground_seams=0;
+      if(!job.rgbd.cached_calibration&&depth_delta==0&&info_delta==0&&
+         (im.encoding=="rgb8"||im.encoding=="bgr8")&&im.step>=size_t(im.width)*3&&
+         im.data.size()>=size_t(im.step)*im.height){
+        const auto rgb_at=[&](int x,int y){
+          const auto* c=im.data.data()+size_t(y)*im.step+size_t(x)*3;
+          const bool rgb=im.encoding=="rgb8";
+          return std::array<int,3>{c[rgb?0:2],c[1],c[rgb?2:0]};
+        };
+        for(auto& pair:job.observed_pairs){
+          if(!nvwa::b132::occludedSeam(pair,job.seg_frame.instances,int(im.width),int(im.height),
+                                       k[4],z_at,rgb_at))continue;
+          pair.foreground_seam=true;
+          ++foreground_seams;
+          // A short visible lower fragment can pass detection grouping
+          // only with direct seam and foreground support. No CAD promotion.
+          if(pair.layer[0].score<.50&&pair.layer[1].score>=.80){
+            pair.layer[0].score=job.seg_frame.instances[pair.layer[0].index].box.score;
+            pair.score=std::min(pair.layer[0].score,pair.layer[1].score);
+          }
+        }
+      }
+      add(summary,"b132_foreground_seams",std::to_string(foreground_seams));
       add(summary,"b132_observed_pair_count",std::to_string(job.observed_pairs.size()));
       add(summary,"b132_observed_recovery_layers",std::to_string(job.observed_audit.recovery_layers));
       add(summary,"b132_observed_depth_rejected",std::to_string(job.observed_audit.depth_rejected));
@@ -1748,6 +1772,7 @@ private:
       add(summary,"b132_observed_ambiguous",std::to_string(job.observed_audit.ambiguous));
       for(size_t i=0;i<job.observed_pairs.size();++i){
         const auto& p=job.observed_pairs[i];
+        add(summary,"b132_layer_depths_"+std::to_string(i),cv::format("%.6f,%.6f",p.layer[0].depth,p.layer[1].depth));
         add(summary,"b132_observed_pair_"+std::to_string(i),cv::format("lo=%d:%d hi=%d:%d code=%s score=%.3f depth=%.3f",
           p.layer[0].source,p.layer[0].index,p.layer[1].source,p.layer[1].index,p.code.c_str(),p.score,p.depth));
       }
@@ -4630,6 +4655,17 @@ private:
           }
         }
       }
+      // Preserve ROI keypoints. Select the mask scale once, before any
+      // fitting/holdout decisions, and use it for every retry.
+      const auto& raw_masks=job.seg_frame.instances;
+      const int lo=job.pair_search.lower,hi=job.pair_search.upper;
+      const bool native_pair=job.zoom_mode==7&&job.local_layers&&lo>=0&&hi>=0&&
+        size_t(std::max(lo,hi))<raw_masks.size()&&depth_delta==0&&info_delta==0&&
+        !job.rgbd.cached_calibration&&within()&&
+        (job.pair_crop_masks[0]>=0||job.pair_crop_masks[1]>=0)&&
+        nvwa::b132::preferNativePair(raw_masks[lo],raw_masks[hi],job.pairMask(0),job.pairMask(1),
+          int(d.width),int(d.height),K.at<double>(1,1),pair_depth);
+      add(task.status[0],"b132_pair_native_consensus",native_pair?"true":"false");
       nvwa::b131::PairAudit audit;
       const auto evaluate_pair=[&](nvwa::b131::PairAudit& report,bool fixed_grid,bool motion_retry=false)->const char*{
         if(job.zoom_mode!=7&&!job.crop_pass)return "PAIR_NO_CROP";
@@ -4647,7 +4683,8 @@ private:
         };
         const bool training_depth_only=motion_retry||(job.zoom_mode==7&&
           nvwa::b131::pairCornerCount(det[0])<nvwa::b131::minimumPairCorners(0,true));
-        return nvwa::b131::checkPair(job.pairMask(0),job.pairMask(1),det,color_raw,hsv,im.encoding=="rgb8",
+        return nvwa::b131::checkPair(native_pair?raw_masks[lo]:job.pairMask(0),
+          native_pair?raw_masks[hi]:job.pairMask(1),det,color_raw,hsv,im.encoding=="rgb8",
           K,D,gravity_up,pair_sample,pair_depth,within,job.far_band_step,report,&job.verified_pair,
           job.zoom_mode==7&&gravity_assumed,job.zoom_mode==7,
           !fixed_grid&&job.zoom_mode==7&&std::getenv("B132_LAYER_YAW")&&std::string_view(std::getenv("B132_LAYER_YAW"))=="1",
@@ -4660,7 +4697,7 @@ private:
       // A retry may use the spare single-pair budget. Other towers keep
       // their primary measurement opportunity.
       if(job.zoom_mode==7&&!job.verified_pair&&!job.second_pair_search.valid()&&!job.third_pair_search.valid()&&
-         nvwa::b131::retryPairWithFixedGrid(verdict)){
+         (nvwa::b131::retryPairWithFixedGrid(verdict)||nvwa::b132::retryNativeStructure(native_pair,verdict))){
         const auto retry=[&](bool motion)->const char*{
           if(!within()||steadyNs()-work_start>=19000000LL)return "PAIR_BUDGET";
           nvwa::b131::PairAudit retry_audit;
@@ -4675,7 +4712,7 @@ private:
             return result;
           }catch(const std::exception&){return "PAIR_ERROR";}
         };
-        if(moving_depth)motion_retry=retry(true);
+        if(moving_depth&&nvwa::b131::retryPairWithFixedGrid(verdict))motion_retry=retry(true);
         if(!job.verified_pair)grid_retry=retry(false);
       }
       auto& row=task.status[0];
@@ -4684,6 +4721,7 @@ private:
       add(row,"b132_pair_motion_depth_retry",motion_retry);
       add(row,"b131_pair_indices",cv::format("%d,%d",job.pair_search.lower,job.pair_search.upper));
       const auto mask_source=[&](int k){
+        if(native_pair)return "RAW_SEG";
         if(job.pair_crop_masks[k]>=0)return "CROP_SEG";
         const int index=k?job.pair_search.upper:job.pair_search.lower;
         return size_t(index)<job.seg_frame.instances.size()?"RAW_SEG":"WEAK_SEG";
@@ -5698,6 +5736,7 @@ private:
     nvwa::b131::Capture recorder(events);
     const auto trigger_file=std::filesystem::path(capture_dir)/"TRIGGER";
     nvwa::TrackReference track_reference;
+    uint32_t previous_grid_width=0,previous_grid_height=0;
     nvwa::TrackMotionFilter motion_filter;
     cv::Mat previous_track_gray;
     int64_t previous_track_stamp=0;
@@ -5729,11 +5768,21 @@ private:
     // box history: the box still comes from the current frame.
     struct CroppedBaseVerdict{int64_t track=0;int color=-1;int pending=-1;int pending_count=0;int64_t seen=0,last_ok=0;};
     std::array<CroppedBaseVerdict,4> cropped_base_verdict{};
-    const auto reset_consensus=[&](bool reset_display=true){
+    const auto reset_consensus=[&](bool reset_display=true,int64_t reanchor_stamp=0,bool continuous_image=false){
       ++cert_reset_count;
       pair_depth_history_={};
       multi_tower_rotation=0;b121_tracker_.reset();
-      if(reset_display){face_preview_={};upper_filter_={};++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();observed_tower_tracker.reset();card_stability.reset();cropped_base_verdict={};weighted_tracker_.reset();}
+      if(reset_display){face_preview_={};upper_filter_={};++display_reset_count;geometry_box_kalman_.reset();geometry_display_kalman_.reset();lower_pose_kalman_.reset();b131_unverified_pose_kalman_.reset();b131_unverified_seg_kalman_.reset();tower_semantic.reset();
+        if(continuous_image)observed_tower_tracker.clearGeometryIds();
+        else{
+          if(reanchor_stamp>0)observed_tower_tracker.resetReference(reanchor_stamp);
+          else observed_tower_tracker.reset();
+        }
+        if(continuous_image)card_stability.clearGeometry();
+        else card_stability.reset();
+        cropped_base_verdict={};weighted_tracker_.reset();
+        far_cloud_history_.clear();
+      }
       // Expired RGB-D work is not evidence that an object disappeared. Keep material
       // track IDs across reset_consensus(false); clear them only on a full reset.
       tower_pose_display.reset();tower_face_mode.reset();top_display_association.reset();flip_color_display.reset();unique_top_color.reset();flip_preview_target.invalidate();motion_filter.reset();geometry_fair_.reset();flip_stabilizer_.reset();local_flip_stabilizer_.reset();flip_axes_.clear();
@@ -5793,6 +5842,16 @@ private:
           previous_track_frame==im.header.frame_id&&previous_track_gray.size()==current_track_gray.size();
         std::optional<b54::TowerCameraMotionResult> camera_motion_2d;
         if(flow_pair_valid)camera_motion_2d=b54::estimateTowerCameraMotion(previous_track_gray,current_track_gray,excluded_work);
+        // Keep the measured image warp separate from the odometry frame:
+        // losing VO may clear 3D history after flow was already computed.
+        nvwa::b132::PairMotion pair_motion;
+        if(r.job->zoom_mode==7&&camera_motion_2d&&camera_motion_2d->inliers>=50&&
+           camera_motion_2d->inlier_ratio>=.30&&camera_motion_2d->rms<=1.8){
+          const auto& A=camera_motion_2d->affine;
+          pair_motion.from=previous_track_stamp;pair_motion.to=r.job->stamp_ns;
+          pair_motion.affine={{A(0,0),A(0,1)*r.sy/r.sx,A(0,2)/r.sx,
+            A(1,0)*r.sx/r.sy,A(1,1),A(1,2)/r.sy}};
+        }
         // Query once at the original acquisition timestamp, with zero wait.
         // Do not transform CAD/flip/display data: only association gets odom centers.
         nvwa::TrackReferencePose track_pose;
@@ -5873,10 +5932,25 @@ private:
         if(reference.world&&!odom_tf_valid)reference.reason=visual_odom_fresh?"RGBD_VISUAL_ODOM":visual_odom_held?"RGBD_VISUAL_ODOM_HELD":"RGBD_VISUAL_ODOM_INIT";
         Eigen::Matrix3d odom_from_optical=Eigen::Matrix3d::Identity();
         if(reference.world)for(int i=0;i<3;++i)for(int j=0;j<3;++j)odom_from_optical(i,j)=track_pose.rotation[size_t(3*i+j)];
-        if(reference.changed){
-          const bool reference_discontinuity=visual_odom_reanchored||transition_reason=="START"||transition_reason=="FRAME_CHANGED"||
+        // VO can establish a new local origin even without a TF transition.
+        // Never project earlier clouds into that origin.
+        const bool local_restart=r.job->zoom_mode==7&&!odom_tf_valid&&visual_odom_reanchored;
+        const bool grid_changed=r.job->zoom_mode==7&&
+          (previous_grid_width!=im.width||previous_grid_height!=im.height);
+        previous_grid_width=im.width;previous_grid_height=im.height;
+        int reference_event=0; // replay: normal, local re-match, hard reset, continuous image
+        if(reference.changed||local_restart||grid_changed){
+          const bool reference_discontinuity=visual_odom_reanchored||grid_changed||
+            transition_reason=="NON_MONOTONIC_STAMP"||transition_reason=="START"||transition_reason=="FRAME_CHANGED"||
             transition_reason=="TF_RECOVERED"||transition_reason=="TF_LOST"||transition_reason=="TF_JUMP";
-          reset_consensus(reference_discontinuity);previous_track_gray.release();previous_track_stamp=0;previous_track_frame.clear();
+          const bool continuous_image=local_restart&&!reference.changed&&!grid_changed&&!im.header.frame_id.empty();
+          const bool reanchor=r.job->zoom_mode==7&&!odom_tf_valid&&!grid_changed&&!im.header.frame_id.empty()&&
+            (transition_reason=="TF_LOST"||transition_reason=="TF_RECOVERED"||
+             (local_restart&&transition_reason=="TF_JUMP"));
+          reference_event=continuous_image?3:reanchor?1:reference_discontinuity?2:0;
+          if(r.job->zoom_mode==7&&!reference_discontinuity)far_cloud_history_.clear();
+          reset_consensus(reference_discontinuity,reanchor?r.job->stamp_ns:0,continuous_image);
+          previous_track_gray.release();previous_track_stamp=0;previous_track_frame.clear();
           optical_hints.clear();flow_pair_valid=false;camera_motion_2d.reset();
         }
         const bool reference_motion_valid=odom_tf_valid||visual_odom_fresh||visual_odom_init;
@@ -5977,6 +6051,14 @@ private:
         add(summary,"track_reference",reference_source);
         add(summary,"track_reference_epoch",std::to_string(reference.epoch));
         add(summary,"track_reference_reason",reference.reason);
+        if(r.job->zoom_mode==7){
+          add(summary,"b132_reference_event",std::to_string(reference_event));
+          if(pair_motion.usable(pair_motion.from,r.job->stamp_ns)){
+            const auto& a=pair_motion.affine;
+            add(summary,"b132_pair_affine",std::to_string(pair_motion.from)+","+
+              cv::format("%.9f,%.9f,%.6f,%.9f,%.9f,%.6f",a[0],a[1],a[2],a[3],a[4],a[5]));
+          }
+        }
         add(summary,"track_odom_tf_valid",odom_tf_valid?"true":"false");
         add(summary,"track_odom_enabled",track_use_odom_?"true":"false");
         add(summary,"track_visual_odom_valid",visual_world_initialized?"true":"false");
@@ -7942,11 +8024,59 @@ private:
         const auto base_box=[](const nvwa::PoseBox& b){
           return std::array<double,4>{b.x1,b.y1,b.x2,b.y2};
         };
+        const int grid_width=int(im.width),grid_height=int(im.height);
+        std::function<double(int,int)> current_depth;
+        const auto& acquisition=r.job->rgbd;
+        if(r.job->zoom_mode==7&&coherent(acquisition)&&acquisition.depth_delta==0&&
+           acquisition.calibration_epoch==active_epoch&&!acquisition.depth->is_bigendian&&
+           acquisition.depth->width==im.width&&acquisition.depth->height==im.height){
+          const auto& image=*acquisition.depth;
+          const size_t bytes=image.encoding=="16UC1"?2:image.encoding=="32FC1"?4:0;
+          if(bytes&&image.step>=im.width*bytes&&image.data.size()>=size_t(image.step)*im.height){
+            current_depth=[d=acquisition.depth,bytes](int x,int y)->double{
+              if(x<0||y<0||x>=int(d->width)||y>=int(d->height))return 0.;
+              const auto* p=d->data.data()+size_t(y)*d->step+size_t(x)*bytes;
+              if(bytes==2){uint16_t z;std::memcpy(&z,p,2);return .001*z;}
+              float z;std::memcpy(&z,p,4);return z;
+            };
+          }
+        }
+        auto current_top_proposals=r.job->roi_top_candidates;
+        for(const auto& pose:r.job->zoom_pose)if(pose.class_id==2&&pose.score>=.90)
+          current_top_proposals.push_back(pose);
+        // A real native token mask can survive a missing ROI pose. Require
+        // same-frame support on the token and upper base, never infer a cap.
+        size_t native_tokens=0;
+        if(current_depth&&r.job->seg_ok&&!acquisition.cached_calibration&&acquisition.info_delta==0){
+          for(const auto& mask:r.job->seg_frame.instances){
+            if(!fresh(r.job->stamp_ns)||steadyNs()-begin>=28000000LL||native_tokens>=8)break;
+            if(mask.box.class_id!=2||mask.box.score<.90)continue;
+            const auto supports=[&](const nvwa::PoseBox& upper){
+              return nvwa::b132::topAboveBase(mask.box,base_box(upper))&&
+                nvwa::b132::currentRoiTop(mask,upper,grid_width,grid_height,acquisition.info->k[4],current_depth);
+            };
+            bool supported=false;
+            for(const auto* pair:verified_pairs)if(*pair&&supports(pair->value().boxes[1])){supported=true;break;}
+            if(!supported)for(const auto& pair:r.job->observed_pairs){
+              const auto& b=pair.layer[1].box;
+              if(supports({float(b[0]),float(b[1]),float(b[2]),float(b[3]),1.f,pair.layer[1].color})){
+                supported=true;break;
+              }
+            }
+            if(supported){current_top_proposals.push_back(mask.box);++native_tokens;}
+          }
+        }
+        add(task.status[0],"b132_depth_supported_top_masks",std::to_string(native_tokens));
         const auto unique_top=[&](const nvwa::PoseBox& top,const nvwa::b131::VerifiedPair& pair,uint64_t owner_id){
           if(!nvwa::b132::topAboveBase(top,base_box(pair.boxes[1])))return false;
           for(const auto* other:verified_pairs){
             if(!other->has_value()||&other->value()==&pair)continue;
             if(nvwa::b132::topAboveBase(top,base_box(other->value().boxes[1])))return false;
+          }
+          for(const auto& other:r.job->observed_pairs){
+            const auto& upper=other.layer[1].box;
+            if(nvwa::b132::iou(upper,base_box(pair.boxes[1]))<.50&&
+               nvwa::b132::topAboveBase(top,upper))return false;
           }
           const auto box=base_box(top);
           for(const auto& tower:tower_display_input){
@@ -8001,9 +8131,10 @@ private:
           }
           if(contacts==1)evidence=PairTopEvidence::MeasuredContact;
           else if(contacts==0){
-            const auto proposal=[&](const nvwa::PoseBox& top){return top.score>=.90&&unique_top(top,pair,pair_source_id);};
-            if(std::any_of(r.job->roi_top_candidates.begin(),r.job->roi_top_candidates.end(),proposal)||
-               std::any_of(r.job->zoom_pose.begin(),r.job->zoom_pose.end(),proposal))
+            std::vector<nvwa::PoseBox> strong_tops;
+            for(const auto& top:current_top_proposals)if(top.score>=.90)strong_tops.push_back(top);
+            if(nvwa::b132::uniqueTopProposal(strong_tops,base_box(upper),grid_width,grid_height,current_depth,
+               [&](const auto& top){return unique_top(top,pair,pair_source_id);} ))
               evidence=PairTopEvidence::ModelProposal;
           }
           if(evidence!=PairTopEvidence::None)
@@ -8033,30 +8164,15 @@ private:
         const auto geometric_card_count=shown_towers.size();
         const char* observed_mode=std::getenv("B132_OBSERVED_TOWERS");
         if(r.job->zoom_mode==7&&observed_mode&&std::string(observed_mode)!="0"){
-          std::function<double(int,int)> occlusion_depth;
           const char* recovery=std::getenv("B132_OCCLUDED_TOWER_RECOVERY");
-          const auto& depth=r.job->rgbd.depth;
-          const int width=int(r.job->image->width),height=int(r.job->image->height);
-          if(recovery&&std::string(recovery)!="0"&&depth&&!depth->is_bigendian&&
-             depth->width==r.job->image->width&&depth->height==r.job->image->height&&
-             (depth->encoding=="16UC1"||depth->encoding=="32FC1")){
-            occlusion_depth=[depth](int x,int y)->double{
-              const int bytes=depth->encoding=="16UC1"?2:4;
-              const auto offset=size_t(y)*depth->step+size_t(x)*bytes;
-              if(offset+bytes>depth->data.size())return 0.;
-              if(bytes==2){uint16_t z;std::memcpy(&z,depth->data.data()+offset,2);return .001*z;}
-              float z;std::memcpy(&z,depth->data.data()+offset,4);return z;
-            };
-          }
+          auto occlusion_depth=current_depth;
+          if(!recovery||std::string_view(recovery)=="0")occlusion_depth={};
           std::vector<nvwa::PoseBox> current_pixel_layers;
           for(const auto& mask:r.job->seg_frame.instances)current_pixel_layers.push_back(mask.box);
           for(const auto& mask:r.job->zoom_seg)current_pixel_layers.push_back(mask.box);
-          auto current_top_proposals=r.job->roi_top_candidates;
-          for(const auto& pose:r.job->zoom_pose)if(pose.class_id==2&&pose.score>=.90)
-            current_top_proposals.push_back(pose);
           shown_towers=nvwa::b132::observedTowerPreview(shown_towers,tower_display_input,
             r.job->observed_pairs,observed_tower_tracker,r.job->stamp_ns,
-            r.job->observed_layers,width,height,occlusion_depth,current_top_proposals,current_pixel_layers);
+            r.job->observed_layers,grid_width,grid_height,occlusion_depth,current_top_proposals,current_pixel_layers,pair_motion);
         }
         for(auto& shown:shown_towers){
           if(shown.held||!shown.value.current)continue;
@@ -8099,6 +8215,10 @@ private:
           [](const auto& t){return t.value.observed_pair_only&&t.value.missing_slot_state=="DEPTH_UNAVAILABLE";})));
         add(task.status[0],"b132_geometric_card_count",std::to_string(geometric_card_count));
         const auto raw_card_count=shown_towers.size();
+        add(task.status[0],"b132_id_camera_motion",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
+          [](const auto& t){return !t.held&&t.value.current&&t.identity_recovery&&std::string_view(t.identity_recovery)=="CURRENT_MOTION_PAIR";})));
+        add(task.status[0],"b132_id_reacquired",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
+          [](const auto& t){return !t.held&&t.value.current&&t.identity_recovery&&std::string_view(t.identity_recovery)=="CURRENT_REACQUIRED_PAIR";})));
         add(task.status[0],"b132_observed_only_count",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
           [](const auto& t){return t.value.observed_pair_only;})));
         // Preview cards are a per-frame mirror of the acquisition: one frame
@@ -8364,7 +8484,8 @@ private:
           add(task.status[0],"tower_card_top_candidate_"+team_id,
             card_current&&raw->raw_veto_sources.find("CURRENT_TOP_MODEL_PROPOSAL")!=std::string::npos?"true":"false");
           add(task.status[0],"tower_card_bottom_occluded_"+team_id,
-            v.observed_pair_only&&v.missing_slot==0?"true":"false");
+            card_current&&v.observed_pair_only&&(v.missing_slot==0||
+              raw->raw_veto_sources.find("FOREGROUND_BELOW_LOWER")!=std::string::npos)?"true":"false");
           add(task.status[0],"tower_card_measured_"+team_id,
             b121_slot_string(card_current?raw->observed_slot_tracks:v.observed_slot_tracks));
           add(task.status[0],"tower_card_reference_"+team_id,debug_state.reference);
