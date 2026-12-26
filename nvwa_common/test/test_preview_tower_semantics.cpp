@@ -3,6 +3,26 @@
 #include <iostream>
 using namespace nvwa;
 int main(){
+ {
+   TowerSemanticDisplay tracker;
+   TowerDisplaySample pending{7,{100.,100.,200.,300.},"RR PARTIAL","NO_ACT",true};
+   pending.anchor_valid=true;pending.anchor={0.,0.,2.3};
+   pending.observed_slot_tracks={51,52,0};
+   tracker.update({pending},1000000000,{},nullptr,false,true);
+   auto measured=pending;
+   measured.type="STANDARD RRT";measured.action="KEEP";measured.metric_full_observed=true;
+   measured.observed_slot_tracks=measured.measured_slot_tracks={51,52,53};
+   const auto first=tracker.update({measured},1033333333,{},nullptr,false,true);
+   assert(first.size()==1&&first[0].value.metric_full_observed);
+   assert(first[0].visual_category=="COMPLETE"&&towerCurrentAdvisory(first[0])=="UNKNOWN");
+   const auto missing=tracker.update({pending},1066666666,{},nullptr,false,true);
+   assert(missing.size()==1&&!missing[0].value.metric_full_observed);
+   auto duplicate=measured;duplicate.observed_slot_tracks=duplicate.measured_slot_tracks={51,51,53};
+   tracker.reset();
+   tracker.update({pending},1100000000,{},nullptr,false,true);
+   const auto rejected=tracker.update({duplicate},1133333333,{},nullptr,false,true);
+   assert(rejected.size()==1&&!rejected[0].value.metric_full_observed);
+ }
  // Known-state posterior must withstand a single contradictory cue.
  PreviewCategoricalFilter<3> posterior;
  for(int i=0;i<12;++i)posterior.observe(0);

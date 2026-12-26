@@ -92,6 +92,10 @@ case "$cmd" in
     # Drives the far-mask face verifier and the derived top-from-base geometry,
     # so it needs Eigen and OpenCV like the replay tools do.
     read -r -a cvflags <<< "$(pkg-config --cflags --libs opencv4)"
+    for t in b131_pair_geometry b131_measured_stack b130_seam_adapter; do
+      g++ -std=c++17 -O2 -pthread -I/usr/include/eigen3 -Invwa_common/include +        "nvwa_common/test/test_$t.cpp" "${cvflags[@]}" -o "$tmp/check"
+      "$tmp/check"
+    done
     g++ -std=c++17 -O2 -pthread -I/usr/include/eigen3 -Invwa_common/include \
       nvwa_common/test/test_b132_top_from_base.cpp "${cvflags[@]}" -o "$tmp/check"
     "$tmp/check"
@@ -161,7 +165,7 @@ case "$cmd" in
     replay_flags=()
     if [[ "${2:-}" == --raw-cad ]]; then replay_flags+=(--raw-cad); fi
     frames="$(realpath -- "$1")"
-    mapfile -d '' -t captures < <(find "$frames" -mindepth 1 -maxdepth 1 -type d -name 'frame_*' -print0 | sort -z)
+    mapfile -d '' -t captures < <(find "$frames" -mindepth 1 -maxdepth 1 -type d -name 'frame_*' -print0 | sort -zV)
     (( ${#captures[@]} )) || { echo "没有 frame_* 原始帧目录" >&2; exit 2; }
     read -r -a cvflags <<< "$(pkg-config --cflags --libs opencv4)"
     mkdir -p build/b132_pair_replay
@@ -175,7 +179,7 @@ case "$cmd" in
     [[ $# -ge 1 && -d "$1" ]] || {
       echo "用法: bash scripts/b132.sh replay-farmask 调试包解压后的frames目录" >&2; exit 2; }
     frames="$(realpath -- "$1")"
-    mapfile -d '' -t captures < <(find "$frames" -mindepth 1 -maxdepth 1 -type d -name 'frame_*' -print0 | sort -z)
+    mapfile -d '' -t captures < <(find "$frames" -mindepth 1 -maxdepth 1 -type d -name 'frame_*' -print0 | sort -zV)
     (( ${#captures[@]} )) || { echo "没有 frame_* 原始帧目录" >&2; exit 2; }
     read -r -a cvflags <<< "$(pkg-config --cflags --libs opencv4)"
     mkdir -p build/b132_pair_replay

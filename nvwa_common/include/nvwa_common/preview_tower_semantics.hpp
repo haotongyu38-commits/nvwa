@@ -37,16 +37,18 @@ struct TowerDisplaySample {
 };
 enum class CurrentRgbdPairAppendResult { Rejected, Added, Merged };
 
-inline std::string currentPairBaseCode(const std::string& type){
+inline std::string towerLayerCode(const std::string& type){
   std::string_view code=type;
   if(code.rfind("STANDARD ",0)==0)code.remove_prefix(9);
   else if(code.rfind("PENDING ",0)==0)code.remove_prefix(8);
-  std::string out;
-  for(char c:code)if(c=='R'||c=='B'){
-    out.push_back(c);
-    if(out.size()==2)break;
-  }
-  return out;
+  size_t n=0;
+  while(n<3&&n<code.size()&&(code[n]=='R'||code[n]=='B'||code[n]=='T'))++n;
+  return std::string(code.substr(0,n));
+}
+
+inline std::string currentPairBaseCode(const std::string& type){
+  const auto code=towerLayerCode(type);
+  return code.size()>=2&&code[0]!='T'&&code[1]!='T'?code.substr(0,2):std::string{};
 }
 
 inline double currentPairBoxCoverage(const std::array<double,4>& outer,
@@ -400,7 +402,8 @@ public:
  }}
  std::vector<TowerDisplayResult> update(const std::vector<TowerDisplaySample>& input,int64_t now,
      const std::vector<TowerSingleSlotCandidate>& single_slots={},
-     const std::vector<TowerImageLayer>* image_layers=nullptr,bool allow_display_hold=true){
+     const std::vector<TowerImageLayer>* image_layers=nullptr,bool allow_display_hold=true,
+     bool show_current_measurement=false){
    if(now<=0||input.size()>32){reset();return {};}
    if(now<=last_)reset();
    // Physical evidence expires on the original schedule. Keep only a bounded
@@ -703,6 +706,13 @@ public:
      // Structure certainty is independent of flip direction. Only a current
      // measured full chain (or explicitly marked history) earns green.
      shown.metric_full_observed=new_kind==3&&s.metric_full_observed&&s.type==shown.type;
+     const auto& slots=s.measured_slot_tracks;
+     const bool current_measured_display=show_current_measurement&&new_kind==3&&s.metric_full_observed&&
+       !s.partial_supported&&s.missing_slot<0&&s.anchor_valid&&slots==s.observed_slot_tracks&&
+       slots[0]&&slots[1]&&slots[2]&&slots[0]!=slots[1]&&slots[0]!=slots[2]&&slots[1]!=slots[2];
+     if(current_measured_display&&confirming){
+       shown.type=s.type;shown.metric_full_observed=true;shown.action="UNKNOWN";
+     }
      if(kind(shown.type)==2)e.visual_category="WRONG";
      else if(kind(shown.type)!=3)e.visual_category="PENDING";
      else if(shown.metric_full_observed||e.measured_full_at>0)e.visual_category="COMPLETE";

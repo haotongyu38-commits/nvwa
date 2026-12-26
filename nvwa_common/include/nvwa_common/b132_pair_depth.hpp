@@ -111,13 +111,11 @@ inline bool compatiblePairDepthLayers(const std::array<SegInstance,2>& current,
   return true;
 }
 
-// Query a current depth sample back into an earlier acquisition. Its source
-// pixel and immediate neighbours must all belong to the same observed layer.
-// Transform the measured historical Z back to the current optical frame;
-// comparing Z values in their original frames would blur moving-camera edges.
+// The reader must return a depth only from the same observed surface.
+// Convert historical Z back to the current optical frame before comparing.
 template<class Depth>
-inline double reprojectPairDepth(const std::array<double,3>& point,int current_x,int current_y,
-    int layer,const std::array<SegInstance,2>& masks,int width,int height,
+inline double reprojectSurfaceDepth(const std::array<double,3>& point,int current_x,int current_y,
+    int width,int height,
     const PairDepthProjection& camera,const TrackReferencePose& current,
     const TrackReferencePose& previous,Depth depth){
   const auto predicted=previous.inverse(current.apply(point));
@@ -125,10 +123,6 @@ inline double reprojectPairDepth(const std::array<double,3>& point,int current_x
   const auto uv=camera.pixel(predicted);
   if(!(uv[0]>=1.&&uv[0]<=width-2.&&uv[1]>=1.&&uv[1]<=height-2.))return 0.;
   const int x=int(std::lround(uv[0])),y=int(std::lround(uv[1]));
-  const size_t center=size_t(y)*width+x;
-  for(size_t i:{center,center-1,center+1,center-width,center+width}){
-    if(!masks[layer].mask[i]||masks[1-layer].mask[i])return 0.;
-  }
   const double z=depth(x,y);
   if(!(z>=.25&&z<=4.)||std::abs(z-predicted[2])>.110)return 0.;
   const double scale=z/predicted[2];
@@ -137,6 +131,23 @@ inline double reprojectPairDepth(const std::array<double,3>& point,int current_x
   const auto round_trip=camera.pixel(back);
   if(!(std::hypot(round_trip[0]-current_x,round_trip[1]-current_y)<=2.5))return 0.;
   return back[2];
+}
+
+// Historical samples must be inside the same layer, clear of the other
+// layer and of the mask boundary on the native raster.
+template<class Depth>
+inline double reprojectPairDepth(const std::array<double,3>& point,int current_x,int current_y,
+    int layer,const std::array<SegInstance,2>& masks,int width,int height,
+    const PairDepthProjection& camera,const TrackReferencePose& current,
+    const TrackReferencePose& previous,Depth depth){
+  return reprojectSurfaceDepth(point,current_x,current_y,width,height,camera,current,previous,
+    [&](int x,int y){
+      const size_t center=size_t(y)*width+x;
+      for(size_t i:{center,center-1,center+1,center-width,center+width}){
+        if(!masks[layer].mask[i]||masks[1-layer].mask[i])return 0.;
+      }
+      return double(depth(x,y));
+    });
 }
 
 } // namespace nvwa::b132

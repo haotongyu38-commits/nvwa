@@ -3,12 +3,7 @@
 #include <nvwa_common/preview_tower_semantics.hpp>
 namespace nvwa::b132 {
 inline std::string baseCode(const std::string& type){
- const size_t start=type.rfind("STANDARD ",0)==0?9:0;
- std::string code;
- for(size_t i=start;i<type.size()&&code.size()<3;++i){
-   if(type[i]!='R'&&type[i]!='B'&&type[i]!='T')break;
-   code+=type[i];
- }
+ auto code=towerLayerCode(type);
  if(code.size()>=2&&code[0]!='T'&&code[1]!='T')return code.substr(0,2);
  return code;
 }
@@ -77,6 +72,8 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
  std::vector<std::vector<double>> cost(geometry.size(),std::vector<double>(pairs.size(),1e6));
  for(size_t i=0;i<geometry.size();++i)for(size_t j=0;j<pairs.size();++j){
    if(incomplete_geometry[i]||geometry[i].held||!geometry[i].value.current||baseCode(geometry[i].value.type)!=pairs[j].code)continue;
+   const auto& s=geometry[i].value;
+   if(s.anchor_valid&&std::abs(s.anchor[2]-pairs[j].depth)>.30)continue;
    const auto& b=geometry[i].value.box;const double overlap=iou(b,pairs[j].box);
    const double cover=intersection(b,pairs[j].box)/std::max(1.,std::min(area(b),area(pairs[j].box)));
    if(overlap>=.30&&cover>=.55)cost[i][j]=1.-overlap;
@@ -85,7 +82,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
  for(size_t i=0;i<geometry.size();++i){
    const auto& g=geometry[i];if(incomplete_geometry[i]||g.held||!g.value.current)continue;
    const int pair=matched[i];double z=g.value.anchor_valid?g.value.anchor[2]:0.;
-   if(pair>=0){consumed[pair]=true;z=pairs[pair].depth;}
+   if(pair>=0){consumed[pair]=true;if(!(z>0.))z=pairs[pair].depth;}
    const auto code=baseCode(g.value.type);
    if(code.empty()||!(z>0.))continue;
    obs.push_back({g.value.box,code,1.,z,true,g.value.id,pair>=0?std::optional<PairObservation>(pairs[pair]):std::nullopt});geometric.push_back(int(i));pair_index.push_back(pair);

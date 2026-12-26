@@ -2,6 +2,12 @@
 #include <nvwa_common/zoom128_tiles.hpp>
 #include <optional>
 namespace nvwa::b132 {
+// With one native crop per acquisition, keep three opportunities out of four
+// for a current pair and its top. An unpaired object still gets periodic crops.
+inline bool allowUnpairedCrop(bool have_pair,unsigned long long sequence){
+  return !have_pair||sequence%4==0;
+}
+
 // Discovery only: no depth requirement, masks, classes or metric certification
 // are synthesized. Rotate eligible current Pose proposals to avoid starvation.
 inline std::optional<zoom128::Tile> poseDiscoveryCrop(

@@ -11,10 +11,28 @@ inline int minimumPairCorners(int layer,bool current_recovery){
   return layer==0&&current_recovery?3:4;
 }
 
+inline int pairCornerCount(const PoseBox& pose){
+  return int(std::count_if(pose.keypoints.begin(),pose.keypoints.end(),[](const auto& p){
+    return std::isfinite(p.x)&&std::isfinite(p.y)&&p.confidence>=.5f&&p.confidence<=1.f;
+  }));
+}
+
+inline b130_stack::Ax pairStackAxes(const Eigen::Matrix3d& measured,const Eigen::Vector3d& up){
+  Eigen::Index vertical=0;
+  (measured.transpose()*up).cwiseAbs().maxCoeff(&vertical);
+  Eigen::Vector3d z=measured.col(vertical);
+  if(z.dot(up)<0.)z=-z;
+  const Eigen::Vector3d x=measured.col((vertical+1)%3),y=z.cross(x);
+  return {{{x.x(),x.y(),x.z()},{y.x(),y.y(),y.z()},{z.x(),z.y(),z.z()}}};
+}
+
 // The verified pair contains two current base layers and no TOP evidence.
 struct VerifiedPair {
   std::array<PoseBox,2> boxes;
   LocalCube upper_cube;
+  // Both CADs were measured separately and passed the original strict
+  // current-depth/contact checks. Joint refits stay on the preview path.
+  std::optional<std::array<LocalCube,2>> measured_bases;
 };
 struct PairAudit {
   std::array<int,2> train{},held{},corners{};
@@ -26,6 +44,7 @@ struct PairAudit {
   const char* volume_reason="NOT_RUN";
   bool contact=false,seam=false,contact_refit=false,independent_fit_missing=false,local_contact_axis=false;
   bool lower_seam_confirmed=false;
+  bool lower_measured_without_corners=false;
 };
 
 inline bool retryPairWithFixedGrid(std::string_view verdict){
@@ -94,6 +113,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   const SegInstance* const layer_refs[]{&lower,&upper};
   const auto layers=[&](int k)->const SegInstance&{return *layer_refs[k];};
   for(int k=0;k<2;++k)if(layers(k).box.class_id<0||layers(k).box.class_id>1)return "PAIR_INPUT";
+  const bool need_measured_lower=current_recovery&&pairCornerCount(det[0])<minimumPairCorners(0,true);
   const bool mixed=layers(0).box.class_id!=layers(1).box.class_id;
   std::array<std::optional<LocalCube>,2> cubes;
   std::array<std::vector<PhysicalSample>,2> hold,raw_hold;
@@ -161,24 +181,35 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     const auto measured=measureVisibleEdges(points);
     if(!budget())return "PAIR_BUDGET";
     if(auto top=fitLocalCube(measured,points,.20,false,up)){
-      a.top=supportOn(*top,hold[k]);return "PAIR_COMPETING_200";
+      // A fit to training data alone may cover only a fragment of a 350 mm
+      // layer. Apply the same independent check as the whole-stack veto.
+      const double competing_support=supportOn(*top,hold[k]);
+      if(!current_recovery||competing_support>=.78){
+        a.top=competing_support;return "PAIR_COMPETING_200";
+      }
     }
     cubes[k]=fitLocalCube(measured,points,.35,false,up);
     if(!cubes[k])cubes[k]=farFace(measured,points,up);
-    if(current_recovery&&(!cubes[k]||cubes[k]->inferred||
+    if(current_recovery&&!(k==0&&need_measured_lower)&&(!cubes[k]||cubes[k]->inferred||
         supportOn(*cubes[k],hold[k])<.78||cornerSupport(*cubes[k],det[k],K,D)<4)){
       const auto refined=recoverRawBaseConsensus(points,up);
       if(refined&&supportOn(refined->cube,hold[k])>=.78&&
          cornerSupport(refined->cube,det[k],K,D)>=4)cubes[k]=refined->cube;
     }
     if(!cubes[k]||cubes[k]->inferred){
+      if(k==0&&need_measured_lower)return "PAIR_LOWER_MEASUREMENT_REQUIRED";
       if(!verified)return k?"PAIR_UPPER_UNKNOWN":"PAIR_LOWER_UNKNOWN";
       cubes[k].reset(); // joint fit must subsequently verify this layer's own measurements
       continue;
     }
     a.support[k]=supportOn(*cubes[k],hold[k]);
     a.corners[k]=cornerSupport(*cubes[k],det[k],K,D);
-    if(a.support[k]<.78||a.corners[k]<4){
+    const bool measured_lower=need_measured_lower&&k==0&&z>=1.5&&a.corners[k]<4&&
+      cubes[k]->size_status==CadSizeStatus::MEASURED&&a.support[k]>=.86&&
+      (!temporal_depth||training_depth_only);
+    a.lower_measured_without_corners=measured_lower||a.lower_measured_without_corners;
+    if(a.support[k]<.78||(a.corners[k]<4&&!measured_lower)){
+      if(k==0&&need_measured_lower)return "PAIR_LOWER_MEASUREMENT_REQUIRED";
       if(!verified)return a.support[k]<.78?"PAIR_HOLDOUT":"PAIR_KPT_REPROJECTION";
       cubes[k].reset();
     }
@@ -203,7 +234,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   if(a.single>=.78||(!missing_fit&&a.single+.15>=.5*(a.support[0]+a.support[1])))return "PAIR_SINGLE";
   a.contact=!missing_fit&&physicalLayerContact(*cubes[0],*cubes[1],up);
   const bool refit=!a.contact;
-  if(refit&&!verified)return "PAIR_CONTACT";
+  if(refit&&(!verified||a.lower_measured_without_corners))return "PAIR_CONTACT";
   if(!budget())return "PAIR_BUDGET";
   const auto fit_depth=[&](int x,int y){
     const cv::Point p(x,y);
@@ -282,7 +313,9 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
       K,D,depth,budget,band_step,upper_material);
     const bool seam=e[0].extent.valid&&e[1].extent.valid&&
       e[0].face_axis==e[1].face_axis&&e[0].face_sign==e[1].face_sign;
-    if((refit||mixed)&&!seam){rejected="PAIR_NO_MEASURED_SEAM";return false;}
+    if((refit||mixed||a.lower_measured_without_corners)&&!seam){
+      rejected="PAIR_NO_MEASURED_SEAM";return false;
+    }
     const Eigen::Vector3d delta=refit?volume.cells[1].center-volume.cells[0].center:
       cubes[1]->center-cubes[0]->center;
     if(!supportsLayers(seam,true,a.contact,(delta-contact_up*delta.dot(contact_up)).norm())){
@@ -319,11 +352,9 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
       cv::Rodrigues(rv,R);
       Eigen::Matrix3d axes;for(int i=0;i<3;++i)for(int j=0;j<3;++j)axes(i,j)=R.at<double>(i,j);
       if(!axes.allFinite())continue;
-      int vertical=0;for(int j=1;j<3;++j)if(std::abs(axes.col(j).dot(up))>std::abs(axes.col(vertical).dot(up)))vertical=j;
-      Eigen::Vector3d z=axes.col(vertical);if(z.dot(up)<0.)z=-z;
-      if(z.dot(up)<.90)continue;
-      const Eigen::Vector3d x=axes.col((vertical+1)%3),y=z.cross(x);
-      orientations.push_back({{{x.x(),x.y(),x.z()},{y.x(),y.y(),y.z()},{z.x(),z.y(),z.z()}}});
+      const auto frame=pairStackAxes(axes,up);
+      if(b130_stack::dot(frame[2],{up.x(),up.y(),up.z()})<.90)continue;
+      orientations.push_back(frame);
     }catch(const cv::Exception&){continue;}
   }
   a.pose_hypotheses=int(orientations.size());
@@ -337,7 +368,7 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     for(int i=0;i<2;++i){
       const auto& cube=*cubes[i];
       auto& axes=i?fit.upper_axes:fit.axes;
-      for(int j=0;j<3;++j)axes[j]={cube.axes(0,j),cube.axes(1,j),cube.axes(2,j)};
+      axes=pairStackAxes(cube.axes,up);
       const auto& c=cube.center;
       fit.c[i]=b130_stack::local({c.x(),c.y(),c.z()},axes);
     }
@@ -346,14 +377,8 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
     if(fit.valid)measured_seed=fit;
   }else if(current_recovery&&cubes[1]&&budget()){
     const auto& middle=*cubes[1];
-    int axis=0;
-    for(int i=1;i<3;++i)
-      if(std::abs(middle.axes.col(i).dot(up))>std::abs(middle.axes.col(axis).dot(up)))axis=i;
-    Eigen::Vector3d z=middle.axes.col(axis);
-    if(z.dot(up)<0.)z=-z;
-    if(z.dot(up)>=.90){
-      const Eigen::Vector3d x=middle.axes.col((axis+1)%3),y=z.cross(x);
-      const b130_stack::Ax axes{{{x.x(),x.y(),x.z()},{y.x(),y.y(),y.z()},{z.x(),z.y(),z.z()}}};
+    const auto axes=pairStackAxes(middle.axes,up);
+    if(b130_stack::dot(axes[2],{up.x(),up.y(),up.z()})>=.90){
       const auto& c=middle.center;
       auto fit=b130_stack::fitBelowAnchor(lower_training,axes,{c.x(),c.y(),c.z()},budget);
       // Refine the lower yaw independently using training points only.
@@ -392,7 +417,13 @@ const char* checkPair(const SegInstance& lower,const SegInstance& upper,const st
   a.independent_fit_missing=missing_fit;
   if(verified){
     const auto& upper_cube=refit?volume.cells[1]:*cubes[1];
-    *verified=VerifiedPair{{layers(0).box,layers(1).box},upper_cube};
+    VerifiedPair result{{layers(0).box,layers(1).box},upper_cube,{}};
+    if(!refit&&!a.lower_measured_without_corners&&(!temporal_depth||training_depth_only)&&
+       std::all_of(cubes.begin(),cubes.end(),[](const auto& cube){
+         return cube&&cube->size_status==CadSizeStatus::MEASURED;
+       })&&measurePreviewLayerContact(*cubes[0],*cubes[1],up).within_limits)
+      result.measured_bases=std::array<LocalCube,2>{*cubes[0],*cubes[1]};
+    *verified=std::move(result);
   }
   return "SHADOW_PAIR_SUPPORTED";
 }

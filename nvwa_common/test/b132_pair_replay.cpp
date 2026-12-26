@@ -16,7 +16,7 @@ int main(int argc,char**argv){try{
  const bool raw_cad=argc>1&&std::string(argv[1])=="--raw-cad";
  const int first=raw_cad?2:1;
  if(argc<=first)throw std::runtime_error("Pass captured frame directories");
- int evaluated=0,accepted=0,three_proposals=0,raw_before=0,raw_after=0,contacts_before=0,contacts_after=0;
+ int evaluated=0,accepted=0,independent=0,three_proposals=0,raw_before=0,raw_after=0,contacts_before=0,contacts_after=0;
  const auto bytes=[](const std::string& file,void* destination,size_t size){
    std::ifstream in(file,std::ios::binary);
    if(!in.read(static_cast<char*>(destination),size))throw std::runtime_error("Missing/truncated input: "+file);
@@ -151,9 +151,13 @@ int main(int argc,char**argv){try{
     for(size_t k=0;k<2;++k){
       const auto& cubes=candidates[k];
       for(size_t i=0;i<cubes.size();++i)for(size_t j=0;j<cubes.size();++j){
-        if(i==j||cubes[i].center.y()<=cubes[j].center.y())continue;
+        if(i==j||(cubes[j].center-cubes[i].center).dot(gravity)<=0.)continue;
         // This diagnostic follows the optical-level preview's local-axis policy.
+#ifdef NVWA_B132_REPLAY_BASELINE
         const auto local=assumed?b131::stackUp(cubes[i],cubes[j]):std::optional<Eigen::Vector3d>{};
+#else
+        const auto local=assumed?b131::stackUp(cubes[i],cubes[j],gravity):std::optional<Eigen::Vector3d>{};
+#endif
         if(measurePreviewLayerContact(cubes[i],cubes[j],local?*local:gravity).within_limits)++count[k];
       }
     }
@@ -162,16 +166,14 @@ int main(int argc,char**argv){try{
   }
   for(int k=0;k<3;++k){
    auto pair=pairs[k];if(!pair.valid())continue;
-   auto enough_corners=[&](int layer){
-     const auto& points=observations[k][layer].keypoints;
-     const int count=std::count_if(points.begin(),points.end(),[](auto p){return p.confidence>=.5&&p.confidence<=1.;});
 #ifdef NVWA_B132_REPLAY_BASELINE
-     return count>=4;
-#else
-     return count>=b131::minimumPairCorners(layer,true);
-#endif
+   const auto enough=[](const PoseBox& b){
+     return std::count_if(b.keypoints.begin(),b.keypoints.end(),[](const auto& p){return p.confidence>=.5&&p.confidence<=1.;})>=4;
    };
-   if(!enough_corners(0)||!enough_corners(1))continue;
+   if(!enough(observations[k][0])||!enough(observations[k][1]))continue;
+#else
+   if(b131::pairCornerCount(observations[k][1])<4)continue;
+#endif
    auto lower=k==0&&!children[0].mask.empty()?children[0]:masks.at(pair.lower);
    auto upper=k==0&&!children[1].mask.empty()?children[1]:masks.at(pair.upper);
    b131::PairAudit audit;std::optional<b131::VerifiedPair> verified;
@@ -179,7 +181,7 @@ int main(int argc,char**argv){try{
    fixed_grid=false;
    auto result=b131::checkPair(lower,upper,observations[k],rgb,hsv,is_rgb,K,D,gravity,sample,depth,[]{return true;},true,audit,&verified
 #ifndef NVWA_B132_REPLAY_BASELINE
-     ,assumed,true,k==0&&std::getenv("B132_LAYER_YAW")&&std::string(std::getenv("B132_LAYER_YAW"))=="1"
+     ,assumed,true,k==0&&(!std::getenv("B132_LAYER_YAW")||std::string(std::getenv("B132_LAYER_YAW"))=="1")
 #endif
    );
    const char* grid_retry="NOT_RUN";
@@ -193,13 +195,16 @@ int main(int argc,char**argv){try{
    }
 #endif
    const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
-   ++evaluated;accepted+=std::string(result)=="SHADOW_PAIR_SUPPORTED";
+   ++evaluated;accepted+=bool(verified);
+#ifndef NVWA_B132_REPLAY_BASELINE
+   independent+=verified&&verified->measured_bases.has_value();
+#endif
    std::cout<<"PAIR "<<path<<" "<<k<<" "<<result<<" "<<audit.support[0]<<","<<audit.support[1]<<" "<<audit.corners[0]<<","<<audit.corners[1]<<" "<<audit.volume_trials<<" "<<ms
      <<" "<<audit.volume_reason<<" "<<(audit.lower_seam_confirmed?"RGBD_SEAM":"--")<<" "<<grid_retry<<"\n";
   }
  }
  std::cout<<"SUMMARY frames="<<argc-first<<" evaluated="<<evaluated<<" accepted="<<accepted
-   <<" three_proposals="<<three_proposals<<"\n";
+   <<" three_proposals="<<three_proposals<<" independent_bases="<<independent<<"\n";
  if(raw_cad)std::cout<<"RAW_SUMMARY cad="<<raw_before<<"->"<<raw_after<<" contacts="<<contacts_before<<"->"<<contacts_after<<"\n";
  return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

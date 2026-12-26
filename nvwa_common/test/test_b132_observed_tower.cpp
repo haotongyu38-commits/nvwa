@@ -194,6 +194,16 @@ int main(){
  input.clear();const auto downgrade=observedTowerPreview({},input,pairs,fusion,1120000000);assert(downgrade.size()==3);
  bool same=false;for(const auto& x:downgrade)if(x.value.box==g.value.box)same=x.value.id==id;
  assert(same);
+ // A three-layer pending geometry still owns the current pair's identity.
+ // It is kept even when there is no current two-base proposal.
+ {
+   ObservationTracker pending_tracker;
+   auto pending=g;pending.value.type="PENDING BBT";pending.value.current_rgbd_pair=false;
+   input={pending.value};
+   const auto current=observedTowerPreview({pending},input,{},pending_tracker,1000000000);
+   assert(current.size()==1&&current[0].value.type=="PENDING BBT");
+   assert(!current[0].value.metric_full_observed);
+ }
  // Frame 800: an RT partial geometric hypothesis overlaps a real RR pair.
  // Its next-frame disappearance must not reset the established pair identity.
  TowerDisplayResult partial=g;

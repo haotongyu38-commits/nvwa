@@ -203,6 +203,36 @@ static void testTrackRules(){
     const auto f=farCloudFusion(samples,roi,1280,720,K,D,h,0,100,100*dt,band);
     assert(!f.usable&&f.reason=="TRACK_DUPLICATE");
   }
+  {
+    auto repeated=observation(mask,roi,F,K,99,99*dt,4u);
+    const auto f=farCloudFusion(samples,roi,1280,720,K,D,{repeated,repeated},0,100,100*dt,band);
+    assert(!f.usable&&f.reason=="TRACK_DUPLICATE");
+  }
+  {
+    cv::Mat rectangle(720,1280,CV_8UC1,cv::Scalar(0));
+    const cv::Rect area(570,300,120,100);
+    rectangle(area).setTo(1);
+    TrackReferencePose current_pose,previous_pose;
+    current_pose.valid=previous_pose.valid=true;
+    current_pose.translation={.04,0.,.06};
+    const auto current=farCloudHistoryFrame(rectangle,area,0,100,100*dt,[](int,int){return 2.94f;});
+    auto prior=farCloudHistoryFrame(rectangle,area,0,99,99*dt,[](int,int){return 3.f;});
+    prior.reference_pose=previous_pose;
+    auto prior2=prior;prior2.sequence=98;prior2.stamp_ns=98*dt;
+    const auto current_samples=samplesOf(current,K,F,D);
+    const b132::PairDepthProjection projection{635.,635.,640.,360.,{}};
+    const auto static_pixels=farCloudFusion(current_samples,area,1280,720,K,D,
+      {prior2,prior},0,100,100*dt,band);
+    assert(!static_pixels.usable&&static_pixels.reason=="TRACK_RESET_MOVED");
+    const auto aligned=farCloudFusion(current_samples,area,1280,720,K,D,
+      {prior2,prior},0,100,100*dt,band,1600,&current_pose,&projection);
+    assert(aligned.usable&&aligned.frames==3&&aligned.offset_max_m<.001);
+    assert(std::abs(aligned.cloud.front().z()-2.94)<.001);
+    current_pose.valid=false;
+    const auto no_motion=farCloudFusion(current_samples,area,1280,720,K,D,
+      {prior2,prior},0,100,100*dt,band,1600,&current_pose,&projection);
+    assert(!no_motion.usable&&no_motion.reason=="CAMERA_REFERENCE_UNAVAILABLE");
+  }
   // (4) Stale: 0.6 s is outside the 0.5 s track window, so it is UNKNOWN, not
   // reused as if it were fresh.
   {

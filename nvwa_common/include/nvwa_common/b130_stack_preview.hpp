@@ -254,6 +254,14 @@ inline std::array<B130LayerEvidence,2> b130MeasureLayerEvidence(
     for(int j=0;j<2;++j){
       if(!budget())return out;
       const auto& c=fit.cells[j];
+      int face_axis=axis,face_sign=sign;
+      if(j==1){
+        const Eigen::Vector3d alignment=c.axes.transpose()*normal;
+        face_axis=std::abs(alignment[0])>=std::abs(alignment[1])?0:1;
+        face_sign=alignment[face_axis]>=0.?1:-1;
+        const Eigen::Vector3d upper_normal=face_sign*c.axes.col(face_axis);
+        if(upper_normal.dot(normal)<.94||upper_normal.dot(c.center)+.175>=0.)continue;
+      }
       std::vector<std::array<double,2>> points;points.reserve(fit.evidence_samples.size()/2);
       for(const auto& sample:fit.evidence_samples){
         const cv::Point2d pixel(sample.pixel.x,sample.pixel.y);
@@ -261,9 +269,9 @@ inline std::array<B130LayerEvidence,2> b130MeasureLayerEvidence(
         const Eigen::Vector3d v=c.axes.transpose()*(sample.point-c.center);
         // Broad 500mm search window, not clipping to a 350mm nominal edge.
         // The actual sample quantiles determine both extents.
-        if(!v.allFinite()||std::abs(v[axis]-sign*.175)>=.035||
-          std::abs(v[1-axis])>=.25||std::abs(v[2])>=.25)continue;
-        points.push_back({v[1-axis],v[2]});
+        if(!v.allFinite()||std::abs(v[face_axis]-face_sign*.175)>=.035||
+          std::abs(v[1-face_axis])>=.25||std::abs(v[2])>=.25)continue;
+        points.push_back({v[1-face_axis],v[2]});
       }
       const auto e=b130_seam::extent(points);
       const auto& old=out[j];

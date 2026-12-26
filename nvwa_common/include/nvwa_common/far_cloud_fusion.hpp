@@ -19,6 +19,7 @@
 // the 4-of-5 side bins are re-run unchanged on the fused cloud.
 #include <nvwa_common/physical_preview.hpp>
 #include <nvwa_common/range_noise.hpp>
+#include <nvwa_common/b132_pair_depth.hpp>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core.hpp>
 #include <algorithm>
@@ -30,8 +31,7 @@
 namespace nvwa {
 // One earlier observation of the same detection: every eroded-mask pixel of
 // that frame at a bounded lattice, with that frame's own depth. A pixel is
-// only ever fused with the SAME pixel of another frame, so one physical surface
-// point contributes one fused sample - never N.
+// fused at one current raster location, using camera motion when supplied.
 struct FarCloudHistoryFrame {
   int class_id=-1,sequence=-1;
   int64_t stamp_ns=0;
@@ -39,6 +39,7 @@ struct FarCloudHistoryFrame {
   int width=0,height=0;
   std::vector<uint32_t> pixel;   // y*width+x, strictly increasing
   std::vector<float> depth;      // metres, same order
+  TrackReferencePose reference_pose;
 };
 // Track rules. A frame older than 0.5 s, or from a different position of the
 // same object, is not the same observation. The recorded captures are 33.35 ms
@@ -115,43 +116,58 @@ struct FarCloudFusion {
   double span_ms=0.,offset_max_m=0.,offset_mean_max_m=0.,agreement_min=0.,agreement_mean=0.;
   double band_m=0.,tolerance_m=0.;
 };
-// Fuse the current frame's samples with the same pixels of earlier frames.
+// Fuse at current sample pixels. The live B132 caller supplies acquisition
+// poses; the null default is the static-rig replay API.
 // `box` is the current detection's pixel box, `band_m` the depth band the
 // caller's gates use, `width`/`height` the current frame size.
 inline FarCloudFusion farCloudFusion(const std::vector<PhysicalSample>& current,
     const cv::Rect& box,int width,int height,const cv::Mat& K,const cv::Mat& D,
     const std::vector<FarCloudHistoryFrame>& history,int class_id,int sequence,
-    int64_t stamp_ns,double band_m,size_t fused_cap=1600){
+    int64_t stamp_ns,double band_m,size_t fused_cap=1600,
+    const TrackReferencePose* capture_pose=nullptr,const b132::PairDepthProjection* camera=nullptr){
   FarCloudFusion out;
   out.current_points=current.size();
   out.band_m=band_m;
   out.tolerance_m=band_m*farCloudMoveFractionOfBand;
   if(current.size()<80){out.reason="POINT_COUNT";return out;}
+  if(capture_pose&&(!capture_pose->usable()||!camera)){
+    out.reason="CAMERA_REFERENCE_UNAVAILABLE";return out;
+  }
   if(history.empty()){out.reason="NO_HISTORY";return out;}
   // 1. Which earlier frames are a distinct, recent, co-located observation of
   //    this detection? Newest first.
   std::vector<const FarCloudHistoryFrame*> selected;
-  bool class_seen=false,stale_seen=false,mask_seen=false,duplicate_seen=false;
-  int ref_width=0,ref_height=0;
+  bool stale_seen=false,mask_seen=false,duplicate_seen=false,motion_seen=false;
+  // Count at most one observation from each acquisition. Two compatible
+  // masks in the same frame make its identity ambiguous.
+  std::vector<int> visited_sequences;
   for(auto it=history.rbegin();it!=history.rend();++it){
     const auto& h=*it;
     if(h.class_id!=class_id)continue;
-    class_seen=true;
     if(h.width!=width||h.height!=height)continue;
     if(h.sequence>=sequence){if(h.sequence==sequence)duplicate_seen=true;continue;}
     if(h.stamp_ns<=0||stamp_ns<=h.stamp_ns)continue;
     if(stamp_ns-h.stamp_ns>farCloudMaxAgeNs){stale_seen=true;continue;}
     if(farCloudBoxIou(box,h.box)<farCloudBoxIouFloor){mask_seen=true;continue;}
-    if(selected.empty()){ref_width=h.width;ref_height=h.height;}
-    if(h.width!=ref_width||h.height!=ref_height)continue;
     // A record with no usable pixel of this detection carries no evidence that
     // the mask still covers the object.
     if(h.pixel.empty()||h.pixel.size()!=h.depth.size()){mask_seen=true;continue;}
+    if(std::find(visited_sequences.begin(),visited_sequences.end(),h.sequence)!=visited_sequences.end())continue;
+    visited_sequences.push_back(h.sequence);
+    const auto same_acquisition=[&](const FarCloudHistoryFrame& other){
+      return &other!=&h&&other.sequence==h.sequence&&other.class_id==class_id&&
+        other.width==width&&other.height==height&&!other.pixel.empty()&&
+        farCloudBoxIou(box,other.box)>=farCloudBoxIouFloor;
+    };
+    if(std::any_of(history.begin(),history.end(),same_acquisition)){duplicate_seen=true;continue;}
+    if(capture_pose&&!b132::pairDepthMotionBounded(*capture_pose,h.reference_pose)){
+      motion_seen=true;continue;
+    }
     selected.push_back(&h);
     if(selected.size()>=farCloudMaxFrames)break;
   }
   if(selected.empty()){
-    out.reason=stale_seen?"TRACK_RESET_STALE":mask_seen?"TRACK_RESET_MASK":
+    out.reason=motion_seen?"CAMERA_MOTION_UNAVAILABLE":stale_seen?"TRACK_RESET_STALE":mask_seen?"TRACK_RESET_MASK":
       duplicate_seen?"TRACK_DUPLICATE":"NO_HISTORY";
     return out;
   }
@@ -166,17 +182,28 @@ inline FarCloudFusion farCloudFusion(const std::vector<PhysicalSample>& current,
     return true;
   };
   std::vector<const FarCloudHistoryFrame*> kept;
+  std::vector<std::vector<double>> measured;
   double agreement_min=1.,agreement_sum=0.;
   for(const auto* h:selected){
+    const bool reproject=capture_pose&&!b132::pairDepthCameraStationary(*capture_pose,h->reference_pose);
+    const auto native_depth=[&](int x,int y){
+      float z=0.f;
+      return lookup(*h,uint32_t(size_t(y)*width+x),&z)?double(z):0.;
+    };
+    std::vector<double> samples;
+    samples.reserve(current.size());
     size_t hits=0;
     for(const auto& s:current){
-      const uint32_t key=uint32_t(size_t(s.pixel.y)*size_t(h->width)+size_t(s.pixel.x));
-      float z=0.f;
-      if(lookup(*h,key,&z))++hits;
+      const auto& p=s.point;
+      const double z=reproject?b132::reprojectSurfaceDepth({p.x(),p.y(),p.z()},s.pixel.x,s.pixel.y,
+        width,height,*camera,*capture_pose,h->reference_pose,native_depth):native_depth(s.pixel.x,s.pixel.y);
+      samples.push_back(z);
+      hits+=z>.15&&z<4.;
     }
     const double agreement=double(hits)/double(current.size());
     if(agreement<farCloudPixelAgreementFloor)continue;
     kept.push_back(h);
+    measured.push_back(std::move(samples));
     agreement_min=std::min(agreement_min,agreement);
     agreement_sum+=agreement;
   }
@@ -208,11 +235,9 @@ inline FarCloudFusion farCloudFusion(const std::vector<PhysicalSample>& current,
     int n=1;
     zs[0]=current[i].point.z();ids[0]=-1;
     for(size_t j=0;j<kept.size();++j){
-      const uint32_t key=uint32_t(size_t(current[i].pixel.y)*size_t(kept[j]->width)+
-        size_t(current[i].pixel.x));
-      float z=0.f;
-      if(!lookup(*kept[j],key,&z))continue;
-      zs[n]=double(z);ids[n]=int(j);++n;
+      const double z=measured[j][i];
+      if(!(z>.15&&z<4.))continue;
+      zs[n]=z;ids[n]=int(j);++n;
     }
     if(n<int(farCloudMinFrames))continue;
     // Movement: leave-one-out offset of every contributing frame over the

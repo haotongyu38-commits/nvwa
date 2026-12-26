@@ -4,6 +4,12 @@
 #include <limits>
 int main(){
   using namespace nvwa;using namespace nvwa::b132;
+  int paired_slots=0;
+  for(unsigned i=0;i<12;++i){
+    assert(allowUnpairedCrop(false,i));
+    paired_slots+=!allowUnpairedCrop(true,i);
+  }
+  assert(paired_slots==9);
   std::set<std::pair<int,int>> tiles;int old_count=0,new_count=0;
   for(unsigned i=0;i<48;++i){
     auto t=discoverySweep(1280,720,i);

@@ -81,13 +81,7 @@ class CardDisplayStability {
   // extraction, so the recorder and the rule cannot drift apart.
   public:
   static std::string layerCode(const std::string& type){
-    const std::string& s=type;const size_t start=s.rfind("STANDARD ",0)==0?9:0;
-    std::string code;
-    for(size_t i=start;i<s.size()&&code.size()<3;++i){
-      if(s[i]!='R'&&s[i]!='B'&&s[i]!='T')break;
-      code+=s[i];
-    }
-    return code;
+    return towerLayerCode(type);
   }
   private:
   static std::string codeOf(const TowerDisplayResult& t){

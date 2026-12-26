@@ -4,6 +4,8 @@
 using namespace nvwa;
 int main(){
   cv::Mat K=(cv::Mat_<double>(3,3)<<700,0,320,0,700,240,0,0,1);
+  const auto level_frame=b131::pairStackAxes(Eigen::Matrix3d::Identity(),Eigen::Vector3d(0,-1,0));
+  assert(b130_stack::validAxes(level_frame)&&(level_frame[2]==b130_stack::V{0.,-1.,0.}));
   cv::Mat raw(480,640,CV_8UC3,cv::Scalar(160,30,20)),hsv;
   std::array<SegInstance,2> layers;
   std::array<PoseBox,2> det;
@@ -54,6 +56,14 @@ int main(){
   raw.rowRange(238,242).setTo(cv::Scalar(76,15,10));
   assert(run(true)=="SHADOW_PAIR_SUPPORTED");
   assert(run(true,false,false,true)=="SHADOW_PAIR_SUPPORTED");
+  const auto original_lower=det[0].keypoints;
+  det[0].keypoints={};
+  assert(run(true,false,false,true)=="SHADOW_PAIR_SUPPORTED");
+  assert(run(true,true,false,true)!="SHADOW_PAIR_SUPPORTED");
+  raw.rowRange(238,242).setTo(cv::Scalar(160,30,20));
+  assert(run(true,false,false,true)!="SHADOW_PAIR_SUPPORTED");
+  raw.rowRange(238,242).setTo(cv::Scalar(76,15,10));
+  det[0].keypoints=original_lower;
   assert(run(true,false,false,true,true)=="SHADOW_PAIR_SUPPORTED");
   assert(run(true,false,true)=="PAIR_COMPETING_200");
   assert(run(true,false,true,true)!="SHADOW_PAIR_SUPPORTED");
