@@ -14,6 +14,7 @@
 #include <nvwa_common/b132_occlusion_seam.hpp>
 #include <nvwa_common/b132_slot_top.hpp>
 #include <nvwa_common/b132_pose_partner.hpp>
+#include <nvwa_common/b132_shared_crop.hpp>
 #include <nvwa_common/b132_top_roi.hpp>
 #include <nvwa_common/b132_discovery.hpp>
 #include <nvwa_common/b131_capture.hpp>
@@ -163,7 +164,7 @@ class BoxPipeline final:public rclcpp::Node {
     // pair mutex joins both workers before ROI observes these fields.
     nvwa::zoom128::Tile zoom_tile;
     int zoom_original_side=0;
-    bool tight_native_crop=false;
+    bool tight_native_crop=false,shared_pose_crop=false;
     int crop_depth_fallbacks=0;
     int crop_top_added=0;bool crop_top_search=false;
     int pose_top_attempted=0,pose_top_added=0,pose_top_replaced=0;
@@ -2607,6 +2608,7 @@ private:
         add(task.status[0],"b132_native_crop",cv::format("%d,%d,%d,%d",tile.x,tile.y,tile.w,tile.h));
         add(task.status[0],"b132_native_crop_original_side",std::to_string(job.zoom_original_side));
         add(task.status[0],"b132_native_crop_tight",job.tight_native_crop?"true":"false");
+        add(task.status[0],"b132_shared_pose_crop",job.shared_pose_crop?"true":"false");
         add(task.status[0],"b132_native_crop_depth_fallbacks",std::to_string(job.crop_depth_fallbacks));
         add(task.status[0],"b132_native_crop_seg_lifted",std::to_string(job.zoom_seg.size()));
       }
@@ -9844,6 +9846,36 @@ private:
         tile=nvwa::b132::topAwareNativeCrop(box_at(job.pair_search.lower),
           box_at(job.pair_search.upper),image.width,image.height);
         job.crop_top_search=bool(tile);
+        const char* discover=std::getenv("B132_DISCOVERY");
+        const char* share=std::getenv("B132_SHARED_POSE_CROP");
+        const auto& match=job.rgbd;
+        if(tile&&job.zoom_mode==7&&nvwa::b132::sharedCropSlot(job.sequence)&&
+           discover&&std::string_view(discover)=="1"&&(!share||std::string_view(share)!="0")&&
+           job.discovery_pose_ready&&!job.discovery_pose.empty()&&
+           size_t(std::max(job.pair_search.lower,job.pair_search.upper))<raw.size()&&
+           coherent(match)&&!match.cached_calibration&&!match.depth_delta&&!match.info_delta&&
+           match.calibration_epoch==calibration_epoch_->load()&&fresh(job.stamp_ns)){
+          // prepareZoom and currentFarTarget validated these exact image
+          // buffers. Read only the Pose snapshot published under mutex_.
+          const auto& d=*match.depth;
+          const int bytes=d.encoding=="16UC1"?2:4;
+          const auto depth=[&](int x,int y)->double{
+            const auto* p=d.data.data()+size_t(y)*d.step+size_t(x)*bytes;
+            if(bytes==2){uint16_t z;std::memcpy(&z,p,2);return .001*z;}
+            float z;std::memcpy(&z,p,4);return z;
+          };
+          const auto color=[&](int x,int y){
+            const auto* c=image.data.data()+size_t(y)*image.step+size_t(x)*3;
+            const bool rgb=image.encoding=="rgb8";
+            return std::array<int,3>{c[rgb?0:2],c[1],c[rgb?2:0]};
+          };
+          if(auto joint=nvwa::b132::sharedPoseCrop(*tile,box_at(job.pair_search.lower),
+              box_at(job.pair_search.upper),raw,job.discovery_pose,image.width,image.height,
+              match.info->k[4],depth,color)){
+            tile=*joint;
+            job.shared_pose_crop=true;
+          }
+        }
       }
       if(!tile)tile=nvwa::b132::tightNativeCrop(box_at(job.pair_search.lower),
         &box_at(job.pair_search.upper),0.,image.width,image.height,job.zoom_tile);

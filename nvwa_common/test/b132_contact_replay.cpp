@@ -1,6 +1,8 @@
 // Paired CPU ablation on COMPLETE debug captures. Detection path only, no
 // inference, CAD, hidden frames between bursts, or held cards in the counts.
-#include <nvwa_common/b132_pose_partner.hpp>
+#include <nvwa_common/b132_shared_crop.hpp>
+#include <nvwa_common/b132_top_roi.hpp>
+#include <nvwa_common/b131_pair_shadow.hpp>
 #include <nvwa_common/b132_observed_preview.hpp>
 #include <nvwa_common/b132_card_stability.hpp>
 #include <fstream>
@@ -118,7 +120,7 @@ int main(int argc,char** argv){
   int64_t last=0;
   int previous_w=0,previous_h=0;
   std::string previous_frame;
-  std::cout<<"seq [pairs tracks current code@x#id]x3 (before, partner, combined) added corroborated conflicts surface_reject seam_reject\n";
+  std::cout<<"seq [pairs tracks current code@x#id]x3 (before, partner, combined) added corroborated conflicts surface_reject seam_reject proposed_crop_only\n";
   for(int arg=1;arg<argc;++arg)try{
     const std::string dir=std::string(argv[arg])+"/";
     const Frame f(dir);
@@ -150,7 +152,25 @@ int main(int argc,char** argv){
     for(auto& p:no_votes)p.contact_supported=false;
     partner.step(f,no_votes,layers,depth,reset);
     combined.step(f,all,layers,depth,reset);
-    std::cout<<" "<<a.accepted<<" "<<a.corroborated<<" "<<a.conflicts<<" "<<a.surface_rejects<<" "<<a.seam_rejects<<"\n";
+    std::cout<<" "<<a.accepted<<" "<<a.corroborated<<" "<<a.conflicts<<" "<<a.surface_rejects<<" "<<a.seam_rejects;
+    // Counterfactual coverage only. We cannot know whether Pose would have
+    // finished in time for scheduling, or what the engines would return.
+    std::cout<<" ";
+    bool proposed=false;
+    if(sharedCropSlot(f.seq)&&f.z.stamp==f.stamp&&f.info.stamp==f.stamp){
+      const auto primary=b131::selectPair(f.raw,w,h,f.fy,depth,nullptr,true,nullptr,nullptr,true);
+      if(primary.valid()){
+        const auto& lo=f.raw[primary.lower].box;const auto& hi=f.raw[primary.upper].box;
+        if(auto base=topAwareNativeCrop(lo,hi,w,h)){
+          if(auto joint=sharedPoseCrop(*base,lo,hi,f.raw,f.poses,w,h,f.fy,depth,color)){
+            std::cout<<base->x<<","<<base->y<<","<<base->w<<"->"<<joint->x<<","<<joint->y<<","<<joint->w;
+            proposed=true;
+          }
+        }
+      }
+    }
+    if(!proposed)std::cout<<"-";
+    std::cout<<"\n";
   }catch(const std::exception& e){std::cerr<<argv[arg]<<": "<<e.what()<<"\n";return 2;}
   std::cout<<"frames="<<argc-1<<"\n";
   before.report("before");partner.report("partner");combined.report("combined");

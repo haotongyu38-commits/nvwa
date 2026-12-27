@@ -1,3 +1,4 @@
+#include <nvwa_common/b132_shared_crop.hpp>
 #include <nvwa_common/b132_pose_partner.hpp>
 #include <nvwa_common/b132_occlusion_seam.hpp>
 #include <nvwa_common/b132_slot_top.hpp>
@@ -489,7 +490,52 @@ static void testPosePartner(){
  std::cout<<"PASS current Pose partner, mixed-colour seam, longer-stack veto, unique two-frame contacts\n";
 }
 
+static void testSharedPoseCrop(){
+ // Frame 31 geometry. These uniform surfaces are synthetic. This checks
+ // crop coverage, never the presence of another object after inference.
+ constexpr int w=1280,h=720;
+ const PoseBox hi{846.06f,378.22f,991.87f,518.53f,.94f,0};
+ const PoseBox lo{816.84f,482.67f,960.85f,621.08f,.93f,0};
+ const PoseBox orphan{972.22f,530.48f,1178.12f,714.17f,.70f,1};
+ const std::vector<SegInstance> masks{{lo,{}},{hi,{}}};
+ const auto old=topAwareNativeCrop(lo,hi,w,h);
+ assert(old&&old->x+old->w<orphan.x2&&old->y+old->h<orphan.y2);
+ for(int phase=0;phase<4;++phase)assert(sharedCropSlot(phase)==(phase>=2));
+ int mode=0;
+ auto depth=[&](int x,int y){
+   assert(x>=0&&y>=0&&x<w&&y<h);
+   if(mode==1)return 0.;
+   if(mode==2&&y<545)return 2.55;
+   return 1.802;
+ };
+ auto color=[&](int x,int y){
+   assert(x>=0&&y>=0&&x<w&&y<h);
+   if(mode==3&&y<545)return std::array<int,3>{150,10,10};
+   return std::array<int,3>{2,56,121};
+ };
+ auto share=[&](const auto& seg,const std::vector<PoseBox>& poses){
+   return sharedPoseCrop(*old,lo,hi,seg,poses,w,h,631.57,depth,color);
+ };
+ const auto t=share(masks,{lo,hi,orphan});
+ assert(t&&t->w==t->h&&t->w*8<=old->w*9&&t->x+t->w<=w&&t->y+t->h<=h);
+ for(const auto& b:{lo,hi,orphan}){
+   assert(b.x1>=t->x+5&&b.x2<=t->x+t->w-5&&b.y1>=t->y+5&&b.y2<=t->y+t->h-5);
+ }
+ assert(t->y+5<=hi.y1-.75*(hi.y2-hi.y1));
+ for(mode=1;mode<=3;++mode)assert(!share(masks,{orphan}));
+ mode=0;
+ assert(!share(masks,{})&&!share(masks,{lo,hi})&&!share(masks,{orphan,orphan}));
+ auto more=masks;more.push_back({orphan,{}});assert(!share(more,{orphan}));
+ auto bad=orphan;bad.class_id=2;assert(!share(masks,{bad}));
+ bad=orphan;bad.score=.49f;assert(!share(masks,{bad}));
+ bad=orphan;bad.x1=std::numeric_limits<float>::quiet_NaN();assert(!share(masks,{bad}));
+ bad=orphan;bad.x1-=765;bad.x2-=765;assert(!share(masks,{bad}));
+ assert(!sharedPoseCrop(*old,hi,lo,masks,{orphan},w,h,631.57,depth,color));
+ std::cout<<"PASS shared native crop: retain primary pair and top, require one unmasked RGB-D proposal\n";
+}
+
 int main(){
+ testSharedPoseCrop();
  testPosePartner();
  testNativeContactAfterCropSuppression();
  testProjectedTop();
