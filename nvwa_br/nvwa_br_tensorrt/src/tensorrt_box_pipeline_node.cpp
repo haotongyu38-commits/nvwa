@@ -1776,6 +1776,9 @@ private:
       add(summary,"b132_observed_depth_rejected",std::to_string(job.observed_audit.depth_rejected));
       add(summary,"b132_observed_size_rejected",std::to_string(job.observed_audit.size_rejected));
       add(summary,"b132_observed_ambiguous",std::to_string(job.observed_audit.ambiguous));
+      add(summary,"b132_observed_duplicates",std::to_string(job.observed_audit.duplicates));
+      add(summary,"b132_observed_edges",std::to_string(job.observed_audit.edges));
+      add(summary,"b132_observed_native_contacts",std::to_string(job.observed_audit.native_contacts));
       for(size_t i=0;i<job.observed_pairs.size();++i){
         const auto& p=job.observed_pairs[i];
         add(summary,"b132_layer_depths_"+std::to_string(i),cv::format("%.6f,%.6f",p.layer[0].depth,p.layer[1].depth));

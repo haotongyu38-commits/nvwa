@@ -348,7 +348,53 @@ static void testProjectedTop(){
  std::cout<<"PASS measured middle + native token with unique slot, no stale/empty/conflicting promotion\n";
 }
 
+static void testNativeContactAfterCropSuppression(){
+ // A higher-scoring crop bleeds into the upper block. Native masks
+ // still meet at the seam (20:23 capture, frame 190).
+ auto upper=layer(0,370,282,0,.91),lower=layer(1,338,374,0,.81);
+ upper.box={372,281,489,396};lower.box={338,375,458,474};
+ upper.depth=2.592;lower.depth=2.502;
+ upper.first_column=47;lower.first_column=43;
+ upper.column_span.assign(15,{282,383});
+ lower.column_span.assign(15,{384,472});
+ auto crop=lower;crop.source=2;crop.index=0;crop.score=.84;crop.box[1]=360;
+ for(auto& span:crop.column_span)span[0]=360;
+ auto pair=[](std::vector<ObservedLayer> v){ObservationAudit a;return associateLayers(v,632.,a);};
+ assert(pair({crop,upper}).empty());
+ assert(pair({lower,upper}).size()==1);
+ ObservationAudit audit;
+ auto recovered=associateLayers({crop,upper,lower},632.,audit);
+ assert(audit.native_contacts==1&&recovered.size()==1&&recovered[0].layer[0].source==0&&
+        recovered[0].layer[0].index==1&&recovered[0].score==lower.score);
+ assert(pair({lower,crop,upper}).size()==1);
+ auto good=crop;good.column_span=lower.column_span;
+ assert(pair({upper,lower,good}).at(0).layer[0].source==2);
+ auto bad=crop;bad.depth+=.18;
+ assert(pair({upper,lower,bad}).empty());
+ bad=crop;bad.color=1;
+ assert(pair({upper,lower,bad}).empty());
+ bad=lower;bad.column_span=crop.column_span;
+ assert(pair({upper,bad}).size()==1); // ordinary box check alone would pass
+ assert(pair({upper,bad,crop}).empty());
+ bad=lower;bad.score=.49;
+ assert(pair({upper,bad,crop}).empty());
+ bad=lower;bad.index=4;
+ assert(pair({upper,lower,crop,bad}).empty());
+ auto more=crop;more.index=1;
+ assert(pair({upper,lower,crop,more}).empty());
+ // A different, already-paired tower must keep its own two layers.
+ auto a=layer(2,640,210),b=layer(3,640,300);
+ auto both=pair({a,crop,b,lower,upper});
+ assert(both.size()==2&&both[0].code=="RR"&&both[1].code=="BB");
+ // A third possible partner for the native lower forbids the rescue.
+ auto rival=upper;rival.index=5;rival.box={330,253,430,386};
+ assert(pair({rival,lower}).size()==1);
+ assert(pair({upper,crop,lower,rival}).empty());
+ std::cout<<"PASS suppressed native seam: unique two-source recovery, veto conflicts and leave neighbors alone\n";
+}
+
 int main(){
+ testNativeContactAfterCropSuppression();
  testProjectedTop();
  testOcclusionAndMaskChoice();
  testStaticPairDepth();

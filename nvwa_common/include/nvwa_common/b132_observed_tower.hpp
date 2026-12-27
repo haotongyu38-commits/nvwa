@@ -28,7 +28,7 @@ struct PairObservation {
  std::array<ObservedLayer,2> layer; // lower, upper; real current instances
  Box box{};std::string code;double score=0.,depth=0.;bool bottom_occluded=false,depth_unavailable=false,foreground_seam=false;
 };
-struct ObservationAudit {int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0,recovery_layers=0;};
+struct ObservationAudit {int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0,recovery_layers=0,native_contacts=0;};
 template<class Depth>
 std::optional<ObservedLayer> observeLayer(const SegInstance& m,int index,int source,int w,int h,double fy,Depth depth,ObservationAudit& audit,bool allow_recovery=false){
  ++audit.masks;const auto& b=m.box;
@@ -87,6 +87,67 @@ inline bool maskContact(const ObservedLayer& lo,const ObservedLayer& hi,double m
  }
  return supported>=4&&supported*3>=2*(end-begin);
 }
+inline bool duplicateLayer(const ObservedLayer& l,const ObservedLayer& k){
+ return iou(l.box,k.box)>.60||
+   (intersection(l.box,k.box)>.85*std::min(area(l.box),area(k.box))&&
+    std::min(l.box[3]-l.box[1],k.box[3]-k.box[1])>.65*std::max(l.box[3]-l.box[1],k.box[3]-k.box[1]));
+}
+inline double observedPairWeight(const ObservedLayer& a,const ObservedLayer& b,double fy,bool require_contact=false){
+   const auto& lo=a.box[1]>b.box[1]?a:b;const auto& hi=a.box[1]>b.box[1]?b:a;
+   const double width=std::min(lo.box[2]-lo.box[0],hi.box[2]-hi.box[0]);
+   const double horizontal=std::max(0.,std::min(lo.box[2],hi.box[2])-std::max(lo.box[0],hi.box[0]))/width;
+   const double z=.5*(lo.depth+hi.depth),gap=(lo.box[1]-hi.box[3])*z/fy;
+   const double span=(lo.box[3]-hi.box[1])*z/fy;
+   if(horizontal<.55||std::abs(lo.depth-hi.depth)>.28||gap>.10||
+      span<((lo.vertical_clipped||hi.vertical_clipped)?.28:.48)||span>.90)return -1.;
+   if((require_contact||gap<-.09||intersection(lo.box,hi.box)>.22*std::min(area(lo.box),area(hi.box)))&&
+      !maskContact(lo,hi,z/fy))return -1.;
+   return 2.+std::min(lo.score,hi.score)+.35*horizontal-2.*std::abs(gap)-std::abs(lo.depth-hi.depth);
+}
+
+// A higher-scoring crop may span the seam and suppress a good native mask.
+// Reconsider only isolated vertices, never competing or already paired ones.
+inline void retryNativeContacts(const std::vector<ObservedLayer>& layers,std::vector<ObservedLayer>& kept,
+    double fy,std::vector<std::vector<double>>& weight,ObservationAudit& audit){
+ const int n=int(kept.size());
+ if(n<2||n>=32||layers.size()==kept.size()||
+    std::none_of(kept.begin(),kept.end(),[](const auto& x){return x.source==2;}))return;
+ struct Group {const ObservedLayer* raw=nullptr;bool crop=false,blocked=false;int partner=-1;};
+ std::vector<Group> groups(n);
+ std::vector<int> owner(layers.size(),-1);
+ for(size_t k=0;k<layers.size();++k){
+   const auto& l=layers[k];
+   for(int i=0;i<n;++i)if(duplicateLayer(l,kept[i])){
+     if(owner[k]>=0)return; // a suppressed box overlaps two distinct objects
+     owner[k]=i;
+   }
+   if(owner[k]<0)return;
+   const auto& best=kept[owner[k]];auto& g=groups[owner[k]];
+   if(l.color!=best.color||iou(l.box,best.box)<.75||std::abs(l.depth-best.depth)>.08)g.blocked=true;
+   if(l.source==0&&!g.raw)g.raw=&l;
+   else if(l.source==2&&!g.crop)g.crop=true;
+   else g.blocked=true; // weak source or more than one detection per source
+ }
+ for(int i=0;i<n;++i){
+   auto& g=groups[i];
+   if(g.blocked||!g.raw||g.raw->score<.70||
+      std::any_of(weight[i].begin(),weight[i].end(),[](double w){return w>0.;}))continue;
+   // Check all original proposals, even ones that lost suppression.
+   for(size_t k=0;k<layers.size();++k)if(owner[k]!=i&&observedPairWeight(*g.raw,layers[k],fy)>0.){
+     if(g.partner>=0&&g.partner!=owner[k]){g.partner=-1;break;}
+     g.partner=owner[k];
+   }
+ }
+ for(int i=0;i<n;++i){
+   const int j=groups[i].partner;
+   if(j<=i||groups[j].partner!=i||(kept[i].source!=2&&kept[j].source!=2))continue;
+   const auto& a=*groups[i].raw;const auto& b=*groups[j].raw;
+   const double score=observedPairWeight(a,b,fy,true);
+   if(a.index==b.index||!(score>0.))continue;
+   kept[i]=a;kept[j]=b;weight[i][j]=weight[j][i]=score;
+   ++audit.edges;++audit.native_contacts;
+ }
+}
 // Pair only current independent YOLO instances. Resolve each small connected
 // component jointly; no instance can belong to two towers. Ties are UNKNOWN.
 inline std::vector<PairObservation> associateLayers(std::vector<ObservedLayer> layers,double fy,ObservationAudit& audit){
@@ -95,27 +156,16 @@ inline std::vector<PairObservation> associateLayers(std::vector<ObservedLayer> l
  std::vector<ObservedLayer> kept;
  for(const auto& l:layers){
    bool duplicate=false;
-   for(const auto& k:kept)if(iou(l.box,k.box)>.60||
-       (intersection(l.box,k.box)>.85*std::min(area(l.box),area(k.box))&&
-        std::min(l.box[3]-l.box[1],k.box[3]-k.box[1])>.65*std::max(l.box[3]-l.box[1],k.box[3]-k.box[1]))){duplicate=true;break;}
+   for(const auto& k:kept)if(duplicateLayer(l,k)){duplicate=true;break;}
    if(duplicate)++audit.duplicates;else if(kept.size()<32)kept.push_back(l);
  }
  const int n=int(kept.size());
  std::vector<std::vector<double>> weight(n,std::vector<double>(n,-1.));
  for(int i=0;i<n;++i)for(int j=i+1;j<n;++j){
-   const auto& a=kept[i];const auto& b=kept[j];
-   const auto& lo=a.box[1]>b.box[1]?a:b;const auto& hi=a.box[1]>b.box[1]?b:a;
-   const double width=std::min(lo.box[2]-lo.box[0],hi.box[2]-hi.box[0]);
-   const double horizontal=std::max(0.,std::min(lo.box[2],hi.box[2])-std::max(lo.box[0],hi.box[0]))/width;
-   const double z=.5*(lo.depth+hi.depth),gap=(lo.box[1]-hi.box[3])*z/fy;
-   const double span=(lo.box[3]-hi.box[1])*z/fy;
-   if(horizontal<.55||std::abs(lo.depth-hi.depth)>.28||gap>.10||
-      span<((lo.vertical_clipped||hi.vertical_clipped)?.28:.48)||span>.90)continue;
-   if((gap<-.09||intersection(lo.box,hi.box)>.22*std::min(area(lo.box),area(hi.box)))&&
-      !maskContact(lo,hi,z/fy))continue;
-   const double score=2.+std::min(lo.score,hi.score)+.35*horizontal-2.*std::abs(gap)-std::abs(lo.depth-hi.depth);
-   weight[i][j]=weight[j][i]=score;++audit.edges;
+   const double score=observedPairWeight(kept[i],kept[j],fy);
+   if(score>0.){weight[i][j]=weight[j][i]=score;++audit.edges;}
  }
+ retryNativeContacts(layers,kept,fy,weight,audit);
  std::vector<bool> visited(n);
  for(int root=0;root<n;++root)if(!visited[root]){
    std::vector<int> c{root};visited[root]=true;
