@@ -27,6 +27,8 @@ export B132_DISCOVERY="${B132_DISCOVERY:-1}"
 export B132_TIGHT_NATIVE_ROI="${B132_TIGHT_NATIVE_ROI:-1}"
 export B132_OCCLUDED_TOWER_RECOVERY="${B132_OCCLUDED_TOWER_RECOVERY:-1}"
 export B132_WEAK_DEPTH_RECOVERY="${B132_WEAK_DEPTH_RECOVERY:-1}"
+export B132_VISIBLE_FACE_MATCH="${B132_VISIBLE_FACE_MATCH:-1}"
+export B132_PAIR_RGB_CONSENSUS="${B132_PAIR_RGB_CONSENSUS:-1}"
 export B132_POSE_PARTNER="${B132_POSE_PARTNER:-1}"
 export B132_OBSERVED_TOWERS="${B132_OBSERVED_TOWERS:-1}"
 export B131_LOW_CONF_PROPOSALS="${B131_LOW_CONF_PROPOSALS:-1}"
@@ -161,15 +163,23 @@ case "$cmd" in
     echo "Manual capture requested in ${dirs[0]}" ;;
   audit) exec python3 scripts/b131_audit.py "$@" ;;
   replay-contacts)
-    [[ $# -eq 1 && -d "$1" ]] || {
-      echo "用法: bash scripts/b132.sh replay-contacts 调试包解压后的frames目录" >&2; exit 2;
+    [[ ( $# -eq 1 || ( $# -eq 2 && "$2" == --flow ) ) && -d "$1" ]] || {
+      echo "用法: bash scripts/b132.sh replay-contacts 调试包解压后的frames目录 [--flow]" >&2; exit 2;
     }
     frames="$(realpath -- "$1")"
     mapfile -d '' -t captures < <(find "$frames" -mindepth 2 -maxdepth 2 -type f -path '*/frame_*/COMPLETE' -printf '%h\0' | sort -zV)
     (( ${#captures[@]} )) || { echo "没有完整的 frame_* 原始帧" >&2; exit 2; }
     mkdir -p build/b132_pair_replay
-    g++ -std=c++17 -O2 -Invwa_common/include nvwa_common/test/b132_contact_replay.cpp -o build/b132_pair_replay/contacts
-    exec build/b132_pair_replay/contacts "${captures[@]}"
+    bin=build/b132_pair_replay/contacts
+    flags=()
+    if [[ "${2:-}" == --flow ]]; then
+      bin=build/b132_pair_replay/contacts_flow
+      pkg-config --exists opencv4 || { echo "回放光流需要 OpenCV 4 开发库" >&2; exit 2; }
+      read -r -a cvflags <<< "$(pkg-config --cflags --libs opencv4)"
+      flags=(-DB132_REPLAY_FLOW -Invwa_br/nvwa_br_tensorrt/src "${cvflags[@]}")
+    fi
+    g++ -std=c++17 -O2 -Invwa_common/include nvwa_common/test/b132_contact_replay.cpp "${flags[@]}" -o "$bin"
+    exec "$bin" "${captures[@]}"
     ;;
   replay-pairs)
     [[ ( $# -eq 1 || ( $# -eq 2 && "$2" == --raw-cad ) ) && -d "$1" ]] || {
@@ -214,5 +224,5 @@ case "$cmd" in
     exec build/b132_pair_replay/card "$cards" "$@"
     ;;
   replay) exec bash scripts/b128_replay.sh replay "$@" ;;
-  *) echo "Usage: bash scripts/b132.sh engines|build|build-lowmem|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR|replay-contacts FRAMES|replay-pairs FRAMES|replay-farmask FRAMES|replay-card CARDS_TSV|replay ..."; exit 2 ;;
+  *) echo "Usage: bash scripts/b132.sh engines|build|build-lowmem|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR|replay-contacts FRAMES [--flow]|replay-pairs FRAMES|replay-farmask FRAMES|replay-card CARDS_TSV|replay ..."; exit 2 ;;
 esac

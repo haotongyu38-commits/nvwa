@@ -29,6 +29,8 @@ struct PairObservation {
  std::array<ObservedLayer,2> layer; // lower, upper; real current instances
  Box box{};std::string code;double score=0.,depth=0.;bool bottom_occluded=false,depth_unavailable=false,foreground_seam=false;
  bool contact_supported=false; // measured across the seam, never inferred from box overlap
+ bool native_contact=false; // same-frame full-image masks, independent of the early card vote
+ bool material_checked=false; // this pair alone has two independently sampled uniform masks
 };
 struct ObservationAudit {int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0,recovery_layers=0,native_contacts=0;};
 template<class Depth>
@@ -199,8 +201,10 @@ inline std::vector<PairObservation> associateLayers(std::vector<ObservedLayer> l
    if(ambiguous){++audit.ambiguous;continue;}
    for(const auto& p:selected){auto a=kept[c[p[0]]],b=kept[c[p[1]]];if(a.box[1]<b.box[1])std::swap(a,b);
      out.push_back({{a,b},joined(a.box,b.box),std::string{a.color?'B':'R',b.color?'B':'R'},std::min(a.score,b.score),.5*(a.depth+b.depth)});
-     out.back().contact_supported=a.source!=1&&b.source!=1&&!a.vertical_clipped&&!b.vertical_clipped&&
-       out.back().score>=.80&&maskContact(a,b,out.back().depth/fy);
+     const bool contact=a.source!=1&&b.source!=1&&!a.vertical_clipped&&!b.vertical_clipped&&
+       out.back().score>=.50&&maskContact(a,b,out.back().depth/fy);
+     out.back().contact_supported=contact&&out.back().score>=.80;
+     out.back().native_contact=contact&&a.source==0&&b.source==0;
    }
  }
  std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.box[0]<b.box[0];});
@@ -247,6 +251,7 @@ struct ViewTrack {size_t observation=0;uint64_t id=0;bool weak=false,reacquired=
 struct PairMotion {
  int64_t from=0,to=0;
  std::array<double,6> affine{};
+ bool allow_face_match=false;
  bool usable(int64_t previous,int64_t current)const{
    if(from<=0||to<=from||to-from>120000000LL||from!=previous||to!=current)return false;
    const auto& a=affine;
@@ -298,6 +303,34 @@ class ObservationTracker {
    }
    return true;
  }
+ // A native mask can change from two visible faces to a single face.
+ // Only continue an already confirmed, unambiguous image track. The upper
+ // layer must register well and the lower must retain both horizontal
+ // boundaries and the *same* outer edge as the upper in both frames.
+ static bool sameVisibleFace(const ViewObservation& cur,const ViewObservation& prev,const PairMotion& motion){
+   if(!motion.allow_face_match||cur.geometric||prev.geometric||
+      !strongPair(cur)||!strongPair(prev)||cur.code!=prev.code||
+      !cur.pair->native_contact||!prev.pair->native_contact||
+      cur.pair->material_checked||prev.pair->material_checked||
+      cur.pair->foreground_seam||prev.pair->foreground_seam)return false;
+   const auto& a=cur.pair->layer;const auto& b=prev.pair->layer;
+   for(int k=0;k<2;++k){
+     if(a[k].source!=0||b[k].source!=0||a[k].vertical_clipped||b[k].vertical_clipped||
+        b[k].score<.80||std::abs(a[k].depth-b[k].depth)>.12)return false;
+   }
+   const Box lo=motion.project(b[0].box),hi=motion.project(b[1].box);
+   const Box& l=a[0].box;const Box& u=a[1].box;
+   const double width=l[2]-l[0],height=l[3]-l[1],old_width=lo[2]-lo[0];
+   if(a[1].score<.80||iou(u,hi)<.80||width<24.||height<24.||
+      width<.45*old_width||width>.75*old_width||intersection(l,lo)<.90*area(l)||
+      std::abs(l[1]-lo[1])>.10*height||std::abs(l[3]-lo[3])>.10*height||
+      std::abs(width-(u[2]-u[0]))>.20*width)return false;
+   for(int side:{0,2}){
+     if(std::abs(l[side]-lo[side])<=.10*width&&std::abs(lo[side]-hi[side])<=.15*width&&
+        std::abs(l[side]-u[side])<=.15*width)return true;
+   }
+   return false;
+ }
  // The tracker has already seen two independent frames by the time
  // it emits its first pair. Count both only for unique, measured contacts.
  static bool contactVote(const ViewObservation& o){
@@ -344,7 +377,7 @@ class ObservationTracker {
      for(const auto& p:current)if(iou(p.box,e.observation.box)>.30)present=true;
      if(present)continue;
      const auto& previous=*e.observation.pair;
-     if(previous.layer[0].source==kPoseRgbdSource)continue;
+     if(previous.material_checked||previous.layer[0].source==kPoseRgbdSource)continue;
      std::array<int,2> match{{-1,-1}};bool ambiguous=false;
      for(int k=0;k<2;++k){
        const auto& old=previous.layer[k];
@@ -402,7 +435,7 @@ class ObservationTracker {
    for(const auto& e:entries_){
      if(e.needs_pair||!e.confirmed||!e.observation.pair||now-e.seen>1500000000LL)continue;
      const auto& previous=*e.observation.pair;
-     if(previous.layer[0].source==kPoseRgbdSource)continue;
+     if(previous.material_checked||previous.layer[0].source==kPoseRgbdSource)continue;
      bool paired=false;
      for(const auto& p:current)if(iou(p.box,e.observation.box)>.30){paired=true;break;}
      if(paired)continue;
@@ -478,7 +511,9 @@ class ObservationTracker {
      for(size_t i=0;i<indices.size();++i)for(size_t j=0;j<entries_.size();++j)if(!used[j]){
        const auto& o=observations[indices[i]];const auto& e=entries_[j];
        const auto motion_match=[&](){
-         if(phase||!e.confirmed||!motion.usable(e.seen,now)||!samePair(o,e.observation,&motion))return;
+         if(phase||!e.confirmed||!motion.usable(e.seen,now))return;
+         if(!samePair(o,e.observation,&motion)&&
+            (e.needs_pair||e.seen!=previous_frame||!sameVisibleFace(o,e.observation,motion)))return;
          costs[i][j]=.5;
          compensated[i][j]=true;
        };

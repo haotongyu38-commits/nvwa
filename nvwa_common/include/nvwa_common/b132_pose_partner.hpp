@@ -20,11 +20,14 @@ inline bool aligned(const Box& lower,const Box& upper,double scale){
   return shared>=.64*std::max(lower[2]-lower[0],upper[2]-upper[0])&&
          gap>=-.08&&gap<=.04&&span>=.56&&span<=.86;
 }
-template<class Color>
-bool material(Color& color,int x,int y,int id){
-  const auto c=color(x,y);
+template<class Pixel>
+bool dominantMaterial(const Pixel& c,int id){
   const int dominant=c[2*id],other=std::max(int(c[1]),int(c[2-2*id]));
   return dominant>=40&&dominant>1.30*other;
+}
+template<class Color>
+bool material(Color& color,int x,int y,int id){
+  return dominantMaterial(color(x,y),id);
 }
 inline bool valid(double z){return z>=.30&&z<=4.;}
 

@@ -15,6 +15,7 @@
 #include <nvwa_common/b132_slot_top.hpp>
 #include <nvwa_common/b132_pose_partner.hpp>
 #include <nvwa_common/b132_shared_crop.hpp>
+#include <nvwa_common/b132_pair_material.hpp>
 #include <nvwa_common/b132_top_roi.hpp>
 #include <nvwa_common/b132_discovery.hpp>
 #include <nvwa_common/b131_capture.hpp>
@@ -1748,14 +1749,14 @@ private:
       job.observed_pairs=nvwa::b132::associateLayers(job.observed_layers,k[4],job.observed_audit);
       int foreground_seams=0;
       nvwa::b132::PosePartnerAudit partners;
-      if(!job.rgbd.cached_calibration&&depth_delta==0&&info_delta==0&&
-         (im.encoding=="rgb8"||im.encoding=="bgr8")&&im.step>=size_t(im.width)*3&&
-         im.data.size()>=size_t(im.step)*im.height){
-        const auto rgb_at=[&](int x,int y){
-          const auto* c=im.data.data()+size_t(y)*im.step+size_t(x)*3;
-          const bool rgb=im.encoding=="rgb8";
-          return std::array<int,3>{c[rgb?0:2],c[1],c[rgb?2:0]};
-        };
+      const bool exact_pixels=depth_delta==0&&(im.encoding=="rgb8"||im.encoding=="bgr8")&&
+        im.step>=size_t(im.width)*3&&im.data.size()>=size_t(im.step)*im.height;
+      const auto rgb_at=[&](int x,int y){
+        const auto* c=im.data.data()+size_t(y)*im.step+size_t(x)*3;
+        const bool rgb=im.encoding=="rgb8";
+        return std::array<int,3>{c[rgb?0:2],c[1],c[rgb?2:0]};
+      };
+      if(!job.rgbd.cached_calibration&&info_delta==0&&exact_pixels){
         for(auto& pair:job.observed_pairs){
           if(!nvwa::b132::occludedSeam(pair,job.seg_frame.instances,int(im.width),int(im.height),
                                        k[4],z_at,rgb_at))continue;
@@ -1778,6 +1779,22 @@ private:
       if(!job.rgbd.cached_calibration&&depth_delta==0&&info_delta==0)
         job.native_pair_tops=nvwa::b132::nativeTokens(job.seg_frame.instances,job.observed_pairs,
           int(im.width),int(im.height),k[4],z_at);
+      // This check only reads co-registered pixels from the same acquisition.
+      // Keep all CAD, pose partner and native top gates above unchanged.
+      int material_changes=0;
+      const char* material=std::getenv("B132_PAIR_RGB_CONSENSUS");
+      if(exact_pixels&&material&&std::string_view(material)!="0"){
+        for(size_t i=0;i<job.observed_pairs.size();++i){
+          auto& pair=job.observed_pairs[i];
+          const auto original=pair.code;
+          if(nvwa::b132::checkPairMaterial(pair,job.seg_frame.instances,int(im.width),int(im.height),
+                                           k[4],z_at,rgb_at)){
+            ++material_changes;
+            add(summary,"b132_pair_material_"+std::to_string(i),original+"->"+pair.code);
+          }
+        }
+      }
+      add(summary,"b132_pair_material_changes",std::to_string(material_changes));
       add(summary,"b132_early_native_tops",std::to_string(job.native_pair_tops.size()));
       add(summary,"b132_pose_partner_candidates",std::to_string(partners.candidates));
       add(summary,"b132_pose_partner_conflicts",std::to_string(partners.conflicts));
@@ -5875,6 +5892,8 @@ private:
            camera_motion_2d->inlier_ratio>=.30&&camera_motion_2d->rms<=1.8){
           const auto& A=camera_motion_2d->affine;
           pair_motion.from=previous_track_stamp;pair_motion.to=r.job->stamp_ns;
+          const char* face_match=std::getenv("B132_VISIBLE_FACE_MATCH");
+          pair_motion.allow_face_match=face_match&&std::string_view(face_match)!="0";
           pair_motion.affine={{A(0,0),A(0,1)*r.sy/r.sx,A(0,2)/r.sx,
             A(1,0)*r.sx/r.sy,A(1,1),A(1,2)/r.sy}};
         }

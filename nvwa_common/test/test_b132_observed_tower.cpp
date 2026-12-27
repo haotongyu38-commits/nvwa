@@ -1,4 +1,5 @@
 #include <nvwa_common/b132_shared_crop.hpp>
+#include <nvwa_common/b132_pair_material.hpp>
 #include <nvwa_common/b132_pose_partner.hpp>
 #include <nvwa_common/b132_occlusion_seam.hpp>
 #include <nvwa_common/b132_slot_top.hpp>
@@ -398,6 +399,123 @@ static void testNativeContactAfterCropSuppression(){
  std::cout<<"PASS suppressed native seam: unique two-source recovery, veto conflicts and leave neighbors alone\n";
 }
 
+static void testVisibleFaceMatch(){
+ constexpr int64_t t=1000000000,step=33333333;
+ auto base=layer(0,200,200,0),upper=layer(1,251,110,0);
+ base.box[2]=300;upper.box[2]=300;
+ PairObservation full{{base,upper},joined(base.box,upper.box),"RR",.9,2.5};
+ full.native_contact=full.contact_supported=true;
+ auto narrow=full;
+ narrow.layer[0].box={331,200,380,290};
+ narrow.layer[1].box={331,110,380,200};
+ narrow.box=joined(narrow.layer[0].box,narrow.layer[1].box);
+ narrow.score=narrow.layer[0].score=.57;
+ narrow.contact_supported=false;
+ const PairMotion motion{t+step,t+2*step,{1.,0.,80.,0.,1.,0.},true};
+ auto view=[](const PairObservation& p){return ViewObservation{p.box,p.code,p.score,p.depth,false,0,p};};
+ ObservationTracker track;
+ assert(track.update({view(full)},t).empty());
+ const auto id=track.update({view(full)},t+step).at(0).id;
+ auto attempt=[&](PairObservation sample,PairMotion warp,bool restart=false,bool twice=false){
+   auto copy=track;
+   if(restart)copy.resetReference(t+2*step);
+   std::vector<ViewObservation> input{view(sample)};
+   if(twice)input.push_back(input[0]);
+   return copy.update(input,t+2*step,warp);
+ };
+ auto kept=attempt(narrow,motion);
+ assert(kept.size()==1&&kept[0].motion_matched&&kept[0].id==id&&!kept[0].consecutive_contact);
+ auto disabled=motion;disabled.allow_face_match=false;
+ assert(attempt(narrow,disabled).empty());
+ auto stale=motion;--stale.from;
+ assert(attempt(narrow,stale).empty()&&attempt(narrow,motion,true).empty());
+ assert(attempt(narrow,motion,false,true).empty());
+ ObservationTracker cold;
+ assert(cold.update({view(narrow)},t+2*step,motion).empty());
+ auto gap=track;assert(gap.update({},t+step+1).empty());
+ assert(gap.update({view(narrow)},t+2*step,motion).empty());
+ for(int i=0;i<10;++i){
+   auto wrong=narrow;
+   if(i==0)wrong.native_contact=false;
+   if(i==1)wrong.layer[1].score=.76;
+   if(i==2)wrong.layer[0].depth+=.14;
+   if(i==3)wrong.layer[1].box={316,110,365,200};
+   if(i==4)wrong.layer[0].box={311,200,360,290};
+   if(i==5)wrong.layer[0].box={331,213,380,290};
+   if(i==6)wrong.layer[0].source=2;
+   if(i==7)wrong.material_checked=true;
+   if(i==8)wrong.layer[0].vertical_clipped=true;
+   if(i==9){wrong.layer[0].color=1;wrong.code="BR";}
+   wrong.box=joined(wrong.layer[0].box,wrong.layer[1].box);
+   assert(attempt(wrong,motion).empty());
+ }
+ std::cout<<"PASS measured upper + contained side face, ambiguity and stale motion vetoes\n";
+}
+
+static void testPairMaterial(){
+ constexpr int w=240,h=300;
+ const auto make=[](int top,int cls){
+   SegInstance m{{60,float(top),150,float(top+90),.93f,cls},std::vector<uint8_t>(w*h)};
+   for(int i=top;i<top+90;++i)for(int j=60;j<150;++j)m.mask[i*w+j]=1;
+   return m;
+ };
+ std::vector<SegInstance> raw{make(140,0),make(50,1)};
+ auto depth=[](int,int){return 2.5;};
+ ObservationAudit a;
+ auto lo=observeLayer(raw[0],0,0,w,h,640,depth,a).value();
+ auto hi=observeLayer(raw[1],1,0,w,h,640,depth,a).value();
+ auto original=associateLayers({lo,hi},640,a).at(0);
+ assert(original.code=="RB"&&original.contact_supported);
+ using Pixel=std::array<int,3>;
+ const Pixel red{152,29,31},blue{20,51,127},gray{58,48,52};
+ auto mono=[&](int,int){return red;};
+ auto check=[&](PairObservation p,auto sample,auto z,bool expected){
+   const auto saved=p;
+   const bool changed=checkPairMaterial(p,raw,w,h,640,z,sample);
+   assert(changed==expected&&p.material_checked==expected&&p.score==saved.score&&
+          p.box==saved.box&&p.contact_supported==saved.contact_supported);
+   if(!expected)assert(p.code==saved.code&&p.layer[0].color==saved.layer[0].color&&p.layer[1].color==saved.layer[1].color);
+   return p;
+ };
+ auto corrected=check(original,mono,depth,true);
+ assert(corrected.code=="RR"&&corrected.layer[1].color==0&&raw[1].box.class_id==1);
+ assert(!checkPairMaterial(corrected,raw,w,h,640,depth,mono));
+ auto bb=check(original,[&](int,int){return blue;},depth,true);
+ assert(bb.code=="BB"&&bb.layer[0].color==1&&raw[0].box.class_id==0);
+ check(original,[&](int,int y){return y<140?blue:red;},depth,false);
+ check(original,[&](int,int y){return y<140?red:blue;},depth,false);
+ check(original,[&](int x,int){return x<=105?red:blue;},depth,false);
+ check(original,[&](int x,int y){return x<=87&&y<80?gray:red;},depth,false);
+ check(original,[&](int x,int y){return x<=87&&y<80?blue:red;},depth,false);
+ check(original,[&](int,int){return gray;},depth,false);
+ check(original,mono,[](int,int y){return y<140?1.6:2.5;},false);
+ check(original,mono,[](int,int){return std::numeric_limits<double>::quiet_NaN();},false);
+ for(int i=0;i<8;++i){
+   auto p=original;
+   if(i==0)p.layer[0].source=kPoseRgbdSource;
+   if(i==1)p.layer[1].source=2;
+   if(i==2)p.layer[0].score=.65;
+   if(i==3)p.layer[0].vertical_clipped=true;
+   if(i==4)p.layer[1].index=0;
+   if(i==5)p.layer[1].column_span.clear();
+   if(i==6)p.layer[0].box[0]=-1.;
+   if(i==7)p.bottom_occluded=true;
+   check(p,mono,depth,false);
+ }
+ // Real pair evidence may persist across different raw class scores.
+ ObservationTracker tracker;std::vector<TowerDisplaySample> samples;
+ assert(observedTowerPreview({},samples,{corrected},tracker,1000000000).empty());
+ const auto shown=observedTowerPreview({},samples,{corrected},tracker,1033000000);
+ assert(shown.size()==1&&shown[0].value.type=="RR PARTIAL"&&shown[0].value.action=="NO_ACT"&&
+        !shown[0].value.metric_full_observed&&shown[0].veto_sources.find("CURRENT_PAIR_RGBD_CONSENSUS")!=std::string::npos);
+ assert(observedTowerPreview({},samples,{},tracker,1066000000).empty());
+ raw[1].mask=raw[0].mask;
+ check(original,mono,depth,false);
+ raw[1].mask.pop_back();
+ check(original,mono,depth,false);
+ std::cout<<"PASS dual native mask material consensus and vetoes\n";
+}
+
 static void testPosePartner(){
  constexpr int w=320,h=380;constexpr double fy=480.;
  PoseBox upper{100,45,196,141,.94f,0},lower{100,141,196,237,.92f,1};
@@ -536,6 +654,8 @@ static void testSharedPoseCrop(){
 
 int main(){
  testSharedPoseCrop();
+ testVisibleFaceMatch();
+ testPairMaterial();
  testPosePartner();
  testNativeContactAfterCropSuppression();
  testProjectedTop();

@@ -166,6 +166,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
      "CURRENT_UPPER_SEG_DEPTH,BOTTOM_OCCLUDED,REFERENCE_BOTTOM,GEOMETRY_UNVERIFIED":
      p.layer[0].source==kPoseRgbdSource?"CURRENT_LOWER_POSE_RGBD,CURRENT_UPPER_SEG_DEPTH,GEOMETRY_UNVERIFIED":
      "CURRENT_SEG_DEPTH_PAIR,GEOMETRY_UNVERIFIED";
+   if(p.material_checked)s.raw_veto_sources+=",CURRENT_PAIR_RGBD_CONSENSUS";
    if(p.foreground_seam){
      s.raw_veto_sources+=",CURRENT_RGB_SEAM,FOREGROUND_BELOW_LOWER";
      if(!top_detected)s.missing_slot_state="VISIBLE_PAIR_OCCLUDED";
