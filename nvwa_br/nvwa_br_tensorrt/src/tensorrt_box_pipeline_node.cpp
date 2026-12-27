@@ -12,6 +12,7 @@
 #include <nvwa_common/b132_pair_depth.hpp>
 #include <nvwa_common/b132_native_crop.hpp>
 #include <nvwa_common/b132_occlusion_seam.hpp>
+#include <nvwa_common/b132_slot_top.hpp>
 #include <nvwa_common/b132_top_roi.hpp>
 #include <nvwa_common/b132_discovery.hpp>
 #include <nvwa_common/b131_capture.hpp>
@@ -175,6 +176,7 @@ class BoxPipeline final:public rclcpp::Node {
     std::string proposal_reason="NOT_RUN";
     nvwa::b131::Target far_target;
     std::vector<nvwa::b132::PairObservation> observed_pairs;
+    std::vector<nvwa::b132::NativeToken> native_pair_tops;
     std::vector<nvwa::b132::ObservedLayer> observed_layers;
     nvwa::b132::ObservationAudit observed_audit;
     nvwa::b131::PairSearch pair_search,second_pair_search,third_pair_search;
@@ -1743,6 +1745,10 @@ private:
       job.observed_layers=std::move(observations);
       job.observed_pairs=nvwa::b132::associateLayers(job.observed_layers,k[4],job.observed_audit);
       int foreground_seams=0;
+      if(!job.rgbd.cached_calibration&&depth_delta==0&&info_delta==0)
+        job.native_pair_tops=nvwa::b132::nativeTokens(job.seg_frame.instances,job.observed_pairs,
+          int(im.width),int(im.height),k[4],z_at);
+      add(summary,"b132_early_native_tops",std::to_string(job.native_pair_tops.size()));
       if(!job.rgbd.cached_calibration&&depth_delta==0&&info_delta==0&&
          (im.encoding=="rgb8"||im.encoding=="bgr8")&&im.step>=size_t(im.width)*3&&
          im.data.size()>=size_t(im.step)*im.height){
@@ -6928,6 +6934,7 @@ private:
         add(task.status[0],"b121_multi_attempt_limit",std::to_string(b121_attempt_limit));
         size_t assembly_attempts=0,assembly_ambiguous=0,assembly_short=0;
         std::vector<nvwa::TowerDisplaySample> tower_display_input;
+        std::vector<nvwa::b132::TopSlotProbe> top_slot_probes;
         struct B121Extent{
           std::array<double,4> box{};nvwa::B121Slots slots{};
           nvwa::PreviewTowerModel model;
@@ -7543,6 +7550,9 @@ private:
                   }
                 }
                 ui.missing_depth_support=material>=5;
+                if(r.job->zoom_mode==7&&ui.missing_slot==2&&!clipped&&gravity_valid&&
+                   !r.job->native_pair_tops.empty())
+                  top_slot_probes.push_back({tower_id,{lx,ly,hx,hy},seen,free,near,material});
                 if(!clipped&&seen==9&&free>=8&&material==0&&near==0){
                   ui.missing_slot_state="EMPTY_CANDIDATE";
                   // The display tracker requires consecutive current
@@ -8046,8 +8056,15 @@ private:
           current_top_proposals.push_back(pose);
         // A real native token mask can survive a missing ROI pose. Require
         // same-frame support on the token and upper base, never infer a cap.
+        const bool exact_top_depth=current_depth&&r.job->seg_ok&&!acquisition.cached_calibration&&
+          acquisition.info_delta==0&&fresh(r.job->stamp_ns);
         size_t native_tokens=0;
-        if(current_depth&&r.job->seg_ok&&!acquisition.cached_calibration&&acquisition.info_delta==0){
+        if(exact_top_depth)for(const auto& token:r.job->native_pair_tops){
+          current_top_proposals.push_back(token.box);++native_tokens;
+        }
+        // Only verified pairs without an early observation need a second lookup.
+        if(exact_top_depth&&std::any_of(verified_pairs.begin(),verified_pairs.end(),
+           [](const auto* p){return p->has_value();})){
           for(const auto& mask:r.job->seg_frame.instances){
             if(!fresh(r.job->stamp_ns)||steadyNs()-begin>=28000000LL||native_tokens>=8)break;
             if(mask.box.class_id!=2||mask.box.score<.90)continue;
@@ -8057,13 +8074,10 @@ private:
             };
             bool supported=false;
             for(const auto* pair:verified_pairs)if(*pair&&supports(pair->value().boxes[1])){supported=true;break;}
-            if(!supported)for(const auto& pair:r.job->observed_pairs){
-              const auto& b=pair.layer[1].box;
-              if(supports({float(b[0]),float(b[1]),float(b[2]),float(b[3]),1.f,pair.layer[1].color})){
-                supported=true;break;
-              }
+            if(supported&&std::none_of(r.job->native_pair_tops.begin(),r.job->native_pair_tops.end(),
+                [&](const auto& token){return nvwa::bboxIoU(token.box,mask.box)>.99f;})){
+              current_top_proposals.push_back(mask.box);++native_tokens;
             }
-            if(supported){current_top_proposals.push_back(mask.box);++native_tokens;}
           }
         }
         add(task.status[0],"b132_depth_supported_top_masks",std::to_string(native_tokens));
@@ -8174,22 +8188,32 @@ private:
             r.job->observed_pairs,observed_tower_tracker,r.job->stamp_ns,
             r.job->observed_layers,grid_width,grid_height,occlusion_depth,current_top_proposals,current_pixel_layers,pair_motion);
         }
+        size_t projected_top_matches=0;
         for(auto& shown:shown_towers){
           if(shown.held||!shown.value.current)continue;
           const auto evidence=std::find_if(pair_top_previews.begin(),pair_top_previews.end(),
             [&](const auto& e){return e.first==shown.current_source_id;});
-          if(evidence==pair_top_previews.end())continue;
+          const bool projected=evidence==pair_top_previews.end();
+          if(projected&&(!exact_top_depth||top_slot_probes.empty()||!fresh(r.job->stamp_ns)))continue;
           auto raw_sample=std::find_if(tower_display_input.begin(),tower_display_input.end(),
             [&](const auto& v){return v.id==shown.current_source_id;});
-          if(raw_sample==tower_display_input.end()||
-             !nvwa::b132::showCurrentPairTop(*raw_sample,evidence->second))continue;
+          if(raw_sample==tower_display_input.end())continue;
+          if(projected){
+            if(shown.value.type!=raw_sample->type||shown.value.remembered_full||
+               shown.value.projected_history||shown.value.projected_unconfirmed||
+               shown.value.missing_slot_state!="SIZE_UNKNOWN"||
+               !nvwa::b132::bindNativeSlotTop(*raw_sample,tower_display_input,top_slot_probes,
+                 r.job->observed_pairs,r.job->native_pair_tops,current_top_proposals,
+                 grid_width,grid_height,current_depth))continue;
+            ++projected_top_matches;
+          }else if(!nvwa::b132::showCurrentPairTop(*raw_sample,evidence->second))continue;
           // Keep the filtered base box and persistent display ID.
           shown.value.type=raw_sample->type;
           shown.value.action=raw_sample->action;
           shown.value.missing_slot=raw_sample->missing_slot;
           shown.value.missing_slot_state=raw_sample->missing_slot_state;
           shown.value.raw_veto_sources=raw_sample->raw_veto_sources;
-          shown.value.current_rgbd_pair=true;
+          shown.value.current_rgbd_pair=raw_sample->current_rgbd_pair;
           shown.value.metric_full_observed=false;
           shown.visual_category="THREE_LAYER";
           shown.current_veto=true;
@@ -8200,9 +8224,12 @@ private:
           shown.veto_sources=raw_sample->raw_veto_sources;
           shown.semantic_action="UNKNOWN";
           shown.semantic_state="UNKNOWN";
-          pair_top_contact_pass+=evidence->second==PairTopEvidence::MeasuredContact;
-          pair_top_candidate_pass+=evidence->second==PairTopEvidence::ModelProposal;
+          if(!projected){
+            pair_top_contact_pass+=evidence->second==PairTopEvidence::MeasuredContact;
+            pair_top_candidate_pass+=evidence->second==PairTopEvidence::ModelProposal;
+          }
         }
+        add(task.status[0],"b132_projected_top_matches",std::to_string(projected_top_matches));
         add(task.status[0],"b132_rgbd_pair_top_contact",std::to_string(pair_top_contact_pass));
         add(task.status[0],"b132_rgbd_pair_top_proposal",std::to_string(pair_top_candidate_pass));
         add(task.status[0],"b132_bottom_occluded_cards",std::to_string(std::count_if(

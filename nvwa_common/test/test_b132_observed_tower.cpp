@@ -1,4 +1,6 @@
 #include <nvwa_common/b132_occlusion_seam.hpp>
+#include <nvwa_common/b132_slot_top.hpp>
+#include <nvwa_common/tower_team_preview.hpp>
 #include <nvwa_common/b132_card_stability.hpp>
 #include <nvwa_common/b132_observed_preview.hpp>
 #include <nvwa_common/b132_native_crop.hpp>
@@ -271,7 +273,83 @@ static void testOcclusionAndMaskChoice(){
  std::cout<<"PASS current foreground + seam, no shared/depth-conflicting token or false measurement\n";
 }
 
+static void testProjectedTop(){
+ // Frame 579 dimensions and measured middle. Synthetic flat depth and mask.
+ const int w=1280,h=720;
+ const auto z=[](int,int y){return y<274?2.86:2.80;};
+ auto lo=layer(1,536,355,0),hi=layer(0,535,274,0);
+ lo.depth=hi.depth=2.80;
+ lo.box={536,355,622,437};hi.box={535,274,616,357};
+ PairObservation p{{lo,hi},joined(lo.box,hi.box),"RR",.93,2.80};
+ SegInstance m;m.box={548,228,603,277,.945f,2};m.mask.resize(w*h);
+ for(int y=228;y<277;++y)for(int x=548;x<603;++x)m.mask[y*w+x]=1;
+ const auto tokens=nativeTokens({m},{p},w,h,632.,z);
+ assert(tokens.size()==1&&tokens[0].pair==0);
+ assert(nativeTokens({m},{p,p},w,h,632.,z).empty());
+ assert(nativeTokens({m},{p},w,h,632.,[](int,int y){return y<274?1.2:2.80;}).empty());
+ assert(nativeTokens({m},{p},w,h,632.,[](int,int){return 0.;}).empty());
+ TowerDisplaySample s{170,{534,276,625,435},"RR PARTIAL","UNKNOWN",true,{-.22,-.27,2.976},true};
+ s.observed_slot_tracks={168,170,0};s.missing_slot=2;s.missing_slot_state="SIZE_UNKNOWN";
+ const TopSlotProbe slot{170,{557,234,609,284},9,0,0,4};
+ const auto check=[&](std::vector<TowerDisplaySample> scene,std::vector<TopSlotProbe> slots,
+                      const std::vector<PoseBox>& props,const std::vector<NativeToken>& measured,bool pass=false){
+   const auto before=scene[0];
+   const auto ok=bindNativeSlotTop(scene[0],scene,slots,{p},measured,props,w,h,z);
+   const auto& after=scene[0];
+   assert(ok==pass&&before.observed_slot_tracks==after.observed_slot_tracks&&before.box==after.box);
+   assert(after.id==before.id&&!after.metric_full_observed&&!after.current_rgbd_pair);
+   if(pass){
+     assert(after.type=="RRT PARTIAL"&&after.action=="NO_ACT"&&after.missing_slot==2);
+     assert(after.missing_slot_state=="TOP_DETECTED_UNVERIFIED"&&!after.observed_slot_tracks[2]);
+     assert(towerDebugState(after.type,after.type,false,false,false,false).structure=="THREE_PENDING");
+   }else assert(after.type==before.type&&after.action==before.action&&after.raw_veto_sources==before.raw_veto_sources);
+ };
+ check({s},{slot},{m.box},tokens,true);
+ check({s},{slot},{m.box},{});
+ check({s},{slot},{m.box},{tokens[0],tokens[0]});
+ check({s},{slot},{},tokens);
+ auto competing=m.box;competing.x1+=24;competing.x2+=24;
+ check({s},{slot},{m.box,competing},tokens);
+ auto other=s;other.id=171;check({s,other},{slot},{m.box},tokens);
+ auto bad=slot;bad.owner=171;check({s},{slot,bad},{m.box},tokens);
+ bad=slot;bad.free=1;check({s},{bad},{m.box},tokens);
+ bad=slot;bad.nearer=1;check({s},{bad},{m.box},tokens);
+ bad=slot;bad.material=2;check({s},{bad},{m.box},tokens);
+ bad=slot;bad.box={540,158,599,205};check({s},{bad},{m.box},tokens);
+ other=s;other.observed_slot_tracks[0]=0;check({other},{slot},{m.box},tokens);
+ other=s;other.observed_slot_tracks[2]=44;check({other},{slot},{m.box},tokens);
+ other=s;other.projected_history=true;check({other},{slot},{m.box},tokens);
+ other=s;other.missing_slot_state="EMPTY_CANDIDATE";check({other},{slot},{m.box},tokens);
+ // A detected token does not become part of the semantic or tracking input.
+ // Lose the token and get it back, keeping both base tracks and the same ID.
+ TowerSemanticDisplay semantic;
+ ObservationTracker tracker;
+ CardDisplayStability cards;
+ uint64_t display_id=0;
+ for(int tick=0;tick<6;++tick){
+   std::vector<TowerDisplaySample> input{s};
+   const auto stamp=1000000000LL+tick*33000000LL;
+   const std::vector<TowerImageLayer> images;
+   auto raw=semantic.update(input,stamp,{},&images,false,true);
+   auto visible=observedTowerPreview(raw,input,{p},tracker,stamp,{},w,h,z);
+   assert(visible.size()==1&&visible[0].current_source_id==s.id&&input.size()==1);
+   assert(visible[0].value.type==s.type&&!visible[0].held);
+   if(tick%2==0){
+     assert(bindNativeSlotTop(input[0],input,{slot},{p},tokens,{m.box},w,h,z));
+     visible[0].value.type=input[0].type;
+   }
+   const auto result=cards.update(visible,stamp);
+   assert(result.size()==1&&result[0].value.current&&!result[0].held);
+   if(!tick)display_id=result[0].value.id;
+   assert(display_id&&result[0].value.id==display_id);
+   assert(result[0].value.type==(tick%2?"RR PARTIAL":"RRT PARTIAL"));
+   assert(result[0].value.observed_slot_tracks==s.observed_slot_tracks);
+ }
+ std::cout<<"PASS measured middle + native token with unique slot, no stale/empty/conflicting promotion\n";
+}
+
 int main(){
+ testProjectedTop();
  testOcclusionAndMaskChoice();
  testStaticPairDepth();
  testNativeCrop();

@@ -475,7 +475,9 @@ def run(directory, transfer_only=False):
         plan.current_up_color="BLUE_UP";plan.geometry_valid=True
         plan.current_object_pose_map.orientation.w=1.
         c=TopFlipCandidate();c.angle_rad=math.pi;c.axis_map.x=1.
-        c.target_object_pose_map.orientation.x=1.
+        # A half turn about +X has w=0. The ROS identity default has w=1.
+        q=c.target_object_pose_map.orientation
+        q.x,q.y,q.z,q.w=1.,0.,0.,0.
         c.static_grasp_screen_passed=True;plan.candidates=[c]
         send(flip_plan_pub,plan)
         def flip_stage(phase):
