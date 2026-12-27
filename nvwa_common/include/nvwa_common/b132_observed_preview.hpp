@@ -99,6 +99,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
    const auto& g=geometry[i];const auto code=baseCode(g.value.type);
    if(g.held||!g.value.current||code.size()!=2||code[1]!='T')continue;
    for(const auto& p:pairs){
+     if(p.layer[0].source==kPoseRgbdSource)continue; // never displace a measured base + top
      const double cover=intersection(g.value.box,p.box)/
        std::max(1.,std::min(area(g.value.box),area(p.box)));
      if((p.score>=.50||p.bottom_occluded||p.depth_unavailable)&&iou(g.value.box,p.box)>=.30&&cover>=.55){
@@ -137,7 +138,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
  const auto active=tracker.update(obs,now,motion);std::vector<TowerDisplayResult> out;
  for(const auto& t:active){
    const char* identity=t.motion_matched?"CURRENT_MOTION_PAIR":t.reacquired?"CURRENT_REACQUIRED_PAIR":
-     t.weak?"CURRENT_WEAK_OBSERVATION":"CURRENT_OBSERVATION";
+     t.consecutive_contact?"CURRENT_CONSECUTIVE_CONTACT":t.weak?"CURRENT_WEAK_OBSERVATION":"CURRENT_OBSERVATION";
    if(geometric[t.observation]>=0){
      auto g=geometry[geometric[t.observation]];g.value.id=t.id;
      g.identity_recovery=identity;
@@ -163,6 +164,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
    s.missing_slot=p.bottom_occluded?0:2;s.missing_slot_state=p.bottom_occluded?"OCCLUDED":p.depth_unavailable?"DEPTH_UNAVAILABLE":top_detected?"TOP_DETECTED_UNVERIFIED":"GEOMETRY_UNVERIFIED";
    s.raw_veto_sources=p.depth_unavailable?"CURRENT_YOLO_PAIR,DEPTH_UNAVAILABLE,GEOMETRY_UNVERIFIED":p.bottom_occluded?
      "CURRENT_UPPER_SEG_DEPTH,BOTTOM_OCCLUDED,REFERENCE_BOTTOM,GEOMETRY_UNVERIFIED":
+     p.layer[0].source==kPoseRgbdSource?"CURRENT_LOWER_POSE_RGBD,CURRENT_UPPER_SEG_DEPTH,GEOMETRY_UNVERIFIED":
      "CURRENT_SEG_DEPTH_PAIR,GEOMETRY_UNVERIFIED";
    if(p.foreground_seam){
      s.raw_veto_sources+=",CURRENT_RGB_SEAM,FOREGROUND_BELOW_LOWER";
@@ -175,7 +177,7 @@ inline std::vector<TowerDisplayResult> observedTowerPreview(
    result.visual_category="PENDING";result.current_veto=true;
    result.semantic_action="UNKNOWN";result.semantic_state="UNKNOWN";
    result.veto_sources=s.raw_veto_sources;
-   result.current_pair_corroborated=t.reacquired||(p.foreground_seam&&top_detected&&!t.weak);
+   result.current_pair_corroborated=t.reacquired||t.consecutive_contact||(p.foreground_seam&&top_detected&&!t.weak);
    result.identity_recovery=identity;
    out.push_back(std::move(result));
  }

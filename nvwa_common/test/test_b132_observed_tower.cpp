@@ -1,3 +1,4 @@
+#include <nvwa_common/b132_pose_partner.hpp>
 #include <nvwa_common/b132_occlusion_seam.hpp>
 #include <nvwa_common/b132_slot_top.hpp>
 #include <nvwa_common/tower_team_preview.hpp>
@@ -286,6 +287,9 @@ static void testProjectedTop(){
  const auto tokens=nativeTokens({m},{p},w,h,632.,z);
  assert(tokens.size()==1&&tokens[0].pair==0);
  assert(nativeTokens({m},{p,p},w,h,632.,z).empty());
+ auto mixed=p;mixed.layer[0].source=kPoseRgbdSource;mixed.code="BR";mixed.layer[0].color=1;
+ assert(nativeTokens({m},{mixed},w,h,632.,z).empty());
+ assert(nativeTokens({m},{p,mixed},w,h,632.,z).empty());
  assert(nativeTokens({m},{p},w,h,632.,[](int,int y){return y<274?1.2:2.80;}).empty());
  assert(nativeTokens({m},{p},w,h,632.,[](int,int){return 0.;}).empty());
  TowerDisplaySample s{170,{534,276,625,435},"RR PARTIAL","UNKNOWN",true,{-.22,-.27,2.976},true};
@@ -393,7 +397,100 @@ static void testNativeContactAfterCropSuppression(){
  std::cout<<"PASS suppressed native seam: unique two-source recovery, veto conflicts and leave neighbors alone\n";
 }
 
+static void testPosePartner(){
+ constexpr int w=320,h=380;constexpr double fy=480.;
+ PoseBox upper{100,45,196,141,.94f,0},lower{100,141,196,237,.92f,1};
+ const auto mask=[](PoseBox box){
+   SegInstance m{box,std::vector<uint8_t>(w*h)};
+   for(int y=int(box.y1);y<box.y2;++y)for(int x=int(box.x1);x<box.x2;++x)m.mask[y*w+x]=1;
+   return m;
+ };
+ std::vector<SegInstance> raw{mask(upper)};
+ int mode=0;
+ auto depth=[&](int x,int y){
+   assert(x>=0&&x<w&&y>=0&&y<h);
+   if(mode==1&&y>=141)return 2.2;
+   if(mode==2&&y>=141)return std::numeric_limits<double>::quiet_NaN();
+   if(mode==3&&y>=141&&y<155)return 1.1;
+   return 1.75;
+ };
+ auto color=[&](int x,int y){
+   assert(x>=0&&x<w&&y>=0&&y<h);
+   int id=y<141?upper.class_id:lower.class_id;
+   if(mode==4)id=upper.class_id;
+   if(mode==5&&y>=141&&y<155&&x<148)id=upper.class_id;
+   if(y>=237&&mode!=6)return std::array<int,3>{55,55,55};
+   return id?std::array<int,3>{7,44,81}:std::array<int,3>{131,18,30};
+ };
+ ObservationAudit audit;
+ auto observe=[&](int i){return observeLayer(raw.at(i),i,0,w,h,fy,depth,audit).value();};
+ std::vector<ObservedLayer> layers{observe(0)};
+ PosePartnerAudit stats;
+ auto run=[&](std::vector<PoseBox> poses,int count=-1){
+   auto pairs=associateLayers(layers,fy,audit);stats={};
+   appendPosePartners(pairs,layers,raw,poses,count<0?poses.size():size_t(count),w,h,fy,depth,color,stats);
+   return pairs;
+ };
+ const auto br=run({upper,lower});
+ assert(br.size()==1&&stats.accepted==1&&br[0].code=="BR");
+ assert(br[0].layer[0].source==kPoseRgbdSource&&br[0].layer[0].index==1&&br[0].contact_supported);
+ assert(run({upper}).empty()&&run({upper,lower},1).empty()&&run({lower},2).empty());
+ for(mode=1;mode<=6;++mode)assert(run({lower}).empty());
+ mode=0;
+ auto bad=lower;bad.score=.6f;assert(run({bad}).empty());
+ bad=lower;bad.class_id=0;assert(run({bad}).empty());
+ bad=lower;bad.y1=std::numeric_limits<float>::quiet_NaN();assert(run({bad}).empty());
+ bad=lower;bad.y2=h-1;assert(run({bad}).empty());
+ bad=lower;bad.x1+=5;assert(run({bad,lower}).empty()&&run({lower,bad}).empty());
+ // A real colour boundary inside a longer 350 stack cannot create a tower.
+ PoseBox third{100,237,196,333,.91f,0};
+ assert(run({lower,third}).empty()&&stats.conflicts==1);
+ raw.push_back(mask(third));assert(run({lower}).empty());raw.pop_back();
+ raw.push_back(mask(lower));assert(run({lower}).empty());raw.pop_back();
+ auto saved=layers.front();layers[0].column_span.clear();assert(run({lower}).empty());
+ layers[0]=saved;layers[0].source=2;assert(run({lower}).empty());layers[0]=saved;
+ std::swap(upper.class_id,lower.class_id);
+ raw[0]=mask(upper);layers[0]=observe(0);
+ auto rb=run({lower});assert(rb.size()==1&&rb[0].code=="RB");
+ std::swap(upper.class_id,lower.class_id);
+ raw[0]=mask(upper);layers[0]=observe(0);
+ auto weak=lower;weak.score=.55f;raw.push_back(mask(weak));layers.push_back(observe(1));
+ const auto native=run({});assert(native.size()==1&&!native[0].contact_supported);
+ const auto cross=run({lower});
+ assert(cross.size()==1&&stats.accepted==0&&stats.corroborated==1&&cross[0].contact_supported);
+ assert(cross[0].layer[0].source==0&&cross[0].score==native[0].score&&cross[0].box==native[0].box);
+ mode=3;assert(!run({lower})[0].contact_supported);mode=0;
+
+ // A single sighting, an intervening miss, an ambiguous match or an
+ // unsupported mask cannot supply both votes. Check the actual card filter.
+ ObservationTracker tracker;CardDisplayStability cards;
+ auto tick=[&](const std::vector<PairObservation>& pairs,int ms){
+   std::vector<TowerDisplaySample> input;
+   const int64_t stamp=1000000000LL+ms*1000000LL;
+   const auto current=observedTowerPreview({},input,pairs,tracker,stamp);
+   auto shown=cards.update(current,stamp);
+   for(const auto& c:shown)assert(!c.value.metric_full_observed&&c.value.action=="NO_ACT");
+   return shown;
+ };
+ assert(tick(cross,0).empty());
+ const auto two=tick(br,34);
+ assert(two.size()==1&&!two[0].held&&two[0].value.current&&two[0].value.observed_pair_only);
+ assert(std::string(two[0].identity_recovery)=="CURRENT_CONSECUTIVE_CONTACT"&&two[0].current_veto);
+ assert(two[0].value.raw_veto_sources.find("CURRENT_LOWER_POSE_RGBD")!=std::string::npos);
+ const auto again=tick(native,66);assert(again.size()==1&&again[0].value.id==two[0].value.id);
+ for(const auto& c:tick({},99))assert(c.held&&!c.value.current);
+ tracker.reset();cards.reset();assert(tick(br,0).empty()&&tick({},33).empty()&&tick(br,66).empty());
+ tracker.reset();cards.reset();assert(tick(br,0).empty()&&tick(br,120).empty());
+ tracker.reset();cards.reset();assert(tick(native,0).empty()&&tick(br,33).empty());
+ tracker.reset();cards.reset();assert(tick(br,0).empty()&&tick({br[0],br[0]},33).empty());
+ tracker.reset();cards.reset();assert(tick({br[0],br[0]},0).empty()&&tick(br,33).empty());
+ tracker.reset();cards.reset();assert(tick(br,0).empty()&&tick(br,33).size()==1);
+ tracker.resetReference(1066000000LL);cards.reset();assert(tick(br,66).empty());
+ std::cout<<"PASS current Pose partner, mixed-colour seam, longer-stack veto, unique two-frame contacts\n";
+}
+
 int main(){
+ testPosePartner();
  testNativeContactAfterCropSuppression();
  testProjectedTop();
  testOcclusionAndMaskChoice();

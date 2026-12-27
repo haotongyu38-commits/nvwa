@@ -212,6 +212,8 @@ class CardDisplayStability {
     for(size_t i=0;i<entries_.size();++i){
       const auto& e=entries_[i];
       if(!e.observed)continue;
+      // Two consecutive unique, strong seam observations also supply two
+      // votes, even though the tracker emits nothing on the first frame.
       // A mutual two-layer re-match already includes a confirmed identity
       // and two current independent masks. Old votes and holds were cleared.
       // For a confirmed pair, an independent current RGB seam, foreground

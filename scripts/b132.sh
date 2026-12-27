@@ -27,6 +27,7 @@ export B132_DISCOVERY="${B132_DISCOVERY:-1}"
 export B132_TIGHT_NATIVE_ROI="${B132_TIGHT_NATIVE_ROI:-1}"
 export B132_OCCLUDED_TOWER_RECOVERY="${B132_OCCLUDED_TOWER_RECOVERY:-1}"
 export B132_WEAK_DEPTH_RECOVERY="${B132_WEAK_DEPTH_RECOVERY:-1}"
+export B132_POSE_PARTNER="${B132_POSE_PARTNER:-1}"
 export B132_OBSERVED_TOWERS="${B132_OBSERVED_TOWERS:-1}"
 export B131_LOW_CONF_PROPOSALS="${B131_LOW_CONF_PROPOSALS:-1}"
 
@@ -159,6 +160,17 @@ case "$cmd" in
     touch "${dirs[0]}/frames/TRIGGER"
     echo "Manual capture requested in ${dirs[0]}" ;;
   audit) exec python3 scripts/b131_audit.py "$@" ;;
+  replay-contacts)
+    [[ $# -eq 1 && -d "$1" ]] || {
+      echo "用法: bash scripts/b132.sh replay-contacts 调试包解压后的frames目录" >&2; exit 2;
+    }
+    frames="$(realpath -- "$1")"
+    mapfile -d '' -t captures < <(find "$frames" -mindepth 2 -maxdepth 2 -type f -path '*/frame_*/COMPLETE' -printf '%h\0' | sort -zV)
+    (( ${#captures[@]} )) || { echo "没有完整的 frame_* 原始帧" >&2; exit 2; }
+    mkdir -p build/b132_pair_replay
+    g++ -std=c++17 -O2 -Invwa_common/include nvwa_common/test/b132_contact_replay.cpp -o build/b132_pair_replay/contacts
+    exec build/b132_pair_replay/contacts "${captures[@]}"
+    ;;
   replay-pairs)
     [[ ( $# -eq 1 || ( $# -eq 2 && "$2" == --raw-cad ) ) && -d "$1" ]] || {
       echo "用法: bash scripts/b132.sh replay-pairs 调试包解压后的frames目录 [--raw-cad]" >&2; exit 2;
@@ -202,5 +214,5 @@ case "$cmd" in
     exec build/b132_pair_replay/card "$cards" "$@"
     ;;
   replay) exec bash scripts/b128_replay.sh replay "$@" ;;
-  *) echo "Usage: bash scripts/b132.sh engines|build|build-lowmem|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR|replay-pairs FRAMES|replay-farmask FRAMES|replay-card CARDS_TSV|replay ..."; exit 2 ;;
+  *) echo "Usage: bash scripts/b132.sh engines|build|build-lowmem|test|check|baseline|shadow|run|debug [preview|shadow]|mark|audit DIR|replay-contacts FRAMES|replay-pairs FRAMES|replay-farmask FRAMES|replay-card CARDS_TSV|replay ..."; exit 2 ;;
 esac

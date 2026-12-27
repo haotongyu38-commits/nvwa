@@ -62,7 +62,7 @@ int main(){
     if(motion.from)for(auto& a:motion.affine)if(!(std::cin>>a))return 2;
     std::vector<PairObservation> observations(n);
     for(auto& p:observations){
-      if(!(std::cin>>p.code>>p.score>>p.depth)||p.code.size()!=2)return 2;
+      if(!(std::cin>>p.code>>p.score>>p.depth>>p.contact_supported)||p.code.size()!=2)return 2;
       for(int k=0;k<2;++k){
         auto& layer=p.layer[k];layer.color=p.code[k]=='B';
         if(!(std::cin>>layer.source>>layer.depth))return 2;

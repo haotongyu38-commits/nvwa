@@ -20,7 +20,9 @@ std::vector<NativeToken> nativeTokens(const std::vector<SegInstance>& masks,
       if(owner){owner.reset();break;}
       owner=i;
     }
-    if(!owner)continue;
+    // Pose-only lower layers can veto a shared token, never sponsor
+    // a measured slot association.
+    if(!owner||pairs[*owner].layer[0].source==kPoseRgbdSource)continue;
     const auto& upper=pairs[*owner].layer[1];
     const auto& b=upper.box;
     const PoseBox base{float(b[0]),float(b[1]),float(b[2]),float(b[3]),1.f,upper.color};

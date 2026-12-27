@@ -32,6 +32,9 @@ def recorded_frames(root):
                     name = row["name"]
                     if name == "b53/frame":
                         header = dict(row["values"])
+                    elif name == "b54/trace/geometry_pose_input":
+                        r = dict(row["values"])
+                        masks["5", r.get("index")] = r.get("class"), r.get("box")
                     elif name in ("b54/trace/geometry_seg_input", "b131/association"):
                         r = dict(row["values"])
                         mask = r.get("class"), r.get("box")
@@ -72,7 +75,9 @@ def stream_for(root):
             approx = len(depths) != 2
             if approx:
                 depths = [mean, mean]
-            parts = [code, score, mean]
+            # Legacy logs cannot reconstruct the native contour. Do not
+            # credit a contact vote from overlap or from a box score.
+            parts = [code, score, mean, head.get(f"b132_contact_vote_{i}", "0")]
             for k, ref in enumerate(((sl, il), (su, iu))):
                 color, box = masks.get(ref, (None, None))
                 if color not in ("0", "1") or "RB"[int(color)] != code[k] or not box or len(box.split(",")) != 4:

@@ -16,6 +16,7 @@ inline double area(const Box& b){return std::max(0.,b[2]-b[0])*std::max(0.,b[3]-
 inline double intersection(const Box& a,const Box& b){return std::max(0.,std::min(a[2],b[2])-std::max(a[0],b[0]))*std::max(0.,std::min(a[3],b[3])-std::max(a[1],b[1]));}
 inline double iou(const Box& a,const Box& b){const double n=intersection(a,b);return n/std::max(1.,area(a)+area(b)-n);}
 inline Box joined(const Box& a,const Box& b){return {std::min(a[0],b[0]),std::min(a[1],b[1]),std::max(a[2],b[2]),std::max(a[3],b[3])};}
+inline constexpr int kPoseRgbdSource=5; // global Pose index with a current RGB-D seam
 struct ObservedLayer {
  int index=-1,color=-1,source=0; // 0 raw Seg, 1 weak Seg, 2 crop Seg
  Box box{};double score=0.,depth=0.,valid_fraction=0.,coherent_fraction=0.;
@@ -27,6 +28,7 @@ struct ObservedLayer {
 struct PairObservation {
  std::array<ObservedLayer,2> layer; // lower, upper; real current instances
  Box box{};std::string code;double score=0.,depth=0.;bool bottom_occluded=false,depth_unavailable=false,foreground_seam=false;
+ bool contact_supported=false; // measured across the seam, never inferred from box overlap
 };
 struct ObservationAudit {int masks=0,depth_rejected=0,size_rejected=0,duplicates=0,edges=0,ambiguous=0,recovery_layers=0,native_contacts=0;};
 template<class Depth>
@@ -197,6 +199,8 @@ inline std::vector<PairObservation> associateLayers(std::vector<ObservedLayer> l
    if(ambiguous){++audit.ambiguous;continue;}
    for(const auto& p:selected){auto a=kept[c[p[0]]],b=kept[c[p[1]]];if(a.box[1]<b.box[1])std::swap(a,b);
      out.push_back({{a,b},joined(a.box,b.box),std::string{a.color?'B':'R',b.color?'B':'R'},std::min(a.score,b.score),.5*(a.depth+b.depth)});
+     out.back().contact_supported=a.source!=1&&b.source!=1&&!a.vertical_clipped&&!b.vertical_clipped&&
+       out.back().score>=.80&&maskContact(a,b,out.back().depth/fy);
    }
  }
  std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return a.box[0]<b.box[0];});
@@ -237,7 +241,7 @@ std::optional<UnpairedRoi> unpairedRoi(const std::vector<SegInstance>& masks,
  return result;
 }
 struct ViewObservation {Box box{};std::string code;double score=0.,depth=0.;bool geometric=false;uint64_t geometric_identity=0;std::optional<PairObservation> pair;};
-struct ViewTrack {size_t observation=0;uint64_t id=0;bool weak=false,reacquired=false,motion_matched=false;};
+struct ViewTrack {size_t observation=0;uint64_t id=0;bool weak=false,reacquired=false,motion_matched=false,consecutive_contact=false;};
 // Optional global image motion between consecutive acquisitions. Matrix
 // maps native pixels to native pixels. It is never applied to output boxes.
 struct PairMotion {
@@ -271,26 +275,33 @@ class ObservationTracker {
    std::all_of(o.box.begin(),o.box.end(),[](double v){return std::isfinite(v);})&&
    !o.code.empty()&&o.code.size()<=3&&std::all_of(o.code.begin(),o.code.end(),[&](char c){return c=='R'||c=='B'||(o.geometric&&c=='T');})&&
    std::isfinite(o.depth)&&o.depth>.0&&std::isfinite(o.score)&&o.score>=.30&&o.score<=1.;}
- static bool strongPair(const ViewObservation& o){
+ static bool strongPair(const ViewObservation& o,bool allow_pose=false){
    if(!o.pair||!valid(o)||o.score<.50)return false;
    const auto& p=*o.pair;
    if(p.bottom_occluded||p.depth_unavailable||p.code.size()!=2||p.code!=o.code||
       !(p.score>=.50&&p.score<=1.&&p.depth>=.30&&p.depth<=4.))return false;
    for(int k=0;k<2;++k){
      const auto& l=p.layer[k];
-     if(l.source<0||l.source>2||!(l.score>=.50&&l.score<=1.)||
+     const bool pose=allow_pose&&k==0&&l.source==kPoseRgbdSource&&p.contact_supported&&
+                     p.layer[1].source==0&&p.layer[1].color!=l.color;
+     if(l.source<0||(l.source>2&&!pose)||!(l.score>=.50&&l.score<=1.)||
         !(l.depth>=.30&&l.depth<=4.)||!(area(l.box)>0.)||
         (l.color!=0&&l.color!=1)||p.code[k]!=(l.color?'B':'R'))return false;
    }
    return true;
  }
- static bool samePair(const ViewObservation& a,const ViewObservation& b,const PairMotion* motion=nullptr){
-   if(!strongPair(a)||!strongPair(b)||a.code!=b.code||std::abs(a.pair->depth-b.pair->depth)>.15)return false;
+ static bool samePair(const ViewObservation& a,const ViewObservation& b,const PairMotion* motion=nullptr,bool allow_pose=false){
+   if(!strongPair(a,allow_pose)||!strongPair(b,allow_pose)||a.code!=b.code||std::abs(a.pair->depth-b.pair->depth)>.15)return false;
    for(int k=0;k<2;++k){
      const auto& x=a.pair->layer[k];const auto& y=b.pair->layer[k];
      if(!(iou(x.box,motion?motion->project(y.box):y.box)>=.50)||std::abs(x.depth-y.depth)>.18)return false;
    }
    return true;
+ }
+ // The tracker has already seen two independent frames by the time
+ // it emits its first pair. Count both only for unique, measured contacts.
+ static bool contactVote(const ViewObservation& o){
+   return !o.geometric&&o.pair&&o.pair->contact_supported;
  }
  public:
  // A silent world origin change does not interrupt the optical stream.
@@ -333,6 +344,7 @@ class ObservationTracker {
      for(const auto& p:current)if(iou(p.box,e.observation.box)>.30)present=true;
      if(present)continue;
      const auto& previous=*e.observation.pair;
+     if(previous.layer[0].source==kPoseRgbdSource)continue;
      std::array<int,2> match{{-1,-1}};bool ambiguous=false;
      for(int k=0;k<2;++k){
        const auto& old=previous.layer[k];
@@ -390,6 +402,7 @@ class ObservationTracker {
    for(const auto& e:entries_){
      if(e.needs_pair||!e.confirmed||!e.observation.pair||now-e.seen>1500000000LL)continue;
      const auto& previous=*e.observation.pair;
+     if(previous.layer[0].source==kPoseRgbdSource)continue;
      bool paired=false;
      for(const auto& p:current)if(iou(p.box,e.observation.box)>.30){paired=true;break;}
      if(paired)continue;
@@ -450,6 +463,7 @@ class ObservationTracker {
  std::vector<ViewTrack> update(const std::vector<ViewObservation>& observations,int64_t now,const PairMotion& motion={}){
    std::vector<ViewTrack> out;
    if(now<=0||observations.size()>32)return out;
+   const int64_t previous_frame=last_;
    if(last_&&now<=last_){reset();return out;}last_=now;
    entries_.erase(std::remove_if(entries_.begin(),entries_.end(),[&](const auto& e){return now-e.seen>(e.needs_pair?150000000LL:1500000000LL);}),entries_.end());
    std::vector<bool> used(entries_.size()),assigned(observations.size());
@@ -484,8 +498,8 @@ class ObservationTracker {
      }
      // Require mutual uniqueness before assignment. Neither observation order
      // nor a tie breaker may decide which of two adjacent towers inherits an ID.
+     std::vector<int> rows(indices.size()),cols(entries_.size());
      if(!phase){
-       std::vector<int> rows(indices.size()),cols(entries_.size());
        for(size_t i=0;i<indices.size();++i)for(size_t j=0;j<entries_.size();++j)
          if(costs[i][j]<1.){++rows[i];++cols[j];}
        for(size_t i=0;i<indices.size();++i)for(size_t j=0;j<entries_.size();++j)
@@ -497,13 +511,16 @@ class ObservationTracker {
        if(found>=0){
          auto& e=entries_[found];used[found]=true;assigned[index]=true;
          const double dt=(now-e.seen)*1e-9;
+         const bool consecutive=!phase&&!e.confirmed&&!e.needs_pair&&e.seen==previous_frame&&
+           now-e.seen<=100000000LL&&rows[i]==1&&cols[found]==1&&
+           contactVote(o)&&contactVote(e.observation)&&samePair(o,e.observation,nullptr,true);
          const bool reacquired=e.needs_pair;e.needs_pair=false;
          const bool moved=compensated[i][found];
          if(moved)e.vx=e.vy=0.; // do not extrapolate the camera displacement
          if(!moved&&!reacquired&&dt>0&&dt<.20){e.vx=std::clamp(.5*(o.box[0]+o.box[2]-e.observation.box[0]-e.observation.box[2])/dt,-1600.,1600.);e.vy=std::clamp(.5*(o.box[1]+o.box[3]-e.observation.box[1]-e.observation.box[3])/dt,-1600.,1600.);}
          e.streak=now-e.seen<=150000000LL?e.streak+1:1;
          e.confirmed=e.confirmed||o.geometric||(!phase&&e.streak>=2);e.observation=o;e.seen=now;
-         if(e.confirmed)out.push_back({index,e.id,bool(phase),reacquired,moved});
+         if(e.confirmed)out.push_back({index,e.id,bool(phase),reacquired,moved,consecutive});
        }
      }
    }

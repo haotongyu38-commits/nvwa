@@ -13,6 +13,7 @@
 #include <nvwa_common/b132_native_crop.hpp>
 #include <nvwa_common/b132_occlusion_seam.hpp>
 #include <nvwa_common/b132_slot_top.hpp>
+#include <nvwa_common/b132_pose_partner.hpp>
 #include <nvwa_common/b132_top_roi.hpp>
 #include <nvwa_common/b132_discovery.hpp>
 #include <nvwa_common/b131_capture.hpp>
@@ -1707,7 +1708,7 @@ private:
     cv::Mat D=info->d.empty()?cv::Mat():cv::Mat(info->d,true);
     if(!job.seg_ok){job.seg_frame.instances.clear();merged_seg.clear();}
 
-    // Detection grouping consumes only this acquisition's YOLO masks and
+    // Detection grouping consumes only this acquisition's YOLO instances and
     // aligned native depth. Its outputs are unmeasured candidates, never CAD.
     const char* observed_env=std::getenv("B132_OBSERVED_TOWERS");
     if(job.zoom_mode==7&&observed_env&&std::string(observed_env)!="0"&&job.seg_ok&&fresh(job.stamp_ns)){
@@ -1745,10 +1746,7 @@ private:
       job.observed_layers=std::move(observations);
       job.observed_pairs=nvwa::b132::associateLayers(job.observed_layers,k[4],job.observed_audit);
       int foreground_seams=0;
-      if(!job.rgbd.cached_calibration&&depth_delta==0&&info_delta==0)
-        job.native_pair_tops=nvwa::b132::nativeTokens(job.seg_frame.instances,job.observed_pairs,
-          int(im.width),int(im.height),k[4],z_at);
-      add(summary,"b132_early_native_tops",std::to_string(job.native_pair_tops.size()));
+      nvwa::b132::PosePartnerAudit partners;
       if(!job.rgbd.cached_calibration&&depth_delta==0&&info_delta==0&&
          (im.encoding=="rgb8"||im.encoding=="bgr8")&&im.step>=size_t(im.width)*3&&
          im.data.size()>=size_t(im.step)*im.height){
@@ -1769,7 +1767,23 @@ private:
             pair.score=std::min(pair.layer[0].score,pair.layer[1].score);
           }
         }
+        const char* recover_pose=std::getenv("B132_POSE_PARTNER");
+        if(job.pose_ok&&recover_pose&&std::string_view(recover_pose)!="0"&&fresh(job.stamp_ns)){
+          const size_t global_count=job.zoom_added?job.zoom_global_pose:job.pose_boxes.size();
+          nvwa::b132::appendPosePartners(job.observed_pairs,job.observed_layers,job.seg_frame.instances,
+            job.pose_boxes,global_count,int(im.width),int(im.height),k[4],z_at,rgb_at,partners);
+        }
       }
+      if(!job.rgbd.cached_calibration&&depth_delta==0&&info_delta==0)
+        job.native_pair_tops=nvwa::b132::nativeTokens(job.seg_frame.instances,job.observed_pairs,
+          int(im.width),int(im.height),k[4],z_at);
+      add(summary,"b132_early_native_tops",std::to_string(job.native_pair_tops.size()));
+      add(summary,"b132_pose_partner_candidates",std::to_string(partners.candidates));
+      add(summary,"b132_pose_partner_conflicts",std::to_string(partners.conflicts));
+      add(summary,"b132_pose_partner_surface_rejected",std::to_string(partners.surface_rejects));
+      add(summary,"b132_pose_partner_seam_rejected",std::to_string(partners.seam_rejects));
+      add(summary,"b132_pose_partner_corroborated",std::to_string(partners.corroborated));
+      add(summary,"b132_pose_partner_accepted",std::to_string(partners.accepted));
       add(summary,"b132_foreground_seams",std::to_string(foreground_seams));
       add(summary,"b132_observed_pair_count",std::to_string(job.observed_pairs.size()));
       add(summary,"b132_observed_recovery_layers",std::to_string(job.observed_audit.recovery_layers));
@@ -1781,6 +1795,7 @@ private:
       add(summary,"b132_observed_native_contacts",std::to_string(job.observed_audit.native_contacts));
       for(size_t i=0;i<job.observed_pairs.size();++i){
         const auto& p=job.observed_pairs[i];
+        if(p.contact_supported)add(summary,"b132_contact_vote_"+std::to_string(i),"1");
         add(summary,"b132_layer_depths_"+std::to_string(i),cv::format("%.6f,%.6f",p.layer[0].depth,p.layer[1].depth));
         add(summary,"b132_observed_pair_"+std::to_string(i),cv::format("lo=%d:%d hi=%d:%d code=%s score=%.3f depth=%.3f",
           p.layer[0].source,p.layer[0].index,p.layer[1].source,p.layer[1].index,p.code.c_str(),p.score,p.depth));
@@ -8247,6 +8262,8 @@ private:
         const auto raw_card_count=shown_towers.size();
         add(task.status[0],"b132_id_camera_motion",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
           [](const auto& t){return !t.held&&t.value.current&&t.identity_recovery&&std::string_view(t.identity_recovery)=="CURRENT_MOTION_PAIR";})));
+        add(task.status[0],"b132_consecutive_contacts",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
+          [](const auto& t){return !t.held&&t.value.current&&t.identity_recovery&&std::string_view(t.identity_recovery)=="CURRENT_CONSECUTIVE_CONTACT";})));
         add(task.status[0],"b132_id_reacquired",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
           [](const auto& t){return !t.held&&t.value.current&&t.identity_recovery&&std::string_view(t.identity_recovery)=="CURRENT_REACQUIRED_PAIR";})));
         add(task.status[0],"b132_observed_only_count",std::to_string(std::count_if(shown_towers.begin(),shown_towers.end(),
