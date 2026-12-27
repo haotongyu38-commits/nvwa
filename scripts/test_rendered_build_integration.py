@@ -389,10 +389,19 @@ def run(directory, transfer_only=False):
             for i in range(8):assert not transfer_frame(PAIR[i%2],bad="obstacle").independently_verified
             assert not any(x.completed for x in terminals)
             pump(.55)
+            # MaterialSequence enters DONE on the third consecutive verified
+            # placement. Clearance then stops replying to new cuboids, even
+            # if this subscriber has not received the terminal callback yet.
+            streak=0
             for i in range(32):
                 out=transfer_frame(PAIR[i%2])
-                if any(x.completed for x in terminals):break
+                assert out.operation_id==identity and out.stage_sequence==verify.stage_sequence
+                assert out.mission_sequence==1 and out.target_id==9
+                streak=streak+1 if out.independently_verified and out.destination_verified else 0
+                if streak==3:break
+                assert not any(x.completed for x in terminals)
                 pump(.005)
+            assert streak==3, "Expected three consecutive verified transfer placements"
             done=wait(lambda:next((x for x in terminals if x.completed),None),"No transfer terminal")
             assert done.task=="TRANSFER" and done.hardware_confirmed and done.vision_confirmed and done.empty_tool_confirmed
             assert done.target_id==9 and done.identity==identity
